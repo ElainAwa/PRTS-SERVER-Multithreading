@@ -374,9 +374,11 @@ final class NativeEntityPump {
                     String detail = refusalDetail(witness, rows, admissions);
                     Throwable cause = firstFailure(wave, witness);
                     retainFault(wave, rows, admissions, registry, cause);
-                    throw new IllegalStateException(
-                        "a native read failed for a reason that keeps its obligation: "
-                            + detail, cause);
+                    // The component stops this round's writes here. Every row keeps its identity,
+                    // seat and obligation, and the owner boundary settles the account as a fault;
+                    // the instance keeps its other work instead of ending the tick.
+                    System.out.println("[PRTS] native-read-fault " + detail);
+                    return Outcome.FAULTED;
                 }
                 if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
                     retainFault(wave, rows, admissions, registry, null);
