@@ -71,6 +71,25 @@ final class NativePositionAdmission {
     static boolean admit(OwnerRegistry registry, WriteVersionSlots versions, OwnerToken actor,
                          EntityMoveResources.Move move, long holdStartTick, long expireTick,
                          java.util.function.BooleanSupplier ready, Runnable write) {
+        boolean admitted = admit0(registry, versions, actor, move, holdStartTick, expireTick,
+            ready, write);
+        if (io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace.on()) {
+            String uuid = new java.util.UUID(move.identity().uuidHigh(),
+                move.identity().uuidLow()).toString();
+            String updateId = move.identity().worldId() + "|" + uuid + "|"
+                + move.objectGeneration() + "|" + move.identity().tickCount();
+            io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace.line("move", updateId,
+                "source=" + move.sourceSectionKey(), "target=" + move.targetSectionKey(),
+                "cross=" + (move.sourceSectionKey() != move.targetSectionKey() ? 1 : 0),
+                "admitted=" + (admitted ? 1 : 0));
+        }
+        return admitted;
+    }
+
+    private static boolean admit0(OwnerRegistry registry, WriteVersionSlots versions,
+                                  OwnerToken actor, EntityMoveResources.Move move,
+                                  long holdStartTick, long expireTick,
+                                  java.util.function.BooleanSupplier ready, Runnable write) {
         Objects.requireNonNull(registry, "registry");
         Objects.requireNonNull(versions, "versions");
         Objects.requireNonNull(actor, "actor");
