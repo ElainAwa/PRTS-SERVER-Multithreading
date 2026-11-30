@@ -387,6 +387,13 @@ final class NativeEntityPump {
                 }
                 return Outcome.FALLBACK;
             }
+            if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
+                // The inline path opens no borrow of its own, so an active scope here belongs to
+                // an outer wave. Stop this batch before any ticket begins and keep every row.
+                retainFault(wave, rows, admissions, registry,
+                    new IllegalStateException("an outer write-wave borrow is active"));
+                return Outcome.FAULTED;
+            }
             long readNanos = System.nanoTime() - readStarted;
             List<NativePumpRow> pumpRows = new ArrayList<>(rows.size());
             for (ServerThreadOwnerPhase.DeferredRow row : rows) {
@@ -434,6 +441,28 @@ final class NativeEntityPump {
             if (retention == null && !candidates.isEmpty() && cleanWitness) {
                 throw new IllegalStateException(
                     "the write wave could not transfer its declared actor domains");
+            }
+            if (retention != null) {
+                for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+                    OwnerControlledWrite.Admission admission = admissions.get(row);
+                    ServerThreadOwnerPhase.RowIdentity identity =
+                        admission == null ? null : admission.identity();
+                    if (identity == null) {
+                        continue;
+                    }
+                    String domainId = io.izzel.arclight.common.prts.kernel.commit
+                        .FrozenDeclarations.ENTITY_STATE_PREFIX + identity.uuidHigh() + ":"
+                        + identity.uuidLow() + ":" + identity.generation();
+                    if (retention.tokenFor(new io.izzel.arclight.common.prts.kernel.auth
+                        .OwnerRegistry.OwnershipDomain(identity.worldId(),
+                            io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT, domainId))
+                        == null) {
+                        // The wave's own retention does not lend this actor: refuse before begin.
+                        retainFault(wave, rows, admissions, registry,
+                            new IllegalStateException("the write wave does not declare " + domainId));
+                        return Outcome.FAULTED;
+                    }
+                }
             }
             io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow scope = retention == null
                 ? null : io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.begin(retention);
