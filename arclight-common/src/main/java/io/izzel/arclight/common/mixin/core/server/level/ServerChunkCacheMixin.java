@@ -5,7 +5,9 @@ import io.izzel.arclight.common.bridge.core.world.server.ChunkHolderBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ChunkMapBridge;
 import io.izzel.arclight.common.bridge.core.world.server.ServerChunkCacheBridge;
 import io.izzel.arclight.common.bridge.core.server.level.DistanceManagerBridge;
+import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.PoiManagerIdentityBridge;
 import net.minecraft.server.level.*;
+import net.minecraft.world.entity.ai.village.poi.PoiManager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -17,6 +19,8 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import javax.annotation.Nullable;
 import java.io.IOException;
@@ -30,6 +34,7 @@ public abstract class ServerChunkCacheMixin implements ServerChunkCacheBridge {
     @Shadow @Final public ChunkMap chunkMap;
     @Shadow @Final public ServerLevel level;
     @Shadow @Final private DistanceManager distanceManager;
+    @Shadow public abstract PoiManager getPoiManager();
     @Shadow protected abstract void clearCache();
     @Shadow @Nullable protected abstract ChunkHolder getVisibleChunkIfPresent(long chunkPosIn);
     @Invoker("runDistanceManagerUpdates") public abstract boolean bridge$tickDistanceManager();
@@ -58,6 +63,33 @@ public abstract class ServerChunkCacheMixin implements ServerChunkCacheBridge {
     @Override
     public void bridge$setSimulationDistance(int simDistance) {
         distanceManager.updateSimulationDistance(simDistance);
+    }
+
+    /** Lazily binds the actual manager returned by this real cache getter to this cache's actual
+     * level and cache; an already bound manager is unchanged and a closed identity is not rebound. */
+    @Inject(method = "getPoiManager", at = @At("RETURN"))
+    private void prts$bindPoiManagerIdentity(CallbackInfoReturnable<PoiManager> cir) {
+        PoiManager manager = cir.getReturnValue();
+        if (manager != null) {
+            PoiManagerIdentityBridge identity = (PoiManagerIdentityBridge) (Object) manager;
+            if (!identity.bridge$isClosed()) {
+                identity.bridge$bindActual(this.level, (ServerChunkCache) (Object) this);
+            }
+        }
+    }
+
+    /** The native close may fail after this point; closing the identity here is a conservative
+     * denial of later binds, not a claim that the manager itself stopped. */
+    @Inject(method = "close", at = @At("HEAD"))
+    private void prts$invalidatePoiIdentityOnClose(CallbackInfo ci) {
+        prts$invalidatePoiIdentity();
+    }
+
+    private void prts$invalidatePoiIdentity() {
+        PoiManager manager = this.getPoiManager();
+        if (manager != null) {
+            ((PoiManagerIdentityBridge) (Object) manager).bridge$invalidate();
+        }
     }
 
     @ModifyVariable(method = "getChunkFutureMainThread", index = 4, at = @At("HEAD"), argsOnly = true)
@@ -89,6 +121,7 @@ public abstract class ServerChunkCacheMixin implements ServerChunkCacheBridge {
     }
 
     public void close(boolean save) throws IOException {
+        prts$invalidatePoiIdentity();
         if (save) {
             this.save(true);
         }

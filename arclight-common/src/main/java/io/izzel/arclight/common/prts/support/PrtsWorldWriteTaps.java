@@ -20,31 +20,34 @@ public final class PrtsWorldWriteTaps {
         /** @return {@link #PASS} or {@link #JUDGE} */
         int classifyBlockWrite(Object levelRef);
 
-        /** @return {@link #PASS} or {@link #JUDGE} for a write whose block position the caller can name */
+        /** @return {@link #PASS} or {@link #JUDGE} for a write whose block position can be named */
         int classifyBlockWrite(Object levelRef, int x, int y, int z);
 
-        /** @return true when the write may proceed now; false means it is applied later through the deferred write */
-        boolean admitBlockWrite(Object levelRef, String worldId, DeferredWrite deferred);
-
-        /** The lazy form: the deferred write is materialized only when a routed write really needs
-         * it, so an ordinary granted write pays no clone/allocation. */
-        default boolean admitBlockWriteLazy(Object levelRef, String worldId,
-                                            Supplier<DeferredWrite> deferred) {
-            return admitBlockWrite(levelRef, worldId,
-                deferred == null ? null : deferred.get());
+        /** Judge a real chunk-section mutation; unlike the block form it never judges a claim. */
+        default int classifySectionMutation(Object levelRef, int x, int y, int z) {
+            return PASS;
         }
 
-        /** Reports what the write the judged path let through actually did, with the state read
-         * back after the call. A write that never reached the world (a capture) and a failed call
-         * both report {@code applied=false}: admission is not a landing. */
+        /** @return true when the write may proceed now; false means it is applied later or refused */
+        boolean admitBlockWrite(Object levelRef, String worldId, DeferredWrite deferred);
+
+        /** The lazy form: the deferred write is materialized only when a routed write needs it. */
+        default boolean admitBlockWriteLazy(Object levelRef, String worldId,
+                                            Supplier<DeferredWrite> deferred) {
+            return admitBlockWrite(levelRef, worldId, deferred == null ? null : deferred.get());
+        }
+
+        /** Reports the real result of an admitted write; a capture or failed call is not a landing. */
         default void completeBlockWrite(Object levelRef, int x, int y, int z, Object stateAfter,
                                         boolean applied) {
+        }
+
+        /** Reports an admitted write that left by an exception; its effect is unknown and retained. */
+        default void abortBlockWrite(Object levelRef) {
         }
     }
 
     private static volatile BlockWriteTap blockWriteTap;
-    /** The level whose judged write is still waiting for its actual result on this thread. */
-    private static final ThreadLocal<Object> judgedLevel = new ThreadLocal<>();
 
     private PrtsWorldWriteTaps() {
     }
@@ -57,64 +60,40 @@ public final class PrtsWorldWriteTaps {
         return blockWriteTap != null;
     }
 
-    /** Marks that the write this thread is about to make was judged and owes a result report. */
-    public static void noteJudgedWrite(Object levelRef) {
-        judgedLevel.set(levelRef);
-    }
-
-    /** The level whose judged write still owes a result on this thread, or null. */
-    public static Object judgedWrite() {
-        return judgedLevel.get();
-    }
-
-    public static void clearJudgedWrite() {
-        judgedLevel.remove();
-    }
-
-    /** Reports the actual result of one judged write to the watcher that admitted it. */
-    public static void completeBlockWrite(Object levelRef, int x, int y, int z, Object stateAfter,
-                                          boolean applied) {
-        BlockWriteTap tap = blockWriteTap;
-        if (tap != null) {
-            tap.completeBlockWrite(levelRef, x, y, z, stateAfter, applied);
-        }
-    }
-
-    /** Opens one decision against the watcher read here; the handle carries it, so a reload between
-     * the fast question and the slow path cannot change which watcher judges the write. */
+    /** Opens one decision; the handle carries the watcher and level, so a reload between the fast
+     * question and the slow path cannot change which watcher judges or which level completes. */
     public static Decision beginBlockWrite(Object levelRef) {
         BlockWriteTap tap = blockWriteTap;
         int verdict = tap == null ? BlockWriteTap.PASS : tap.classifyBlockWrite(levelRef);
-        noteJudged(tap, levelRef, verdict);
-        return new Decision(tap, verdict);
+        return new Decision(tap, levelRef, verdict);
     }
 
-    /** Opens one decision for a write made at a known block position: a watcher that cannot use the
-     * three coordinates answers as it does for a write that has none. */
+    /** Opens one decision for a write made at a known block position. */
     public static Decision beginBlockWrite(Object levelRef, int x, int y, int z) {
         BlockWriteTap tap = blockWriteTap;
         int verdict = tap == null ? BlockWriteTap.PASS : tap.classifyBlockWrite(levelRef, x, y, z);
-        noteJudged(tap, levelRef, verdict);
-        return new Decision(tap, verdict);
+        return new Decision(tap, levelRef, verdict);
     }
 
-    private static void noteJudged(BlockWriteTap tap, Object levelRef, int verdict) {
-        if (tap != null && verdict != BlockWriteTap.PASS) {
-            // The caller starts the real write after this answer: the result is reported back to the
-            // watcher when the call returns, not when the admission is handed out.
-            noteJudgedWrite(levelRef);
-        } else {
-            clearJudgedWrite();
-        }
+    /** Opens a section-mutation frame that never re-judges the enclosing Level frame's claim. */
+    public static Decision beginSectionMutation(Object levelRef, int x, int y, int z) {
+        BlockWriteTap tap = blockWriteTap;
+        int verdict = tap == null ? BlockWriteTap.PASS : tap.classifySectionMutation(levelRef, x, y, z);
+        return new Decision(tap, levelRef, verdict);
     }
 
+    /** One write's judgement and its exact completion. The call holds its own handle, so nested
+     * writes close their own frame in LIFO order; a write that was never admitted reports nothing. */
     public static final class Decision {
 
         private final BlockWriteTap tap;
+        private final Object levelRef;
         private final int verdict;
+        private boolean admitted;
 
-        private Decision(BlockWriteTap watcher, int verdict) {
+        private Decision(BlockWriteTap watcher, Object judgedLevel, int verdict) {
             this.tap = watcher;
+            this.levelRef = judgedLevel;
             this.verdict = verdict;
         }
 
@@ -122,12 +101,50 @@ public final class PrtsWorldWriteTaps {
             return verdict != BlockWriteTap.PASS;
         }
 
-        public boolean admit(Object levelRef, String worldId, DeferredWrite deferred) {
-            return tap == null || tap.admitBlockWrite(levelRef, worldId, deferred);
+        public boolean admit(Object ignoredLevel, String worldId, DeferredWrite deferred) {
+            if (tap == null) {
+                return true;
+            }
+            boolean proceed = tap.admitBlockWrite(levelRef, worldId, deferred);
+            admitted |= proceed;
+            return proceed;
         }
 
-        public boolean admitLazy(Object levelRef, String worldId, Supplier<DeferredWrite> deferred) {
-            return tap == null || tap.admitBlockWriteLazy(levelRef, worldId, deferred);
+        public boolean admitLazy(Object ignoredLevel, String worldId,
+                                 Supplier<DeferredWrite> deferred) {
+            if (tap == null) {
+                return true;
+            }
+            boolean proceed = tap.admitBlockWriteLazy(levelRef, worldId, deferred);
+            admitted |= proceed;
+            return proceed;
+        }
+
+        /** Reports an admitted write that returned normally; a non-admitted frame is ignored. The
+         * frame is closed whether or not the report throws, so a later abort of this call can never
+         * act on a frame that belongs to another call. */
+        public void complete(Object ignoredLevel, int x, int y, int z, Object stateAfter,
+                             boolean applied) {
+            if (!admitted || tap == null) {
+                return;
+            }
+            try {
+                tap.completeBlockWrite(levelRef, x, y, z, stateAfter, applied);
+            } finally {
+                admitted = false;
+            }
+        }
+
+        /** Reports an admitted write that left by an exception; a non-admitted frame is ignored. */
+        public void abort(Object ignoredLevel) {
+            if (!admitted || tap == null) {
+                return;
+            }
+            try {
+                tap.abortBlockWrite(levelRef);
+            } finally {
+                admitted = false;
+            }
         }
     }
 }

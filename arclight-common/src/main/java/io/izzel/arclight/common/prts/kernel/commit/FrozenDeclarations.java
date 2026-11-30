@@ -401,23 +401,80 @@ public final class FrozenDeclarations {
     }
 
     private static long digestOf(FreezeKey freeze, long planSequence, Map<Seat, Entry> entries) {
-        long hash = fold(OFFSET_BASIS, segment(freeze.lifecycleKey())
-            + segment(Long.toString(freeze.generation())) + segment(Long.toString(planSequence)));
+        long hash = foldSegment(OFFSET_BASIS, freeze.lifecycleKey());
+        hash = foldSegment(hash, freeze.generation());
+        hash = foldSegment(hash, planSequence);
         for (Entry entry : entries.values()) {
-            hash = fold(hash, segment(entry.seat().worldId()) + segment(entry.seat().domainId())
-                + segment(Long.toString(entry.seat().planSequence()))
-                + segment(Integer.toString(entry.seat().position())) + segment(entry.nodeKey())
-                + segment(Integer.toString(entry.role()))
-                + segment(Long.toString(entry.packedChunkPos())) + segment(entry.targetStatus())
-                + segment(Long.toString(entry.instanceId()))
-                + segment(Long.toString(entry.worldEpoch())));
+            hash = foldSegment(hash, entry.seat().worldId());
+            hash = foldSegment(hash, entry.seat().domainId());
+            hash = foldSegment(hash, entry.seat().planSequence());
+            hash = foldSegment(hash, entry.seat().position());
+            hash = foldSegment(hash, entry.nodeKey());
+            hash = foldSegment(hash, entry.role());
+            hash = foldSegment(hash, entry.packedChunkPos());
+            hash = foldSegment(hash, entry.targetStatus());
+            hash = foldSegment(hash, entry.instanceId());
+            hash = foldSegment(hash, entry.worldEpoch());
         }
         return hash;
     }
 
-    private static String segment(String value) {
+    /** Folds one segment — the decimal length, a colon and the text — without building the
+     * concatenation the digest used to write. */
+    static long foldSegment(long hash, String value) {
         String text = value == null ? "" : value;
-        return text.length() + ":" + text;
+        hash = foldLong(hash, text.length());
+        hash = foldChar(hash, ':');
+        return fold(hash, text);
+    }
+
+    static long foldSegment(long hash, long value) {
+        if (value == Long.MIN_VALUE) {
+            String text = Long.toString(value);
+            hash = foldLong(hash, text.length());
+            hash = foldChar(hash, ':');
+            return fold(hash, text);
+        }
+        long magnitude = value < 0L ? -value : value;
+        int digits = 1;
+        while (magnitude >= 10L) {
+            magnitude /= 10L;
+            digits++;
+        }
+        int length = value < 0L ? digits + 1 : digits;
+        hash = foldLong(hash, length);
+        hash = foldChar(hash, ':');
+        return foldLong(hash, value);
+    }
+
+    /** One character of the fold: the one step every digest is made of. */
+    static long foldChar(long hash, char value) {
+        return (hash ^ value) * PRIME;
+    }
+
+    /** Folds the decimal text of a value without building it; a negative value keeps the sign the
+     * concatenation would have written. */
+    static long foldLong(long hash, long value) {
+        if (value < 0L) {
+            if (value == Long.MIN_VALUE) {
+                return fold(hash, Long.toString(value));
+            }
+            hash = foldChar(hash, '-');
+            value = -value;
+        }
+        if (value == 0L) {
+            return foldChar(hash, '0');
+        }
+        long divisor = 1L;
+        long scaled = value;
+        while (scaled >= 10L) {
+            scaled /= 10L;
+            divisor *= 10L;
+        }
+        for (; divisor > 0L; divisor /= 10L) {
+            hash = foldChar(hash, (char) ('0' + (value / divisor) % 10L));
+        }
+        return hash;
     }
 
     private static long fold(long hash, String text) {

@@ -5,9 +5,12 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
-/** Observation counters for the stage methods the launch transforms add; off in every decision. */
+/** Observation counters for the stage methods the launch transforms add; off in every decision.
+ * Counting is off unless {@code arclight.prts.stageCounters} is set: every stage entry otherwise
+ * pays a concurrent map lookup and an adder increment with no reader. */
 public final class StageCounters {
 
+    private static final boolean ENABLED = Boolean.getBoolean("arclight.prts.stageCounters");
     private static final Map<String, LongAdder> COUNTS = new ConcurrentHashMap<>();
 
     private StageCounters() {
@@ -15,6 +18,9 @@ public final class StageCounters {
 
     /** Counts one entry of the named stage; called from transformed bytecode. */
     public static void note(String stage) {
+        if (!ENABLED) {
+            return;
+        }
         COUNTS.computeIfAbsent(stage, key -> new LongAdder()).increment();
     }
 

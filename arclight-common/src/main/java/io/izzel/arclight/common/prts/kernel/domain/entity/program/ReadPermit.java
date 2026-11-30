@@ -53,6 +53,6 @@ public record ReadPermit(EntityRowIdentity identity, long objectGeneration, long
 
     /** Whether the permit window is still open at one tick. */
     public boolean validAt(long tick) {
-        return tick <= expiresAt;
+        return tick >= issuedAt && tick <= expiresAt;
     }
 }

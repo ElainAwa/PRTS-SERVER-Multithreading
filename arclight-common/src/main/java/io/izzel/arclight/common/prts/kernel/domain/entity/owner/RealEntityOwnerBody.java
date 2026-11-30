@@ -112,9 +112,21 @@ public final class RealEntityOwnerBody {
             RestOwnerWiring.record(mob, Result.TERMINAL);
             throw terminal;
         }
+        if (NativeAirContinuation.suspended(mob)) {
+            // The original tick stopped at the air cut. The resume owns the rest of the original
+            // body, so the executed record is written only when that resume actually finished;
+            // recording here would report a tick that never reached its AI step or its post.
+            return true;
+        }
         RUNS.increment();
         RestOwnerWiring.record(mob, Result.EXECUTED);
         return true;
+    }
+
+    /** Records a row whose original tick stopped at the air cut and completed after the owner resume. */
+    static void completedSuspended(Mob mob) {
+        RUNS.increment();
+        RestOwnerWiring.record(mob, Result.EXECUTED);
     }
 
     /** A test-only reset for the one-shot diagnostic; the property is the only production switch. */

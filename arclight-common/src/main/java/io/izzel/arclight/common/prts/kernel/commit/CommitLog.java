@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.kernel.commit;
 
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
+import it.unimi.dsi.fastutil.longs.Long2IntAVLTreeMap;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -375,6 +376,13 @@ public final class CommitLog {
     private final Map<Long, RingSlot> heldSlots = new LinkedHashMap<>();
     private final Map<Long, long[]> heldPlans = new LinkedHashMap<>();
     private final Map<String, long[]> reservedFloors = new LinkedHashMap<>();
+    /** The places each pair currently holds, ordered by place: the pair's floor is the first key and
+     * a held place is a lookup, so neither reads by walking every slot the log holds. */
+    private final Map<String, Long2IntAVLTreeMap> heldPlaces = new LinkedHashMap<>();
+    /** The last pair key this log built: one tick writes one pair thousands of times, and every one
+     * of those lines names the same pair. The memo is immutable and replaced whole, so a concurrent
+     * reader never sees two ids paired with the key of another pair. */
+    private volatile PairKey lastPairKey;
     /** Whether a place may begin while an earlier held place is still running; see
      * {@link #placeRunnable}. Off is the historical one-place-at-a-time begin. */
     private boolean overlappingBegins;
@@ -954,7 +962,7 @@ public final class CommitLog {
         return held != null && !held.equals(instanceOf(identity, range));
     }
 
-    private static String instanceKeyOf(String worldId, String domainId, long instanceId) {
+    private String instanceKeyOf(String worldId, String domainId, long instanceId) {
         return key(worldId, domainId) + "/" + instanceId;
     }
 
@@ -1017,13 +1025,58 @@ public final class CommitLog {
         }
         RingSlot slot = new RingSlot(worldId, domainId, ++slotTickets, lifetime, resetEpoch);
         heldSlots.put(slot.ticket(), slot);
-        slotsByKey.merge(key(worldId, domainId), 1, Integer::sum);
+        String pairKey = key(worldId, domainId);
+        slotsByKey.merge(pairKey, 1, Integer::sum);
         if (plan != null) {
             heldPlans.put(slot.ticket(), plan);
-            raiseFloor(key(worldId, domainId), plan[0], (int) plan[1]);
+            heldPlaces.computeIfAbsent(pairKey, pair -> new Long2IntAVLTreeMap())
+                .addTo(packedPlace(plan[0], (int) plan[1]), 1);
+            raiseFloor(pairKey, plan[0], (int) plan[1]);
         }
         reservationsTaken++;
         return slot;
+    }
+
+    /** Reserves one slot for each place of one pair in one step: room for every slot at once, every
+     * place rising above the stored watermark and neither held nor repeated, all or nothing. This is
+     * stricter than one {@link #reserveSlot(String, String, long, int)} per place, whose caller owns
+     * the held and repeated checks and the per-row counts; a refused run counts nothing here. */
+    public List<RingSlot> reserveSlots(String worldId, String domainId, long planSequence,
+                                       List<Integer> positions) {
+        if (positions == null || positions.isEmpty()) {
+            return List.of();
+        }
+        String pairKey = key(worldId, domainId);
+        CommitRing ring = ring(worldId, domainId);
+        if (freeSlots(ring) < positions.size()) {
+            return null;
+        }
+        Long2IntAVLTreeMap places = heldPlaces.get(pairKey);
+        java.util.HashSet<Long> seen = new java.util.HashSet<>();
+        for (int position : positions) {
+            long place = packedPlace(planSequence, position);
+            if (!ascending(worldId, domainId, planSequence, position)
+                || (places != null && places.containsKey(place))
+                || !seen.add(place)) {
+                return null;
+            }
+        }
+        List<RingSlot> slots = new ArrayList<>(positions.size());
+        Long2IntAVLTreeMap tree = heldPlaces.computeIfAbsent(pairKey,
+            pair -> new Long2IntAVLTreeMap());
+        int floorPosition = Integer.MAX_VALUE;
+        for (int position : positions) {
+            RingSlot slot = new RingSlot(worldId, domainId, ++slotTickets, lifetime, resetEpoch);
+            heldSlots.put(slot.ticket(), slot);
+            heldPlans.put(slot.ticket(), new long[] {planSequence, position});
+            tree.addTo(packedPlace(planSequence, position), 1);
+            slots.add(slot);
+            floorPosition = Math.min(floorPosition, position);
+        }
+        slotsByKey.merge(pairKey, positions.size(), Integer::sum);
+        raiseFloor(pairKey, planSequence, floorPosition);
+        reservationsTaken += positions.size();
+        return slots;
     }
 
     /** Whether a line of this place still rises above what the pair has taken. Read-only: it counts
@@ -1072,16 +1125,8 @@ public final class CommitLog {
     /** Whether a reservation of the pair already holds this place. A seat is handed out once, so a
      * second reservation for the same place would run an effect whose line the log cannot take. */
     public boolean placeHeld(String worldId, String domainId, long planSequence, int position) {
-        for (RingSlot held : heldSlots.values()) {
-            if (!held.worldId().equals(worldId) || !held.domainId().equals(domainId)) {
-                continue;
-            }
-            long[] plan = heldPlans.get(held.ticket());
-            if (plan != null && plan[0] == planSequence && plan[1] == position) {
-                return true;
-            }
-        }
-        return false;
+        Long2IntAVLTreeMap places = heldPlaces.get(key(worldId, domainId));
+        return places != null && places.containsKey(packedPlace(planSequence, position));
     }
 
     /** Whether this place may start its side effect: no reservation of the pair holds a place before
@@ -1190,6 +1235,7 @@ public final class CommitLog {
             lastPositionOfRing.remove(pairKey);
             reservedFloors.remove(pairKey);
             slotsByKey.remove(pairKey);
+            heldPlaces.remove(pairKey);
         }
         List<Long> slotTickets = new ArrayList<>();
         for (RingSlot slot : heldSlots.values()) {
@@ -1226,23 +1272,12 @@ public final class CommitLog {
     }
 
     private void lowerFloor(String key) {
-        long[] floor = null;
-        for (RingSlot held : heldSlots.values()) {
-            if (!key(held.worldId(), held.domainId()).equals(key)) {
-                continue;
-            }
-            long[] plan = heldPlans.get(held.ticket());
-            if (plan == null) {
-                continue;
-            }
-            if (floor == null || plan[0] < floor[0] || (plan[0] == floor[0] && plan[1] < floor[1])) {
-                floor = plan;
-            }
-        }
-        if (floor == null) {
+        Long2IntAVLTreeMap places = heldPlaces.get(key);
+        if (places == null || places.isEmpty()) {
             reservedFloors.remove(key);
         } else {
-            reservedFloors.put(key, floor);
+            long first = places.firstLongKey();
+            reservedFloors.put(key, new long[] {first >> 32, (int) first});
         }
     }
 
@@ -1283,7 +1318,21 @@ public final class CommitLog {
         } else {
             slotsByKey.put(key, count - 1);
         }
-        heldPlans.remove(held.ticket());
+        long[] plan = heldPlans.remove(held.ticket());
+        if (plan != null) {
+            Long2IntAVLTreeMap places = heldPlaces.get(key);
+            if (places != null) {
+                long place = packedPlace(plan[0], (int) plan[1]);
+                // addTo answers the value before the change, so a place that was held once is
+                // dropped when the old count is one and left in place while another slot holds it.
+                if (places.addTo(place, -1) <= 1) {
+                    places.remove(place);
+                }
+                if (places.isEmpty()) {
+                    heldPlaces.remove(key);
+                }
+            }
+        }
         lowerFloor(key);
     }
 
@@ -1464,8 +1513,24 @@ public final class CommitLog {
             ring.domainId(), 0L, ringKey);
     }
 
-    private static String key(String worldId, String domainId) {
-        return worldId + "/" + domainId;
+    /** One (plan sequence, position) place as a single ordered key: the plan in the high half and
+     * the position in the low half, so the natural order of the packed values is the place order. */
+    private static long packedPlace(long planSequence, int position) {
+        return (planSequence << 32) | (position & 0xffffffffL);
+    }
+
+    /** The pair ids of one memoized key; the three fields are written together and never changed. */
+    private record PairKey(String worldId, String domainId, String key) {
+    }
+
+    private String key(String worldId, String domainId) {
+        PairKey last = lastPairKey;
+        if (last != null && last.worldId().equals(worldId) && last.domainId().equals(domainId)) {
+            return last.key();
+        }
+        String built = worldId + "/" + domainId;
+        lastPairKey = new PairKey(worldId, domainId, built);
+        return built;
     }
 
     private static long fold(long hash, String text) {
@@ -1706,6 +1771,8 @@ public final class CommitLog {
         heldSlots.clear();
         heldPlans.clear();
         reservedFloors.clear();
+        heldPlaces.clear();
+        lastPairKey = null;
         slotsByKey.clear();
         instanceNamespaces.clear();
         resetEpoch++;

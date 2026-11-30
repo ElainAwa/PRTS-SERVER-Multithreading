@@ -9,6 +9,8 @@ public final class NativeMovePhaseContext {
 
     private static final ThreadLocal<Boolean> PHASE_A = new ThreadLocal<>();
     private static final ThreadLocal<Control> FROZEN = new ThreadLocal<>();
+    private static final ThreadLocal<java.util.List<Runnable>> SUCCESSORS = new ThreadLocal<>();
+    private static final ThreadLocal<Object> ACTOR = new ThreadLocal<>();
 
     /** The control inputs frozen at the end of phase A for one owner row. The record is held only
      * by the Server thread that runs the seat pump; the read-wave worker never observes it. */
@@ -20,11 +22,31 @@ public final class NativeMovePhaseContext {
 
     /** Binds the phase-A pass; the caller must unbind in a finally block on the same thread. */
     public static void beginPhaseA() {
+        if (PHASE_A.get() != null) {
+            throw new IllegalStateException("a native update cannot overwrite an active phase");
+        }
         PHASE_A.set(Boolean.TRUE);
+        SUCCESSORS.set(new java.util.ArrayList<>());
+    }
+
+    static void beginPhaseA(Object actor) {
+        java.util.Objects.requireNonNull(actor, "actor");
+        beginPhaseA();
+        ACTOR.set(actor);
+    }
+
+    static boolean defer(Object actor, Runnable successor) {
+        if (ACTOR.get() != null && ACTOR.get() != actor) {
+            return false;
+        }
+        return defer(successor);
     }
 
     /** Binds the phase-B pass; the caller must unbind in a finally block on the same thread. */
     public static void beginPhaseB() {
+        if (PHASE_A.get() != null && !Boolean.TRUE.equals(PHASE_A.get())) {
+            throw new IllegalStateException("a native successor phase is already active");
+        }
         PHASE_A.set(Boolean.FALSE);
     }
 
@@ -39,6 +61,26 @@ public final class NativeMovePhaseContext {
     public static void end() {
         PHASE_A.remove();
         FROZEN.remove();
+        SUCCESSORS.remove();
+        ACTOR.remove();
+    }
+
+    static boolean defer(Runnable successor) {
+        if (!inPhaseA()) {
+            return false;
+        }
+        var successors = SUCCESSORS.get();
+        if (successors == null || successors.size() >= 16) {
+            throw new IllegalStateException("the declared native continuation is exhausted");
+        }
+        successors.add(java.util.Objects.requireNonNull(successor, "successor"));
+        return true;
+    }
+
+    static java.util.List<Runnable> takeSuccessors() {
+        var successors = SUCCESSORS.get();
+        SUCCESSORS.remove();
+        return successors == null ? java.util.List.of() : java.util.List.copyOf(successors);
     }
 
     /** Whether the current thread is running a phase-A pass; unbound means no split batch. */

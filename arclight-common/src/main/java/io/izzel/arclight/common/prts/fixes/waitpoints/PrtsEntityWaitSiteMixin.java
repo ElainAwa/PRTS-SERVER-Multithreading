@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Times the entity position write every move funnels through, and the spawn position adjust. */
+/* Times the entity position write every move funnels through and admits it first under an owner body. */
 package io.izzel.arclight.common.prts.fixes.waitpoints;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyLease;
 import io.izzel.arclight.common.prts.support.PrtsWaitSites;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -11,21 +14,29 @@ import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(Entity.class)
 public abstract class PrtsEntityWaitSiteMixin {
 
-    @Inject(method = "setPosRaw(DDD)V", at = @At("HEAD"))
-    private void prts$openSetPosRaw(double x, double y, double z, CallbackInfo ci) {
+    /**
+     * Wraps the real position write: the wait site times it as before, and a write inside an opt-in
+     * owner body first borrows the body's actor credential and admits the membership and directory
+     * rights. A refused admission performs no position write. The wrapper replaces the former
+     * begin/end injects so the site is timed once.
+     */
+    @WrapMethod(method = "setPosRaw(DDD)V")
+    private void prts$admitSetPosRaw(double x, double y, double z, Operation<Void> original) {
+        Entity self = (Entity) (Object) this;
         PrtsWaitSites.begin(PrtsWaitSites.ENTITY_SET_POS_RAW);
-    }
-
-    @Inject(method = "setPosRaw(DDD)V", at = @At("RETURN"))
-    private void prts$closeSetPosRaw(double x, double y, double z, CallbackInfo ci) {
-        PrtsWaitSites.end(PrtsWaitSites.ENTITY_SET_POS_RAW, ((Entity) (Object) this).level());
+        try {
+            if (!OwnerBodyLease.admitNativeSetPos(self, x, y, z, () -> original.call(x, y, z))) {
+                throw new IllegalStateException("native position resources were refused before the write");
+            }
+        } finally {
+            PrtsWaitSites.end(PrtsWaitSites.ENTITY_SET_POS_RAW, self.level());
+        }
     }
 
     @Inject(method = "adjustSpawnLocation", at = @At("HEAD"))

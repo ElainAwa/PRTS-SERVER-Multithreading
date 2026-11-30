@@ -103,7 +103,8 @@ public final class OwnerUnitPermit {
         }
         String expected = "entity-state:" + entity.getUUID().getMostSignificantBits() + ":"
             + entity.getUUID().getLeastSignificantBits();
-        return unit.leasedDomain().startsWith(expected);
+        String worldId = entity.level().dimension().location().toString();
+        return unit.worldId().equals(worldId) && unit.leasedDomain().startsWith(expected + ":");
     }
 
     private static boolean worldOf(Object candidate, Unit unit) {

@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.kernel.domain.entity;
 
 import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerToken;
 import io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots;
 import io.izzel.arclight.common.prts.kernel.diff.StateHasher;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations;
@@ -64,6 +65,57 @@ public final class LiveEntityAccess {
         entity.setXRot((float) pitch);
         entity.setDeltaMovement(velX, velY, velZ);
         // The host tick owns the tracker send pass; the write-back must not send a second time.
+    }
+
+    /**
+     * Admits one native position write before the setter writes it. The caller passes the actor
+     * credential its body lease already holds; this call borrows it and asks the move authority for
+     * the source and target section memberships and any needed directory key. Even an unchanged
+     * position validates its credential because the native method can still request the target chunk.
+     * A refused action is never invoked.
+     */
+    public static boolean admitNativeSetPos(Entity entity, double x, double y, double z,
+                                            Runnable write, OwnerRegistry registry,
+                                            WriteVersionSlots versions, OwnerToken actor) {
+        if (!(entity.level() instanceof ServerLevel level)) {
+            return false;
+        }
+        long targetSection = SectionPos.asLong(BlockPos.containing(x, y, z));
+        long sourceSection = SectionPos.asLong(BlockPos.containing(entity.getX(), entity.getY(),
+            entity.getZ()));
+        boolean sameSection = sourceSection == targetSection;
+        // getChunkNow answers only on the main thread; the owner body runs on a worker and would
+        // see null even for a loaded chunk. A move that stays in its own section cannot enter an
+        // unloaded chunk, so the query is only needed when the target section changes.
+        if (!sameSection
+            && level.getChunkSource().getChunkNow(SectionPos.x(targetSection),
+                SectionPos.z(targetSection)) == null) {
+            return false;
+        }
+        String worldId = level.dimension().location().toString();
+        long uuidHigh = entity.getUUID().getMostSignificantBits();
+        long uuidLow = entity.getUUID().getLeastSignificantBits();
+        long generation = EntityObjectGenerations.shared().generationOf(worldId, uuidHigh, uuidLow);
+        if (!actor.worldId().equals(worldId) || !actor.domainId().equals(
+            EntityMoveResources.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation)) {
+            return false;
+        }
+        boolean targetExists = sameSection
+            || EntityMoveGate.LIVE_FACTS.exists(level, targetSection);
+        boolean sourceEmptiesAfter = EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection);
+        EntityRowIdentity identity = new EntityRowIdentity(worldId, actor.worldEpoch(), uuidHigh,
+            uuidLow, entity.getId(), entity.tickCount);
+        EntityMoveResources.Move move = new EntityMoveResources.Move(identity, generation,
+            sourceSection, targetSection, targetExists, sourceEmptiesAfter);
+        return NativePositionAdmission.admit(registry, versions, actor, move,
+            level.getServer().getTickCount(), actor.expireTick(),
+            () -> (move.sameSection()
+                    || level.getChunkSource().getChunkNow(SectionPos.x(targetSection),
+                        SectionPos.z(targetSection)) != null)
+                && (move.sameSection() || ((!move.targetSectionExists()
+                    || EntityMoveGate.LIVE_FACTS.exists(level, targetSection))
+                    && (move.sourceEmptiesAfter()
+                        || !EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection)))), write);
     }
 
     /** Reads the whitelisted kinematics of one entity into a row; the identity fields of the row are

@@ -36,7 +36,11 @@ public final class OwnerControlledWrite {
      * plan or another length is rebuilt instead of reused. */
     private static volatile SeatIndex SEATS;
 
-    private record SeatIndex(long planSequence, int steps, java.util.Map<String, Integer> positions) {
+    private record SeatIndex(long planSequence, int steps,
+                             java.util.Map<String, SeatEntry> byNode) {
+    }
+
+    private record SeatEntry(String worldId, int position) {
     }
 
     private static final String OPERATION_KIND = "entity-tick";
@@ -140,21 +144,20 @@ public final class OwnerControlledWrite {
         SeatIndex index = SEATS;
         if (index == null || index.planSequence() != plan.planSequence()
             || index.steps() != plan.commitOrder().size()) {
-            java.util.Map<String, Integer> positions = new java.util.HashMap<>();
+            java.util.Map<String, SeatEntry> byNode = new java.util.HashMap<>();
             for (TickPlan.CommitStep step : plan.commitOrder()) {
                 if (step.domainId().equals("entity")) {
-                    positions.putIfAbsent(seatKey(step.worldId(), step.nodeKey()), step.position());
+                    byNode.putIfAbsent(step.nodeKey(),
+                        new SeatEntry(step.worldId(), step.position()));
                 }
             }
-            index = new SeatIndex(plan.planSequence(), plan.commitOrder().size(), positions);
+            index = new SeatIndex(plan.planSequence(), plan.commitOrder().size(), byNode);
             SEATS = index;
         }
-        Integer found = index.positions().get(seatKey(worldId, domain));
-        return found == null ? -1 : found;
-    }
-
-    private static String seatKey(String worldId, String nodeKey) {
-        return worldId + '\u0000' + nodeKey;
+        // Node keys are unique inside one frozen plan, so the node key alone addresses the seat; the
+        // world is still checked, which keeps the answer of the composite key it replaced.
+        SeatEntry found = index.byNode().get(domain);
+        return found != null && found.worldId().equals(worldId) ? found.position() : -1;
     }
 
     /** Runs the real walk body inside the controller's publish action on this thread. */

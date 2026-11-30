@@ -68,6 +68,11 @@ public final class SharedRuntime {
     /** Stops the pool, cancels queued work, waits a bounded time for running bodies and releases the
      * arena; answers whether the stop was confirmed. A second close is a no-op. */
     public synchronized boolean close() {
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+            .hasPendingNativeComponents()) {
+            arena.quarantineAll();
+            return false;
+        }
         if (pool != null) {
             draining = pool;
             pool = null;

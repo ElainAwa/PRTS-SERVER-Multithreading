@@ -225,9 +225,12 @@ public final class ExecutionCohort {
         }
     }
 
-    /** Registers a one-shot action for the moment every node is terminal. An empty or already
-     * settled cohort runs the action immediately. */
-    synchronized void onComplete(Runnable hook) {
+    /**
+     * Registers a one-shot action for the moment every node is terminal. It runs under the cohort
+     * lock, so the action must only hand work off (for example enqueue it to the owner thread), never
+     * perform world cleanup itself. An empty or already settled cohort runs the action immediately.
+     */
+    public synchronized void onComplete(Runnable hook) {
         if (hook == null) {
             return;
         }
@@ -283,7 +286,9 @@ public final class ExecutionCohort {
         if (state == State.RUNNING) return true;
         if (!terminal(key)) return false;
         cancelled.incrementAndGet();
-        settle(key, State.CANCELLED, cancelCodes.getOrDefault(key, reason),
+        settle(key, witness != null && witness.effectPossible
+                ? State.CANCELLED_AFTER_EFFECT : State.CANCELLED,
+            cancelCodes.getOrDefault(key, reason),
             new CancellationException((expired ? "cohort expired " : "cohort cancelled ") + key));
         return true;
     }
@@ -402,13 +407,18 @@ public final class ExecutionCohort {
      * continuation on its owner thread; this only records the terminal state and witness. */
     public synchronized void settleResumed(String key, boolean success, Throwable failure, String code) {
         State state = key == null ? null : states.get(key);
-        if (state != State.RUNNING) {
+        if (state != State.RUNNING || !terminal(key)) {
             return;
         }
         boolean afterEffect = effectPossible(key);
-        State next = success ? State.DONE
-            : (afterEffect ? State.FAILED_AFTER_EFFECT : State.FAILED);
-        settle(key, next, code, success ? null : failure);
+        boolean cancelled = cancelRequests.get(key).get();
+        State next = cancelled ? (afterEffect ? State.CANCELLED_AFTER_EFFECT : State.CANCELLED)
+            : success ? State.DONE : (afterEffect ? State.FAILED_AFTER_EFFECT : State.FAILED);
+        Throwable terminalFailure = cancelled ? new CancellationException("resumed node cancelled " + key)
+            : success ? null : failure == null
+                ? new IllegalStateException("asynchronous provider failed " + key) : failure;
+        settle(key, next, cancelled ? cancelCodes.getOrDefault(key, CANCELLED_CODE) : code,
+            terminalFailure);
     }
 
     private void settle(String key, State state, String code, Throwable failure) {

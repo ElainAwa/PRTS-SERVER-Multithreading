@@ -6,4 +6,9 @@ public interface MobTickTailStages {
 
     /** Runs the Mob.tick tail that the host used to run inline. */
     void prts$mobTickTail();
+
+    /** Runs the original item-pickup successor after movement has completed. */
+    default void prts$aiStepLooting() {
+        throw new IllegalStateException("the original item-pickup stage was not extracted");
+    }
 }

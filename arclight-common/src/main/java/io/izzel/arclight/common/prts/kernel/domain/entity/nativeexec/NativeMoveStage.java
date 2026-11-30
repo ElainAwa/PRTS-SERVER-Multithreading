@@ -47,10 +47,14 @@ public final class NativeMoveStage {
         MoveCollisionResult staged = READY.remove(rowKey);
         if (staged != null) {
             CURRENT.set(staged);
+        } else {
+            CURRENT.remove();
         }
         NativeMoveRead read = READS.remove(rowKey);
         if (read != null) {
             CURRENT_READ.set(read);
+        } else {
+            CURRENT_READ.remove();
         }
     }
 

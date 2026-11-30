@@ -9,6 +9,8 @@ public final class OwnerZoneAdmission {
 
     /** The internal walking-slice switch; dynamic, non-shipped and off by default. */
     public static final String WALK_SLICE_PROPERTY = "arclight.prts.ownerWalkSlice";
+    /** The internal resting-slice switch; dynamic, non-shipped and off by default. */
+    public static final String REST_SLICE_PROPERTY = "arclight.prts.ownerRest";
 
     private OwnerZoneAdmission() {
     }
@@ -21,6 +23,11 @@ public final class OwnerZoneAdmission {
     /** Whether the optional walking slice is declared for this owner process. */
     public static boolean walkSlice() {
         return Boolean.getBoolean(WALK_SLICE_PROPERTY);
+    }
+
+    /** Whether the optional resting slice is declared for this owner process. */
+    public static boolean restSlice() {
+        return Boolean.getBoolean(REST_SLICE_PROPERTY);
     }
 
     /** Frozen-row admission for the walking slice; live pose/brain checks happen in select. */

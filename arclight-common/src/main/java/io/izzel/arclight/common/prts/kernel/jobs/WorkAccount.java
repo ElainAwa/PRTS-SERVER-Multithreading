@@ -161,6 +161,32 @@ public final class WorkAccount {
         return offer(new Unit(unitId, key, worldId, domainId));
     }
 
+    /** Offers one unit and seats it in one ledger pass. A new identity is registered; an existing
+     * open one keeps its unit and takes the seat only when it is the same one. */
+    public synchronized boolean offerSeated(Unit unit, long planSequence, long tickIndex,
+                                            int position) {
+        if (unit == null || unit.unitId().isEmpty()) {
+            return false;
+        }
+        Entry entry = units.get(unit.unitId());
+        if (entry == null) {
+            entry = new Entry(unit, sequence++);
+            units.put(unit.unitId(), entry);
+            unitsOffered++;
+            openUnits++;
+            settled = false;
+        }
+        if (entry.closure != null) {
+            return false;
+        }
+        Seat seat = new Seat(planSequence, tickIndex, position);
+        if (entry.seat != null) {
+            return entry.seat.equals(seat);
+        }
+        entry.seat = seat;
+        return true;
+    }
+
     /** The offered unit of one identity, or null when none was offered. */
     public synchronized Unit unit(String unitId) {
         Entry entry = entry(unitId);

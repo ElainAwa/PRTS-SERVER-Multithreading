@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.goal.GoalSelector;
 import net.minecraft.world.entity.npc.Villager;
 
 import java.util.Set;
@@ -44,15 +45,25 @@ public final class ServerAiStepPrefixProgram {
         }
     }
 
-    /** Whether one row can declare this prefix: a villager with neither selector holding a goal. */
-    static boolean admits(Villager villager) {
-        if (villager == null || villager.isNoAi()) {
+    /** Whether one row can declare this prefix: a villager with empty selectors, or an explicitly
+     * admitted cow whose selector block is covered by the same prefix stage. */
+    static boolean admits(Mob mob) {
+        if (mob == null || mob.isNoAi()) {
             return false;
         }
-        if (!villager.goalSelector.getAvailableGoals().isEmpty()
-            || !villager.targetSelector.getAvailableGoals().isEmpty()) {
+        if (mob instanceof Villager
+            && !selectorsClear(mob.goalSelector, mob.targetSelector)) {
+            return false;
+        }
+        if (!OwnerTypeAdmission.admits(mob)) {
             return false;
         }
         return EntityUpdateSegmentPolicy.admitsWorker(DECLARED);
+    }
+
+    /** The villager selector condition the declaration pass and the body pass both re-read: a goal
+     * queued in either selector, even one that would never start, keeps the row on the host. */
+    static boolean selectorsClear(GoalSelector goals, GoalSelector targets) {
+        return goals.getAvailableGoals().isEmpty() && targets.getAvailableGoals().isEmpty();
     }
 }

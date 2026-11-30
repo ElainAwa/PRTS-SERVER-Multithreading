@@ -189,13 +189,17 @@ public final class PrtsConfigManager {
                 + "# freezes its entity work into tasks, runs each task on a named worker and merges\n"
                 + "# the results on the tick thread at the next tick boundary.\n"
                 + "# 'worker-count: 0' derives the pool size from the machine (one to four workers,\n"
-                + "# never more than the processors minus one); a declared value is clamped to one\n"
-                + "# through eight. 'worker-queue-cap' is how many batches may be in flight before the\n"
+                + "# or up to eight when the entity scale path is on, never more than the processors\n"
+                + "# minus one); a declared value is clamped to one through eight. 'worker-queue-cap'\n"
+                + "# is how many batches may be in flight before the\n"
                 + "# tick thread takes the work over, 'worker-batch-chunks' is how many chunks one\n"
                 + "# region covers, 'worker-deadline-grace-ms' is how long the merge waits past the\n"
                 + "# tick boundary (zero cancels immediately), and 'worker-retry-budget' is how many\n"
                 + "# retryable faults a worker attempt carries before it falls back; it is never\n"
                 + "# larger than 'retry-budget' above.\n"
+                + "# 'commit-lanes: 0' keeps every commit call on the server thread; one to sixteen\n"
+                + "# lanes each own a disjoint shard of the (world, domain) pairs, so a pair's rows\n"
+                + "# always reach the same lane and no two lanes write the same commit state.\n"
                 + "# 'dispatch-identical-only: false' is the takeover boundary of the write-back leg -\n"
                 + "# off, the leg lands every value the domain computed, so the open tier owns the\n"
                 + "# kinematics it froze; on, it may only take over a row whose position, orientation\n"
@@ -340,6 +344,7 @@ public final class PrtsConfigManager {
         numbers.put("wait-rollback-ticks", new IntSetting(3, 1, 600));
         numbers.put("retry-budget", new IntSetting(2, 0, 16));
         numbers.put("worker-count", new IntSetting(0, 0, 16));
+        numbers.put("commit-lanes", new IntSetting(0, 0, 16));
         numbers.put("worker-queue-cap", new IntSetting(32, 1, 256));
         numbers.put("worker-batch-chunks", new IntSetting(4, 1, 64));
         numbers.put("worker-deadline-grace-ms", new IntSetting(0, 0, 1000));

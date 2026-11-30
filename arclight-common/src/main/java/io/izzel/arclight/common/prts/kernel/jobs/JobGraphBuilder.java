@@ -55,10 +55,20 @@ public final class JobGraphBuilder {
      * is refused instead of being spent. */
     public record RecomputeRequest(JobGraph previous, List<JobDeclaration> declarations,
                                    long tickIndex, long planSequence, long worldSetGeneration,
-                                   int queueCap, int scanBudget, int fullBudget) {
+                                   int queueCap, int scanBudget, int fullBudget,
+                                   PlanFanout fanout) {
 
         public RecomputeRequest {
             declarations = List.copyOf(declarations == null ? List.of() : declarations);
+            fanout = fanout == null ? PlanFanout.INLINE : fanout;
+        }
+
+        /** The in-thread request: every planning slice runs on the caller. */
+        public RecomputeRequest(JobGraph previous, List<JobDeclaration> declarations,
+                                long tickIndex, long planSequence, long worldSetGeneration,
+                                int queueCap, int scanBudget, int fullBudget) {
+            this(previous, declarations, tickIndex, planSequence, worldSetGeneration, queueCap,
+                scanBudget, fullBudget, PlanFanout.INLINE);
         }
     }
 
@@ -190,7 +200,7 @@ public final class JobGraphBuilder {
         RecomputeUnbounded.noteBudgetedBuild();
         Work work = new Work(fullBudget);
         Freeze freeze = freeze(request.declarations(), request.tickIndex(), request.planSequence(),
-            request.worldSetGeneration(), cap, work);
+            request.worldSetGeneration(), cap, work, request.fanout());
         if (!freeze.ok()) {
             return new Recompute(null, mode, freeze.code(), freeze.item(), scanWork, scanBudget,
                 work.used(), fullBudget, dirty);
@@ -291,10 +301,29 @@ public final class JobGraphBuilder {
             "work budget exhausted after " + work.used() + " units", 0);
     }
 
-    /** Freezes one tick's declarations against one work budget. */
+    /** Freezes one tick's declarations with the pure planning slices on the fanout. Package entry
+     * for the planning side's consistency tests; the production path reaches the same build through
+     * the bounded recompute. */
+    static Freeze freezeWithFanout(List<JobDeclaration> declarations, long tickIndex,
+                                   long planSequence, long worldSetGeneration, int queueCap,
+                                   PlanFanout fanout) {
+        return freeze(declarations, tickIndex, planSequence, worldSetGeneration, queueCap,
+            new Work(Integer.MAX_VALUE), fanout == null ? PlanFanout.INLINE : fanout);
+    }
+
+    /** Freezes one tick's declarations against one work budget, in thread. */
     private static Freeze freeze(List<JobDeclaration> declarations, long tickIndex,
                                  long planSequence, long worldSetGeneration, int queueCap,
                                  Work work) {
+        return freeze(declarations, tickIndex, planSequence, worldSetGeneration, queueCap, work,
+            PlanFanout.INLINE);
+    }
+
+    /** The freeze behind both entries: the pure slices it can split are handed to the fanout, while
+     * validation, numbering, ordering and the work budget stay on the caller. */
+    private static Freeze freeze(List<JobDeclaration> declarations, long tickIndex,
+                                 long planSequence, long worldSetGeneration, int queueCap,
+                                 Work work, PlanFanout fanout) {
         List<JobDeclaration> input = new ArrayList<>();
         for (JobDeclaration declaration : declarations == null ? List.<JobDeclaration>of()
             : declarations) {
@@ -331,7 +360,11 @@ public final class JobGraphBuilder {
                     "cross-world job " + declaration.key(), input.size());
             }
         }
+        boolean noPredecessors = true;
         for (JobDeclaration declaration : input) {
+            if (!declaration.predecessors().isEmpty()) {
+                noPredecessors = false;
+            }
             for (String predecessor : declaration.predecessors()) {
                 if (!work.spend(1)) {
                     return exhausted(work);
@@ -342,6 +375,10 @@ public final class JobGraphBuilder {
                         input.size());
                 }
             }
+        }
+        if (noPredecessors && fanout != PlanFanout.INLINE && input.size() >= PARALLEL_MIN) {
+            return parallelFreeze(input, tickIndex, planSequence, worldSetGeneration, cap, work,
+                fanout);
         }
 
         List<JobDeclaration> sorted = new ArrayList<>(input);
@@ -451,6 +488,154 @@ public final class JobGraphBuilder {
         JobGraph graph = new JobGraph(tickIndex, planSequence, worldSetGeneration, ordered, order,
             roots, affinity, cap, splitIntents);
         return new Freeze(graph, null, "", refused);
+    }
+
+    /** Declarations one planning slice sorts or builds at a time; below the minimum the fanout costs
+     * more than the work it would split. */
+    private static final int PARALLEL_MIN = 256;
+    private static final int PARALLEL_CHUNK = 256;
+
+    /** The order inside one (world, domain) partition: level, then key. The partition already
+     * carries the world and domain sort keys the global declaration order compares first. */
+    private static final Comparator<JobDeclaration> PARTITION_ORDER =
+        Comparator.comparingInt(JobDeclaration::level).thenComparing(JobDeclaration::key);
+
+    private record Pair(String worldId, String domainId) {
+    }
+
+    /** The no-predecessor build split across the fanout: partitions are sorted and their nodes built
+     * by slices, while numbering, the drain order, group order and the work budget stay here. A graph
+     * with no predecessors drains in the total drain order, so one sort answers the sequence the
+     * priority queue would have produced. */
+    private static Freeze parallelFreeze(List<JobDeclaration> input, long tickIndex,
+                                         long planSequence, long worldSetGeneration, int cap,
+                                         Work work, PlanFanout fanout) {
+        Map<Pair, List<JobDeclaration>> partitions = new java.util.TreeMap<>(
+            Comparator.comparing(Pair::worldId).thenComparing(Pair::domainId));
+        for (JobDeclaration declaration : input) {
+            partitions.computeIfAbsent(new Pair(declaration.worldId(), declaration.domainId()),
+                pair -> new ArrayList<>()).add(declaration);
+        }
+        List<List<List<JobDeclaration>>> chunks = new ArrayList<>(partitions.size());
+        List<Runnable> sortTasks = new ArrayList<>();
+        for (List<JobDeclaration> partition : partitions.values()) {
+            List<List<JobDeclaration>> ofPartition = new ArrayList<>();
+            for (int from = 0; from < partition.size(); from += PARALLEL_CHUNK) {
+                List<JobDeclaration> chunk = new ArrayList<>(
+                    partition.subList(from, Math.min(partition.size(), from + PARALLEL_CHUNK)));
+                ofPartition.add(chunk);
+                sortTasks.add(() -> chunk.sort(PARTITION_ORDER));
+            }
+            chunks.add(ofPartition);
+        }
+        fanout.runAll(sortTasks);
+        List<JobDeclaration> sorted = new ArrayList<>(input.size());
+        for (List<List<JobDeclaration>> ofPartition : chunks) {
+            sorted.addAll(mergeSorted(ofPartition));
+        }
+        if (!work.spend(input.size())) {
+            return exhausted(work);
+        }
+        if (!work.spend(input.size())) {
+            return exhausted(work);
+        }
+        if (!work.spend(input.size())) {
+            return exhausted(work);
+        }
+        if (!work.spend(input.size())) {
+            return exhausted(work);
+        }
+        JobGraph.Node[] initial = new JobGraph.Node[sorted.size()];
+        List<Runnable> buildTasks = new ArrayList<>();
+        for (int from = 0; from < sorted.size(); from += PARALLEL_CHUNK) {
+            int start = from;
+            int end = Math.min(sorted.size(), from + PARALLEL_CHUNK);
+            buildTasks.add(() -> {
+                for (int index = start; index < end; index++) {
+                    initial[index] = node(index + 1L, sorted.get(index), Map.of(), List.of(), 0);
+                }
+            });
+        }
+        fanout.runAll(buildTasks);
+        if (!work.spend(sorted.size())) {
+            return exhausted(work);
+        }
+        List<JobGraph.Node> drained = new ArrayList<>(initial.length);
+        for (JobGraph.Node node : initial) {
+            drained.add(node);
+        }
+        drained.sort(DRAIN_ORDER);
+        List<JobGraph.Node> ordered = new ArrayList<>(drained.size());
+        List<Long> roots = new ArrayList<>();
+        for (JobGraph.Node next : drained) {
+            JobGraph.Node placed = new JobGraph.Node(next.nodeId(), next.key(), next.handle(),
+                next.worldId(), next.domainId(), next.level(), next.predecessors(),
+                next.successors(), next.priority(), next.affinity(), next.cancelScope(),
+                next.readSet(), next.writeSet(), next.ownerDemands(), next.shareClass(),
+                next.siteClass(), next.batchKind(), next.batchBound(), next.splitIntent(),
+                ordered.size(), next.range(), next.logicalUpdateOrdinal());
+            ordered.add(placed);
+            if (placed.root()) {
+                roots.add(placed.nodeId());
+            }
+        }
+        if (!work.spend(ordered.size())) {
+            return exhausted(work);
+        }
+        List<Long> order = new ArrayList<>(ordered.size());
+        Map<String, List<Long>> groups = new LinkedHashMap<>();
+        int splitIntents = 0;
+        for (JobGraph.Node node : ordered) {
+            order.add(node.nodeId());
+            groups.computeIfAbsent(node.affinity(), key -> new ArrayList<>()).add(node.nodeId());
+            if (node.splitIntent()) {
+                splitIntents++;
+            }
+        }
+        List<JobGraph.AffinityGroup> affinity = new ArrayList<>(groups.size());
+        for (Map.Entry<String, List<Long>> entry : groups.entrySet()) {
+            affinity.add(new JobGraph.AffinityGroup(entry.getKey(), entry.getValue()));
+        }
+        JobGraph graph = new JobGraph(tickIndex, planSequence, worldSetGeneration, ordered, order,
+            roots, affinity, cap, splitIntents);
+        return new Freeze(graph, null, "", 0);
+    }
+
+    /** Merges the sorted chunks of one partition: the chunk order only breaks ties, and the keys of
+     * one partition are unique, so the merged order is the stable sorted order. */
+    private static List<JobDeclaration> mergeSorted(List<List<JobDeclaration>> chunks) {
+        int total = 0;
+        for (List<JobDeclaration> chunk : chunks) {
+            total += chunk.size();
+        }
+        List<JobDeclaration> merged = new ArrayList<>(total);
+        PriorityQueue<int[]> queue = new PriorityQueue<>((left, right) -> {
+            JobDeclaration a = chunks.get(left[0]).get(left[1]);
+            JobDeclaration b = chunks.get(right[0]).get(right[1]);
+            int byOrder = PARTITION_ORDER.compare(a, b);
+            if (byOrder != 0) {
+                return byOrder;
+            }
+            if (left[0] != right[0]) {
+                return Integer.compare(left[0], right[0]);
+            }
+            return Integer.compare(left[1], right[1]);
+        });
+        for (int index = 0; index < chunks.size(); index++) {
+            if (!chunks.get(index).isEmpty()) {
+                queue.add(new int[] {index, 0});
+            }
+        }
+        while (!queue.isEmpty()) {
+            int[] cursor = queue.poll();
+            List<JobDeclaration> chunk = chunks.get(cursor[0]);
+            merged.add(chunk.get(cursor[1]));
+            cursor[1]++;
+            if (cursor[1] < chunk.size()) {
+                queue.add(cursor);
+            }
+        }
+        return merged;
     }
 
     private static JobGraph.Node node(long nodeId, JobDeclaration declaration,

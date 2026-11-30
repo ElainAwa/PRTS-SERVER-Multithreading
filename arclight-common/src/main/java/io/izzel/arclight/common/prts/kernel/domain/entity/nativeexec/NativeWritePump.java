@@ -35,22 +35,47 @@ public final class NativeWritePump {
 
     /** Pumps every row in ascending seat order; the caller owns the wave and the batch account. */
     public static Result run(List<? extends Row> rows) {
+        return run(rows, () -> false);
+    }
+
+    /** Pumps one component while its retained inputs remain usable. A partial prefix stops the
+     * component before another row can begin; unstarted rows retain their outstanding obligations. */
+    public static Result run(List<? extends Row> rows,
+                             java.util.function.BooleanSupplier componentFaulted) {
+        java.util.Objects.requireNonNull(componentFaulted, "componentFaulted");
         List<Row> ordered = seatOrder(rows);
         long started = System.nanoTime();
         int pumped = 0;
         int refused = 0;
         boolean faulted = false;
         for (Row row : ordered) {
+            if (componentFaulted.getAsBoolean()) {
+                throw new IllegalStateException(
+                    "a native write component retains an unresolved effect prefix");
+            }
             if (!row.begin()) {
                 refused++;
                 faulted = true;
                 continue;
             }
             boolean applied;
+            Throwable primary = null;
             try {
                 applied = row.apply();
+            } catch (RuntimeException | Error failure) {
+                primary = failure;
+                throw failure;
             } finally {
-                row.complete();
+                try {
+                    row.complete();
+                } catch (RuntimeException | Error settlementFailure) {
+                    if (primary == null) {
+                        throw settlementFailure;
+                    }
+                    if (primary != settlementFailure) {
+                        primary.addSuppressed(settlementFailure);
+                    }
+                }
             }
             pumped++;
             if (!applied) {

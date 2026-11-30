@@ -63,7 +63,7 @@ public abstract class LivingEntityMixin_NeoForge extends EntityMixin_NeoForge im
             return (float) DecorationOps.cancel().invoke(false);
         }
 
-        container = new ArclightDamageContainer(event);
+        container = new ArclightDamageContainer(event, result);
         DecorationOps.blackhole().invoke(container);
         damageContainers.peek().setNewDamage((float) consumed.damage());
 

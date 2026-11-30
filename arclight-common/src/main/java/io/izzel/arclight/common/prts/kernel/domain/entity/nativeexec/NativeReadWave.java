@@ -62,7 +62,26 @@ public final class NativeReadWave<R> {
     /** Tasks that started but have not returned; the scope closes only after the last one exits. */
     private final AtomicInteger inFlight = new AtomicInteger();
     private volatile boolean closePending;
-    private Witness witness;
+    /** The witness of a sealed read phase; the terminal {@link #witness} is published only after the
+     * read leases the handoff did not transfer were released. */
+    private volatile Witness sealedWitness;
+    private volatile Witness witness;
+    /** Invoked once by {@link #close()} after the leases of a physically exited wave were released. */
+    private Runnable closeHook;
+    /** Whether a write-wave handoff already transferred this wave's declared write domains. */
+    private boolean handed;
+    private io.izzel.arclight.common.prts.kernel.generic.ExecutionCohort execution;
+    private final List<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.ReadLease> readLeases =
+        new ArrayList<>();
+
+    /** Holds actual resource reads until every physically running read has left the wave. */
+    public synchronized void retainReadLease(
+            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.ReadLease lease) {
+        if (ran || witness != null || sealedWitness != null) {
+            throw new IllegalStateException("a read wave cannot replace its resource rights");
+        }
+        readLeases.add(Objects.requireNonNull(lease, "lease"));
+    }
 
     private NativeReadWave(NativeEntityPhase.Mode mode, long waveId, long tick,
                            Set<ReadPermit.FieldGroup> groups, Dispatch dispatch,
@@ -107,6 +126,12 @@ public final class NativeReadWave<R> {
         if (programs.containsKey(rowKey)) {
             throw new IllegalArgumentException("a row is issued twice: " + rowKey);
         }
+        if (!programs.isEmpty()) {
+            EntityRowIdentity first = programs.values().iterator().next().identity();
+            if (!first.worldId().equals(identity.worldId()) || first.worldEpoch() != identity.worldEpoch()) {
+                throw new IllegalArgumentException("a native read wave belongs to one world incarnation");
+            }
+        }
         ReadPermit permit = scope.issue(new ReadPermit(identity, objectGeneration, 0L, groups, waveId,
             tick, tick));
         NativeRowProgram<R> program = new NativeRowProgram<>(rowKey, seat, identity, objectGeneration,
@@ -118,6 +143,39 @@ public final class NativeReadWave<R> {
     /** Runs every issued node in issue order; a serial or shadow wave runs them on this thread, a
      * parallel one hands each to the pool and waits without pumping any host queue. */
     public void run() {
+        run(null, 0L);
+    }
+
+    /** Runs against the exact frozen plan that owns the read seats. */
+    public void run(io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor,
+                    io.izzel.arclight.common.prts.kernel.plan.TickPlan plan) {
+        Objects.requireNonNull(executor, "executor");
+        Objects.requireNonNull(plan, "plan");
+        if (plan.tickIndex() != tick) {
+            throw new IllegalArgumentException("a native read wave belongs to another logical tick");
+        }
+        Map<String, Set<Integer>> seats = new LinkedHashMap<>();
+        for (var seat : plan.commitOrder()) {
+            if (seat.domainId().equals("entity")) {
+                seats.computeIfAbsent(seat.worldId(), key -> new java.util.HashSet<>()).add(seat.position());
+            }
+        }
+        for (NativeRowProgram<R> program : programs.values()) {
+            if (!seats.getOrDefault(program.identity().worldId(), Set.of()).contains(program.seat())) {
+                throw new IllegalArgumentException("a native read seat is absent from its frozen plan");
+            }
+        }
+        run(executor, plan.planSequence(), plan.worldSetGeneration());
+    }
+
+    /** Runs real read nodes through the shared graph executor while retaining each row's frozen identity. */
+    public void run(io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor,
+                    long planSequence) {
+        run(executor, planSequence, 0L);
+    }
+
+    private void run(io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor,
+                     long planSequence, long worldSetGeneration) {
         if (ran) {
             throw new IllegalStateException("the read wave ran twice");
         }
@@ -130,8 +188,19 @@ public final class NativeReadWave<R> {
         }
         List<NativeRowProgram<R>> submitted = new ArrayList<>(programs.size());
         List<CompletableFuture<Void>> futures = new ArrayList<>(programs.size());
+        Map<String, CompletableFuture<Void>> graphFutures = executor == null ? null
+            : submitGraph(executor, planSequence, worldSetGeneration);
         for (NativeRowProgram<R> program : programs.values()) {
-            CompletableFuture<Void> future = dispatch.submit(() -> execute(program));
+            CompletableFuture<Void> future;
+            try {
+                future = graphFutures == null ? dispatch.submit(() -> execute(program))
+                    : graphFutures.get(program.rowKey());
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                program.refuse(NativeRowProgram.Refusal.DISPATCH_REFUSED);
+                program.failure(rejected);
+                program.clearAction();
+                continue;
+            }
             if (future == null) {
                 program.refuse(NativeRowProgram.Refusal.DISPATCH_REFUSED);
                 program.clearAction();
@@ -152,8 +221,15 @@ public final class NativeReadWave<R> {
                 // exception leaves. A late node that still runs sees timedOut and refuses instead
                 // of staging a value a later tick could bind.
                 timedOut = true;
-                for (CompletableFuture<Void> pending : futures) {
-                    pending.cancel(false);
+                if (execution != null) {
+                    for (var node : execution.graph().nodes()) {
+                        execution.expire(node.key());
+                    }
+                }
+                if (execution == null) {
+                    for (CompletableFuture<Void> pending : futures) {
+                        pending.cancel(false);
+                    }
                 }
                 // The deadline invalidates every slot of this wave, including one that answered
                 // while the wave was already waiting: the write pump must not apply this wave.
@@ -173,12 +249,145 @@ public final class NativeReadWave<R> {
             }
             try {
                 future.join();
-            } catch (java.util.concurrent.CompletionException failure) {
+            } catch (java.util.concurrent.CompletionException | java.util.concurrent.CancellationException failure) {
                 NativeRowProgram<R> program = submitted.get(index);
-                program.refuse(NativeRowProgram.Refusal.ACTION_FAILED);
-                program.failure(failure.getCause());
+                Throwable cause = failure instanceof java.util.concurrent.CompletionException
+                    ? failure.getCause() : failure;
+                program.refuse(cause instanceof java.util.concurrent.RejectedExecutionException
+                    ? NativeRowProgram.Refusal.DISPATCH_REFUSED : NativeRowProgram.Refusal.ACTION_FAILED);
+                program.failure(cause);
             }
         }
+    }
+
+    /** Supplies the owner-side continuation of one async wave: a barrier that owns seal/handoff and
+     * the seat-ordered consumes that run after it. */
+    public interface Continuation<R> {
+
+        io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeStageGraph.Stage barrier(
+            java.util.List<NativeRowProgram<R>> reads);
+
+        java.util.List<io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeStageGraph.Stage>
+        consumes(java.util.List<NativeRowProgram<R>> reads);
+    }
+
+    /**
+     * Starts this wave as the real read producer of a mixed stage graph: every issued read program
+     * becomes one PARALLEL pool node, and the caller's barrier and consume stages become the SERIAL
+     * owner successors that depend on those reads. This does not seal, wait or close the wave; the
+     * owner services the barrier and consumes at its own point, and the caller's cleanup releases the
+     * wave only after every node is terminal. It never blocks the calling thread.
+     */
+    public io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor.Execution asyncStart(
+            io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor, String worldId,
+            long worldEpoch, long planSequence, long worldSetGeneration, long deadlineNanos,
+            Continuation<R> continuation, java.util.function.Consumer<Runnable> ownerDispatch,
+            Runnable cleanup, java.util.function.Consumer<Throwable> cleanupFailure) {
+        if (worldId == null || worldId.isEmpty()) {
+            throw new IllegalArgumentException("an async wave needs its real world identity");
+        }
+        if (ran) {
+            throw new IllegalStateException("the read wave ran twice");
+        }
+        if (mode != NativeEntityPhase.Mode.PARALLEL) {
+            throw new IllegalStateException("only a parallel wave has an async producer");
+        }
+        java.util.Objects.requireNonNull(continuation, "continuation");
+        ran = true;
+        java.util.List<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef>
+            readDomains = readDomains();
+        java.util.List<NativeRowProgram<R>> issued = new java.util.ArrayList<>(programs.values());
+        java.util.List<io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec
+            .NativeStageGraph.Stage> reads = new java.util.ArrayList<>(issued.size());
+        for (NativeRowProgram<R> program : issued) {
+            if (!worldId.equals(program.identity().worldId())) {
+                throw new IllegalArgumentException("a read program belongs to another world");
+            }
+            reads.add(new io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec
+                .NativeStageGraph.Stage("entity-read:" + waveId + ":" + program.rowKey(),
+                program.seat(), readDomains, java.util.List.of(), java.util.List.of(), tick,
+                () -> runReadProgram(program)));
+        }
+        io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeStageGraph.Plan plan =
+            new io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeStageGraph.Plan(
+                "entity-wave:" + waveId + ":" + planSequence + ":" + tick + ":" + worldEpoch,
+                worldId, worldEpoch, tick, planSequence, worldSetGeneration, deadlineNanos, reads,
+                continuation.barrier(issued), continuation.consumes(issued));
+        return io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeStageGraph.run(
+            executor, plan, ownerDispatch, cleanup, cleanupFailure);
+    }
+
+    /**
+     * Runs one read node. A refused row whose action actually failed becomes a failed graph node so
+     * the parent account records the real failure instead of a clean DONE; a legitimate refusal (for
+     * example a null plan that the write pump handles as a known fallback) keeps the node DONE and
+     * only the write side falls back, never the whole wave.
+     */
+    private void runReadProgram(NativeRowProgram<R> program) {
+        execute(program);
+        if (program.state() == NativeRowProgram.State.REFUSED && program.failure() != null) {
+            throw new IllegalStateException("native read action failed: " + program.rowKey(),
+                program.failure());
+        }
+    }
+
+    /** The real read domains this wave physically holds, from the retained read leases. */
+    private java.util.List<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef>
+    readDomains() {
+        java.util.Set<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef> resources =
+            new java.util.LinkedHashSet<>();
+        for (var lease : readLeases) {
+            for (var domain : lease.domains()) {
+                resources.add(new io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef(
+                    domain.worldId(), domain.domainId(), domain.level().ordinal()));
+            }
+        }
+        return java.util.List.copyOf(resources);
+    }
+
+    private Map<String, CompletableFuture<Void>> submitGraph(
+            io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor, long planSequence,
+            long worldSetGeneration) {
+        List<io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node> nodes = new ArrayList<>();
+        List<Long> order = new ArrayList<>();
+        Map<String, Runnable> bodies = new LinkedHashMap<>();
+        Map<String, String> keys = new LinkedHashMap<>();
+        java.util.Set<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef> resources =
+            new java.util.LinkedHashSet<>();
+        for (var lease : readLeases) {
+            for (var domain : lease.domains()) {
+                resources.add(new io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef(
+                    domain.worldId(), domain.domainId(), domain.level().ordinal()));
+            }
+        }
+        List<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef> reads = List.copyOf(resources);
+        long id = 0L;
+        for (NativeRowProgram<R> program : programs.values()) {
+            String key = "entity-read:" + waveId + ":" + program.rowKey();
+            long nodeId = ++id;
+            nodes.add(new io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node(nodeId, key, nodeId,
+                program.identity().worldId(), "entity", 0, List.of(), List.of(), 0, "", "",
+                reads, List.of(), List.of(),
+                io.izzel.arclight.common.prts.kernel.shares.ShareClass.ENTITY,
+                io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.SiteClass.PARALLEL,
+                0, 1, false, program.seat(), tick));
+            order.add(nodeId);
+            bodies.put(key, () -> {
+                execute(program);
+                if (program.state() != NativeRowProgram.State.READY) {
+                    throw new IllegalStateException("native read did not produce a permitted result: "
+                        + program.rowKey(), program.failure());
+                }
+            });
+            keys.put(program.rowKey(), key);
+        }
+        var graph = new io.izzel.arclight.common.prts.kernel.jobs.JobGraph(tick, planSequence, worldSetGeneration,
+            nodes, order, order, List.of(), nodes.size(), 0);
+        var submitted = executor.executeCohort(graph, bodies);
+        execution = submitted.cohort();
+        Map<String, CompletableFuture<Void>> answers = new LinkedHashMap<>();
+        keys.forEach((row, key) -> answers.put(row, execution.handle(key).future()));
+        return answers;
     }
 
     /** The identity of this wave; staging keys use it so a late node cannot reach a later tick. */
@@ -186,10 +395,13 @@ public final class NativeReadWave<R> {
         return waveId;
     }
 
-    /** Closes the wave: unsettled slots are refused, the permits retire and the witness is fixed. */
-    public Witness close() {
-        if (witness != null) {
-            return witness;
+    /** Seals the read phase: unsettled slots are refused, the permits retire and the witness is
+     * fixed, while the read leases stay installed so a write-wave handoff can transfer the declared
+     * write domains atomically. {@link #close()} is the terminal step that releases whatever reads
+     * were not transferred. */
+    public synchronized Witness sealReadPhase() {
+        if (sealedWitness != null) {
+            return sealedWitness;
         }
         if (inFlight.get() > 0) {
             // The last in-flight task closes the wave when it exits; the deadline already refused
@@ -202,6 +414,10 @@ public final class NativeReadWave<R> {
                 program.refuse(NativeRowProgram.Refusal.NOT_RUN);
             }
             program.clearAction();
+        }
+        if (timedOut) {
+            NativeNeighborStage.clearWave(waveId);
+            NativeGoalStage.clearWave(waveId);
         }
         ReadScope.Result result = scope.closeReadPhase();
         Map<String, String> refusals = new LinkedHashMap<>();
@@ -216,8 +432,44 @@ public final class NativeReadWave<R> {
                     program.refusal() == null ? "UNKNOWN" : program.refusal().name());
             }
         }
-        witness = new Witness(waveId, programs.size(), ready, refused, result.foreignWrites(),
+        sealedWitness = new Witness(waveId, programs.size(), ready, refused, result.foreignWrites(),
             result.refused(), refusals);
+        return sealedWitness;
+    }
+
+    /** Transfers the wave's declared write domains into an exclusive retention after the read phase
+     * was sealed. Never on a timed-out or still-running wave; all-or-nothing in the registry. */
+    public synchronized io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention
+    handoffToWriteWave(io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry,
+                       List<io.izzel.arclight.common.prts.kernel.auth.OwnerToken> candidates) {
+        if (handed || sealedWitness == null || !sealedWitness.clean() || timedOut || inFlight.get() > 0
+            || readLeases.isEmpty() || candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        var retention = registry.retainWriteWave(readLeases, candidates);
+        if (retention != null) {
+            handed = true;
+        }
+        return retention;
+    }
+
+    /** Closes the wave: seals the read phase if it is still open, then releases every read domain
+     * that the handoff did not transfer. */
+    public synchronized Witness close() {
+        Witness sealed = sealReadPhase();
+        if (sealed == null) {
+            return null;
+        }
+        for (var lease : readLeases) {
+            lease.close();
+        }
+        readLeases.clear();
+        witness = sealed;
+        Runnable hook = closeHook;
+        closeHook = null;
+        if (hook != null) {
+            hook.run();
+        }
         return witness;
     }
 
@@ -226,12 +478,40 @@ public final class NativeReadWave<R> {
         return witness;
     }
 
+    /** Runs once when the wave physically closes (the last read task has left and every lease that
+     * was not handed off is released). A terminal step that needs the reads to have really exited
+     * registers here instead of polling. A wave that already closed runs the hook immediately; an
+     * unexecuted hook is never silently overwritten. */
+    public synchronized void onClosed(Runnable hook) {
+        Objects.requireNonNull(hook, "hook");
+        if (witness != null) {
+            hook.run();
+            return;
+        }
+        if (closeHook != null && closeHook != hook) {
+            throw new IllegalStateException("a read wave already registered its close hook");
+        }
+        closeHook = hook;
+    }
+
+    /** Whether the wave reached its terminal close; false while a task is still in flight. */
+    public synchronized boolean closed() {
+        return witness != null;
+    }
+
     public NativeRowProgram<R> program(String rowKey) {
         return programs.get(rowKey);
     }
 
     private void execute(NativeRowProgram<R> program) {
-        inFlight.incrementAndGet();
+        synchronized (this) {
+            if (witness != null || closePending || timedOut) {
+                program.refuse(NativeRowProgram.Refusal.NOT_RUN);
+                program.clearAction();
+                return;
+            }
+            inFlight.incrementAndGet();
+        }
         try {
             executeStarted(program);
         } finally {

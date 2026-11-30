@@ -172,10 +172,10 @@ public final class InteractionResources {
                 return Verdict.REFUSED_VERSION;
             }
         }
-        List<OwnerRegistry.OwnershipDomain> fresh = new ArrayList<>();
+        List<OwnerToken> fresh = new ArrayList<>();
         for (OwnerToken token : tokens) {
             if (owners.lookup(token.worldId(), token.level(), token.domainId()).isEmpty()) {
-                fresh.add(token.domain());
+                fresh.add(token);
             }
         }
         if (!owners.acquireAll(tokens)) {
@@ -184,22 +184,30 @@ public final class InteractionResources {
         for (OwnerToken token : tokens) {
             long live = versions.carried(token.worldId(), token.level(), token.domainId());
             if (live == WriteVersionSlots.NOT_CARRIED || live != token.expectedVersion()) {
-                release(owners, fresh, holderSite);
+                release(owners, fresh);
                 return Verdict.REFUSED_VERSION;
             }
         }
         try {
             action.run();
-        } finally {
-            release(owners, fresh, holderSite);
+        } catch (RuntimeException | Error failure) {
+            for (OwnerToken token : tokens) {
+                if (!owners.isolate(token)) {
+                    failure.addSuppressed(new IllegalStateException(
+                        "a failed interaction could not retain its resources"));
+                }
+            }
+            throw failure;
         }
+        release(owners, fresh);
         return Verdict.ADMITTED;
     }
 
-    private static void release(OwnerRegistry owners, List<OwnerRegistry.OwnershipDomain> domains,
-                                String holderSite) {
-        for (OwnerRegistry.OwnershipDomain domain : domains) {
-            owners.release(domain, holderSite);
+    private static void release(OwnerRegistry owners, List<OwnerToken> tokens) {
+        for (OwnerToken token : tokens) {
+            if (!owners.release(token)) {
+                throw new IllegalStateException("an interaction could not release its exact credential");
+            }
         }
     }
 

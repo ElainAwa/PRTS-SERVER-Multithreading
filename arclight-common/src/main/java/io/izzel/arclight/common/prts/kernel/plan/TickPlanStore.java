@@ -57,11 +57,24 @@ public final class TickPlanStore {
      * newest; a miss falls back to the bounded scan so an older plan is still answerable. */
     private volatile PlanIndex newestIndex;
 
-    private record PlanIndex(long planSequence, Map<String, StepRef> steps) {
+    private record PlanIndex(long planSequence, Map<String, Map<String, StepRef>> pairs) {
     }
 
-    private static String stepKey(String worldId, String domainId, String nodeKey) {
-        return worldId + "\u0000" + domainId + "\u0000" + nodeKey;
+    /** The last pair prefix this store built: every row of one tick resolves against the same
+     * world and domain, so the prefix is built once per pair and not once per row. */
+    private volatile PairMemo lastPair;
+
+    private record PairMemo(String worldId, String domainId, String key) {
+    }
+
+    private String pairKey(String worldId, String domainId) {
+        PairMemo last = lastPair;
+        if (last != null && last.worldId().equals(worldId) && last.domainId().equals(domainId)) {
+            return last.key();
+        }
+        String key = worldId + "\u0000" + domainId;
+        lastPair = new PairMemo(worldId, domainId, key);
+        return key;
     }
 
     public TickPlanStore(int historyCap) {
@@ -165,16 +178,18 @@ public final class TickPlanStore {
         TickPlan newest = plans.get(plans.size() - 1);
         PlanIndex index = newestIndex;
         if (index == null || index.planSequence() != newest.planSequence()) {
-            Map<String, StepRef> steps = new java.util.HashMap<>();
+            Map<String, Map<String, StepRef>> pairs = new java.util.HashMap<>();
             for (TickPlan.CommitStep step : newest.commitOrder()) {
-                steps.putIfAbsent(stepKey(step.worldId(), step.domainId(), step.nodeKey()),
+                pairs.computeIfAbsent(pairKey(step.worldId(), step.domainId()),
+                    key -> new java.util.HashMap<>()).putIfAbsent(step.nodeKey(),
                     new StepRef(newest.planSequence(), step.position(), step.intent(),
                         step.nodeKey()));
             }
-            index = new PlanIndex(newest.planSequence(), steps);
+            index = new PlanIndex(newest.planSequence(), pairs);
             newestIndex = index;
         }
-        StepRef hit = index.steps().get(stepKey(worldId, domainId, nodeKey));
+        Map<String, StepRef> byNode = index.pairs().get(pairKey(worldId, domainId));
+        StepRef hit = byNode == null ? null : byNode.get(nodeKey);
         if (hit != null) {
             return hit;
         }

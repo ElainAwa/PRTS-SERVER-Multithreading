@@ -85,6 +85,24 @@ public final class EventChainAdmission {
         return allChainsEmpty(ROW_CHAINS);
     }
 
+    /** Whether every chain one entity update can reach is empty or wholly declared owner-sync by
+     * the admission table. An undeclared listener still refuses the whole row to the host. */
+    public static boolean rowAdmissible(EventAdmission admission) {
+        if (admission == null) {
+            return allChainsEmpty(ROW_CHAINS);
+        }
+        for (Supplier<HandlerList> chain : ROW_CHAINS) {
+            HandlerList handlers = chain.get();
+            if (handlers == null) {
+                continue;
+            }
+            if (!admission.admitInherited(listenerTypes(handlers)).ownerSync()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** The same decision over a caller-supplied set of chains, kept separate for a direct test. */
     static boolean allChainsEmpty(List<Supplier<HandlerList>> chains) {
         for (Supplier<HandlerList> chain : chains) {

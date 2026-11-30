@@ -172,6 +172,10 @@ public final class KernelSettings {
     /** How many worker threads the pool holds; zero means derive it from the machine. */
     public static final String WORKER_COUNT = "worker-count";
 
+    /** How many commit lanes own disjoint shards of the (world, domain) pairs; zero keeps every
+     * commit call on the server thread. */
+    public static final String COMMIT_LANES = "commit-lanes";
+
     /** How many batches may wait in the pool before the tick thread takes over. */
     public static final String WORKER_QUEUE_CAP = "worker-queue-cap";
 
@@ -394,6 +398,11 @@ public final class KernelSettings {
      * unless the scale path is on. */
     public static int workerCountDeclared() {
         return clamp(number(WORKER_COUNT), 0, OwnerScale.workerCountMax());
+    }
+
+    /** The declared commit lane count; zero keeps every commit call on the server thread. */
+    public static int commitLanes() {
+        return clamp(number(COMMIT_LANES), 0, OwnerScale.workerCountMax());
     }
 
     public static int workerQueueCap() {

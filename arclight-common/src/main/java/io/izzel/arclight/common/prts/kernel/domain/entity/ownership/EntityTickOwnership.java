@@ -88,9 +88,39 @@ public final class EntityTickOwnership {
         hostSkip = rows;
     }
 
-    /** The typed identity of one frozen plan-point row. */
+    /** The typed identity of one frozen plan-point row. The holding id is the cross-tick identity
+     * of the object a claim belongs to; it is absent when the entry could not bind a lifecycle
+     * generation, so an unbound row never becomes a made-up claim holder. */
     public record TypedUpdate(String unitId, long ordinal, String worldId, long worldIncarnation,
-                       long generation, long revision) {
+                       long generation, long revision, String holdingId) {
+
+        /** A row without a bound lifecycle generation: observation only, no cross-tick holding. */
+        public TypedUpdate(String unitId, long ordinal, String worldId, long worldIncarnation,
+                           long generation, long revision) {
+            this(unitId, ordinal, worldId, worldIncarnation, generation, revision, null);
+        }
+
+        public boolean holdingBound() {
+            return holdingId != null && !holdingId.isEmpty();
+        }
+    }
+
+    /** The identity the owner side captured on the server thread before the body ran. */
+    public record PoiIdentity(long generation, long updateTick, long stateRevision) {
+
+        public static PoiIdentity unbound() {
+            return new PoiIdentity(-1L, -1L, -1L);
+        }
+
+        public boolean bound() {
+            return generation > 0L && updateTick >= 0L;
+        }
+    }
+
+    /** The cross-tick holder key: the world incarnation and object generation scope the UUID pair. */
+    public static String holdingId(String worldId, long worldIncarnation, long uuidHigh,
+                                   long uuidLow, long generation) {
+        return worldId + "|" + worldIncarnation + "|" + uuidHigh + ":" + uuidLow + "|" + generation;
     }
 
     /** Names a plan/verdict mismatch; a mismatch is counted, never cancelled or lost. */
@@ -106,6 +136,15 @@ public final class EntityTickOwnership {
         return "";
     }
 
+    static TypedUpdate typedUpdate(int entityId, long ordinal, String worldId, long incarnation,
+                                   long generation, long revision, long uuidHigh, long uuidLow) {
+        String holding = generation > 0L
+            ? holdingId(worldId, incarnation, uuidHigh, uuidLow, generation) : null;
+        return new TypedUpdate("entity:" + entityId + "#" + ordinal, ordinal, worldId, incarnation,
+            generation, revision, holding);
+    }
+
+    /** A test/synthetic update without a bound UUID: observation only, never a cross-tick holder. */
     static TypedUpdate typedUpdate(int entityId, long ordinal, String worldId, long incarnation,
                                    long generation, long revision) {
         return new TypedUpdate("entity:" + entityId + "#" + ordinal, ordinal, worldId, incarnation,
@@ -798,8 +837,13 @@ public final class EntityTickOwnership {
     }
 
     private static long pushScope(net.minecraft.world.entity.Entity entity, boolean owner) {
+        return pushScope(entity, owner, PoiIdentity.unbound());
+    }
+
+    private static long pushScope(net.minecraft.world.entity.Entity entity, boolean owner,
+                                  PoiIdentity identity) {
         long token = SCOPE_TOKENS.incrementAndGet();
-        TypedUpdate update = buildPoiContext(entity);
+        TypedUpdate update = buildPoiContext(entity, identity);
         poiEverBound = true;
         POI_SCOPES.get().push(new PoiScope(entity.getId(), update, Thread.currentThread(), token));
         EXECUTIONS.get().push(new ExecIdentity(owner, entity.getId()));
@@ -829,9 +873,15 @@ public final class EntityTickOwnership {
 
     /** Opens the POI scope of one owner body; the token is closed by the matching exit. */
     public static long beginOwnerBodyScope(net.minecraft.world.entity.Entity entity) {
+        return beginOwnerBodyScope(entity, PoiIdentity.unbound());
+    }
+
+    /** Opens the POI scope of one owner body with the identity captured on the server thread. */
+    public static long beginOwnerBodyScope(net.minecraft.world.entity.Entity entity,
+                                           PoiIdentity identity) {
         long token = 0L;
         if (poiEnabled()) {
-            token = pushScope(entity, true);
+            token = pushScope(entity, true, identity == null ? PoiIdentity.unbound() : identity);
             ACTIVE_OWNER_EXECUTIONS.incrementAndGet();
             OWNER_TOKENS.get().push(token);
         }
@@ -956,14 +1006,24 @@ public final class EntityTickOwnership {
         return token;
     }
     private static TypedUpdate buildPoiContext(net.minecraft.world.entity.Entity entity) {
+        return buildPoiContext(entity, PoiIdentity.unbound());
+    }
+
+    private static TypedUpdate buildPoiContext(net.minecraft.world.entity.Entity entity,
+                                               PoiIdentity identity) {
         try {
             net.minecraft.server.level.ServerLevel level =
                 (net.minecraft.server.level.ServerLevel) entity.level();
-            // The server tick is the only logical ordinal available at this entry; the lifecycle
-            // generation and the state revision are not readable here and stay unbound (-1), so the
-            // claim key never carries a made-up version.
-            return typedUpdate(entity.getId(), currentTickIndex, worldIdOf(level),
-                worldEpochOf(level), -1L, -1L);
+            // The logical update ordinal and the lifecycle witnesses come from the server-thread
+            // freeze when they are available; without them the context stays unbound, so a claim
+            // can never be held across ticks on a made-up version.
+            PoiIdentity bound = identity == null ? PoiIdentity.unbound() : identity;
+            long ordinal = bound.bound() ? bound.updateTick() : currentTickIndex;
+            long generation = bound.bound() ? bound.generation() : -1L;
+            long revision = bound.bound() ? bound.stateRevision() : -1L;
+            return typedUpdate(entity.getId(), ordinal, worldIdOf(level), worldEpochOf(level),
+                generation, revision, entity.getUUID().getMostSignificantBits(),
+                entity.getUUID().getLeastSignificantBits());
         } catch (Throwable unavailable) {
             return null;
         }
@@ -2029,6 +2089,20 @@ public final class EntityTickOwnership {
     /** The generation of one world, read once per segment; the write guard tracks the same number. */
     private static long worldEpochOf(ServerLevel level) {
         return KernelModule.instance().guard().worldEpochs().epochOf(worldIdOf(level));
+    }
+
+    /** The actual world identity of one level for a mutation that must name the same resource. */
+    public static String worldIdOfLevel(ServerLevel level) {
+        return worldIdOf(level);
+    }
+
+    /** The tracked incarnation of one level, or zero while the write guard is not tracking it. */
+    public static long worldIncarnationOfLevel(ServerLevel level) {
+        try {
+            return worldEpochOf(level);
+        } catch (Throwable unavailable) {
+            return 0L;
+        }
     }
 
     private static void swapTrace() {

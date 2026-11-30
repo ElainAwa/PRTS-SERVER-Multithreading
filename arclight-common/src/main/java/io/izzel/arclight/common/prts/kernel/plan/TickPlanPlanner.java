@@ -6,6 +6,7 @@ import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 import io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration;
 import io.izzel.arclight.common.prts.kernel.jobs.JobGraph;
 import io.izzel.arclight.common.prts.kernel.jobs.JobGraphBuilder;
+import io.izzel.arclight.common.prts.kernel.jobs.PlanFanout;
 import io.izzel.arclight.common.prts.kernel.shares.ShareClass;
 import io.izzel.arclight.common.prts.kernel.shares.ShareTable;
 
@@ -93,13 +94,19 @@ public final class TickPlanPlanner {
 
     /** Builds the plan of one tick with the normal (untriggered) graph recompute. */
     public static Result plan(Input input) {
-        return plan(input, false);
+        return plan(input, false, PlanFanout.INLINE);
     }
 
     /** Builds the plan of one tick. When {@code postponeRebuild} is true and a previous graph is
      * available, the real B2 action reuses that graph instead of asking the bounded recompute to
      * rebuild it; every other input is still planned normally. */
     public static Result plan(Input input, boolean postponeRebuild) {
+        return plan(input, postponeRebuild, PlanFanout.INLINE);
+    }
+
+    /** The same build with the pure graph slices handed to the fanout; ordering, numbering and the
+     * work budget stay on this thread. */
+    public static Result plan(Input input, boolean postponeRebuild, PlanFanout fanout) {
         if (input == null) {
             return Result.refused(RejectCode.COUNTER_MISSING, "input");
         }
@@ -144,7 +151,7 @@ public final class TickPlanPlanner {
                 new JobGraphBuilder.RecomputeRequest(input.previousGraph(), input.declarations(),
                     input.tickIndex(), input.planSequence(), input.worldSetGeneration(), queueCap,
                     JobGraphBuilder.scanWorkBudget(queueCap),
-                    JobGraphBuilder.fullWorkBudget(queueCap)));
+                    JobGraphBuilder.fullWorkBudget(queueCap), fanout));
             if (!recompute.ok()) {
                 return new Result(null, recompute.code(), recompute.item(), ModeCounts.empty(),
                     recompute);
@@ -290,36 +297,96 @@ public final class TickPlanPlanner {
 
     /** The content hash of one plan: a fold over the identity of the plan and of every step it
      * orders. Two plans of the same input fold to the same value without either being kept. */
+    /** The content hash of one plan: a fold over the identity of the plan and of every step it
+     * orders. Each field is folded where it is read, so the hash is the same sequence of characters
+     * the concatenation wrote without building any of them. Two plans of the same input fold to the
+     * same value without either being kept. */
     private static long contentHash(Input input, JobGraph graph, List<TickPlan.CommitStep> steps,
                                     List<TickPlan.DomainMode> modes, int unknownSites,
                                     TickPlanStore.Feedback feedback) {
         long hash = OFFSET_BASIS;
-        hash = fold(hash, Long.toString(input.tickIndex()));
-        hash = fold(hash, Long.toString(input.planSequence()));
-        hash = fold(hash, Long.toString(input.worldSetGeneration()));
+        hash = foldLong(hash, input.tickIndex());
+        hash = foldLong(hash, input.planSequence());
+        hash = foldLong(hash, input.worldSetGeneration());
         for (String world : input.worlds()) {
-            hash = fold(hash, "w:" + world);
+            hash = fold(hash, "w:");
+            hash = fold(hash, world);
         }
         for (JobGraph.Node node : graph.nodes()) {
-            hash = fold(hash, "n:" + node.key() + "#" + node.position());
+            hash = fold(hash, "n:");
+            hash = fold(hash, node.key());
+            hash = foldChar(hash, '#');
+            hash = foldLong(hash, node.position());
         }
-        Map<Integer, TickPlan.CommitStep> sorted = new TreeMap<>();
+        // The commit order is built with strictly increasing positions, so its list is already the
+        // sorted order the old map rebuilt; a duplicate place cannot come out of a plan.
         for (TickPlan.CommitStep step : steps) {
-            sorted.put(step.position(), step);
-        }
-        for (TickPlan.CommitStep step : sorted.values()) {
-            hash = fold(hash, "c:" + step.position() + ":" + step.worldId() + ":" + step.domainId()
-                + ":" + step.nodeKey() + ":" + step.intent());
+            hash = fold(hash, "c:");
+            hash = foldLong(hash, step.position());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, step.worldId());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, step.domainId());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, step.nodeKey());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, step.intent() ? "true" : "false");
         }
         for (TickPlan.DomainMode mode : modes) {
-            hash = fold(hash, "m:" + mode.worldId() + ":" + mode.domainId() + ":" + mode.mode()
-                + ":" + mode.reason());
+            hash = fold(hash, "m:");
+            hash = fold(hash, mode.worldId());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, mode.domainId());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, mode.mode().toString());
+            hash = foldChar(hash, ':');
+            hash = fold(hash, mode.reason().toString());
         }
-        hash = fold(hash, "u:" + unknownSites);
+        hash = fold(hash, "u:");
+        hash = foldLong(hash, unknownSites);
         if (feedback.observed()) {
-            hash = fold(hash, "f:" + feedback.scope() + ":" + feedback.tickIndex() + ":"
-                + feedback.tickFailures() + ":" + feedback.tickUnknownSites() + ":"
-                + feedback.totalFailures() + ":" + feedback.totalUnknownSites());
+            hash = fold(hash, "f:");
+            hash = fold(hash, feedback.scope());
+            hash = foldChar(hash, ':');
+            hash = foldLong(hash, feedback.tickIndex());
+            hash = foldChar(hash, ':');
+            hash = foldLong(hash, feedback.tickFailures());
+            hash = foldChar(hash, ':');
+            hash = foldLong(hash, feedback.tickUnknownSites());
+            hash = foldChar(hash, ':');
+            hash = foldLong(hash, feedback.totalFailures());
+            hash = foldChar(hash, ':');
+            hash = foldLong(hash, feedback.totalUnknownSites());
+        }
+        return hash;
+    }
+
+    /** One character of the fold: the one step every piece of a plan hash is made of. */
+    static long foldChar(long hash, char value) {
+        return (hash ^ value) * PRIME;
+    }
+
+    /** Folds the decimal text of a value without building it; a negative value keeps the sign the
+     * concatenation would have written. */
+    static long foldLong(long hash, long value) {
+        if (value < 0L) {
+            if (value == Long.MIN_VALUE) {
+                return fold(hash, Long.toString(value));
+            }
+            hash = foldChar(hash, '-');
+            value = -value;
+        }
+        if (value == 0L) {
+            return foldChar(hash, '0');
+        }
+        long divisor = 1L;
+        long scaled = value;
+        while (scaled >= 10L) {
+            scaled /= 10L;
+            divisor *= 10L;
+        }
+        for (; divisor > 0L; divisor /= 10L) {
+            hash = foldChar(hash, (char) ('0' + (value / divisor) % 10L));
         }
         return hash;
     }

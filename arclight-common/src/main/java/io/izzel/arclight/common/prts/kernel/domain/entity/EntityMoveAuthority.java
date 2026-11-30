@@ -78,7 +78,26 @@ final class EntityMoveAuthority {
      * this call acquired and refuses without running the action.
      */
     Verdict admit(List<OwnerToken> tokens, Runnable action) {
+        return admit(tokens, Set.of(), action);
+    }
+
+    /**
+     * Admits the given resources, in the stable order the registry requires, while leaving the
+     * credential of every retained domain with its existing holder. A native position write borrows
+     * the body's actor credential: the actor domain is renewed by this admission but is not released
+     * by it, because the body still owns it after the row write. Every other domain is acquired and
+     * released here.
+     */
+    Verdict admit(List<OwnerToken> tokens, Set<OwnerRegistry.OwnershipDomain> retained,
+                  Runnable action) {
+        return admit(tokens, retained, () -> true, action);
+    }
+
+    Verdict admit(List<OwnerToken> tokens, Set<OwnerRegistry.OwnershipDomain> retained,
+                  java.util.function.BooleanSupplier ready, Runnable action) {
+        Objects.requireNonNull(ready, "ready");
         Objects.requireNonNull(action, "action");
+        Objects.requireNonNull(retained, "retained");
         if (tokens == null || tokens.isEmpty()) {
             refusedOwnership++;
             return Verdict.REFUSED_OWNERSHIP;
@@ -87,6 +106,11 @@ final class EntityMoveAuthority {
         ordered.sort(EntityMoveResources.tokenOrder());
         Set<OwnerRegistry.OwnershipDomain> distinct = new HashSet<>();
         for (OwnerToken token : ordered) {
+            long liveEpoch = owners.worldEpochOf(token.worldId());
+            if (liveEpoch > 0L && token.worldEpoch() != liveEpoch) {
+                refusedOwnership++;
+                return Verdict.REFUSED_OWNERSHIP;
+            }
             if (!distinct.add(token.domain())) {
                 // One key asked twice is not a stable set: the registry refuses it, and so do we,
                 // before anything is installed.
@@ -98,15 +122,24 @@ final class EntityMoveAuthority {
             refusedVersion++;
             return Verdict.REFUSED_VERSION;
         }
-        List<OwnerRegistry.OwnershipDomain> fresh = new ArrayList<>();
-        for (OwnerToken token : ordered) {
-            if (owners.lookup(token.worldId(), token.level(), token.domainId()).isEmpty()) {
-                fresh.add(token.domain());
+        List<OwnerToken> fresh = new ArrayList<>();
+        synchronized (owners) {
+            for (OwnerToken token : ordered) {
+                OwnerToken installed = owners.lookup(token.worldId(), token.level(), token.domainId())
+                    .orElse(null);
+                if (retained.contains(token.domain())) {
+                    if (!token.equals(installed)) {
+                        refusedOwnership++;
+                        return Verdict.REFUSED_OWNERSHIP;
+                    }
+                } else if (installed == null) {
+                    fresh.add(token);
+                }
             }
-        }
-        if (!owners.acquireAll(ordered)) {
-            refusedOwnership++;
-            return Verdict.REFUSED_OWNERSHIP;
+            if (!owners.acquireAll(ordered)) {
+                refusedOwnership++;
+                return Verdict.REFUSED_OWNERSHIP;
+            }
         }
         for (OwnerToken token : ordered) {
             long live = versions.carried(token.worldId(), token.level(), token.domainId());
@@ -116,18 +149,43 @@ final class EntityMoveAuthority {
                 return Verdict.REFUSED_VERSION;
             }
         }
+        boolean readyNow;
+        try {
+            readyNow = ready.getAsBoolean();
+        } catch (RuntimeException | Error failure) {
+            try {
+                release(fresh);
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        if (!readyNow) {
+            release(fresh);
+            refusedOwnership++;
+            return Verdict.REFUSED_OWNERSHIP;
+        }
         try {
             action.run();
-        } finally {
-            release(fresh);
+        } catch (RuntimeException | Error failure) {
+            for (OwnerToken token : ordered) {
+                if (!owners.isolate(token)) {
+                    failure.addSuppressed(new IllegalStateException(
+                        "a failed move could not retain its resources"));
+                }
+            }
+            throw failure;
         }
+        release(fresh);
         admitted++;
         return Verdict.ADMITTED;
     }
 
-    private void release(List<OwnerRegistry.OwnershipDomain> domains) {
-        for (OwnerRegistry.OwnershipDomain domain : domains) {
-            owners.release(domain, binding.holderSiteId());
+    private void release(List<OwnerToken> tokens) {
+        for (OwnerToken token : tokens) {
+            if (!owners.release(token)) {
+                throw new IllegalStateException("a move could not release its exact credential");
+            }
         }
     }
 

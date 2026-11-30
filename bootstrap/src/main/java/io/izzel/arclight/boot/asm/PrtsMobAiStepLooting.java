@@ -52,6 +52,9 @@ public final class PrtsMobAiStepLooting implements Implementer {
         if (host == null) {
             return false;
         }
+        if (host.tryCatchBlocks != null && !host.tryCatchBlocks.isEmpty()) {
+            return false;
+        }
         AbstractInsnNode[] instructions = host.instructions.toArray();
         int anchor = -1;
         for (int index = 0; index < instructions.length; index++) {
@@ -81,7 +84,6 @@ public final class PrtsMobAiStepLooting implements Implementer {
             }
             if (node1.getOpcode() == Opcodes.RETURN) {
                 terminated = true;
-                break;
             }
             if (node1 instanceof VarInsnNode variable && variable.var > 8) {
                 return false;
@@ -102,7 +104,11 @@ public final class PrtsMobAiStepLooting implements Implementer {
                 return false;
             }
         }
-        MethodNode stage = new MethodNode(Opcodes.ACC_PRIVATE, STAGE, STAGE_DESC, null, null);
+        MethodNode stage = new MethodNode(Opcodes.ACC_PUBLIC, STAGE, STAGE_DESC, null, null);
+        String stages = "io/izzel/arclight/common/prts/kernel/domain/entity/owner/MobTickTailStages";
+        if (!node.interfaces.contains(stages)) {
+            node.interfaces.add(stages);
+        }
         stage.instructions.add(TailRegionExtractor.stagePrologue(OWNER + "#" + "mobAiStepLooting"));
         for (AbstractInsnNode node1 : region) {
             stage.instructions.add(node1.clone(labels));
@@ -128,7 +134,10 @@ public final class PrtsMobAiStepLooting implements Implementer {
         }
         InsnList call = new InsnList();
         call.add(new VarInsnNode(Opcodes.ALOAD, 0));
-        call.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, OWNER, STAGE, STAGE_DESC, false));
+        // The shared entry preserves inline pickup, while split updates resume it after travel.
+        call.add(new MethodInsnNode(Opcodes.INVOKESTATIC,
+            "io/izzel/arclight/common/prts/kernel/domain/entity/owner/AiStepPhaseProgram",
+            "runLooting", "(L" + OWNER + ";)V", false));
         call.add(new InsnNode(Opcodes.RETURN));
         host.instructions.add(call);
         host.localVariables = null;

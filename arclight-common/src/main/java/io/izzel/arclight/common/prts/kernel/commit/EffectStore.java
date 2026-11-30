@@ -86,6 +86,15 @@ public final class EffectStore {
     public record CapacityResult(boolean admitted, RejectCode code, CapacitySlot slot, Recorded record) {
     }
 
+    /** Room a held capacity slot has grown by: the effective terminal bound of that slot is its own
+     * immutable promise plus this addition, so the public slot value never changes. */
+    private record Grow(int records, int bytes) {
+
+        private Grow plus(Grow other) {
+            return new Grow(records + other.records, bytes + other.bytes);
+        }
+    }
+
     private static final int HEADER_BYTES = 48;
     private static final int ROW_BYTES = 4;
     private static final int FIELD_BYTES = 4;
@@ -111,6 +120,9 @@ public final class EffectStore {
     };
     private final Map<Long, Slot> slots = new LinkedHashMap<>();
     private final Map<Long, CapacitySlot> capacitySlots = new LinkedHashMap<>();
+    /** The extra room each still-held capacity slot has grown by, keyed by that slot's ticket. The
+     * slot value itself stays immutable and exact; only its effective bound moves. */
+    private final Map<Long, Grow> additionalCapacity = new LinkedHashMap<>();
     private final Map<Long, Integer> pins = new LinkedHashMap<>();
     private int usedBytes;
     private int reservedBytes;
@@ -271,7 +283,10 @@ public final class EffectStore {
         }
         List<String> content = normalize(terminal.rows());
         long charge = chargedBytes(terminal.operationKind(), terminal.outcome(), content);
-        if (content.size() > held.maxRecords() || charge > held.maxBytes()) {
+        Grow grow = additionalCapacity.get(held.ticket());
+        int maxRecords = held.maxRecords() + (grow == null ? 0 : grow.records());
+        int maxBytes = held.maxBytes() + (grow == null ? 0 : grow.bytes());
+        if (content.size() > maxRecords || charge > maxBytes) {
             // The prompt bound was wrong or the outcome grew past it. The room is not raised after
             // the side effect, and the audit is not thrown away: the item stays reserved and
             // readable while the store stops handing out room.
@@ -281,8 +296,9 @@ public final class EffectStore {
             return new CapacityResult(false, RejectCode.QUEUE_CAP_EXCEEDED, held, null);
         }
         capacitySlots.remove(held.ticket());
-        capacityReservedBytes -= held.maxBytes();
-        capacityReservedRecords -= held.maxRecords();
+        additionalCapacity.remove(held.ticket());
+        capacityReservedBytes -= maxBytes;
+        capacityReservedRecords -= maxRecords;
         Recorded record = new Recorded(terminal.effectRef(), terminal.operationKind(),
             terminal.outcome(), declaredOf(content), content, digestOf(content), (int) charge, ++sequence);
         records.put(record.effectRef(), record);
@@ -294,6 +310,13 @@ public final class EffectStore {
         return new CapacityResult(true, null, null, record);
     }
 
+    /** Whether the exact capacity slot is still held. A slot that already ended (finalized or
+     * released) answers false, so a late mutation cannot append past a reservation that is gone. */
+    public synchronized boolean holdsCapacitySlot(CapacitySlot slot) {
+        return slot != null && capacitySlots.get(slot.ticket()) == slot
+            && slot.storeId() == storeId;
+    }
+
     /** Gives back room that was reserved and not used. The handle is looked up and given back in
      * one step, so a give-back that races the terminal of the same handle loses to it. */
     public synchronized boolean releaseCapacity(CapacitySlot slot) {
@@ -303,9 +326,49 @@ public final class EffectStore {
             return false;
         }
         capacitySlots.remove(held.ticket());
-        capacityReservedBytes -= held.maxBytes();
-        capacityReservedRecords -= held.maxRecords();
+        Grow grow = additionalCapacity.remove(held.ticket());
+        capacityReservedBytes -= held.maxBytes() + (grow == null ? 0 : grow.bytes());
+        capacityReservedRecords -= held.maxRecords() + (grow == null ? 0 : grow.records());
         capacityReleased++;
+        return true;
+    }
+
+    /** Grows the room a still-held capacity slot promises, before its terminal is written. The slot
+     * value itself stays the immutable handle the reservation handed out; the addition is kept beside
+     * it, so the effective bound is the slot plus this room. The check and both ledger moves run
+     * under the monitor: an addition that does not fit leaves every ledger and the held slot exactly
+     * where they were, and the ticket can still finish inside its original promise. */
+    public synchronized boolean reserveAdditionalCapacity(CapacitySlot slot, int deltaRecords,
+                                                          int deltaBytes) {
+        if (halted) {
+            refused++;
+            return false;
+        }
+        CapacitySlot held = slot == null ? null : capacitySlots.get(slot.ticket());
+        if (held == null || held != slot || slot.storeId() != storeId) {
+            if (slot != null) {
+                foreignHandles++;
+            }
+            return false;
+        }
+        if (deltaRecords < 0 || deltaBytes < 0 || (deltaRecords == 0 && deltaBytes == 0)) {
+            refused++;
+            return false;
+        }
+        long grownRecords = (long) capacityReservedRecords + deltaRecords;
+        long grownBytes = (long) capacityReservedBytes + deltaBytes;
+        if (grownRecords > Integer.MAX_VALUE || grownBytes > Integer.MAX_VALUE
+            || !fitsRecords(records.size(), (long) slots.size() + grownRecords, capacityRecords)
+            || !fitsBytes(usedBytes, (long) reservedBytes + grownBytes, 0L, capacityBytes)) {
+            refused++;
+            return false;
+        }
+        Grow previous = additionalCapacity.get(held.ticket());
+        Grow addition = new Grow(deltaRecords, deltaBytes);
+        additionalCapacity.put(held.ticket(),
+            previous == null ? addition : previous.plus(addition));
+        capacityReservedRecords = (int) grownRecords;
+        capacityReservedBytes = (int) grownBytes;
         return true;
     }
 
@@ -416,6 +479,15 @@ public final class EffectStore {
     }
 
     private static List<String> normalize(List<String> rows) {
+        if (rows.size() == 1) {
+            String row = rows.get(0);
+            if (row != null) {
+                String trimmed = row.trim();
+                if (!trimmed.isEmpty() && trimmed.length() == row.length()) {
+                    return List.of(row);
+                }
+            }
+        }
         TreeSet<String> normalized = new TreeSet<>();
         for (String row : rows) {
             if (row == null) {
@@ -445,20 +517,52 @@ public final class EffectStore {
      * fields and the field names the record declares. A record is charged for what it carries, so an
      * operation or an outcome of any length is paid for like a row is. */
     private static long chargedBytes(String operationKind, String outcome, List<String> content) {
+        return chargeBase(operationKind, content) + outcomeCharge(outcome);
+    }
+
+    /** The charge of one record without its outcome column: every field of it is fixed by the
+     * operation and the rows, so a caller that prices several outcomes of one variant pays for the
+     * base once. */
+    static long chargeBase(String operationKind, List<String> content) {
+        String kind = operationKind == null ? "" : operationKind;
         long bytes = HEADER_BYTES;
         for (String row : content) {
             bytes += utf8(row) + ROW_BYTES;
         }
-        bytes += utf8(operationKind) + FIELD_BYTES;
-        bytes += utf8(outcome) + FIELD_BYTES;
+        bytes += utf8(kind) + FIELD_BYTES;
         for (String name : declaredOf(content)) {
             bytes += utf8(name) + NAME_BYTES;
         }
         return bytes;
     }
 
-    private static int utf8(String text) {
-        return text.getBytes(StandardCharsets.UTF_8).length;
+    /** The column one outcome adds to the base charge. */
+    static long outcomeCharge(String outcome) {
+        return utf8(outcome == null ? "" : outcome) + FIELD_BYTES;
+    }
+
+    /** The UTF-8 length of one text without encoding it. A surrogate pair is four bytes, an
+     * unpaired surrogate is the one replacement byte the encoder writes, and every other character
+     * pays its UTF-8 width. */
+    static int utf8(String text) {
+        int bytes = 0;
+        for (int index = 0; index < text.length(); index++) {
+            char value = text.charAt(index);
+            if (value < 0x80) {
+                bytes += 1;
+            } else if (value < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(value) && index + 1 < text.length()
+                && Character.isLowSurrogate(text.charAt(index + 1))) {
+                bytes += 4;
+                index++;
+            } else if (Character.isSurrogate(value)) {
+                bytes += 1;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
     }
 
     /** Whether a charge fits the room that is left. The three numbers are compared step by step as
@@ -615,7 +719,10 @@ public final class EffectStore {
     public synchronized List<String> unresolvedTerminals() {
         List<String> pending = new ArrayList<>();
         for (CapacitySlot slot : capacitySlots.values()) {
-            pending.add(slot.effectRef() + "@" + slot.maxRecords() + "r/" + slot.maxBytes() + "b");
+            Grow grow = additionalCapacity.get(slot.ticket());
+            int records = slot.maxRecords() + (grow == null ? 0 : grow.records());
+            int bytes = slot.maxBytes() + (grow == null ? 0 : grow.bytes());
+            pending.add(slot.effectRef() + "@" + records + "r/" + bytes + "b");
         }
         return pending;
     }

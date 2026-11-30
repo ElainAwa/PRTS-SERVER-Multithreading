@@ -51,6 +51,7 @@ import net.minecraft.util.ProgressListener;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomSequences;
+import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.LightningBolt;
@@ -131,6 +132,8 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     @Shadow @Final public ServerLevelData serverLevelData;
     @Shadow @Final private PersistentEntitySectionManager<Entity> entityManager;
     @Shadow @Final private EntityTickList entityTickList;
+    @Shadow private boolean shouldDiscardEntity(Entity entity) { throw new AssertionError(); }
+    @Shadow public abstract TickRateManager tickRateManager();
     @Shadow public abstract DimensionDataStorage getDataStorage();
     @Shadow protected abstract void addPlayer(ServerPlayer serverPlayer);
     @Shadow @Nullable public abstract Entity getEntity(int i);
@@ -389,7 +392,16 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             ServerLevel level = (ServerLevel) (Object) this;
             EntityDueCapture.begin(level.getServer().getTickCount(),
                 level.dimension().location().toString(), this.entityManager.count());
-            this.entityTickList.forEach(EntityDueCapture::row);
+            this.entityTickList.forEach(entity -> {
+                if (entity.isRemoved() || this.shouldDiscardEntity(entity)
+                    || this.tickRateManager().isEntityFrozen(entity)) {
+                    return;
+                }
+                if (this.getChunkSource().chunkMap.getDistanceManager()
+                    .inEntityTickingRange(entity.chunkPosition().toLong())) {
+                    EntityDueCapture.row(entity);
+                }
+            });
             EntityDueCapture.end();
         } catch (Throwable failure) {
             EntityDueCapture.fail(failure);
@@ -414,7 +426,7 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$closeOwnerPhase(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .finishDeferred();
+            .finishDeferred((ServerLevel) (Object) this);
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
             .endTick((ServerLevel) (Object) this);
         // Closes the window opened before the host iteration: owner bodies run inside

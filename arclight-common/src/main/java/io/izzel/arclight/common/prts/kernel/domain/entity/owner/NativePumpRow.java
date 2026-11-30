@@ -6,6 +6,7 @@ import io.izzel.arclight.common.prts.kernel.commit.CommitTicket;
 import io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativePathRequest;
+import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativePathTerrain;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeWritePump;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeMoveStage;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeNeighborStage;
@@ -33,15 +34,26 @@ final class NativePumpRow implements NativeWritePump.Row {
     private final boolean staged;
     private final boolean ordinary;
     private OwnerControlledExecution record;
+    private final NativePathTerrain.Coverage terrain;
+    private OwnerBodyLease writeLease;
     private EntityEffectPayload.Snapshot before;
     private boolean boundPath;
     private boolean boundNeighbours;
     private boolean boundGoals;
     private boolean executed;
+    /** Whether this row ever began a ticket; a completed row clears {@link #record}, so the pump
+     * asks this flag, never {@code record != null}, to know an effect may exist. */
+    private boolean ticketBegan;
+    private NativeMovePhaseContext.Control control;
+    private List<Runnable> successors = List.of();
+    /** The saved air position when the prefix stopped at the air cut; resumed in phase B. */
+    private NativeAirFrame airFrame;
+    private boolean airSuspended;
 
     NativePumpRow(ServerThreadOwnerPhase.DeferredRow row, OwnerControlledWrite.Admission admission,
                   String stageKey, NativePathRequest request, Path stagedPath, boolean staged,
-                  boolean ordinary) {
+                  boolean ordinary,
+                  NativePathTerrain.Coverage terrain) {
         this.row = row;
         this.admission = admission;
         this.stageKey = stageKey;
@@ -49,6 +61,7 @@ final class NativePumpRow implements NativeWritePump.Row {
         this.stagedPath = stagedPath;
         this.staged = staged && request != null;
         this.ordinary = ordinary;
+        this.terrain = terrain;
     }
 
     static boolean stages(boolean staged, boolean ordinary, boolean delayedRecomputation) {
@@ -72,15 +85,52 @@ final class NativePumpRow implements NativeWritePump.Row {
 
     @Override
     public boolean begin() {
+        if (!(row.mob() instanceof LivingEntityAiStepStages)
+            || !(row.mob() instanceof MobTickTailStages)
+            || !(row.mob() instanceof PrtsLivingEntityTickStateMixin)) {
+            throw new IllegalStateException("a split update requires its original native stages");
+        }
+        requireStage(row.mob().getClass(), "prts$aiStepLooting");
+        requireStage(row.mob().getClass(), "prts$mobTickTail");
+        requireStage(row.mob().getClass(), "prts$aiStepPhaseB");
+        requireStage(row.mob().getClass(), "prts$tickTail");
+        if (row.mob() instanceof net.minecraft.world.entity.AgeableMob) {
+            requireStage(row.mob().getClass(), "prts$ageStepTail");
+        }
+        if (row.mob() instanceof net.minecraft.world.entity.animal.Animal) {
+            requireStage(row.mob().getClass(), "prts$animalStepTail");
+        }
+        if (row.mob() instanceof net.minecraft.world.entity.npc.Villager) {
+            requireStage(row.mob().getClass(), "prts$villagerTickTail");
+        }
         StageCounters.note("ownerBatchBody");
         CommitController controller = admission.controller();
         CommitController.BeginResult begin = controller.beginControl(admission.request());
         if (!begin.admitted()) {
+            if (ServerThreadOwnerPhase.trace()) {
+                System.out.println("[PRTS] owner-begin-refused seat=" + seat()
+                    + " code=" + begin.code() + " diag=" + begin.diagnostic());
+            }
             ServerThreadOwnerPhase.notePreEffectRefusal(row);
             return false;
         }
         record = new OwnerControlledExecution(row, admission, begin.ticket());
+        ticketBegan = true;
+        OwnerControlledExecution.register(record);
+        record.bindPoiCapacity();
         return true;
+    }
+
+    static void requireStage(Class<?> type, String name) {
+        try {
+            var method = type.getMethod(name);
+            if (method.getDeclaringClass().isInterface()
+                || java.lang.reflect.Modifier.isAbstract(method.getModifiers())) {
+                throw new IllegalStateException("a split update has no original stage: " + name);
+            }
+        } catch (NoSuchMethodException missing) {
+            throw new IllegalStateException("a split update has no original stage: " + name, missing);
+        }
     }
 
     /** Runs the prefix pass on the Server thread. The ticket stays open for phase B. */
@@ -97,17 +147,33 @@ final class NativePumpRow implements NativeWritePump.Row {
             || ticket.identity().effectRef() != admission.published().effectRef()) {
             throw new IllegalStateException("a pumped ticket does not match its declaration");
         }
-        long scope = EntityTickOwnership.beginOwnerBodyScope(row.entity());
-        OwnerRandomContext.enter(row.level(), row.mob(), "entity");
-        EntityUpdateProgramContext.begin(
-            ServerThreadOwnerPhase.programIdentity(row.phase(), row.entity()));
-        NativeMovePhaseContext.beginPhaseA();
+        long scope = 0L;
+        boolean scopeEntered = false;
+        boolean randomEntered = false;
+        boolean programEntered = false;
+        boolean phaseEntered = false;
+        EntityEffectPayload.PoiCapacityPrefixes.Collector priorPoi =
+            EntityEffectPayload.PoiCapacityPrefixes.activate(held.poiCapacity);
         try {
+            writeLease = OwnerBodyLease.acquire(row.level(), row.entity(), row.phase().tick,
+                row.hostStep());
+            held.publishingLease = writeLease;
+            scope = EntityTickOwnership.beginOwnerBodyScope(row.entity(),
+                ServerThreadOwnerPhase.poiIdentity(row.phase(), row.entity()));
+            scopeEntered = true;
+            OwnerRandomContext.enter(row.level(), row.mob(), "entity");
+            randomEntered = true;
+            EntityUpdateProgramContext.begin(
+                ServerThreadOwnerPhase.programIdentity(row.phase(), row.entity()));
+            programEntered = true;
+            NativeMovePhaseContext.beginPhaseA(row.mob());
+            phaseEntered = true;
             held.witness.markEffectPossible();
-            before = EntityEffectPayload.capture(row.villagerView());
-            boundPath = stages(staged, ordinary, staged && ordinary && delayedRecomputation());
+            before = ServerThreadOwnerPhase.captureRow(row);
+            boundPath = terrain != null
+                && stages(staged, ordinary, staged && ordinary && delayedRecomputation());
             if (boundPath) {
-                NativePathStage.bind(request, stagedPath, ordinary);
+                NativePathStage.bind(request, stagedPath, ordinary, terrain);
             }
             String key = rowKey();
             boundNeighbours = NativeNeighborStage.has(key);
@@ -118,26 +184,54 @@ final class NativePumpRow implements NativeWritePump.Row {
             if (boundGoals) {
                 NativeGoalStage.bind(key);
             }
-            try {
-                executed = RealEntityOwnerBody.runWalkOnServer(row.level(), row.villagerView());
-            // Approved stable-read checkpoint: capture the live control inputs at phase-A end on
-            // this Server thread only; host rows have no phase context and take no action here.
-            if (NativeMovePhaseContext.bound()
-                && row.mob() instanceof PrtsLivingEntityTickStateMixin state) {
-                NativeMovePhaseContext.freezeControl(
-                    state.prts$xxa(), state.prts$zza(), state.prts$jumping());
+            // The air cut only runs on a row with no staged read bound for this pass; a staged
+            // path/sensor/goal result is consumed by the existing phase split so a suspended cut
+            // can never strand an input the read wave already issued.
+            NativeAirFrame boundAir = null;
+            if (!boundPath && !boundNeighbours && !boundGoals && airCapable(row.mob())) {
+                boundAir = NativeAirContinuation.bind(row.mob(), continuationFor(row.mob()));
             }
+            try {
+                executed = ServerThreadOwnerPhase.runWalkBody(row);
+                successors = NativeMovePhaseContext.takeSuccessors();
+                if (NativeMovePhaseContext.bound()
+                    && row.mob() instanceof PrtsLivingEntityTickStateMixin state) {
+                    control = new NativeMovePhaseContext.Control(
+                        state.prts$xxa(), state.prts$zza(), state.prts$jumping());
+                }
             } finally {
-                if (boundGoals) NativeGoalStage.take();
-                if (boundNeighbours) NativeNeighborStage.take();
-                if (boundPath) NativePathStage.unbind();
+                if (boundAir != null) {
+                    if (NativeAirContinuation.isSuspended(boundAir)) {
+                        airFrame = boundAir;
+                        airSuspended = true;
+                    }
+                    NativeAirContinuation.unbind(boundAir);
+                }
+                Throwable stagedCleanup = OwnerControlledWorkerScope.closeSteps(null,
+                    boundGoals ? () -> NativeGoalStage.take() : null,
+                    boundNeighbours ? () -> NativeNeighborStage.take() : null,
+                    boundPath ? NativePathStage::unbind : null);
+                if (stagedCleanup != null) {
+                    held.cleanupFailure = stagedCleanup;
+                }
             }
             return executed;
+        } catch (Throwable failure) {
+            held.bodyFailure = failure;
+            if (held.effectRow == null) {
+                held.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
+                    "unverified", held.poiCapacity.tokens());
+            }
+            return false;
         } finally {
-            NativeMovePhaseContext.endPhaseA();
-            EntityUpdateProgramContext.end();
-            OwnerRandomContext.exit();
-            EntityTickOwnership.endOwnerBodyScope(scope);
+            EntityEffectPayload.PoiCapacityPrefixes.restore(priorPoi);
+            long acquiredScope = scope;
+            Throwable cleanup = OwnerControlledWorkerScope.closeSteps(held.cleanupFailure,
+                phaseEntered ? NativeMovePhaseContext::end : null,
+                programEntered ? EntityUpdateProgramContext::end : null,
+                randomEntered ? OwnerRandomContext::exit : null,
+                scopeEntered ? () -> EntityTickOwnership.endOwnerBodyScope(acquiredScope) : null);
+            held.cleanupFailure = cleanup;
         }
     }
 
@@ -146,68 +240,156 @@ final class NativePumpRow implements NativeWritePump.Row {
         return record != null;
     }
 
+    /** Whether this row ever began a ticket, even after a completed row cleared its record. */
+    boolean ticketBegan() {
+        return ticketBegan;
+    }
+
     /** Runs the successor pass, consumes the staged collision answer and publishes the ticket. */
     boolean applyPhaseB() {
         OwnerControlledExecution held = record;
         if (held == null || before == null) {
             throw new IllegalStateException("a pumped row has no phase-A result");
         }
-        long scope = EntityTickOwnership.beginOwnerBodyScope(row.entity());
-        OwnerRandomContext.enter(row.level(), row.mob(), "entity");
-        EntityUpdateProgramContext.begin(
-            ServerThreadOwnerPhase.programIdentity(row.phase(), row.entity()));
-        NativeMovePhaseContext.beginPhaseB();
+        long scope = 0L;
+        boolean scopeEntered = false;
+        boolean randomEntered = false;
+        boolean programEntered = false;
+        boolean phaseEntered = false;
+        EntityEffectPayload.PoiCapacityPrefixes.Collector priorPoi =
+            EntityEffectPayload.PoiCapacityPrefixes.activate(held.poiCapacity);
+        boolean failed = false;
+        Throwable airFailure = null;
         try {
+            scope = EntityTickOwnership.beginOwnerBodyScope(row.entity(),
+                ServerThreadOwnerPhase.poiIdentity(row.phase(), row.entity()));
+            scopeEntered = true;
+            OwnerRandomContext.enter(row.level(), row.mob(), "entity");
+            randomEntered = true;
+            EntityUpdateProgramContext.begin(
+                ServerThreadOwnerPhase.programIdentity(row.phase(), row.entity()));
+            programEntered = true;
+            NativeMovePhaseContext.beginPhaseB();
+            phaseEntered = true;
             LivingEntity stages = row.mob();
-            String key = rowKey();
-            boolean bindMove = NativeMoveStage.has(key);
-            if (bindMove) {
-                NativeMoveStage.bind(key);
-            }
-            try {
-                NativeMovePhaseContext.Control control = NativeMovePhaseContext.restoreControl();
-                if (control != null
-                    && stages instanceof PrtsLivingEntityTickStateMixin state) {
-                    // Restore the frozen inputs into the live entity before entering phase B, so both
-                    // serial and parallel arms enter travel with the same control checkpoint.
+            if (airSuspended) {
+                airSuspended = false;
+                NativeAirFrame frame = airFrame;
+                airFrame = null;
+                boolean resumed = NativeAirContinuation.resume(frame,
+                    () -> net.neoforged.neoforge.common.CommonHooks.onLivingBreathe(
+                        row.mob(), frame.consume(), frame.refill()));
+                if (!resumed) {
+                    airFailure = NativeAirContinuation.failure(frame);
+                } else {
+                    executed = executed && stages.isAlive();
+                    // The prefix skipped the executed record; write it only now that the original
+                    // suffix and every caller layer really ran.
+                    RealEntityOwnerBody.completedSuspended((net.minecraft.world.entity.Mob) stages);
+                }
+            } else {
+                String key = rowKey();
+                boolean bindMove = NativeMoveStage.has(key);
+                if (bindMove) {
+                    NativeMoveStage.bind(key);
+                }
+                try {
+                    NativeMovePhaseContext.Control control = this.control;
+                    this.control = null;
+                    if (control == null || !(stages instanceof PrtsLivingEntityTickStateMixin state)) {
+                        throw new IllegalStateException("a split successor has no own control checkpoint");
+                    }
                     state.prts$setXxa(control.xxa());
                     state.prts$setZza(control.zza());
                     state.prts$setJumping(control.jumping());
-                }
-                if (stages instanceof LivingEntityAiStepStages split) {
-                    split.prts$aiStepPhaseB();
-                    split.prts$tickTail();
-                    if (stages instanceof MobTickTailStages mobTail) {
-                        mobTail.prts$mobTickTail();
+                    if (!(stages instanceof LivingEntityAiStepStages)
+                        || !(stages instanceof MobTickTailStages)) {
+                        throw new IllegalStateException("a split update has no extracted native successor");
                     }
+                    List<Runnable> continuation = successors;
+                    successors = List.of();
+                    for (Runnable successor : continuation) {
+                        successor.run();
+                    }
+                } finally {
+                    NativeMoveStage.unbind();
                 }
-            } finally {
-                NativeMoveStage.unbind();
+                executed = executed && stages.isAlive();
             }
-            executed = executed && stages.isAlive();
-            String changed = EntityEffectPayload.changedValues(before,
-                EntityEffectPayload.capture(row.villagerView()));
-            held.effectRow = EntityEffectPayload.row(row.entity().getUUID(),
-                executed ? "PUBLISHED" : "FAILED", changed);
-            held.outcome = executed
-                ? new CommitTicket.Outcome(CommitTicket.Terminal.PUBLISHED, OPERATION_KIND,
-                    List.of(held.effectRow), 1, "")
-                : new CommitTicket.Outcome(CommitTicket.Terminal.FAILED, OPERATION_KIND,
-                    List.of(held.effectRow), 0, "");
-            return executed;
+            if (airFailure == null) {
+                String changed = EntityEffectPayload.changedValues(before,
+                    ServerThreadOwnerPhase.captureRow(row));
+                held.effectRow = EntityEffectPayload.row(row.entity().getUUID(),
+                    executed ? "PUBLISHED" : "FAILED", changed, held.poiCapacity.tokens());
+                held.outcome = executed
+                    ? new CommitTicket.Outcome(CommitTicket.Terminal.PUBLISHED, OPERATION_KIND,
+                        List.of(held.effectRow), 1, "")
+                    : new CommitTicket.Outcome(CommitTicket.Terminal.FAILED, OPERATION_KIND,
+                        List.of(held.effectRow), 0, "");
+            }
         } catch (Throwable failure) {
+            failed = true;
             held.bodyFailure = failure;
             if (held.effectRow == null) {
                 held.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
-                    "unverified");
+                    "unverified", held.poiCapacity.tokens());
             }
-            return false;
         } finally {
-            NativeMovePhaseContext.end();
-            EntityUpdateProgramContext.end();
-            OwnerRandomContext.exit();
-            EntityTickOwnership.endOwnerBodyScope(scope);
+            EntityEffectPayload.PoiCapacityPrefixes.restore(priorPoi);
+            long acquiredScope = scope;
+            Throwable cleanup = OwnerControlledWorkerScope.closeSteps(held.cleanupFailure,
+                phaseEntered ? NativeMovePhaseContext::end : null,
+                programEntered ? EntityUpdateProgramContext::end : null,
+                randomEntered ? OwnerRandomContext::exit : null,
+                scopeEntered ? () -> EntityTickOwnership.endOwnerBodyScope(acquiredScope) : null);
+            held.cleanupFailure = cleanup;
         }
+        if (airFailure != null) {
+            // The owner must see the original native throwable, mapped to a partial effect, instead
+            // of a swallowed false. The ticket is already marked PARTIAL above.
+            held.bodyFailure = airFailure;
+            if (held.effectRow == null) {
+                held.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
+                    "unverified", held.poiCapacity.tokens());
+            }
+            throw airRuntime(airFailure);
+        }
+        return !failed && executed;
+    }
+
+    private static RuntimeException airRuntime(Throwable failure) {
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        return failure instanceof RuntimeException runtime ? runtime
+            : new RuntimeException("the resumed air stage failed", failure);
+    }
+
+    /** Only the fully extracted Villager chain is admitted; every other class keeps the host path. */
+    private static boolean airCapable(LivingEntity mob) {
+        return mob.getClass() == net.minecraft.world.entity.npc.Villager.class
+            && mob instanceof NativeAirContinuation.BaseTickStage
+            && mob instanceof NativeAirContinuation.EntityTickStage
+            && mob instanceof NativeAirContinuation.LivingTickStage
+            && mob instanceof MobTickTailStages
+            && mob instanceof InheritedTickProgram.VillagerStage;
+    }
+
+    /**
+     * The saved continuation chain of the exact Villager layers, innermost first. All five stages are
+     * required by {@link #airCapable}; a missing one never reaches here and the row keeps the host
+     * path instead of dropping a layer.
+     */
+    private static Runnable continuationFor(LivingEntity mob) {
+        return () -> {
+            ((NativeAirContinuation.BaseTickStage) mob).prts$baseTickAirSuffix(0);
+            ((NativeAirContinuation.EntityTickStage) mob).prts$entityTickAfterBaseTick();
+            // This region owns the original LivingEntity.tick tail program; running it under the
+            // phase-B binding keeps that program inline instead of deferring it a second time.
+            ((NativeAirContinuation.LivingTickStage) mob).prts$livingTickAfterSuper();
+            MobTickTailProgram.run((net.minecraft.world.entity.Mob) mob);
+            InheritedTickProgram.run((net.minecraft.world.entity.npc.Villager) mob);
+        };
     }
 
     private String rowKey() {
@@ -221,16 +403,60 @@ final class NativePumpRow implements NativeWritePump.Row {
 
     @Override
     public boolean apply() {
-        return applyPhaseA() && applyPhaseB();
+        return applyPhaseA() && record.cleanupFailure == null && applyPhaseB();
     }
 
     @Override
     public void complete() {
         OwnerControlledExecution held = record;
-        record = null;
+        control = null;
+        successors = List.of();
+        airFrame = null;
+        airSuspended = false;
         if (held == null) {
             return;
         }
-        ServerThreadOwnerPhase.completeControlledExecution(held, true);
+        if (writeLease != null) {
+            OwnerBodyLease lease = writeLease;
+            try {
+                if (held.witness.effectPossible() && (held.bodyFailure != null || held.cleanupFailure != null)) {
+                    lease.isolate();
+                    held.retainedLease = lease;
+                    held.publishingLease = null;
+                    writeLease = null;
+                }
+            } catch (RuntimeException | Error failure) {
+                held.cleanupFailure = failure;
+                throw failure;
+            }
+        }
+        try {
+            ServerThreadOwnerPhase.completeControlledExecution(held, true);
+            if (writeLease != null && (held.stage == OwnerControlledExecution.Stage.OWNER_DONE
+                || held.stage == OwnerControlledExecution.Stage.ABANDONED)) {
+                writeLease.release();
+                writeLease = null;
+                held.publishingLease = null;
+                OwnerControlledExecution.retire(held);
+            }
+        } catch (RuntimeException | Error failure) {
+            if (writeLease != null) {
+                held.cleanupFailure = failure;
+                try {
+                    writeLease.isolate();
+                    held.retainedLease = writeLease;
+                    held.publishingLease = null;
+                    writeLease = null;
+                } catch (RuntimeException | Error cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        } finally {
+            if (writeLease == null && (held.stage == OwnerControlledExecution.Stage.OWNER_DONE
+                || held.stage == OwnerControlledExecution.Stage.ABANDONED)) {
+                record = null;
+            }
+        }
     }
 }

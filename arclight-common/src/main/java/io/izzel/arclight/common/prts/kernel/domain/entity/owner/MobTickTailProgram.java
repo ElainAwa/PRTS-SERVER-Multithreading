@@ -25,8 +25,8 @@ public final class MobTickTailProgram {
 
     static void run(EntityUpdateProgramContext context, boolean identityMatches,
                     MobTickTailStages stages) {
-        // A split owner batch runs this tail in its phase-B pass, after the read wave.
-        if (NativeMovePhaseContext.inPhaseA()) {
+        if (NativeMovePhaseContext.defer(stages, () -> run(EntityUpdateProgramContext.current(),
+            identityMatches, stages))) {
             return;
         }
         if (context == null || !identityMatches || !EntityUpdateSegmentPolicy.admitsWorker(DECLARED)) {

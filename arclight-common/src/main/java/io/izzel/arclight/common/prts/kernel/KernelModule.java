@@ -17,6 +17,7 @@ import io.izzel.arclight.common.prts.kernel.codes.DegradeLevel;
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 import io.izzel.arclight.common.prts.kernel.codes.WriteDisposition;
 import io.izzel.arclight.common.prts.kernel.commit.CommitController;
+import io.izzel.arclight.common.prts.kernel.commit.CommitLane;
 import io.izzel.arclight.common.prts.kernel.commit.CommitLog;
 import io.izzel.arclight.common.prts.kernel.commit.CommitNamespaces;
 import io.izzel.arclight.common.prts.kernel.commit.CommitReservation;
@@ -487,6 +488,7 @@ public final class KernelModule {
     private TickPlanStore.Control previousControl = TickPlanStore.Control.missing();
     private CommitLog.Replay lastCommitReplay;
     private CommitController commitController;
+    private CommitLane commitLane;
     private final RegistrationEpoch registrationEpoch = new RegistrationEpoch();
     private volatile OwnerSyncListenerTable ownerSyncListeners =
         OwnerSyncListenerTable.load(OwnerSyncListenerTable.defaultPath());
@@ -569,6 +571,7 @@ public final class KernelModule {
         intents.bindPayload(guard);
         guard.versionSlots(versionSlots);
         guard.controlledSlots(controlledSlots);
+        guard.ownerRegistry(owners);
         // The claim point seats a declared job's slot and reports the batches that landed.
         claims.table(controlledSlots);
         claims.owners(owners);
@@ -620,6 +623,67 @@ public final class KernelModule {
     public static KernelModule instance() {
         return INSTANCE;
     }
+
+    /** The planning slices carry no cancellation of their own: each one is a bounded pure build and
+     * the fanout waits for its answer. */
+    private static final io.izzel.arclight.common.prts.kernel.generic.GenericCancel PLAN_TOKEN =
+        new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
+            @Override
+            public boolean cancelled() {
+                return false;
+            }
+
+            @Override
+            public boolean cancel() {
+                return false;
+            }
+        };
+
+    /** Runs the pure planning slices on the shared CPU system. Ordering, numbering and the work
+     * budget stay on the calling thread; a slice the pool refuses runs here, so a planning point
+     * never leaves a slice unbuilt. */
+    private static final io.izzel.arclight.common.prts.kernel.jobs.PlanFanout PLAN_FANOUT =
+        tasks -> {
+            io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
+                SharedRuntime.shared().pool();
+            if (pool == null || tasks.size() <= 1) {
+                tasks.forEach(Runnable::run);
+                return;
+            }
+            java.util.List<io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle>
+                handles = new java.util.ArrayList<>(tasks.size());
+            for (Runnable task : tasks) {
+                io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle handle =
+                    pool.submitGeneric(ignored -> task.run(), PLAN_TOKEN);
+                if (handle == null) {
+                    task.run();
+                } else {
+                    handles.add(handle);
+                }
+            }
+            for (io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle handle
+                : handles) {
+                try {
+                    handle.await(5L, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.TimeoutException timeout) {
+                    throw new IllegalStateException("planning slice did not answer", timeout);
+                } catch (java.util.concurrent.ExecutionException failure) {
+                    Throwable cause = failure.getCause();
+                    if (cause instanceof RuntimeException runtimeFailure) {
+                        throw runtimeFailure;
+                    }
+                    if (cause instanceof Error error) {
+                        throw error;
+                    }
+                    throw new IllegalStateException("planning slice failed", cause);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("planning slice interrupted", interrupted);
+                } catch (Exception failure) {
+                    throw new IllegalStateException("planning slice failed", failure);
+                }
+            }
+        };
 
     /** Advances the kernel by one tick. */
     public void serverTick(List<String> worldIds) {
@@ -1275,7 +1339,7 @@ public final class KernelModule {
         TickPlanPlanner.Result result = TickPlanPlanner.plan(new TickPlanPlanner.Input(tickIndex,
             planSequence, worldGeneration, worlds, domainIds, previousControl, jobIntake.take(),
             shares.lastTable(), OwnerScale.seatCapacity(), feedback,
-            latestPlan == null ? null : latestPlan.graph()), b2Postpone);
+            latestPlan == null ? null : latestPlan.graph()), b2Postpone, PLAN_FANOUT);
         if (meterGraph && !b2Postpone && result.recompute() != null) {
             SelfTimers.note(SelfClass.GRAPH, graphWorld, "job-graph",
                 System.nanoTime() - graphStarted);
@@ -1300,7 +1364,12 @@ public final class KernelModule {
             // real statuses before the new plan's declarations replace the ones they name; a status
             // that cannot be proved publishes nothing.
             FrozenDeclarations settledDeclarations = declarations();
-            rangeSealFactory.rememberDeclarations(settledDeclarations);
+            // Only the pipeline batches of a later plan read this table: with pipeline jobs off no
+            // batch can name an old plan, so keeping one table per tick would retain every row's
+            // declarations with nothing able to read them.
+            if (KernelSettings.pipelineJobs()) {
+                rangeSealFactory.rememberDeclarations(settledDeclarations);
+            }
             List<DemandShadowCandidates.TaskStatus> retainedStatuses =
                 demandShadows.retainedStatuses();
             if (!retainedStatuses.isEmpty()) {
@@ -2014,11 +2083,16 @@ public final class KernelModule {
         if (domainsClosed) {
             return;
         }
-        domainsClosed = true;
         shutdownDomains();
+        domainsClosed = !io.izzel.arclight.common.prts.kernel.domain.entity.owner
+            .ServerThreadOwnerPhase.hasPendingNativeComponents();
     }
 
     private void shutdownDomains() {
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+            .hasPendingNativeComponents()) {
+            return;
+        }
         AiHostInstall.stop();
         for (KernelDomain domain : domainsToTick()) {
             domain.shutdown();
@@ -3816,6 +3890,7 @@ public final class KernelModule {
             sealUnrecordedItems(controller.reservations());
             disposeMailboxAtClose();
         }
+        retireCommitLaneAfterClose();
         return new CommitClose(closed, closed ? "" : "off-owner-thread", close.givenBack(),
             close.unrecorded(), close.publishing());
     }
@@ -3971,14 +4046,32 @@ public final class KernelModule {
      * no controller and reads NOT_WIRED. Two chains are told apart by reference, never by shape. */
     public CommitBinding installCommitChain(CommitLog candidate, CommitController controller) {
         CommitReservation reservations = controller == null ? null : controller.reservations();
+        String laneRefusal = detachCommitLane();
+        if (laneRefusal != null) {
+            commitBindingRefusal = laneRefusal;
+            return new CommitBinding(false, laneRefusal, 0L, 0L);
+        }
         String refusal = checkChain(candidate, controller, reservations);
         if (refusal != null) {
             commitBindingRefusal = refusal;
             return new CommitBinding(false, refusal, 0L, 0L);
         }
+        CommitLane lane = null;
+        if (KernelSettings.commitLanes() > 0) {
+            lane = CommitLane.start("prts-commit-lane", () -> controller);
+            if (!lane.bindOwner(reservations)) {
+                lane.close();
+                commitBindingRefusal = "lane-bind-refused";
+                return new CommitBinding(false, commitBindingRefusal, 0L, 0L);
+            }
+        }
         CommitController previous = this.commitController;
         this.commits = candidate;
         this.commitController = controller;
+        if (lane != null) {
+            controller.attachLane(lane);
+            this.commitLane = lane;
+        }
         if (previous != controller) {
             // An unfinished reset ends when its chain is taken off or another takes its place, not by reinstalling it.
             synchronized (resetMailbox) {
@@ -3992,6 +4085,43 @@ public final class KernelModule {
         this.commitBindingLogLifetime = candidate.logLifetime();
         this.commitBindingStoreId = reservations.store().storeId();
         return new CommitBinding(true, "", commitBindingLogLifetime, commitBindingStoreId);
+    }
+
+    /** Hands the reservation back to the server thread and retires its lane. Null on success; a
+     * refusal while a ticket still waits, with the lane left attached. */
+    private String detachCommitLane() {
+        CommitLane lane = this.commitLane;
+        if (lane == null) {
+            return null;
+        }
+        CommitController controller = this.commitController;
+        Thread server = Thread.currentThread();
+        if (controller != null) {
+            controller.detachLane();
+            CommitReservation reservations = controller.reservations();
+            if (!lane.bindOwner(server, reservations)) {
+                controller.attachLane(lane);
+                return "lane-tickets-outstanding";
+            }
+        }
+        this.commitLane = null;
+        lane.close();
+        return null;
+    }
+
+    /** Retires the lane of a chain that has closed: a closed controller takes no further writes, so
+     * its lane is stopped even when a ticket could not be handed back. */
+    private void retireCommitLaneAfterClose() {
+        CommitLane lane = this.commitLane;
+        if (lane == null) {
+            return;
+        }
+        CommitController controller = this.commitController;
+        if (controller != null) {
+            controller.detachLane();
+        }
+        this.commitLane = null;
+        lane.close();
     }
 
     private String checkChain(CommitLog candidate, CommitController controller,
@@ -4069,6 +4199,11 @@ public final class KernelModule {
         }
         if (reservations.pendingCount() > 0) {
             commitBindingRefusal = "rollback-pending-dispositions";
+            return false;
+        }
+        String laneRefusal = detachCommitLane();
+        if (laneRefusal != null) {
+            commitBindingRefusal = laneRefusal;
             return false;
         }
         this.commitController = null;

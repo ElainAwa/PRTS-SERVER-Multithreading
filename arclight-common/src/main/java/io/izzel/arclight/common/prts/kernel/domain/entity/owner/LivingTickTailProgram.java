@@ -12,9 +12,9 @@ public final class LivingTickTailProgram {
 
     /** Runs the host tail inline unless a phase-A batch pass has claimed it. */
     public static void run(LivingEntity entity) {
-        if (NativeMovePhaseContext.inPhaseA()) {
-            return;
+        LivingEntityAiStepStages stages = (LivingEntityAiStepStages) entity;
+        if (!NativeMovePhaseContext.defer(stages, stages::prts$tickTail)) {
+            stages.prts$tickTail();
         }
-        ((LivingEntityAiStepStages) entity).prts$tickTail();
     }
 }

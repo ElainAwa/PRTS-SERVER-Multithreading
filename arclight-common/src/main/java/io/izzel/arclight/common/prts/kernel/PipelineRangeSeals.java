@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel;
 
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+
 import io.izzel.arclight.common.prts.kernel.commit.CommitLog;
 import io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations;
 import io.izzel.arclight.common.prts.kernel.commit.RangeDigests;
@@ -216,7 +218,11 @@ public final class PipelineRangeSeals implements PipelineRunSeal.RangeSink {
                 rejected++;
                 return 0;
             }
-            declaredByPlan.put(declared.planSequence(), declared);
+            // A later plan's pipeline batch is the only reader of this table; with pipeline jobs
+            // off nothing can name the old plan and keeping it would retain every row of every tick.
+            if (KernelSettings.pipelineJobs()) {
+                declaredByPlan.put(declared.planSequence(), declared);
+            }
             long plan = declared.planSequence();
             long lifecycle = plans.lifecycle();
             List<TickPlan.CommitStep> order = orderIn(plan, lifecycle);

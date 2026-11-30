@@ -15,9 +15,20 @@ public final class AiStepPhaseProgram {
      * stage directly; the approved stable-read checkpoint is applied by the seat pump for rows that
      * actually enter a split batch. A product build with no split body never calls this entry. */
     public static void run(LivingEntity entity) {
-        if (NativeMovePhaseContext.inPhaseA()) {
-            return;
+        LivingEntityAiStepStages stages = (LivingEntityAiStepStages) entity;
+        if (!NativeMovePhaseContext.defer(stages, stages::prts$aiStepPhaseB)) {
+            stages.prts$aiStepPhaseB();
         }
-        ((LivingEntityAiStepStages) entity).prts$aiStepPhaseB();
+    }
+
+    /** Runs the original pickup successor unless the split update must first complete movement. */
+    public static void runLooting(net.minecraft.world.entity.Mob entity) {
+        runLooting((MobTickTailStages) entity);
+    }
+
+    static void runLooting(MobTickTailStages stages) {
+        if (!NativeMovePhaseContext.defer(stages, stages::prts$aiStepLooting)) {
+            stages.prts$aiStepLooting();
+        }
     }
 }

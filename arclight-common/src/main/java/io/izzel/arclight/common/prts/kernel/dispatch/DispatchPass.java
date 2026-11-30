@@ -244,8 +244,13 @@ public final class DispatchPass {
      * bounded policy at the moment a tick needs it, so a value is never used unclamped. */
     public static final class DispatchSettings {
 
-        /** Upper bound of the derived worker count. */
+        /** Upper bound of the derived worker count on the default path. */
         public static final int DERIVED_WORKER_CAP = 4;
+
+        /** Upper bound of the derived worker count while the entity scale path is on: each tick
+         * waits on a batch of per-row bodies, so four workers leave most of the pool idle time on
+         * the owner's wait. Eight was the measured peak; sixteen was slower. */
+        public static final int SCALE_DERIVED_WORKER_CAP = 8;
 
         /** Upper bound an operator may declare for the worker count on the default path; the scale
          * path owns its own, wider bound. */
@@ -271,9 +276,10 @@ public final class DispatchPass {
                              int retryBudget) {
         }
 
-        /** Derives the worker count of a machine. */
+        /** Derives the worker count of a machine; the scale path keeps the wider bound. */
         public static int derivedWorkerCount(int cores) {
-            return Math.max(1, Math.min(DERIVED_WORKER_CAP, cores - 1));
+            int cap = OwnerScale.enabled() ? SCALE_DERIVED_WORKER_CAP : DERIVED_WORKER_CAP;
+            return Math.max(1, Math.min(cap, cores - 1));
         }
 
         /** Resolves the declared worker count, falling back to the derived form. */

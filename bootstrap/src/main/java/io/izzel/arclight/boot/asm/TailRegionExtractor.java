@@ -92,6 +92,9 @@ public final class TailRegionExtractor {
         if (host == null) {
             return false;
         }
+        if (host.tryCatchBlocks != null && !host.tryCatchBlocks.isEmpty()) {
+            return false;
+        }
         AbstractInsnNode[] instructions = host.instructions.toArray();
         int anchorIndex = -1;
         for (int index = 0; index < instructions.length; index++) {
@@ -119,7 +122,6 @@ public final class TailRegionExtractor {
             }
             if (node1.getOpcode() == Opcodes.RETURN) {
                 terminated = true;
-                break;
             }
             region.add(node1);
         }
