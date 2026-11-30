@@ -60,11 +60,18 @@ final class NativeEntityPump {
     private NativeEntityPump() {
     }
 
-    /** Runs one native batch; false means every pumped row published, true means one did not. */
-    static boolean run(SharedRuntime runtime, List<ServerThreadOwnerPhase.DeferredRow> rows,
+    /** What one native batch handed back: OK means every pumped row published, FAULTED means one
+     * did not, FALLBACK means a refused read wave handed nothing and the caller runs the rows. */
+    enum Outcome {
+        OK,
+        FAULTED,
+        FALLBACK
+    }
+
+    static Outcome run(SharedRuntime runtime, List<ServerThreadOwnerPhase.DeferredRow> rows,
                        Map<ServerThreadOwnerPhase.DeferredRow, OwnerControlledWrite.Admission> admissions) {
         if (rows == null || rows.isEmpty()) {
-            return false;
+            return Outcome.OK;
         }
         NativeEntityPhase.Mode mode = NativeEntityPhase.mode();
         boolean shadow = mode == NativeEntityPhase.Mode.SHADOW;
@@ -284,6 +291,16 @@ final class NativeEntityPump {
                     plan == null ? null : plan.request(), ready ? program.result() : null, ready,
                     ordinary, ready ? terrains.get(row) : null));
             }
+            if (!cleanWitness) {
+                // No ticket has begun yet (the write pump begins them), no effect ran, the wave's
+                // read leases are back and every staged result is dropped. A fallback must not run
+                // through an outer borrow scope, because that would lend another wave's rights.
+                if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
+                    throw new IllegalStateException(
+                        "a fallback cannot run under an active write-wave borrow");
+                }
+                return Outcome.FALLBACK;
+            }
             var frozenPlan = io.izzel.arclight.common.prts.kernel.KernelModule.instance().plans()
                 .planOf(frozenSequence);
             if (frozenPlan == null) {
@@ -390,7 +407,7 @@ final class NativeEntityPump {
                 + io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage.staged()
                 + " consumed="
                 + io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage.consumed());
-            return result.faulted();
+            return result.faulted() ? Outcome.FAULTED : Outcome.OK;
         } finally {
             wave.close();
         }

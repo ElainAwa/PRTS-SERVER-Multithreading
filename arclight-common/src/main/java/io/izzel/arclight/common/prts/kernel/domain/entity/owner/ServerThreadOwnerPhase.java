@@ -1590,7 +1590,21 @@ public final class ServerThreadOwnerPhase {
                 // The native slice keeps the same seats and the same tickets: each row's read node
                 // ran in the wave and its whole body is applied on this thread in seat order. A row
                 // without a staged search, or with a refused one, still runs its body here.
-                faulted = NativeEntityPump.run(runtime, controlled, admissions);
+                NativeEntityPump.Outcome outcome =
+                    NativeEntityPump.run(runtime, controlled, admissions);
+                if (outcome == NativeEntityPump.Outcome.FALLBACK) {
+                    // The refused wave handed nothing: the same rows run their original bodies
+                    // once, in seat order, through the existing controlled entry.
+                    for (DeferredRow row : controlled) {
+                        OwnerControlledWrite.Admission admission = admissions.get(row);
+                        StageCounters.note("ownerBatchBody");
+                        if (!runControlledWorkerRow(runtime, row, admission, account, true)) {
+                            faulted = true;
+                        }
+                    }
+                } else {
+                    faulted = outcome == NativeEntityPump.Outcome.FAULTED;
+                }
             } else if (OwnerScale.enabled()) {
                 // Opt-in: the same seats and tickets, begun in seat order and finished in seat order,
                 // with a bounded window of bodies on the pool between the two.
