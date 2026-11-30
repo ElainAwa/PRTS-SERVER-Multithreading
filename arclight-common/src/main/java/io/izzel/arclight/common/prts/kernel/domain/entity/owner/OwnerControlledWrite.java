@@ -48,7 +48,16 @@ public final class OwnerControlledWrite {
     public record Admission(CommitController controller, FrozenDeclarations.Entry entry,
                             CommitTicket.ReserveRequest request, EffectStore.Effect published,
                             EffectStore.Effect partial, EffectStore.Effect failed,
-                            long expectedVersion) {
+                            long expectedVersion, FrozenDeclarations declarations,
+                            ServerThreadOwnerPhase.RowIdentity identity) {
+
+        /** A row without captured declarations or identity, used by tests and pre-plan paths. */
+        public Admission(CommitController controller, FrozenDeclarations.Entry entry,
+                         CommitTicket.ReserveRequest request, EffectStore.Effect published,
+                         EffectStore.Effect partial, EffectStore.Effect failed,
+                         long expectedVersion) {
+            this(controller, entry, request, published, partial, failed, expectedVersion, null, null);
+        }
     }
 
     private OwnerControlledWrite() {
@@ -124,7 +133,8 @@ public final class OwnerControlledWrite {
         CommitTicket.ReserveRequest request = EffectRequestFactory.request(entry, version, version,
             (long) domain.hashCode(), CommitLog.Batch.Kind.APPLY, producer, controllerNamespace,
             published, partial, failed).asPrepared();
-        return new Admission(controller, entry, request, published, partial, failed, version);
+        return new Admission(controller, entry, request, published, partial, failed, version,
+            declarations, ServerThreadOwnerPhase.frozenIdentity(entity));
     }
 
     /** The seat of this row's node, read from the frozen commit order one step at a time. */

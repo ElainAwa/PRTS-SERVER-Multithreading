@@ -1711,6 +1711,16 @@ public final class ServerThreadOwnerPhase {
         }
     }
 
+    /** The frozen row identity captured at the pre-tick freeze, or null when this entity is not
+     * a frozen row of the open phase. */
+    static RowIdentity frozenIdentity(net.minecraft.world.entity.Entity entity) {
+        if (entity == null) {
+            return null;
+        }
+        LevelPhase phase = PENDING.get(dimensionKey(entity.level()));
+        return phase == null ? null : phase.identities.get(entity.getId());
+    }
+
     /** The identity one update line carries: world, entity uuid, object generation, update tick. */
     private static String identityOf(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
         if (phase == null || entity == null) {
