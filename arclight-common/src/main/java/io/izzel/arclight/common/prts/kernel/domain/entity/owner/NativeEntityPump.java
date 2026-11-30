@@ -92,6 +92,38 @@ final class NativeEntityPump {
         return text.toString();
     }
 
+    /** Keeps an inline read failure as an old-debt component: its object keys block the same
+     * actor on later ticks until the component lawfully settles. */
+    private static void retainFault(NativeReadWave<Path> wave,
+                                    List<ServerThreadOwnerPhase.DeferredRow> rows,
+                                    Map<ServerThreadOwnerPhase.DeferredRow,
+                                        OwnerControlledWrite.Admission> admissions,
+                                    io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry,
+                                    Throwable cause) {
+        if (rows.isEmpty()) {
+            return;
+        }
+        OwnerControlledWrite.Admission first = admissions.get(rows.get(0));
+        if (first == null) {
+            return;
+        }
+        Component fault = new Component(wave, first.entry().seat().worldId(),
+            first.entry().worldEpoch(), first.entry().seat().planSequence(), 0L,
+            rows.get(0).phase().tick, registry, 0L);
+        fault.failure = cause;
+        for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+            ServerThreadOwnerPhase.RowIdentity identity =
+                row.phase().identities.get(row.entity().getId());
+            if (identity != null) {
+                fault.order.add(NativeComponentIdentity.entityKey(identity.worldId(),
+                    identity.worldEpoch(), identity.uuidHigh(), identity.uuidLow(),
+                    identity.generation(), identity.updateTick()));
+            }
+            fault.unadmittedObligations.add(row);
+        }
+        retainFaulted(fault);
+    }
+
     private static Throwable firstFailure(NativeReadWave<Path> wave,
                                            NativeReadWave.Witness witness) {
         for (String key : witness.refusals().keySet()) {
@@ -329,18 +361,13 @@ final class NativeEntityPump {
                     // to a second run of the original body.
                     String detail = refusalDetail(witness, rows, admissions);
                     Throwable cause = firstFailure(wave, witness);
-                    for (ServerThreadOwnerPhase.DeferredRow row : rows) {
-                        ServerThreadOwnerPhase.retainUpdate(row, admissions.get(row), detail, cause);
-                    }
+                    retainFault(wave, rows, admissions, registry, cause);
                     throw new IllegalStateException(
                         "a native read failed for a reason that keeps its obligation: "
                             + detail, cause);
                 }
                 if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
-                    String detail = "active write-wave borrow";
-                    for (ServerThreadOwnerPhase.DeferredRow row : rows) {
-                        ServerThreadOwnerPhase.retainUpdate(row, admissions.get(row), detail, null);
-                    }
+                    retainFault(wave, rows, admissions, registry, null);
                     throw new IllegalStateException(
                         "a fallback cannot run under an active write-wave borrow");
                 }
