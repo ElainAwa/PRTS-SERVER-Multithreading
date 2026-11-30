@@ -256,9 +256,20 @@ final class NativeEntityPump {
                 wave.run();
             }
             NativeReadWave.Witness witness = wave.sealReadPhase();
+            if (witness == null) {
+                // Reads are still in flight: the tick keeps its read obligation and must not run a
+                // write phase under leases it cannot release.
+                throw new IllegalStateException(
+                    "the native read wave did not exit before its write phase");
+            }
             // A refused read wave holds no right it could hand to the write wave. Its rows keep
             // their whole body and publish nothing staged; only a clean wave transfers domains.
-            boolean cleanWitness = witness != null && witness.clean();
+            boolean cleanWitness = witness.clean();
+            if (!cleanWitness) {
+                // Release this wave's read leases before the rows are re-admitted under their own
+                // permits; otherwise the same-domain reader blocks every body lease.
+                wave.close();
+            }
             long readNanos = System.nanoTime() - readStarted;
             List<NativePumpRow> pumpRows = new ArrayList<>(rows.size());
             for (ServerThreadOwnerPhase.DeferredRow row : rows) {
@@ -593,6 +604,11 @@ final class NativeEntityPump {
             }
             witness = sealed;
             boolean cleanWitness = sealed.clean();
+            if (!cleanWitness) {
+                // Same rule as the inline path: a refused wave releases its read leases before any
+                // row is re-admitted under its own permit.
+                wave.close();
+            }
             java.util.Map<String, NativePumpRow> byEntity = new java.util.LinkedHashMap<>();
             java.util.List<NativePumpRow> built = new java.util.ArrayList<>(controlled.size());
             for (ServerThreadOwnerPhase.DeferredRow row : controlled) {
