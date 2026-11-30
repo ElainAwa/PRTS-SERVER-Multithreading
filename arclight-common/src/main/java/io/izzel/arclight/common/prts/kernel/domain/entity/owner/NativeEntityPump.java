@@ -73,12 +73,34 @@ final class NativeEntityPump {
         return true;
     }
 
-    private static String refusalDetail(NativeReadWave.Witness witness) {
+    private static String refusalDetail(NativeReadWave.Witness witness,
+                                        List<ServerThreadOwnerPhase.DeferredRow> rows,
+                                        Map<ServerThreadOwnerPhase.DeferredRow,
+                                            OwnerControlledWrite.Admission> admissions) {
         StringBuilder text = new StringBuilder("foreignWrites=").append(witness.foreignWrites());
         for (Map.Entry<String, String> entry : witness.refusals().entrySet()) {
             text.append(' ').append(entry.getKey()).append('=').append(entry.getValue());
+            for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+                OwnerControlledWrite.Admission admission = admissions.get(row);
+                if (admission != null && entry.getKey().equals(rowKey(row, admission))) {
+                    text.append(" seat=").append(admission.entry().seat().planSequence())
+                        .append(':').append(admission.entry().seat().position())
+                        .append(" node=").append(admission.entry().nodeKey());
+                }
+            }
         }
         return text.toString();
+    }
+
+    private static Throwable firstFailure(NativeReadWave<Path> wave,
+                                           NativeReadWave.Witness witness) {
+        for (String key : witness.refusals().keySet()) {
+            NativeRowProgram<Path> program = wave.program(key);
+            if (program != null && program.failure() != null) {
+                return program.failure();
+            }
+        }
+        return null;
     }
 
     /** What one native batch handed back: OK means every pumped row published, FAULTED means one
@@ -307,7 +329,8 @@ final class NativeEntityPump {
                     // to a second run of the original body.
                     throw new IllegalStateException(
                         "a native read failed for a reason that keeps its obligation: "
-                            + refusalDetail(witness));
+                            + refusalDetail(witness, rows, admissions),
+                        firstFailure(wave, witness));
                 }
                 if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
                     throw new IllegalStateException(
