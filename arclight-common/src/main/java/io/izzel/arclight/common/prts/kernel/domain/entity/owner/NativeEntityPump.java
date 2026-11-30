@@ -448,7 +448,9 @@ final class NativeEntityPump {
                     ServerThreadOwnerPhase.RowIdentity identity =
                         admission == null ? null : admission.identity();
                     if (identity == null) {
-                        continue;
+                        retainFault(wave, rows, admissions, registry,
+                            new IllegalStateException("a write wave row has no frozen identity"));
+                        return Outcome.FAULTED;
                     }
                     String domainId = io.izzel.arclight.common.prts.kernel.commit
                         .FrozenDeclarations.ENTITY_STATE_PREFIX + identity.uuidHigh() + ":"
