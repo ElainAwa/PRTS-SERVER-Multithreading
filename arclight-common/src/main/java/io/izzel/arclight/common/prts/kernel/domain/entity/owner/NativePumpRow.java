@@ -103,6 +103,12 @@ final class NativePumpRow implements NativeWritePump.Row {
         if (row.mob() instanceof net.minecraft.world.entity.npc.Villager) {
             requireStage(row.mob().getClass(), "prts$villagerTickTail");
         }
+        String frozenDomain = frozenDomain(admission);
+        if (frozenDomain == null || !frozenMatches(row, admission, frozenDomain)) {
+            // The frozen identity no longer names this object: refuse before any ticket begins.
+            ServerThreadOwnerPhase.notePreEffectRefusal(row);
+            return false;
+        }
         StageCounters.note("ownerBatchBody");
         CommitController controller = admission.controller();
         CommitController.BeginResult begin = controller.beginControl(admission.request());
@@ -155,8 +161,13 @@ final class NativePumpRow implements NativeWritePump.Row {
         EntityEffectPayload.PoiCapacityPrefixes.Collector priorPoi =
             EntityEffectPayload.PoiCapacityPrefixes.activate(held.poiCapacity);
         try {
+            String frozenDomain = frozenDomain(admission);
+            if (frozenDomain == null || !frozenMatches(row, admission, frozenDomain)) {
+                throw new IllegalStateException(
+                    "the frozen actor identity drifted before its first effect");
+            }
             writeLease = OwnerBodyLease.acquire(row.level(), row.entity(), row.phase().tick,
-                row.hostStep());
+                row.hostStep(), frozenDomain);
             held.publishingLease = writeLease;
             scope = EntityTickOwnership.beginOwnerBodyScope(row.entity(),
                 ServerThreadOwnerPhase.poiIdentity(row.phase(), row.entity()));
@@ -458,5 +469,36 @@ final class NativePumpRow implements NativeWritePump.Row {
                 record = null;
             }
         }
+    }
+    private static String frozenDomain(OwnerControlledWrite.Admission admission) {
+        ServerThreadOwnerPhase.RowIdentity identity =
+            admission == null ? null : admission.identity();
+        if (identity == null) {
+            return null;
+        }
+        return io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations.ENTITY_STATE_PREFIX
+            + identity.uuidHigh() + ":" + identity.uuidLow() + ":" + identity.generation();
+    }
+
+    private static boolean frozenMatches(ServerThreadOwnerPhase.DeferredRow row,
+                                         OwnerControlledWrite.Admission admission,
+                                         String frozenDomain) {
+        ServerThreadOwnerPhase.RowIdentity identity = admission.identity();
+        if (identity == null || !frozenDomain.equals(admission.entry().nodeKey())) {
+            return false;
+        }
+        var entity = row.entity();
+        if (entity.getUUID().getMostSignificantBits() != identity.uuidHigh()
+            || entity.getUUID().getLeastSignificantBits() != identity.uuidLow()) {
+            return false;
+        }
+        String worldId = row.level().dimension().location().toString();
+        if (!worldId.equals(identity.worldId())) {
+            return false;
+        }
+        long liveGeneration = io.izzel.arclight.common.prts.kernel.domain.entity
+            .EntityObjectGenerations.shared().generationOf(worldId, identity.uuidHigh(),
+                identity.uuidLow());
+        return liveGeneration == identity.generation();
     }
 }

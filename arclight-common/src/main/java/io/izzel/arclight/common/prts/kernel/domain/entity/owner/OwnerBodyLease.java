@@ -97,6 +97,13 @@ public final class OwnerBodyLease {
     /** Acquires the real object-domain lease for one row; a refusal is terminal. */
     public static OwnerBodyLease acquire(ServerLevel level, Entity entity, long tick,
                                          long planOrder) {
+        return acquire(level, entity, tick, planOrder, null);
+    }
+
+    /** The same, borrowing the frozen actor domain instead of re-deriving one from the live
+     * generation; the caller has already checked that the frozen identity still names this object. */
+    public static OwnerBodyLease acquire(ServerLevel level, Entity entity, long tick,
+                                         long planOrder, String frozenDomainId) {
         StageCounters.note("ownerBatchLeaseAcquire");
         if (!enabled()) {
             return null;
@@ -108,7 +115,8 @@ public final class OwnerBodyLease {
         long uuidLow = entity.getUUID().getLeastSignificantBits();
         long generation = EntityObjectGenerations.shared()
             .generationOf(worldId, uuidHigh, uuidLow);
-        String domainId = ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
+        String domainId = frozenDomainId != null ? frozenDomainId
+            : ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
         if (WriteWaveBorrow.present()) {
             if (WriteWaveBorrow.registry() != registry || !WriteWaveBorrow.active()) {
                 // A borrow scope of another registry or an already-settled retention must never
