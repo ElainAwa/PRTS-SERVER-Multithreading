@@ -112,12 +112,25 @@ final class NativeEntityPump {
             rows.get(0).phase().tick, registry, 0L);
         fault.failure = cause;
         for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+            OwnerControlledWrite.Admission admission = admissions.get(row);
+            fault.admissionByRow.put(row, admission);
             ServerThreadOwnerPhase.RowIdentity identity =
                 row.phase().identities.get(row.entity().getId());
             if (identity != null) {
                 fault.order.add(NativeComponentIdentity.entityKey(identity.worldId(),
                     identity.worldEpoch(), identity.uuidHigh(), identity.uuidLow(),
                     identity.generation(), identity.updateTick()));
+            } else if (admission != null) {
+                // No frozen identity: keep the exclusion on the live object so a missing row
+                // identity cannot let the same actor be selected again.
+                String worldId = row.level().dimension().location().toString();
+                long uuidHigh = row.entity().getUUID().getMostSignificantBits();
+                long uuidLow = row.entity().getUUID().getLeastSignificantBits();
+                long generation = io.izzel.arclight.common.prts.kernel.domain.entity
+                    .EntityObjectGenerations.shared().generationOf(worldId, uuidHigh, uuidLow);
+                fault.order.add(NativeComponentIdentity.entityKey(worldId,
+                    admission.entry().worldEpoch(), uuidHigh, uuidLow, generation,
+                    row.phase().tick));
             }
             fault.unadmittedObligations.add(row);
         }
@@ -539,6 +552,8 @@ final class NativeEntityPump {
         volatile int pumped;
         final java.util.List<ServerThreadOwnerPhase.DeferredRow> unadmittedObligations =
             new java.util.ArrayList<>();
+        final java.util.Map<ServerThreadOwnerPhase.DeferredRow, OwnerControlledWrite.Admission>
+            admissionByRow = new java.util.IdentityHashMap<>();
 
         void retainUnadmitted(ServerThreadOwnerPhase.DeferredRow row) {
             java.util.Objects.requireNonNull(row, "row");
