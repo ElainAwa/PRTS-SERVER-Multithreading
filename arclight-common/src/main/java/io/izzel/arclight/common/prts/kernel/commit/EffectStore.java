@@ -396,6 +396,9 @@ public final class EffectStore {
         }
         if (record == null) {
             missing++;
+            UpdateIdentityTrace.line("effect", "", "effectRef=" + effectRef, "found=0");
+        } else {
+            UpdateIdentityTrace.line("effect", "", "effectRef=" + effectRef, "found=1");
         }
         return record;
     }

@@ -15,6 +15,7 @@ import net.minecraft.world.entity.schedule.Activity;
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.decision.EventChainAdmission;
 import io.izzel.arclight.common.prts.kernel.config.OwnerScale;
@@ -463,6 +464,7 @@ public final class ServerThreadOwnerPhase {
                     phase.walkExecuted++;
                 }
                 RestOwnerWiring.noteSkip();
+                traceHostSkip(phase, entity);
                 io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
                     .noteOwnerBodyExecuted(entity);
                 noteExpectedPost(entity);
@@ -475,6 +477,7 @@ public final class ServerThreadOwnerPhase {
         } catch (Throwable failure) {
             phase.terminal++;
             RestOwnerWiring.noteSkip();
+            traceHostSkip(phase, entity);
             io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
                 .noteOwnerBodyExecuted(entity);
             throw failure;
@@ -749,6 +752,11 @@ public final class ServerThreadOwnerPhase {
             return null;
         }
         OwnerControlledExecution.register(record);
+        if (UpdateIdentityTrace.on()) {
+            UpdateIdentityTrace.line("ticket", identityOf(row.phase(), row.entity()),
+                "ticket=" + ticket.ticketId(), "plan=" + ticket.planSequence(),
+                "seat=" + ticket.position(), "effectRef=" + ticket.effectRef());
+        }
         long deadline = System.nanoTime()
             + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
         return new WindowSlot(record, row, deadline, controlNanos, dispatchNanos);
@@ -907,6 +915,7 @@ public final class ServerThreadOwnerPhase {
         if (row != null) {
             row.phase().terminal++;
             RestOwnerWiring.noteSkip();
+            traceHostSkip(row.phase(), row.entity());
             disposeSeat(row.level(), row.entity(), "terminal");
         }
         return false;
@@ -1039,6 +1048,7 @@ public final class ServerThreadOwnerPhase {
             if (record.row != null) {
                 record.row.phase().terminal++;
                 RestOwnerWiring.noteSkip();
+                traceHostSkip(record.row.phase(), record.row.entity());
             }
             if (record.retainedLease == null) {
                 if (!controller.consumePublished(record.ticket)) {
@@ -1163,6 +1173,7 @@ public final class ServerThreadOwnerPhase {
                     if (record.row != null) {
                         record.row.phase().terminal++;
                         RestOwnerWiring.noteSkip();
+                        traceHostSkip(record.row.phase(), record.row.entity());
                     }
                     if (!controller.consumePublished(record.ticket)) {
                         throw new IllegalStateException("controlled entity effect could not enter the published archive");
@@ -1400,6 +1411,7 @@ public final class ServerThreadOwnerPhase {
         row.phase().executed++;
         row.phase().walkExecuted++;
         RestOwnerWiring.noteSkip();
+        traceHostSkip(row.phase(), row.entity());
         io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
             .noteOwnerBodyExecuted(row.entity());
         noteExpectedPost(row.entity());
@@ -1685,6 +1697,25 @@ public final class ServerThreadOwnerPhase {
         }
     }
 
+    /** The identity one update line carries: world, entity uuid, object generation, update tick. */
+    private static String identityOf(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
+        if (phase == null || entity == null) {
+            return "";
+        }
+        RowIdentity row = phase.identities.get(entity.getId());
+        if (row == null) {
+            return dimensionKey(entity.level()) + "|" + entity.getUUID() + "|0|" + phase.tick;
+        }
+        return row.worldId() + "|" + entity.getUUID() + "|" + row.generation() + "|" + row.updateTick();
+    }
+
+    private static void traceHostSkip(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
+        if (!UpdateIdentityTrace.on() || phase == null || entity == null) {
+            return;
+        }
+        UpdateIdentityTrace.line("host-skip", identityOf(phase, entity), "hostExecuted=0", "hostSkip=1");
+    }
+
     /** Observes the final Pre verdict at the wrapper's real consumption point. */
     public static void observePreVerdict(net.minecraft.world.entity.Entity entity, boolean canceled) {
         if (!phaseActive || entity == null) {
@@ -1695,6 +1726,10 @@ public final class ServerThreadOwnerPhase {
             return;
         }
         notePreSeen(entity);
+        if (UpdateIdentityTrace.on()) {
+            UpdateIdentityTrace.line("pre", identityOf(phase, entity),
+                "pre=" + (canceled ? "cancel" : "pass"), "tick=" + phase.tick);
+        }
         if (canceled) {
             notePreCanceled(entity);
         }
@@ -1733,8 +1768,14 @@ public final class ServerThreadOwnerPhase {
         }
         if (!phase.postSeenRows.add(entity.getId())) {
             phase.postDuplicate++;
+            if (UpdateIdentityTrace.on()) {
+                UpdateIdentityTrace.line("post", identityOf(phase, entity), "post=duplicate");
+            }
         } else {
             phase.postSeen++;
+            if (UpdateIdentityTrace.on()) {
+                UpdateIdentityTrace.line("post", identityOf(phase, entity), "post=seen");
+            }
         }
     }
 

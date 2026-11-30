@@ -1120,6 +1120,8 @@ public final class CommitReservation {
         remember(ticket.ticketId());
         handOver(ticket.ticketId());
         finalized++;
+        UpdateIdentityTrace.line("terminal", "", "ticket=" + ticket.ticketId(),
+            "terminal=" + outcome.terminal(), "unit=" + outcome.unitCount());
         int successBatch = outcome.terminal() == CommitTicket.Terminal.PUBLISHED ? 1 : 0;
         switch (outcome.terminal()) {
             case PUBLISHED -> {
