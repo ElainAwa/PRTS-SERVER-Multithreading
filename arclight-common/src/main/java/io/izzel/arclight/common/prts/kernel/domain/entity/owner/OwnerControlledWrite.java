@@ -122,6 +122,15 @@ public final class OwnerControlledWrite {
         if (peek != version) {
             return null;
         }
+        ServerThreadOwnerPhase.RowIdentity identity = ServerThreadOwnerPhase.frozenIdentity(entity);
+        if (identity == null || !worldId.equals(identity.worldId())
+            || identity.uuidHigh() != entity.getUUID().getMostSignificantBits()
+            || identity.uuidLow() != entity.getUUID().getLeastSignificantBits()
+            || identity.generation() != generation) {
+            // The frozen identity must name this exact object and generation: a reused numeric id
+            // or a moved generation is a pre-effect refusal, never a new identity.
+            return null;
+        }
         long effectRef = EFFECT_REFS.getAndIncrement();
         EffectStore.Effect published = effect(effectRef, "published");
         EffectStore.Effect partial = effect(effectRef, "partial");
@@ -134,7 +143,7 @@ public final class OwnerControlledWrite {
             (long) domain.hashCode(), CommitLog.Batch.Kind.APPLY, producer, controllerNamespace,
             published, partial, failed).asPrepared();
         return new Admission(controller, entry, request, published, partial, failed, version,
-            declarations, ServerThreadOwnerPhase.frozenIdentity(entity));
+            declarations, identity);
     }
 
     /** The seat of this row's node, read from the frozen commit order one step at a time. */

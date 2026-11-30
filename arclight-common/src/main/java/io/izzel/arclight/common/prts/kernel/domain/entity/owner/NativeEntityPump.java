@@ -111,24 +111,30 @@ final class NativeEntityPump {
             first.entry().worldEpoch(), first.entry().seat().planSequence(), 0L,
             rows.get(0).phase().tick, registry, 0L);
         fault.failure = cause;
+        String missing = null;
         for (ServerThreadOwnerPhase.DeferredRow row : rows) {
             OwnerControlledWrite.Admission admission = admissions.get(row);
             fault.admissionByRow.put(row, admission);
+            fault.unadmittedObligations.add(row);
             ServerThreadOwnerPhase.RowIdentity identity =
-                row.phase().identities.get(row.entity().getId());
+                admission == null ? null : admission.identity();
             if (identity == null) {
-                // A retained fault without its frozen identity cannot name the object it owes;
-                // keep the pending record but never invent an identity from the live object.
-                throw new IllegalStateException(
-                    "a retained fault has no frozen identity for row " + admission.entry().nodeKey());
+                // Keep the pending record first; a fault without its approved identity must not
+                // vanish, and no identity is ever rebuilt from the live object here.
+                missing = admission == null ? "<no admission>" : admission.entry().nodeKey();
+                continue;
             }
             fault.order.add(NativeComponentIdentity.entityKey(identity.worldId(),
                 identity.worldEpoch(), identity.uuidHigh(), identity.uuidLow(),
                 identity.generation(), identity.updateTick()));
-            fault.unadmittedObligations.add(row);
         }
-        retainFaulted(fault);
+                retainFaulted(fault);
+        if (missing != null) {
+            throw new IllegalStateException(
+                "a retained fault has no frozen identity for row " + missing, cause);
+        }
     }
+
 
     private static Throwable firstFailure(NativeReadWave<Path> wave,
                                            NativeReadWave.Witness witness) {
