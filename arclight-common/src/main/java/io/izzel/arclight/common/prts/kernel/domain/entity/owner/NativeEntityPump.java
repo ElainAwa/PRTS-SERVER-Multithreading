@@ -60,6 +60,16 @@ final class NativeEntityPump {
     private NativeEntityPump() {
     }
 
+    /** Only a refusal that never reached an action may fall back to the original body. */
+    static boolean degradable(NativeReadWave.Witness witness) {
+        for (String refusal : witness.refusals().values()) {
+            if (!"NOT_RUN".equals(refusal) && !"DISPATCH_REFUSED".equals(refusal)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** What one native batch handed back: OK means every pumped row published, FAULTED means one
      * did not, FALLBACK means a refused read wave handed nothing and the caller runs the rows. */
     enum Outcome {
@@ -276,6 +286,22 @@ final class NativeEntityPump {
                 // Release this wave's read leases before the rows are re-admitted under their own
                 // permits; otherwise the same-domain reader blocks every body lease.
                 wave.close();
+                // Drop this wave's staged neighbour and goal results before any row falls back.
+                io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeNeighborStage
+                    .clearWave(wave.waveId());
+                io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage
+                    .clearWave(wave.waveId());
+                if (!degradable(witness)) {
+                    // A real read fault or a foreign write keeps its obligation; it never falls back
+                    // to a second run of the original body.
+                    throw new IllegalStateException(
+                        "a native read failed for a reason that keeps its obligation");
+                }
+                if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
+                    throw new IllegalStateException(
+                        "a fallback cannot run under an active write-wave borrow");
+                }
+                return Outcome.FALLBACK;
             }
             long readNanos = System.nanoTime() - readStarted;
             List<NativePumpRow> pumpRows = new ArrayList<>(rows.size());
@@ -290,16 +316,6 @@ final class NativeEntityPump {
                 pumpRows.add(new NativePumpRow(row, admission, stageKey,
                     plan == null ? null : plan.request(), ready ? program.result() : null, ready,
                     ordinary, ready ? terrains.get(row) : null));
-            }
-            if (!cleanWitness) {
-                // No ticket has begun yet (the write pump begins them), no effect ran, the wave's
-                // read leases are back and every staged result is dropped. A fallback must not run
-                // through an outer borrow scope, because that would lend another wave's rights.
-                if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
-                    throw new IllegalStateException(
-                        "a fallback cannot run under an active write-wave borrow");
-                }
-                return Outcome.FALLBACK;
             }
             var frozenPlan = io.izzel.arclight.common.prts.kernel.KernelModule.instance().plans()
                 .planOf(frozenSequence);
