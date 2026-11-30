@@ -337,11 +337,13 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     private void prts$ownerBodyAtTickCall(Entity entityIn) {
         if (ServerThreadOwnerPhase.hasPending(entityIn)
             && ServerThreadOwnerPhase.runPendingAtBody(entityIn)) {
+            ServerThreadOwnerPhase.traceHostEntry(entityIn, false);
             return;
         }
         if (ServerThreadOwnerPhase.ownerPhaseActive()) {
             EntityTickOwnership.noteHostEntityExecuted(true, entityIn instanceof Villager);
         }
+        ServerThreadOwnerPhase.traceHostEntry(entityIn, true);
         entityIn.tick();
     }
 

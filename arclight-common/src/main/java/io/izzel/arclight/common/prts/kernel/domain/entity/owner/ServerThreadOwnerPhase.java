@@ -1716,6 +1716,20 @@ public final class ServerThreadOwnerPhase {
         UpdateIdentityTrace.line("host-skip", identityOf(phase, entity), "hostExecuted=0", "hostSkip=1");
     }
 
+    /** Records the real host entry of a tracked row: 1 when the host ran its own tick, 0 when the
+     * pending owner body took the call instead. */
+    public static void traceHostEntry(net.minecraft.world.entity.Entity entity, boolean hostRan) {
+        if (!UpdateIdentityTrace.on() || entity == null) {
+            return;
+        }
+        LevelPhase phase = phaseOf(entity);
+        if (phase == null || phase.rows.get(entity.getId()) != entity) {
+            return;
+        }
+        UpdateIdentityTrace.line("host-entry", identityOf(phase, entity),
+            "hostExecuted=" + (hostRan ? 1 : 0));
+    }
+
     /** Observes the final Pre verdict at the wrapper's real consumption point. */
     public static void observePreVerdict(net.minecraft.world.entity.Entity entity, boolean canceled) {
         if (!phaseActive || entity == null) {
