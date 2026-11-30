@@ -1439,6 +1439,38 @@ public final class ServerThreadOwnerPhase {
         ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
     }
 
+    /** Inline native failures keep the original row and admission, keyed by the row's logical
+     * identity, so a later update cannot erase the obligation or overwrite its seat. */
+    private static final java.util.Map<String, RetainedUpdate> RETAINED_UPDATES =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    record RetainedUpdate(DeferredRow row, OwnerControlledWrite.Admission admission,
+                          String detail, Throwable cause) {
+
+        String identity() {
+            return row.level().dimension().location() + "|" + row.entity().getUUID() + "|"
+                + admission.entry().seat().planSequence() + ":"
+                + admission.entry().seat().position();
+        }
+    }
+
+    static void retainUpdate(DeferredRow row, OwnerControlledWrite.Admission admission,
+                             String detail, Throwable cause) {
+        if (row == null || admission == null) {
+            return;
+        }
+        RetainedUpdate retained = new RetainedUpdate(row, admission, detail, cause);
+        RETAINED_UPDATES.put(retained.identity(), retained);
+    }
+
+    static RetainedUpdate retainedUpdate(String identity) {
+        return RETAINED_UPDATES.get(identity);
+    }
+
+    static int retainedUpdateCount() {
+        return RETAINED_UPDATES.size();
+    }
+
     private static boolean awaitInFlight(MinecraftServer server, long deadline) {
         if (OwnerControlledExecution.waitingOnThisThread()) {
             return false;

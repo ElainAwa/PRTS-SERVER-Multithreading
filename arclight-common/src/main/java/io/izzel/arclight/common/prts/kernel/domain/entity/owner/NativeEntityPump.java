@@ -327,12 +327,20 @@ final class NativeEntityPump {
                 if (!degradable(witness)) {
                     // A real read fault or a foreign write keeps its obligation; it never falls back
                     // to a second run of the original body.
+                    String detail = refusalDetail(witness, rows, admissions);
+                    Throwable cause = firstFailure(wave, witness);
+                    for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+                        ServerThreadOwnerPhase.retainUpdate(row, admissions.get(row), detail, cause);
+                    }
                     throw new IllegalStateException(
                         "a native read failed for a reason that keeps its obligation: "
-                            + refusalDetail(witness, rows, admissions),
-                        firstFailure(wave, witness));
+                            + detail, cause);
                 }
                 if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
+                    String detail = "active write-wave borrow";
+                    for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+                        ServerThreadOwnerPhase.retainUpdate(row, admissions.get(row), detail, null);
+                    }
                     throw new IllegalStateException(
                         "a fallback cannot run under an active write-wave borrow");
                 }
