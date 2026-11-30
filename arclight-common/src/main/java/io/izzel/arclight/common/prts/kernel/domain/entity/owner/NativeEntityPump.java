@@ -256,12 +256,16 @@ final class NativeEntityPump {
                 wave.run();
             }
             NativeReadWave.Witness witness = wave.sealReadPhase();
+            // A refused read wave holds no right it could hand to the write wave. Its rows keep
+            // their whole body and publish nothing staged; only a clean wave transfers domains.
+            boolean cleanWitness = witness != null && witness.clean();
             long readNanos = System.nanoTime() - readStarted;
             List<NativePumpRow> pumpRows = new ArrayList<>(rows.size());
             for (ServerThreadOwnerPhase.DeferredRow row : rows) {
                 OwnerControlledWrite.Admission admission = admissions.get(row);
                 NativeRowProgram<Path> program = wave.program(rowKey(row, admission));
-                boolean ready = program != null && program.state() == NativeRowProgram.State.READY;
+                boolean ready = cleanWitness
+                    && program != null && program.state() == NativeRowProgram.State.READY;
                 NativePathNode.Plan plan = ready ? plans.get(row) : null;
                 boolean ordinary = plan != null && ordinaryRows.contains(row);
                 String stageKey = rowKey(row, admission) + "|wave=" + wave.waveId();
@@ -297,8 +301,9 @@ final class NativeEntityPump {
                 }
             }
             io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention retention =
-                candidates.isEmpty() ? null : wave.handoffToWriteWave(registry, candidates);
-            if (retention == null && !candidates.isEmpty()) {
+                !cleanWitness || candidates.isEmpty()
+                    ? null : wave.handoffToWriteWave(registry, candidates);
+            if (retention == null && !candidates.isEmpty() && cleanWitness) {
                 throw new IllegalStateException(
                     "the write wave could not transfer its declared actor domains");
             }
@@ -587,6 +592,7 @@ final class NativeEntityPump {
                     "the native read wave did not exit before its barrier");
             }
             witness = sealed;
+            boolean cleanWitness = sealed.clean();
             java.util.Map<String, NativePumpRow> byEntity = new java.util.LinkedHashMap<>();
             java.util.List<NativePumpRow> built = new java.util.ArrayList<>(controlled.size());
             for (ServerThreadOwnerPhase.DeferredRow row : controlled) {
@@ -597,7 +603,8 @@ final class NativeEntityPump {
                 OwnerControlledWrite.Admission admission = admissions.get(row);
                 Issued data = issued.get(entityKey);
                 NativeRowProgram<Path> program = data == null ? null : wave.program(data.rowKey());
-                boolean ready = program != null && program.state() == NativeRowProgram.State.READY;
+                boolean ready = cleanWitness
+                    && program != null && program.state() == NativeRowProgram.State.READY;
                 String stageKey = data != null ? data.stageKey()
                     : rowKey(row, admission) + "|wave=" + wave.waveId();
                 NativePathNode.Plan plan = ready ? data.plan() : null;
@@ -640,8 +647,9 @@ final class NativeEntityPump {
                     key.domainId(), tick, planSequence));
             }
             io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention handed =
-                candidates.isEmpty() ? null : wave.handoffToWriteWave(registry, candidates);
-            if (handed == null && !candidates.isEmpty()) {
+                !cleanWitness || candidates.isEmpty()
+                    ? null : wave.handoffToWriteWave(registry, candidates);
+            if (handed == null && !candidates.isEmpty() && cleanWitness) {
                 faulted = true;
                 throw new IllegalStateException(
                     "the write wave could not transfer its declared actor domains");
