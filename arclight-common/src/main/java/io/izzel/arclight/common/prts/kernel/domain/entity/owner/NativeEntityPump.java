@@ -62,12 +62,23 @@ final class NativeEntityPump {
 
     /** Only a refusal that never reached an action may fall back to the original body. */
     static boolean degradable(NativeReadWave.Witness witness) {
+        if (witness.foreignWrites() > 0) {
+            return false;
+        }
         for (String refusal : witness.refusals().values()) {
             if (!"NOT_RUN".equals(refusal) && !"DISPATCH_REFUSED".equals(refusal)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static String refusalDetail(NativeReadWave.Witness witness) {
+        StringBuilder text = new StringBuilder("foreignWrites=").append(witness.foreignWrites());
+        for (Map.Entry<String, String> entry : witness.refusals().entrySet()) {
+            text.append(' ').append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return text.toString();
     }
 
     /** What one native batch handed back: OK means every pumped row published, FAULTED means one
@@ -295,7 +306,8 @@ final class NativeEntityPump {
                     // A real read fault or a foreign write keeps its obligation; it never falls back
                     // to a second run of the original body.
                     throw new IllegalStateException(
-                        "a native read failed for a reason that keeps its obligation");
+                        "a native read failed for a reason that keeps its obligation: "
+                            + refusalDetail(witness));
                 }
                 if (io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.present()) {
                     throw new IllegalStateException(
