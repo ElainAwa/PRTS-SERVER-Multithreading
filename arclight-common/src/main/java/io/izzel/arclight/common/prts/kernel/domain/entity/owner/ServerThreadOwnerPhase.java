@@ -1730,7 +1730,7 @@ public final class ServerThreadOwnerPhase {
         if (phase == null || phase.rows.get(entity.getId()) != entity) {
             if (!hostRan) {
                 UpdateIdentityTrace.line("host-entry", "", "hostExecuted=0",
-                    "entity=" + entity.getUUID());
+                    "entity=" + entity.getUUID(), "tick=" + entity.tickCount);
             }
             return;
         }
