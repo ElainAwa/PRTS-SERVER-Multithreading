@@ -1717,13 +1717,21 @@ public final class ServerThreadOwnerPhase {
     }
 
     /** Records the real host entry of a tracked row: 1 when the host ran its own tick, 0 when the
-     * pending owner body took the call instead. */
+     * pending owner body took the call instead. The pending map is consulted after the active phase,
+     * because the host loop can reach a deferred row after that phase stopped reading as active. */
     public static void traceHostEntry(net.minecraft.world.entity.Entity entity, boolean hostRan) {
         if (!UpdateIdentityTrace.on() || entity == null) {
             return;
         }
         LevelPhase phase = phaseOf(entity);
+        if (phase == null) {
+            phase = PENDING.get(dimensionKey(entity.level()));
+        }
         if (phase == null || phase.rows.get(entity.getId()) != entity) {
+            if (!hostRan) {
+                UpdateIdentityTrace.line("host-entry", "", "hostExecuted=0",
+                    "entity=" + entity.getUUID());
+            }
             return;
         }
         UpdateIdentityTrace.line("host-entry", identityOf(phase, entity),
