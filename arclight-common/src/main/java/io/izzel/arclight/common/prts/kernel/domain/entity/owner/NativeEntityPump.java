@@ -450,6 +450,7 @@ final class NativeEntityPump {
                     if (identity == null) {
                         retainFault(wave, rows, admissions, registry,
                             new IllegalStateException("a write wave row has no frozen identity"));
+                        retention.finish(true);
                         return Outcome.FAULTED;
                     }
                     String domainId = io.izzel.arclight.common.prts.kernel.commit
@@ -462,6 +463,7 @@ final class NativeEntityPump {
                         // The wave's own retention does not lend this actor: refuse before begin.
                         retainFault(wave, rows, admissions, registry,
                             new IllegalStateException("the write wave does not declare " + domainId));
+                        retention.finish(true);
                         return Outcome.FAULTED;
                     }
                 }
