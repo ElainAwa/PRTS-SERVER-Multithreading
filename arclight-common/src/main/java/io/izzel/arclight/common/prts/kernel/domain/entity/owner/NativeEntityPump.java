@@ -2,6 +2,9 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain;
+import io.izzel.arclight.common.prts.kernel.auth.WriteLevel;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityRowIdentity;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase;
@@ -23,6 +26,7 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeWrite
 import io.izzel.arclight.common.prts.kernel.domain.entity.program.LiveRowSnapshot;
 import io.izzel.arclight.common.prts.kernel.domain.entity.program.ReadPermit;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import io.izzel.arclight.common.prts.kernel.jobs.JobGraph;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.AltPhaseSubComputation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.AltPhaseStage;
 import io.izzel.arclight.common.prts.fixes.ownership.PrtsLivingEntityTickStateMixin;
@@ -33,6 +37,7 @@ import net.minecraft.world.level.pathfinder.Path;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -275,26 +280,24 @@ final class NativeEntityPump {
                 throw new IllegalStateException("the write wave lost its frozen graph");
             }
             var context = io.izzel.arclight.common.prts.kernel.KernelModule.instance().ownerContext();
+            Set<OwnershipDomain> declared = declaredActors(frozenPlan.graph(),
+                context.primarySite().siteId());
             List<io.izzel.arclight.common.prts.kernel.auth.OwnerToken> candidates =
                 new ArrayList<>();
-            java.util.Set<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain>
-                candidateDomains = new java.util.HashSet<>();
+            Set<OwnershipDomain> seen = new HashSet<>();
             for (ServerThreadOwnerPhase.DeferredRow row : rows) {
                 var admission = admissions.get(row);
-                var key = new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry
-                    .OwnershipDomain(admission.entry().seat().worldId(),
-                        io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT,
-                        admission.entry().nodeKey());
-                if (candidateDomains.add(key)) {
-                    if (!declaredActor(frozenPlan.graph(), admission.entry().nodeKey(),
-                        key.worldId(), key.domainId(), context.primarySite().siteId())) {
-                        throw new IllegalStateException(
-                            "a native actor has no matching frozen owner demand");
-                    }
-                    candidates.add(OwnerBodyLease.candidate(registry, context,
-                        key.worldId(), key.domainId(), tick,
-                        admission.entry().seat().planSequence()));
+                var key = new OwnershipDomain(admission.entry().seat().worldId(), WriteLevel.OBJECT,
+                    admission.entry().nodeKey());
+                if (!seen.add(key)) {
+                    continue;
                 }
+                if (!declared.contains(key)) {
+                    throw new IllegalStateException(
+                        "a native actor has no matching frozen owner demand");
+                }
+                candidates.add(OwnerBodyLease.candidate(registry, context, key.worldId(),
+                    key.domainId(), tick, admission.entry().seat().planSequence()));
             }
             io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention retention =
                 candidates.isEmpty() ? null : wave.handoffToWriteWave(registry, candidates);
@@ -401,6 +404,7 @@ final class NativeEntityPump {
         /** Every declared actor key, in ascending seat order (the consume chain covers all of them,
          * including a whole-body row that had no staged read). */
         final java.util.List<String> order = new java.util.ArrayList<>();
+        private final Set<String> actorPrefixes = new HashSet<>();
         final java.util.Map<String, Integer> seatByEntity = new java.util.HashMap<>();
         final java.util.Map<String, String> domainByEntity = new java.util.HashMap<>();
 
@@ -418,14 +422,11 @@ final class NativeEntityPump {
         volatile boolean overdue;
         volatile Throwable failure;
         volatile int pumped;
-        final java.util.List<ServerThreadOwnerPhase.DeferredRow> unadmittedObligations =
-            new java.util.ArrayList<>();
+        final Set<ServerThreadOwnerPhase.DeferredRow> unadmittedObligations = new HashSet<>();
 
         void retainUnadmitted(ServerThreadOwnerPhase.DeferredRow row) {
             java.util.Objects.requireNonNull(row, "row");
-            if (!unadmittedObligations.contains(row)) {
-                unadmittedObligations.add(row);
-            }
+            unadmittedObligations.add(row);
             faulted = true;
         }
 
@@ -440,6 +441,12 @@ final class NativeEntityPump {
             this.tick = tick;
             this.registry = registry;
             this.deadlineNanos = deadlineNanos;
+        }
+
+        private void addActor(String entityKey) {
+            order.add(entityKey);
+            // The last separator delimits the logical tick, which is irrelevant to ownership.
+            actorPrefixes.add(entityKey.substring(0, entityKey.lastIndexOf('|') + 1));
         }
 
         void start(io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor) {
@@ -617,21 +624,19 @@ final class NativeEntityPump {
                 throw new IllegalStateException("the write wave lost its frozen graph");
             }
             var context = module.ownerContext();
+            Set<OwnershipDomain> declared = declaredActors(frozenPlan.graph(),
+                context.primarySite().siteId());
             java.util.List<io.izzel.arclight.common.prts.kernel.auth.OwnerToken> candidates =
                 new java.util.ArrayList<>();
-            java.util.Set<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain>
-                seen = new java.util.HashSet<>();
+            Set<OwnershipDomain> seen = new HashSet<>();
             for (ServerThreadOwnerPhase.DeferredRow row : controlled) {
                 var admission = admissions.get(row);
-                var key = new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry
-                    .OwnershipDomain(admission.entry().seat().worldId(),
-                        io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT,
-                        admission.entry().nodeKey());
+                var key = new OwnershipDomain(admission.entry().seat().worldId(), WriteLevel.OBJECT,
+                    admission.entry().nodeKey());
                 if (!seen.add(key)) {
                     continue;
                 }
-                if (!declaredActor(frozenPlan.graph(), admission.entry().nodeKey(), key.worldId(),
-                    key.domainId(), context.primarySite().siteId())) {
+                if (!declared.contains(key)) {
                     faulted = true;
                     throw new IllegalStateException(
                         "a native actor has no matching frozen owner demand");
@@ -808,12 +813,7 @@ final class NativeEntityPump {
             }
             String prefix = NativeComponentIdentity.objectPrefix(worldId, worldEpoch, uuidHigh,
                 uuidLow, generation);
-            for (String key : order) {
-                if (NativeComponentIdentity.matchesObject(key, prefix)) {
-                    return true;
-                }
-            }
-            return false;
+            return actorPrefixes.contains(prefix);
         }
 
         /** Controlled rows whose ticket never began, so an overdue tail disposes their declared
@@ -891,7 +891,8 @@ final class NativeEntityPump {
         }
         String worldId = phase.level.dimension().location().toString();
         var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
-        var plan = module.plans().latest();
+        var plans = module.plans();
+        var plan = plans.latest();
         if (plan == null || plan.tickIndex() != phase.tick) {
             return null;
         }
@@ -918,15 +919,16 @@ final class NativeEntityPump {
             }
             String domain = "entity-state:" + identity.uuidHigh() + ":" + identity.uuidLow() + ":"
                 + identity.generation();
-            int seat = seatOf(plan, worldId, domain);
-            if (seat < 0) {
+            var step = plans.resolveIn(plan.planSequence(), plans.lifecycle(),
+                worldId, "entity", domain);
+            if (step == null || step.position() < 0) {
                 continue;
             }
             String entityKey = NativeComponentIdentity.entityKey(worldId, worldEpoch,
                 identity.uuidHigh(), identity.uuidLow(), identity.generation(),
                 identity.updateTick());
-            component.order.add(entityKey);
-            component.seatByEntity.put(entityKey, seat);
+            component.addActor(entityKey);
+            component.seatByEntity.put(entityKey, step.position());
             component.domainByEntity.put(entityKey, domain);
         }
         if (component.order.isEmpty()) {
@@ -958,6 +960,7 @@ final class NativeEntityPump {
         component.admissions = admissions;
         // Publish every controlled actor's obligation identity before any worker exists, so a start
         // failure below can still retain the whole due debt and host-skip the original identity.
+        Set<String> ordered = new HashSet<>(component.order);
         for (ServerThreadOwnerPhase.DeferredRow row : controlled) {
             String entityKey = component.entityKey(row);
             if (entityKey == null) {
@@ -974,8 +977,8 @@ final class NativeEntityPump {
                 seat = admission.entry().seat().position();
                 component.seatByEntity.put(entityKey, seat);
             }
-            if (!component.order.contains(entityKey)) {
-                component.order.add(entityKey);
+            if (ordered.add(entityKey)) {
+                component.addActor(entityKey);
             }
         }
         component.order.sort(java.util.Comparator.comparingInt(
@@ -1009,8 +1012,7 @@ final class NativeEntityPump {
                     return StartStatus.NOT_STARTED;
                 }
                 opened.retainReadLease(lease);
-                Component.Issued data = issueRead(component, row.phase(), plan, row.mob(),
-                    component.worldId, component.worldEpoch, component.registry);
+                Component.Issued data = issueRead(component, row.phase(), plan, row.mob());
                 if (data != null) {
                     component.issued.put(entityKey, data);
                 }
@@ -1067,9 +1069,10 @@ final class NativeEntityPump {
     /** Issues one actor's read; null means the row had nothing safe to read and stays whole-body. */
     private static Component.Issued issueRead(Component component,
             ServerThreadOwnerPhase.LevelPhase phase,
-            io.izzel.arclight.common.prts.kernel.plan.TickPlan plan, Mob mob, String worldId,
-            long worldEpoch,
-            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry) {
+            io.izzel.arclight.common.prts.kernel.plan.TickPlan plan, Mob mob) {
+        String worldId = component.worldId;
+        long worldEpoch = component.worldEpoch;
+        var registry = component.registry;
         ServerThreadOwnerPhase.RowIdentity identity = phase.identities.get(mob.getId());
         if (identity == null || !worldId.equals(identity.worldId())) {
             return null;
@@ -1078,10 +1081,12 @@ final class NativeEntityPump {
         long uuidLow = identity.uuidLow();
         long generation = identity.generation();
         String domain = "entity-state:" + uuidHigh + ":" + uuidLow + ":" + generation;
-        int seat = seatOf(plan, worldId, domain);
-        if (seat < 0) {
+        var plans = io.izzel.arclight.common.prts.kernel.KernelModule.instance().plans();
+        var step = plans.resolveIn(plan.planSequence(), plans.lifecycle(), worldId, "entity", domain);
+        if (step == null || step.position() < 0) {
             return null;
         }
+        int seat = step.position();
         String rowKey = worldId + "|" + domain + "|" + seat;
         // The key carries the exact incarnation, object generation and logical tick, so a component
         // from an older tick can never be matched by a later admission of the same uuid.
@@ -1175,17 +1180,6 @@ final class NativeEntityPump {
             });
         return new Component.Issued(entityKey, rowKey, stageKey, seat, domain, frozenPlan,
             frozenTerrain, ordinary);
-    }
-
-    private static int seatOf(io.izzel.arclight.common.prts.kernel.plan.TickPlan plan, String worldId,
-                              String domain) {
-        for (io.izzel.arclight.common.prts.kernel.plan.TickPlan.CommitStep step : plan.commitOrder()) {
-            if (step.worldId().equals(worldId) && step.domainId().equals("entity")
-                && step.nodeKey().equals(domain)) {
-                return step.position();
-            }
-        }
-        return -1;
     }
 
     private static LiveRowSnapshot snapshot(Mob mob, EntityRowIdentity identity, long generation,
@@ -1319,58 +1313,48 @@ final class NativeEntityPump {
         String prefix = NativeComponentIdentity.objectPrefix(worldId, worldEpoch, uuidHigh,
             uuidLow, generation);
         for (Component component : PENDING_COMPONENTS) {
-            if (component.settled || !component.worldId.equals(worldId)) {
-                continue;
-            }
-            for (String key : component.order) {
-                if (NativeComponentIdentity.matchesObject(key, prefix)) {
-                    return true;
-                }
+            if (!component.settled && component.worldId.equals(worldId)
+                && component.actorPrefixes.contains(prefix)) {
+                return true;
             }
         }
         for (Component component : RETAINED_FAULTS) {
-            if (!component.worldId.equals(worldId)) {
-                continue;
-            }
-            for (String key : component.order) {
-                if (NativeComponentIdentity.matchesObject(key, prefix)) {
-                    return true;
-                }
+            if (component.worldId.equals(worldId) && component.actorPrefixes.contains(prefix)) {
+                return true;
             }
         }
         return false;
     }
 
-    /** Whether the frozen graph declares this actor's exact object write to the expected site. A
-     * candidate is created only for a matched declaration; an unmatched row is refused. */
-    static boolean declaredActor(io.izzel.arclight.common.prts.kernel.jobs.JobGraph graph,
-                                 String expectedNodeKey, String worldId, String domainId,
-                                 String siteId) {
-        if (graph == null || expectedNodeKey == null || worldId == null || domainId == null
-            || siteId == null) {
-            return false;
+    /** Whether the exact node declares its own object write for this owner site. */
+    static boolean declaredActor(JobGraph graph, String expectedNodeKey, String worldId,
+                                 String domainId, String siteId) {
+        return domainId != null && domainId.equals(expectedNodeKey) && worldId != null
+            && declaredActors(graph, siteId).contains(new OwnershipDomain(worldId,
+                WriteLevel.OBJECT, domainId));
+    }
+
+    /** Index the exact object writes declared by their own graph node for this owner site. */
+    static Set<OwnershipDomain> declaredActors(JobGraph graph, String siteId) {
+        Set<OwnershipDomain> declared = new HashSet<>();
+        if (graph == null || siteId == null) {
+            return declared;
         }
         for (var node : graph.nodes()) {
-            // Only the exact frozen node may authorize its own actor domain; the node key must be
-            // the domain id as well, so another node declaring the same demand cannot grant it.
-            if (!worldId.equals(node.worldId()) || !expectedNodeKey.equals(node.key())
-                || !domainId.equals(node.key())) {
+            if (node.worldId() == null || node.key() == null) {
                 continue;
             }
-            for (io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.OwnerDemand demand
-                : node.ownerDemands()) {
-                if (worldId.equals(demand.worldId())
-                    && demand.level()
-                        == io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT
-                    && domainId.equals(demand.domainId())
-                    && demand.holderKind()
-                        == io.izzel.arclight.common.prts.kernel.auth.HolderKind.REGISTERED
+            for (var demand : node.ownerDemands()) {
+                if (node.worldId().equals(demand.worldId()) && demand.level() == WriteLevel.OBJECT
+                    && node.key().equals(demand.domainId())
+                    && demand.holderKind() == HolderKind.REGISTERED
                     && siteId.equals(demand.holderSiteId())) {
-                    return true;
+                    declared.add(new OwnershipDomain(node.worldId(), WriteLevel.OBJECT, node.key()));
+                    break;
                 }
             }
         }
-        return false;
+        return declared;
     }
 
     private static NativeReadWave.Dispatch dispatch(SharedRuntime runtime) {

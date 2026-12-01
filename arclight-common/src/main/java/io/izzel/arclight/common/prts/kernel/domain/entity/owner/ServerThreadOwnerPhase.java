@@ -1870,7 +1870,8 @@ public final class ServerThreadOwnerPhase {
             }
             return false;
         }
-        io.izzel.arclight.common.prts.kernel.plan.TickPlan plan = module.plans().latest();
+        var plans = module.plans();
+        io.izzel.arclight.common.prts.kernel.plan.TickPlan plan = plans.latest();
         io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations declarations =
             module.declarations();
         if (plan == null || declarations == null) {
@@ -1886,22 +1887,20 @@ public final class ServerThreadOwnerPhase {
             .shared().generationOf(worldId, uuidHigh, uuidLow);
         String nodeKey = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
             .ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
-        int position = -1;
-        String nodePrefix = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
-            .ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":";
-        for (io.izzel.arclight.common.prts.kernel.plan.TickPlan.CommitStep step
-            : plan.commitOrder()) {
-            if (!step.worldId().equals(worldId) || !step.domainId().equals("entity")) {
-                continue;
-            }
-            if (step.nodeKey().equals(nodeKey)) {
-                position = step.position();
-                break;
-            }
+        var exact = plans.resolveIn(plan.planSequence(), plans.lifecycle(), worldId, "entity",
+            nodeKey);
+        int position = exact == null ? -1 : exact.position();
+        if (exact == null) {
             // The declaration may carry the generation read before the owner-scope observe minted
             // one; the object prefix still names the same entity seat.
-            if (position < 0 && step.nodeKey().startsWith(nodePrefix)) {
-                position = step.position();
+            String nodePrefix = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
+                .ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":";
+            for (var step : plan.commitOrder()) {
+                if (step.worldId().equals(worldId) && step.domainId().equals("entity")
+                    && step.position() >= 0 && step.nodeKey().startsWith(nodePrefix)) {
+                    position = step.position();
+                    break;
+                }
             }
         }
         if (position < 0) {
