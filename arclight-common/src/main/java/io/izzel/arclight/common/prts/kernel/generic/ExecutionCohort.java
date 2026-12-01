@@ -7,6 +7,7 @@ import io.izzel.arclight.common.prts.kernel.jobs.JobGraph;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +111,7 @@ public final class ExecutionCohort {
 
     private final JobGraph graph;
     private final Map<String, JobGraph.Node> nodes = new LinkedHashMap<>();
+    private final Map<Long, JobGraph.Node> nodesById;
     private final Map<String, State> states = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<Void>> futures = new LinkedHashMap<>();
     private final Map<String, AtomicBoolean> terminals = new ConcurrentHashMap<>();
@@ -132,9 +134,11 @@ public final class ExecutionCohort {
     ExecutionCohort(JobGraph graph) {
         this.graph = graph;
         this.done = new CountDownLatch(1);
+        this.nodesById = HashMap.newHashMap(graph.nodeCount());
         for (JobGraph.Node node : graph.nodes()) {
             String key = node.key();
-            nodes.put(key, node);
+            nodes.putIfAbsent(key, node);
+            nodesById.putIfAbsent(node.nodeId(), node);
             states.put(key, State.PENDING);
             futures.put(key, new CompletableFuture<>());
             terminals.put(key, new AtomicBoolean());
@@ -142,7 +146,7 @@ public final class ExecutionCohort {
             witnessStates.put(key, new WitnessState(key, true));
         }
         for (long id : graph.order()) {
-            JobGraph.Node node = graph.node(id);
+            JobGraph.Node node = node(id);
             if (node == null) continue;
             NodeCancel cancel = new NodeCancel(node.key());
             cancels.put(node.key(), cancel);
@@ -155,6 +159,10 @@ public final class ExecutionCohort {
 
     /** The graph this cohort was built from. */
     public JobGraph graph() { return graph; }
+
+    JobGraph.Node node(long id) { return nodesById.get(id); }
+
+    JobGraph.Node nodeByKey(String key) { return nodes.get(key); }
 
     /** All node handles in graph order, including nodes not submitted yet. */
     public List<WorkerPool.GenericHandle> handles() { return List.copyOf(handles); }
