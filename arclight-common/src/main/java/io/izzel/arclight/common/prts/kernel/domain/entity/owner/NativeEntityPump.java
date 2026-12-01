@@ -191,7 +191,11 @@ final class NativeEntityPump {
         long worldEpoch = admissions.get(rows.get(0)).entry().worldEpoch();
         var readLease = registry.acquireRead(readDomains, worldEpoch);
         if (readLease == null) {
-            throw new IllegalStateException("native input resources are not available for stable reading");
+            // A safely refusable read keeps the component's debt and stops its writes; the rest
+            // of the instance keeps running instead of ending the tick.
+            retainFault(wave, rows, admissions, registry,
+                new IllegalStateException("native input resources are not available for stable reading"));
+            return Outcome.FAULTED;
         }
         wave.retainReadLease(readLease);
         Map<ServerThreadOwnerPhase.DeferredRow, NativePathNode.Plan> plans =
