@@ -15,6 +15,7 @@ import net.minecraft.world.entity.schedule.Activity;
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.commit.CommitTicket;
 import io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.decision.EventChainAdmission;
@@ -107,6 +108,8 @@ public final class ServerThreadOwnerPhase {
     static final class LevelPhase {
 
         ServerLevel level;
+        io.izzel.arclight.common.prts.kernel.plan.TickPlan frozenPlan;
+        io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations frozenDeclarations;
         final Map<Integer, Mob> rows = new LinkedHashMap<>();
         final Map<Integer, Long> hostSteps = new LinkedHashMap<>();
         final Map<Integer, Slice> slice = new LinkedHashMap<>();
@@ -177,32 +180,28 @@ public final class ServerThreadOwnerPhase {
             OwnerScale.beginTick(phase.tick);
             OwnerScale.armSeats(declared.size());
         }
-        io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.arm(level, window, declared);
-        io.izzel.arclight.common.prts.kernel.KernelModule.instance()
-            .freezeAtEntityPhase(phase.tick);
-        io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
-            .noteOwnerPlanNanos(System.nanoTime() - planStartedAt);
-        phase.selected = selected.size();
-        lastSelected = selected.size();
         io.izzel.arclight.common.prts.kernel.KernelModule module =
             io.izzel.arclight.common.prts.kernel.KernelModule.instance();
         long worldEpoch = module.guard().worldEpochs().epochOf(dimension);
-        boolean poiIdentity = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
-            .EntityTickOwnership.poiEnabled();
         for (Mob mob : selected) {
             phase.rows.put(mob.getId(), mob);
             long uuidHigh = mob.getUUID().getMostSignificantBits();
             long uuidLow = mob.getUUID().getLeastSignificantBits();
-            // The POI holder must survive the tick: mint the object generation on this server
-            // thread when the bridge is on, so a worker never has to guess or mint one.
-            long generation = poiIdentity
-                ? io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.shared()
-                    .observe(dimension, worldEpoch, uuidHigh, uuidLow)
-                : io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.shared()
-                    .generationOf(dimension, uuidHigh, uuidLow);
+            // Freeze declarations and row identities against the same lifecycle generation.
+            long generation = io.izzel.arclight.common.prts.kernel.domain.entity
+                .EntityObjectGenerations.shared().observe(dimension, worldEpoch, uuidHigh, uuidLow);
             phase.identities.put(mob.getId(), new RowIdentity(dimension, worldEpoch,
                 uuidHigh, uuidLow, generation, mob.tickCount));
         }
+        io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.arm(level, window, declared);
+        io.izzel.arclight.common.prts.kernel.KernelModule.instance()
+            .freezeAtEntityPhase(phase.tick);
+        phase.frozenPlan = module.plans().latest();
+        phase.frozenDeclarations = module.declarations();
+        io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+            .noteOwnerPlanNanos(System.nanoTime() - planStartedAt);
+        phase.selected = selected.size();
+        lastSelected = selected.size();
         for (EntityDueWindow.World world : window.worlds()) {
             if (!dimension.equals(world.worldId())) {
                 continue;
@@ -231,24 +230,46 @@ public final class ServerThreadOwnerPhase {
             && OwnerTypeAdmission.admits(mob) && ServerAiStepPrefixProgram.admits(mob);
     }
 
+    /** Refuses host entry while an older obligation owns this exact actor and accounts for any new frozen seat. */
+    public static boolean skipRetainedHostEntry(ServerLevel level, net.minecraft.world.entity.Entity entity) {
+        if (!EntityRowOwnershipWindow.enabled() || !(entity instanceof Mob) || entity.level() != level) {
+            return false;
+        }
+        LevelPhase phase = PENDING.get(dimensionKey(level));
+        if (!ownedByOldComponent(entity, phase)) {
+            return false;
+        }
+        if (phase != null && sameLogicalRow(phase, phase.rows.get(entity.getId()), entity)) {
+            noteNativeSkip(level, entity, "old-obligation");
+            traceHostSkip(phase, entity);
+        }
+        return true;
+    }
+
     /**
      * Whether an older, still-unsettled component owns this object, so the host must skip it even
      * when this tick's phase does not select it. The identity is the exact incarnation + uuid +
      * object generation; the current tick's own component is not treated as "old".
      */
     static boolean ownedByOldComponent(net.minecraft.world.entity.Entity entity, LevelPhase phase) {
-        if (entity == null) {
+        var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (entity == null || module == null) {
             return false;
         }
         // Always take the live object identity: a reused short id must never inherit an older
         // phase's uuid/generation and wrongly block the new object.
         String worldId = dimensionKey(entity.level());
-        long worldEpoch = io.izzel.arclight.common.prts.kernel.KernelModule.instance()
-            .guard().worldEpochs().epochOf(worldId);
+        long worldEpoch = module.guard().worldEpochs().epochOf(worldId);
         long uuidHigh = entity.getUUID().getMostSignificantBits();
         long uuidLow = entity.getUUID().getLeastSignificantBits();
         long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
             .shared().generationOf(worldId, uuidHigh, uuidLow);
+        if (worldEpoch <= 0L || generation <= 0L) {
+            return false;
+        }
+        if (actorIsolated(module.owners(), worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
+            return true;
+        }
         if (!NativeEntityPump.owns(worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
             return false;
         }
@@ -256,6 +277,17 @@ public final class ServerThreadOwnerPhase {
         // old debt; the check is by object identity, not the live tick count.
         return phase == null || phase.component == null
             || !phase.component.manages(worldId, worldEpoch, uuidHigh, uuidLow, generation);
+    }
+
+    static boolean actorIsolated(
+            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry, String worldId,
+            long worldEpoch, long uuidHigh, long uuidLow, long generation) {
+        String domain = "entity-state:" + uuidHigh + ":" + uuidLow + ":" + generation;
+        synchronized (registry) {
+            return registry.isIsolated(worldId, domain)
+                && registry.lookup(worldId, io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT, domain)
+                    .filter(token -> token.worldEpoch() == worldEpoch).isPresent();
+        }
     }
 
     /** Whether this tick's component holds this exact live object's read right. */
@@ -752,11 +784,7 @@ public final class ServerThreadOwnerPhase {
             return null;
         }
         OwnerControlledExecution.register(record);
-        if (UpdateIdentityTrace.on()) {
-            UpdateIdentityTrace.line("ticket", identityOf(row.phase(), row.entity()),
-                "ticket=" + ticket.ticketId(), "plan=" + ticket.planSequence(),
-                "seat=" + ticket.position(), "effectRef=" + ticket.effectRef());
-        }
+        traceTicket(row, ticket);
         long deadline = System.nanoTime()
             + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
         return new WindowSlot(record, row, deadline, controlNanos, dispatchNanos);
@@ -1385,6 +1413,9 @@ public final class ServerThreadOwnerPhase {
             records = List.of(record);
         }
         for (OwnerControlledExecution pending : records) {
+            if (pending.settledIsolation()) {
+                continue;
+            }
             if ((pending.retainedLease != null || pending.cleanupFailure != null)
                 && pending.stage == OwnerControlledExecution.Stage.OWNER_DONE) {
                 break;
@@ -1443,8 +1474,8 @@ public final class ServerThreadOwnerPhase {
         if (OwnerControlledExecution.waitingOnThisThread()) {
             return false;
         }
-        while ((!IN_FLIGHT.isEmpty() || OwnerControlledExecution.anyPending())
-            && !OwnerControlledExecution.hasIsolatedFault() && System.nanoTime() < deadline) {
+        while ((!IN_FLIGHT.isEmpty() || OwnerControlledExecution.blocksNextBatch())
+            && System.nanoTime() < deadline) {
             OwnerReadDemand.service();
             OwnerHostEventDispatch.service();
             drainHostQueue(server);
@@ -1454,12 +1485,12 @@ public final class ServerThreadOwnerPhase {
             }
         }
         IN_FLIGHT.removeIf(handle -> handle.future().isDone());
-        return IN_FLIGHT.isEmpty() && !OwnerControlledExecution.anyPending();
+        return IN_FLIGHT.isEmpty() && !OwnerControlledExecution.blocksNextBatch();
     }
 
     /** Whether native reads or owner settlements still prevent shared runtime teardown. */
     public static boolean hasPendingNativeComponents() {
-        return NativeEntityPump.hasPendingComponents()
+        return OwnerControlledExecution.anyPending() || NativeEntityPump.hasPendingComponents()
             || NativeEntityPump.hasRetainedObligations();
     }
 
@@ -1558,7 +1589,7 @@ public final class ServerThreadOwnerPhase {
         // start while its record still owns the ticket. Late completions are delivered on the host
         // queue, so the owner drains that queue before refusing the batch.
         OwnerHostEventDispatch.service();
-        if (OwnerControlledExecution.anyPending()) {
+        if (OwnerControlledExecution.blocksNextBatch()) {
             throw new IllegalStateException(
                 "a previous controlled body still owns its terminal");
         }
@@ -1592,6 +1623,15 @@ public final class ServerThreadOwnerPhase {
                 // without a staged search, or with a refused one, still runs its body here.
                 NativeEntityPump.Outcome outcome =
                     NativeEntityPump.run(runtime, controlled, admissions);
+                if (outcome == NativeEntityPump.Outcome.PENDING) {
+                    boolean waiting = account.markWaitResult(batchUnit);
+                    ServerAiStepPrefixProgram.onLevelWriterSettled(rows.getFirst().level(), failure ->
+                        account.close(batchUnit, failure == null && waiting ? WorkAccount.Outcome.DONE
+                            : WorkAccount.Outcome.PARTIAL_FAULT,
+                            failure == null && waiting ? "batch-published" : "batch-terminal"));
+                    if (!waiting) throw new IllegalStateException("the native batch did not enter wait result");
+                    return;
+                }
                 if (outcome == NativeEntityPump.Outcome.FALLBACK) {
                     // The refused wave handed nothing: the same rows run their original bodies
                     // once, in seat order, through the existing controlled entry.
@@ -1731,6 +1771,14 @@ public final class ServerThreadOwnerPhase {
             return dimensionKey(entity.level()) + "|" + entity.getUUID() + "|0|" + phase.tick;
         }
         return row.worldId() + "|" + entity.getUUID() + "|" + row.generation() + "|" + row.updateTick();
+    }
+
+    static void traceTicket(DeferredRow row, CommitTicket ticket) {
+        if (UpdateIdentityTrace.on()) {
+            UpdateIdentityTrace.line("ticket", identityOf(row.phase(), row.entity()),
+                "ticket=" + ticket.ticketId(), "plan=" + ticket.planSequence(),
+                "seat=" + ticket.position(), "effectRef=" + ticket.effectRef());
+        }
     }
 
     private static void traceHostSkip(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
@@ -1957,40 +2005,20 @@ public final class ServerThreadOwnerPhase {
             }
             return false;
         }
-        io.izzel.arclight.common.prts.kernel.plan.TickPlan plan = module.plans().latest();
-        io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations declarations =
-            module.declarations();
-        if (plan == null || declarations == null) {
-            if (trace()) {
-                System.out.println("[PRTS] dispose-seat no-plan cause=" + cause);
-            }
+        String worldId = dimensionKey(level);
+        LevelPhase phase = PENDING.get(worldId);
+        if (!(entity instanceof Mob mob) || !sameLogicalRow(phase, mob, entity)) {
             return false;
         }
-        String worldId = dimensionKey(level);
-        long uuidHigh = entity.getUUID().getMostSignificantBits();
-        long uuidLow = entity.getUUID().getLeastSignificantBits();
-        long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
-            .shared().generationOf(worldId, uuidHigh, uuidLow);
-        String nodeKey = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
-            .ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
-        int position = -1;
-        String nodePrefix = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
-            .ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":";
-        for (io.izzel.arclight.common.prts.kernel.plan.TickPlan.CommitStep step
-            : plan.commitOrder()) {
-            if (!step.worldId().equals(worldId) || !step.domainId().equals("entity")) {
-                continue;
-            }
-            if (step.nodeKey().equals(nodeKey)) {
-                position = step.position();
-                break;
-            }
-            // The declaration may carry the generation read before the owner-scope observe minted
-            // one; the object prefix still names the same entity seat.
-            if (position < 0 && step.nodeKey().startsWith(nodePrefix)) {
-                position = step.position();
-            }
+        var plan = phase.frozenPlan;
+        var declarations = phase.frozenDeclarations;
+        if (plan == null || declarations == null || declarations.planSequence() != plan.planSequence()) {
+            return false;
         }
+        RowIdentity identity = phase.identities.get(entity.getId());
+        String nodeKey = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations.ENTITY_STATE_PREFIX + identity.uuidHigh() + ":"
+            + identity.uuidLow() + ":" + identity.generation();
+        int position = OwnerControlledWrite.positionOf(plan, worldId, nodeKey);
         if (position < 0) {
             if (trace()) {
                 System.out.println("[PRTS] dispose-seat no-position entity=" + entity.getId()
@@ -2001,7 +2029,8 @@ public final class ServerThreadOwnerPhase {
         io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations.Entry entry =
             declarations.entryAt(new io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
                 .Seat(worldId, "entity", plan.planSequence(), position));
-        if (entry == null
+        if (entry == null || !entry.nodeKey().equals(nodeKey)
+            || entry.worldEpoch() != identity.worldEpoch()
             || entry.kind() != io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
                 .TargetKind.ENTITY) {
             if (trace()) {
@@ -2251,7 +2280,7 @@ public final class ServerThreadOwnerPhase {
         int rowCap = OwnerScale.rowCap(MAX_ROWS, levelIdRows(window, levelId));
         List<Mob> selected = new ArrayList<>();
         for (EntityDueWindow.Row row : selectRows(window, levelId)) {
-            net.minecraft.world.entity.Entity entity = level.getEntity(row.entityId());
+            net.minecraft.world.entity.Entity entity = resolveDueEntity(level, row);
             if (!OwnerTypeAdmission.admits(entity)
                 || !(entity instanceof Villager villager) || !villager.isAlive()
                 || villager.isRemoved() || villager.isNoAi()
@@ -2272,7 +2301,7 @@ public final class ServerThreadOwnerPhase {
         }
         if (OwnerZoneAdmission.walkSlice()) {
             for (EntityDueWindow.Row row : selectRowsWalk(window, levelId)) {
-                net.minecraft.world.entity.Entity entity = level.getEntity(row.entityId());
+                net.minecraft.world.entity.Entity entity = resolveDueEntity(level, row);
                 Mob candidate = admitWalkCandidate(entity);
                 if (candidate == null) {
                     continue;
@@ -2293,6 +2322,18 @@ public final class ServerThreadOwnerPhase {
             System.out.println("[PRTS] owner-phase truncated=" + phase.truncated);
         }
         return selected;
+    }
+
+    private static net.minecraft.world.entity.Entity resolveDueEntity(ServerLevel level,
+                                                                      EntityDueWindow.Row row) {
+        var entity = level.getEntity(row.entityId());
+        if (entity == null) {
+            return null;
+        }
+        var uuid = entity.getUUID();
+        return uuid.getMostSignificantBits() == row.uuidHigh()
+            && uuid.getLeastSignificantBits() == row.uuidLow() && entity.tickCount == row.tickCount()
+            ? entity : null;
     }
 
     /** The walking slice names villagers and the exact passive types (cow, sheep). */

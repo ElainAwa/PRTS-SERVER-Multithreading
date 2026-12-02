@@ -10,6 +10,8 @@ public final class NativeMovePhaseContext {
     private static final ThreadLocal<Boolean> PHASE_A = new ThreadLocal<>();
     private static final ThreadLocal<Control> FROZEN = new ThreadLocal<>();
     private static final ThreadLocal<java.util.List<Runnable>> SUCCESSORS = new ThreadLocal<>();
+    private static final ThreadLocal<Object> AI_ALLOWED = new ThreadLocal<>();
+    private static final ThreadLocal<Object> AI_PENDING = new ThreadLocal<>();
     private static final ThreadLocal<Object> ACTOR = new ThreadLocal<>();
 
     /** The control inputs frozen at the end of phase A for one owner row. The record is held only
@@ -63,6 +65,27 @@ public final class NativeMovePhaseContext {
         FROZEN.remove();
         SUCCESSORS.remove();
         ACTOR.remove();
+        AI_PENDING.remove();
+        AI_ALLOWED.remove();
+    }
+
+    static void allowAi(Object actor) {
+        AI_ALLOWED.set(actor);
+    }
+
+    static boolean deferAi(Object actor, Runnable step) {
+        if (AI_ALLOWED.get() != actor || ACTOR.get() != actor || !inPhaseA()) {
+            return false;
+        }
+        if (AI_PENDING.get() != null || !defer(step)) {
+            throw new IllegalStateException("an actor already has a suspended AI invocation");
+        }
+        AI_PENDING.set(actor);
+        return true;
+    }
+
+    static boolean aiPending(Object actor) {
+        return AI_PENDING.get() == actor;
     }
 
     static boolean defer(Runnable successor) {

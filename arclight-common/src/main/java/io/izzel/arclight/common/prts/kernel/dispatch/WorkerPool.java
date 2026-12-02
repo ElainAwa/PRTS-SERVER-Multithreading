@@ -6,6 +6,8 @@ import io.izzel.arclight.common.prts.kernel.arena.ArenaLedger;
 import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 import io.izzel.arclight.common.prts.kernel.domain.entity.CancelToken;
+import io.izzel.arclight.common.prts.kernel.domain.entity.EntityCandidateView;
+import io.izzel.arclight.common.prts.kernel.domain.entity.EntityIntegrator;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkBody;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkPlan.WorkBatch;
@@ -28,6 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** The pool is never shared with the host or with a mod: it has a fixed size, its threads are
  * named so a result can be attributed to the thread that produced it, their priority never exceeds
@@ -80,7 +83,7 @@ public final class WorkerPool {
 
     private record Item(WorkBatch batch, CancelToken token, WorkBody body, ArenaSlot slot,
                         ArenaSlot.Lease lease, WorkerHandle handle, Runnable task,
-                        Runnable afterRelease, CompletableFuture<Void> future) {
+                        Runnable afterRelease, CompletableFuture<Void> future, Thread submitter) {
     }
 
     private final Spec spec;
@@ -92,7 +95,7 @@ public final class WorkerPool {
     private final Semaphore signals = new Semaphore(0);
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicInteger running = new AtomicInteger();
-    private final Object drainLock = new Object();
+    private final ReentrantLock drainLock = new ReentrantLock();
     private final AtomicLong newestEpoch = new AtomicLong();
     private final AtomicInteger active = new AtomicInteger();
     private final AtomicBoolean accepting = new AtomicBoolean(true);
@@ -160,20 +163,22 @@ public final class WorkerPool {
             return null;
         }
         WorkerHandle handle = new WorkerHandle(batch.batchId(), batch.batchEpoch());
-        newestEpoch.accumulateAndGet(batch.batchEpoch(), Math::max);
         tokens.add(token);
-        Item item = new Item(batch, token, body, slot, lease, handle, null, null, null);
-        synchronized (drainLock) {
+        Item item = new Item(batch, token, body, slot, lease, handle, null, null, null, Thread.currentThread());
+        drainLock.lock();
+        try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
                 tokens.remove(token);
                 return null;
             }
-            shards.computeIfAbsent(batch.task().worldId(), key -> new LinkedBlockingQueue<>())
-                .offer(item);
+            newestEpoch.accumulateAndGet(batch.batchEpoch(), Math::max);
+            shards.computeIfAbsent(batch.task().worldId(), key -> new LinkedBlockingQueue<>()).offer(item);
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.unlock();
         }
-        readings.noteQueueDepth(queued());
-        signals.release();
         return handle;
     }
 
@@ -237,28 +242,70 @@ public final class WorkerPool {
         }
         tokens.add(token);
         CompletableFuture<Void> future = new CompletableFuture<>();
-        Item item = new Item(null, null, null, null, null, null, () -> {
-            try {
-                if (token.cancelled()) throw new WorkBody.CancelledFault();
-                job.run(token);
-                future.complete(null);
-            } catch (Throwable t) {
-                future.completeExceptionally(t);
-            } finally {
-                tokens.remove(token);
-            }
-        }, afterRelease, future);
-        synchronized (drainLock) {
+        Item item = genericItem(job, token, afterRelease, future);
+        drainLock.lock();
+        try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
                 tokens.remove(token);
                 return null;
             }
             genericQueue.offer(item);
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.unlock();
         }
-        readings.noteQueueDepth(queued());
-        signals.release();
         return new GenericHandle(future, token);
+    }
+
+    /** One of two independent original actions whose queue capacity is reserved together. */
+    public record PairAction(GenericJob job, GenericCancel token, Runnable afterRelease) {
+        public PairAction {
+            java.util.Objects.requireNonNull(job);
+            java.util.Objects.requireNonNull(token);
+            java.util.Objects.requireNonNull(afterRelease);
+        }
+    }
+
+    /** Makes both actions visible together. A refusal leaves both actions with the caller. */
+    public boolean submitPair(PairAction first, PairAction second) {
+        if (first.token().equals(second.token()) || first.token().cancelled() || second.token().cancelled()
+            || !drainLock.tryLock()) return false;
+        try {
+            if (!accepting.get() || active.get() < 2 || spec.queueCap() < 2) return false;
+            var left = genericItem(first.job(), first.token(), first.afterRelease(), new CompletableFuture<>());
+            var right = genericItem(second.job(), second.token(), second.afterRelease(), new CompletableFuture<>());
+            if (inFlight.addAndGet(2) > spec.queueCap()) {
+                inFlight.addAndGet(-2);
+                return false;
+            }
+            tokens.add(first.token());
+            tokens.add(second.token());
+            genericQueue.add(left);
+            genericQueue.add(right);
+            readings.noteQueueDepth(queued());
+            signals.release(2);
+            return true;
+        } finally {
+            drainLock.unlock();
+        }
+    }
+
+    private Item genericItem(GenericJob job, GenericCancel token, Runnable afterRelease,
+                             CompletableFuture<Void> future) {
+        return new Item(null, null, null, null, null, null, () -> {
+            try {
+                if (token.cancelled()) throw new WorkBody.CancelledFault();
+                job.run(token);
+                future.complete(null);
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        }, () -> {
+            tokens.remove(token);
+            if (afterRelease != null) afterRelease.run();
+        }, future, null);
     }
 
     private boolean submitRunnable(Runnable task) {
@@ -269,7 +316,8 @@ public final class WorkerPool {
             inFlight.decrementAndGet();
             return false;
         }
-        synchronized (drainLock) {
+        drainLock.lock();
+        try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
                 return false;
@@ -283,11 +331,61 @@ public final class WorkerPool {
                 inFlight.decrementAndGet();
                 return false;
             }
-            shard.offer(new Item(null, null, null, null, null, null, task, null, null));
+            shard.offer(new Item(null, null, null, null, null, null, task, null, null, null));
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.unlock();
         }
-        readings.noteQueueDepth(queued());
-        signals.release();
         return true;
+    }
+
+    /** Runs one admitted frozen batch of the calling thread, if an eligible shard head is ready. */
+    public boolean serviceFrozenBatch() {
+        if (FaultInjection.enabled() || !drainLock.tryLock()) return false;
+        Item item;
+        try {
+            item = claimFrozenBatch(Thread.currentThread());
+        } finally {
+            drainLock.unlock();
+        }
+        if (item == null) return false;
+        runItem(item, false);
+        return true;
+    }
+
+    private Item claimFrozenBatch(Thread caller) {
+        if (!accepting.get() || active.get() <= 0) return null;
+        int remaining = spec.queueCap();
+        for (LinkedBlockingQueue<Item> shard : shards.values()) {
+            if (eligibleFrozenBatch(shard.peek(), caller)) {
+                // A worker may already hold the last permit while waiting to poll.
+                if (!signals.tryAcquire()) return null;
+                running.incrementAndGet();
+                return shard.poll();
+            }
+            if (--remaining == 0) break;
+        }
+        return null;
+    }
+
+    private boolean eligibleFrozenBatch(Item item, Thread caller) {
+        if (item == null || item.body() != EntityIntegrator.INSTANCE || item.submitter() != caller
+            || item.handle().isDone() || item.token().cancelled()) return false;
+        WorkBatch batch = item.batch();
+        ArenaSlot slot = item.slot();
+        ArenaSlot.Lease lease = item.lease();
+        return batch.batchEpoch() == newestEpoch.get() && batch.batchEpoch() == item.token().batchEpoch()
+            && batch.task().worldId().equals(batch.view().worldId()) && batch.task().worldEpoch() == batch.view().worldEpoch()
+            && batch.rangeEnd() <= batch.view().count() && batch.task().entityCount() <= EntityCandidateView.MAX_CANDIDATES
+            && lease != null && slot != null && slot.state() == ArenaSlot.State.PINNED
+            && lease.ownerBatchId() == batch.batchId() && lease.ownerPlanEpoch() == batch.batchEpoch()
+            && lease.slotIndex() == slot.index() && lease.generation() == slot.generation()
+            && lease.scratch() == slot.scratch() && slot.ownerBatchId() == batch.batchId()
+            && lease.segment().segmentKind() == EntityIntegrator.SEGMENT_KIND
+            && lease.segment().worldId().equals(batch.task().worldId())
+            && lease.segment().regionId().equals(batch.task().regionId())
+            && lease.segment().equals(slot.segment());
     }
 
     private void work() {
@@ -304,7 +402,7 @@ public final class WorkerPool {
             }
             Item item = poll();
             if (item != null) {
-                runItem(item);
+                runItem(item, true);
             }
             if (!threads.contains(self)) {
                 return;
@@ -313,7 +411,8 @@ public final class WorkerPool {
     }
 
     private Item poll() {
-        synchronized (drainLock) {
+        drainLock.lock();
+        try {
             Item generic = genericQueue.poll();
             if (generic != null) {
                 running.incrementAndGet();
@@ -327,18 +426,20 @@ public final class WorkerPool {
                 }
             }
             return null;
+        } finally {
+            drainLock.unlock();
         }
     }
 
-    private void runItem(Item item) {
+    private void runItem(Item item, boolean worker) {
         try {
-            runItemBody(item);
+            runItemBody(item, worker);
         } finally {
             running.decrementAndGet();
         }
     }
 
-    private void runItemBody(Item item) {
+    private void runItemBody(Item item, boolean worker) {
         Thread self = Thread.currentThread();
         if (item.task() != null) {
             try {
@@ -350,18 +451,12 @@ public final class WorkerPool {
                 inFlight.decrementAndGet();
                 readings.noteQueueDepth(queued());
             }
-            if (item.afterRelease() != null) {
-                try {
-                    item.afterRelease().run();
-                } catch (Throwable ignored) {
-                    // A completion hook is not allowed to kill the worker that released the slot.
-                }
-            }
+            notifyReleased(item);
             return;
         }
         // A declared fault sleeps here, before the execution clock, so a fault leg never lands in
         // the worker cost row.
-        FaultInjection.pauseWorker();
+        if (worker) FaultInjection.pauseWorker();
         long startedAt = System.nanoTime();
         TaskOutcome outcome;
         int attempts = 0;
@@ -401,7 +496,7 @@ public final class WorkerPool {
                 } catch (Throwable t) {
                     outcome = TaskOutcome.failed(item.batch().batchId(), attempts, self,
                         RejectCode.PROGRESS_UNOBSERVED.text());
-                    retire(self);
+                    if (worker) retire(self);
                     break;
                 }
             }
@@ -477,13 +572,26 @@ public final class WorkerPool {
             queuedDropped, runningPending);
     }
 
+    private static void notifyReleased(Item item) {
+        if (item.afterRelease() != null) {
+            try {
+                item.afterRelease().run();
+            } catch (Throwable ignored) {
+                // A failed notification cannot strand other accepted work during shutdown.
+            }
+        }
+    }
+
     private int drainQueued() {
         List<Item> drained = new ArrayList<>();
-        synchronized (drainLock) {
+        drainLock.lock();
+        try {
             genericQueue.drainTo(drained);
             for (LinkedBlockingQueue<Item> shard : shards.values()) {
                 shard.drainTo(drained);
             }
+        } finally {
+            drainLock.unlock();
         }
         for (Item item : drained) {
             inFlight.decrementAndGet();
@@ -494,6 +602,7 @@ public final class WorkerPool {
             if (item.future() != null) {
                 item.future().completeExceptionally(
                     new CancellationException("worker pool shut down"));
+                notifyReleased(item);
             } else if (item.handle() != null) {
                 item.handle().complete(TaskOutcome.cancelled(item.batch().batchId(), 0,
                     Thread.currentThread().threadId(), Thread.currentThread().getName(),

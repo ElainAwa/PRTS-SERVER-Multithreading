@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
+import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerToken;
+import io.izzel.arclight.common.prts.kernel.auth.WriteLevel;
 import io.izzel.arclight.common.prts.kernel.commit.CommitController;
 import io.izzel.arclight.common.prts.kernel.commit.CommitTicket;
 import io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations;
@@ -15,6 +19,8 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativePathS
 import io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership;
 import io.izzel.arclight.common.prts.fixes.ownership.PrtsLivingEntityTickStateMixin;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.npc.Villager;
+import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.VillagerGossipProgram;
 import net.minecraft.world.level.pathfinder.Path;
 
 import java.util.List;
@@ -44,8 +50,15 @@ final class NativePumpRow implements NativeWritePump.Row {
     /** Whether this row ever began a ticket; a completed row clears {@link #record}, so the pump
      * asks this flag, never {@code record != null}, to know an effect may exist. */
     private boolean ticketBegan;
-    private NativeMovePhaseContext.Control control;
-    private List<Runnable> successors = List.of();
+    private boolean recordedPartial;
+    private CallerFrame callerFrame;
+    private boolean aiSuspended;
+    private boolean aiWriterCaptured;
+    private VillagerGossipProgram.Frame gossip;
+
+    private record CallerFrame(OwnerControlledExecution execution, LivingEntity actor,
+                               NativeMovePhaseContext.Control control, List<Runnable> successors) {
+    }
     /** The saved air position when the prefix stopped at the air cut; resumed in phase B. */
     private NativeAirFrame airFrame;
     private boolean airSuspended;
@@ -122,6 +135,7 @@ final class NativePumpRow implements NativeWritePump.Row {
         }
         record = new OwnerControlledExecution(row, admission, begin.ticket());
         ticketBegan = true;
+        ServerThreadOwnerPhase.traceTicket(row, begin.ticket());
         OwnerControlledExecution.register(record);
         record.bindPoiCapacity();
         return true;
@@ -199,16 +213,22 @@ final class NativePumpRow implements NativeWritePump.Row {
             // path/sensor/goal result is consumed by the existing phase split so a suspended cut
             // can never strand an input the read wave already issued.
             NativeAirFrame boundAir = null;
-            if (!boundPath && !boundNeighbours && !boundGoals && airCapable(row.mob())) {
-                boundAir = NativeAirContinuation.bind(row.mob(), continuationFor(row.mob()));
+            if (!boundPath && !boundNeighbours && !boundGoals) {
+                if (row.mob().getClass() == net.minecraft.world.entity.npc.Villager.class
+                    && row.level().getProfiler() == net.minecraft.util.profiling.InactiveProfiler.INSTANCE) {
+                    NativeMovePhaseContext.allowAi(row.mob());
+                } else if (airCapable(row.mob())) {
+                    boundAir = NativeAirContinuation.bind(row.mob(), continuationFor(row.mob()));
+                }
             }
             try {
                 executed = ServerThreadOwnerPhase.runWalkBody(row);
-                successors = NativeMovePhaseContext.takeSuccessors();
+                aiSuspended = NativeMovePhaseContext.aiPending(row.mob());
+                List<Runnable> successors = NativeMovePhaseContext.takeSuccessors();
                 if (NativeMovePhaseContext.bound()
                     && row.mob() instanceof PrtsLivingEntityTickStateMixin state) {
-                    control = new NativeMovePhaseContext.Control(
-                        state.prts$xxa(), state.prts$zza(), state.prts$jumping());
+                    callerFrame = new CallerFrame(held, row.mob(), new NativeMovePhaseContext.Control(
+                        state.prts$xxa(), state.prts$zza(), state.prts$jumping()), successors);
                 }
             } finally {
                 if (boundAir != null) {
@@ -256,8 +276,119 @@ final class NativePumpRow implements NativeWritePump.Row {
         return ticketBegan;
     }
 
+    boolean canUseAiWriter() {
+        return row.mob().getClass() == net.minecraft.world.entity.npc.Villager.class
+            && row.mob() instanceof ServerAiStepPrefixProgram.WriterStages
+            && row.level().getProfiler() == net.minecraft.util.profiling.InactiveProfiler.INSTANCE;
+    }
+
+    boolean prefixClean() {
+        return record != null && record.cleanupFailure == null;
+    }
+
+    boolean captureAiWriter() {
+        if (!aiSuspended || callerFrame == null || callerFrame.successors().isEmpty()
+            || !(row.mob() instanceof ServerAiStepPrefixProgram.WriterStages)) return false;
+        var frame = callerFrame;
+        var priorPoi = EntityEffectPayload.PoiCapacityPrefixes.activate(record.poiCapacity);
+        try {
+            long scope = EntityTickOwnership.beginOwnerBodyScope(row.entity(),
+                ServerThreadOwnerPhase.poiIdentity(row.phase(), row.entity()));
+            try {
+                aiWriterCaptured = ServerAiStepPrefixProgram.capture(row.mob(), frame.successors().getFirst());
+            } finally {
+                EntityTickOwnership.endOwnerBodyScope(scope);
+            }
+        } finally {
+            EntityEffectPayload.PoiCapacityPrefixes.restore(priorPoi);
+        }
+        callerFrame = new CallerFrame(frame.execution(), frame.actor(), frame.control(),
+            frame.successors().subList(1, frame.successors().size()));
+        return aiWriterCaptured;
+    }
+
+    void detachAiWriter() {
+        if (writeLease == null) {
+            throw new IllegalStateException("the AI writer has no borrowed actor lease");
+        }
+        writeLease.detach();
+    }
+
+    ServerThreadOwnerPhase.DeferredRow deferredRow() {
+        return row;
+    }
+
+    OwnerControlledWrite.Admission admission() {
+        return admission;
+    }
+
+    boolean recordedPartial() {
+        return recordedPartial;
+    }
+
+    Throwable writerFailure() {
+        return record.bodyFailure != null ? record.bodyFailure : record.cleanupFailure;
+    }
+
+    OwnerToken writerToken(WriteWaveRetention retention) {
+        String domain = frozenDomain(admission);
+        return domain == null || !frozenMatches(row, admission, domain) ? null
+            : retention.tokenFor(new OwnershipDomain(admission.identity().worldId(), WriteLevel.OBJECT, domain));
+    }
+
+    boolean resumeAiWriter(WriteWaveRetention retention, OwnerToken expected) {
+        requireWriterToken(retention, expected);
+        return resumeWithLease(() -> applyPhaseB(retention));
+    }
+
+    VillagerGossipProgram.Pair pendingGossip() {
+        return gossip == null ? null : gossip.pending();
+    }
+
+    boolean resumeGossip(WriteWaveRetention retention, OwnerToken expected) {
+        requireWriterToken(retention, expected);
+        return resumeWithLease(() -> applyPhaseB(retention, true));
+    }
+
+    private boolean resumeWithLease(java.util.function.BooleanSupplier successor) {
+        OwnerBodyLease lease = writeLease;
+        if (lease == null) throw new IllegalStateException("the AI successor has no borrowed actor lease");
+        lease.bindForReplay();
+        try {
+            return successor.getAsBoolean();
+        } finally {
+            lease.unbindForReplay();
+        }
+    }
+
+    void writeAiLocal(WriteWaveRetention retention, OwnerToken expected) {
+        requireWriterToken(retention, expected);
+        ((ServerAiStepPrefixProgram.WriterStages) row.mob()).prts$incrementInactivity();
+    }
+
+    private void requireWriterToken(WriteWaveRetention retention, OwnerToken expected) {
+        if (!expected.equals(writerToken(retention))) {
+            throw new IllegalStateException("the AI writer lost its original actor grant");
+        }
+    }
+
+    void faultAiWriter(Throwable failure) {
+        if (record.bodyFailure == null) record.bodyFailure = failure;
+        else if (record.bodyFailure != failure) record.bodyFailure.addSuppressed(failure);
+        record.outcome = null;
+        record.effectRow = effectRow("PARTIAL", "unverified");
+    }
+
     /** Runs the successor pass, consumes the staged collision answer and publishes the ticket. */
     boolean applyPhaseB() {
+        return applyPhaseB(null);
+    }
+
+    boolean applyPhaseB(WriteWaveRetention retention) {
+        return applyPhaseB(retention, false);
+    }
+
+    private boolean applyPhaseB(WriteWaveRetention retention, boolean resumingGossip) {
         OwnerControlledExecution held = record;
         if (held == null || before == null) {
             throw new IllegalStateException("a pumped row has no phase-A result");
@@ -269,6 +400,7 @@ final class NativePumpRow implements NativeWritePump.Row {
         boolean phaseEntered = false;
         EntityEffectPayload.PoiCapacityPrefixes.Collector priorPoi =
             EntityEffectPayload.PoiCapacityPrefixes.activate(held.poiCapacity);
+        boolean gossipBound = false;
         boolean failed = false;
         Throwable airFailure = null;
         try {
@@ -283,7 +415,19 @@ final class NativePumpRow implements NativeWritePump.Row {
             NativeMovePhaseContext.beginPhaseB();
             phaseEntered = true;
             LivingEntity stages = row.mob();
-            if (airSuspended) {
+            if (!resumingGossip && !airSuspended && retention != null && aiSuspended
+                && stages.getClass() == Villager.class && stages instanceof VillagerGossipProgram.Clock
+                && !NativeMoveStage.has(rowKey())) {
+                gossip = VillagerGossipProgram.open((Villager) stages, row.level(), retention,
+                    held.ticket, admission.controller().reservations().store());
+            }
+            if (gossip != null) {
+                VillagerGossipProgram.bind(gossip);
+                gossipBound = true;
+            }
+            if (resumingGossip) {
+                gossip.resume();
+            } else if (airSuspended) {
                 airSuspended = false;
                 NativeAirFrame frame = airFrame;
                 airFrame = null;
@@ -305,11 +449,13 @@ final class NativePumpRow implements NativeWritePump.Row {
                     NativeMoveStage.bind(key);
                 }
                 try {
-                    NativeMovePhaseContext.Control control = this.control;
-                    this.control = null;
-                    if (control == null || !(stages instanceof PrtsLivingEntityTickStateMixin state)) {
+                    CallerFrame frame = callerFrame;
+                    callerFrame = null;
+                    if (frame == null || frame.execution() != held || frame.actor() != stages
+                        || !(stages instanceof PrtsLivingEntityTickStateMixin state)) {
                         throw new IllegalStateException("a split successor has no own control checkpoint");
                     }
+                    NativeMovePhaseContext.Control control = frame.control();
                     state.prts$setXxa(control.xxa());
                     state.prts$setZza(control.zza());
                     state.prts$setJumping(control.jumping());
@@ -317,21 +463,24 @@ final class NativePumpRow implements NativeWritePump.Row {
                         || !(stages instanceof MobTickTailStages)) {
                         throw new IllegalStateException("a split update has no extracted native successor");
                     }
-                    List<Runnable> continuation = successors;
-                    successors = List.of();
-                    for (Runnable successor : continuation) {
-                        successor.run();
+                    if (aiWriterCaptured) ServerAiStepPrefixProgram.resume(row.mob());
+                    for (Runnable successor : frame.successors()) {
+                        if (!VillagerGossipProgram.defer(successor)) successor.run();
+                    }
+                    if (aiSuspended) {
+                        Runnable completed = () -> RealEntityOwnerBody.completedSuspended(row.mob());
+                        if (!VillagerGossipProgram.defer(completed)) completed.run();
                     }
                 } finally {
                     NativeMoveStage.unbind();
                 }
-                executed = executed && stages.isAlive();
             }
+            if (pendingGossip() != null) return true;
+            executed = executed && stages.isAlive();
             if (airFailure == null) {
                 String changed = EntityEffectPayload.changedValues(before,
                     ServerThreadOwnerPhase.captureRow(row));
-                held.effectRow = EntityEffectPayload.row(row.entity().getUUID(),
-                    executed ? "PUBLISHED" : "FAILED", changed, held.poiCapacity.tokens());
+                held.effectRow = effectRow(executed ? "PUBLISHED" : "FAILED", changed);
                 held.outcome = executed
                     ? new CommitTicket.Outcome(CommitTicket.Terminal.PUBLISHED, OPERATION_KIND,
                         List.of(held.effectRow), 1, "")
@@ -342,13 +491,13 @@ final class NativePumpRow implements NativeWritePump.Row {
             failed = true;
             held.bodyFailure = failure;
             if (held.effectRow == null) {
-                held.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
-                    "unverified", held.poiCapacity.tokens());
+                held.effectRow = effectRow("PARTIAL", "unverified");
             }
         } finally {
             EntityEffectPayload.PoiCapacityPrefixes.restore(priorPoi);
             long acquiredScope = scope;
             Throwable cleanup = OwnerControlledWorkerScope.closeSteps(held.cleanupFailure,
+                gossipBound ? () -> VillagerGossipProgram.unbind(gossip) : null,
                 phaseEntered ? NativeMovePhaseContext::end : null,
                 programEntered ? EntityUpdateProgramContext::end : null,
                 randomEntered ? OwnerRandomContext::exit : null,
@@ -360,12 +509,16 @@ final class NativePumpRow implements NativeWritePump.Row {
             // of a swallowed false. The ticket is already marked PARTIAL above.
             held.bodyFailure = airFailure;
             if (held.effectRow == null) {
-                held.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
-                    "unverified", held.poiCapacity.tokens());
+                held.effectRow = effectRow("PARTIAL", "unverified");
             }
             throw airRuntime(airFailure);
         }
         return !failed && executed;
+    }
+
+    private String effectRow(String terminal, String changed) {
+        String effect = EntityEffectPayload.row(row.entity().getUUID(), terminal, changed, record.poiCapacity.tokens());
+        return gossip == null ? effect : gossip.appendEffect(effect);
     }
 
     private static RuntimeException airRuntime(Throwable failure) {
@@ -420,8 +573,10 @@ final class NativePumpRow implements NativeWritePump.Row {
     @Override
     public void complete() {
         OwnerControlledExecution held = record;
-        control = null;
-        successors = List.of();
+        callerFrame = null;
+        aiSuspended = false;
+        aiWriterCaptured = false;
+        gossip = null;
         airFrame = null;
         airSuspended = false;
         if (held == null) {
@@ -442,7 +597,9 @@ final class NativePumpRow implements NativeWritePump.Row {
             }
         }
         try {
-            ServerThreadOwnerPhase.completeControlledExecution(held, true);
+            boolean completed = ServerThreadOwnerPhase.completeControlledExecution(held, true);
+            recordedPartial = !completed && held.stage == OwnerControlledExecution.Stage.OWNER_DONE
+                && held.retainedLease != null;
             if (writeLease != null && (held.stage == OwnerControlledExecution.Stage.OWNER_DONE
                 || held.stage == OwnerControlledExecution.Stage.ABANDONED)) {
                 writeLease.release();

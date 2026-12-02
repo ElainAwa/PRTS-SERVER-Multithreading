@@ -196,6 +196,7 @@ public final class PrtsMobServerAiStepPrefix implements Implementer {
         stage.instructions.add(new InsnNode(Opcodes.ARETURN));
         stage.maxStack = Math.max(6, host.maxStack);
         stage.maxLocals = Math.max(2, host.maxLocals);
+        splitLocalWrites(node, stage);
         node.methods.add(stage);
         addInterface(node);
 
@@ -215,9 +216,131 @@ public final class PrtsMobServerAiStepPrefix implements Implementer {
             "(L" + OWNER + ";)Lnet/minecraft/util/profiling/ProfilerFiller;", false));
         call.add(new VarInsnNode(Opcodes.ASTORE, 1));
         host.instructions.insertBefore(instructions[callStart], call);
+        installWriterCut(node, host, stage, stageEntry);
         host.localVariables = null;
         host.visibleLocalVariableAnnotations = null;
         host.invisibleLocalVariableAnnotations = null;
         return true;
     }
+
+    private static void installWriterCut(ClassNode node, MethodNode host, MethodNode prefix, LabelNode entry) {
+        String increment = "prts$incrementInactivity";
+        if (!host.tryCatchBlocks.isEmpty() || node.methods.stream().noneMatch(m -> increment.equals(m.name))) {
+            return;
+        }
+        for (AbstractInsnNode insn = entry.getNext(); insn != null; insn = insn.getNext()) {
+            if (insn instanceof JumpInsnNode || insn instanceof FrameNode || insn instanceof TableSwitchInsnNode
+                || insn instanceof LookupSwitchInsnNode) {
+                return;
+            }
+        }
+        for (AbstractInsnNode insn = host.instructions.getFirst(); insn != entry; insn = insn.getNext()) {
+            if (insn instanceof JumpInsnNode jump && jump.label != entry) {
+                for (AbstractInsnNode tail = entry.getNext(); tail != null; tail = tail.getNext()) {
+                    if (jump.label == tail) return;
+                }
+            }
+            if (insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode) return;
+        }
+        String suffixName = "prts$resumeServerAi";
+        MethodNode suffix = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC,
+            suffixName, "()V", null, null);
+        for (AbstractInsnNode insn = entry.getNext(); insn != null; ) {
+            AbstractInsnNode next = insn.getNext();
+            host.instructions.remove(insn);
+            if (insn.getOpcode() >= 0) {
+                suffix.instructions.add(insn);
+            }
+            insn = next;
+        }
+        suffix.maxLocals = host.maxLocals;
+        suffix.maxStack = host.maxStack;
+        node.methods.add(suffix);
+        node.interfaces.add(PROGRAM + "$WriterStages");
+        for (AbstractInsnNode insn : prefix.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call && OWNER.equals(call.owner)
+                && increment.equals(call.name)) {
+                prefix.instructions.set(call, new MethodInsnNode(Opcodes.INVOKESTATIC, PROGRAM,
+                    "increment", "(L" + OWNER + ";)V", false));
+            }
+        }
+        for (MethodNode method : node.methods) {
+            if (increment.equals(method.name)) {
+                method.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC;
+            }
+        }
+        LabelNode inline = new LabelNode();
+        host.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        host.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, PROGRAM, "suspend", "(L" + OWNER + ";)Z", false));
+        host.instructions.add(new JumpInsnNode(Opcodes.IFEQ, inline));
+        host.instructions.add(new InsnNode(Opcodes.RETURN));
+        host.instructions.add(inline);
+        host.instructions.add(new FrameNode(Opcodes.F_SAME, 0, null, 0, null));
+        host.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        host.instructions.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, OWNER, suffixName, "()V", false));
+        host.instructions.add(new InsnNode(Opcodes.RETURN));
+    }
+
+    private static void splitLocalWrites(ClassNode node, MethodNode stage) {
+        AbstractInsnNode[] code = java.util.Arrays.stream(stage.instructions.toArray())
+            .filter(insn -> insn.getOpcode() >= 0).toArray(AbstractInsnNode[]::new);
+        for (int i = 0; i + 4 < code.length; i++) {
+            if (isThis(code[i]) && code[i + 1].getOpcode() == Opcodes.DUP
+                && isField(code[i + 2], Opcodes.GETFIELD, "noActionTime", "I")
+                && code[i + 3].getOpcode() == Opcodes.ICONST_1
+                && code[i + 4].getOpcode() == Opcodes.IADD && i + 5 < code.length
+                && isField(code[i + 5], Opcodes.PUTFIELD, "noActionTime", "I")) {
+                extractLocalWrite(node, stage, code[i], code[i + 5], "prts$incrementInactivity");
+                break;
+            }
+        }
+        for (int i = 0; i + 2 < code.length; i++) {
+            if (isThis(code[i]) && isField(code[i + 1], Opcodes.GETFIELD, "sensing",
+                "Lnet/minecraft/world/entity/ai/sensing/Sensing;")
+                && code[i + 2] instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEVIRTUAL
+                && "net/minecraft/world/entity/ai/sensing/Sensing".equals(call.owner)
+                && "tick".equals(call.name) && "()V".equals(call.desc)) {
+                extractLocalWrite(node, stage, code[i], code[i + 2], "prts$resetSensing");
+                break;
+            }
+        }
+    }
+
+    private static boolean isThis(AbstractInsnNode insn) {
+        return insn instanceof VarInsnNode var && var.getOpcode() == Opcodes.ALOAD && var.var == 0;
+    }
+
+    private static boolean isField(AbstractInsnNode insn, int opcode, String name, String desc) {
+        return insn instanceof FieldInsnNode field && field.getOpcode() == opcode
+            && OWNER.equals(field.owner) && name.equals(field.name) && desc.equals(field.desc);
+    }
+
+    private static void extractLocalWrite(ClassNode node, MethodNode source, AbstractInsnNode first,
+                                          AbstractInsnNode last, String name) {
+        for (AbstractInsnNode insn = first; insn != last; insn = insn.getNext()) {
+            if (insn == null || insn.getOpcode() < 0) {
+                return;
+            }
+        }
+        if (node.methods.stream().anyMatch(method -> name.equals(method.name))) {
+            return;
+        }
+        MethodNode write = new MethodNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC, name, "()V", null, null);
+        InsnList invoke = new InsnList();
+        invoke.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        invoke.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, OWNER, name, "()V", false));
+        source.instructions.insertBefore(first, invoke);
+        AbstractInsnNode end = last.getNext();
+        for (AbstractInsnNode insn = first; insn != end; ) {
+            AbstractInsnNode next = insn.getNext();
+            source.instructions.remove(insn);
+            write.instructions.add(insn);
+            insn = next;
+        }
+        write.instructions.add(new InsnNode(Opcodes.RETURN));
+        write.maxLocals = 1;
+        write.maxStack = 3;
+        node.methods.add(write);
+    }
+
 }

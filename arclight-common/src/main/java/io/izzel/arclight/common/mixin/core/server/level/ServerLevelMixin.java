@@ -427,15 +427,14 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$closeOwnerPhase(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .finishDeferred((ServerLevel) (Object) this);
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .endTick((ServerLevel) (Object) this);
-        // Closes the window opened before the host iteration: owner bodies run inside
-        // finishDeferred, so both the host calls and the owner calls of this level tick are in it.
-        if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
-            io.izzel.arclight.common.prts.support.PrtsHostTickCalls.endTick();
-        }
+        ServerLevel level = (ServerLevel) (Object) this;
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerAiStepPrefixProgram
+            .finishLevelEntities(level, () -> {
+                ServerThreadOwnerPhase.endTick(level);
+                if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
+                    io.izzel.arclight.common.prts.support.PrtsHostTickCalls.endTick();
+                }
+            });
     }
 
     @Decorate(method = "tickChunk", at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/minecraft/util/RandomSource;nextInt(I)I"))

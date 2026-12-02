@@ -6,6 +6,8 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 /**
  * Splits LivingEntity.aiStep once, in this single pass: the tail after serverAiStep becomes the
@@ -69,7 +71,47 @@ public final class PrtsLivingEntityAiStepTail implements Implementer {
                 insn = next;
             }
         }
+        if ("(I)V".equals(host.desc)) {
+            installAiCaller(node);
+        }
         return true;
+    }
+
+    private static void installAiCaller(ClassNode node) {
+        for (MethodNode method : node.methods) {
+            if (!"aiStep".equals(method.name) || !"()V".equals(method.desc)) {
+                continue;
+            }
+            MethodInsnNode original = null;
+            for (AbstractInsnNode insn : method.instructions.toArray()) {
+                if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEVIRTUAL
+                    && OWNER.equals(call.owner) && "serverAiStep".equals(call.name) && "()V".equals(call.desc)) {
+                    original = call;
+                    break;
+                }
+            }
+            if (original == null) {
+                return;
+            }
+            MethodNode invoke = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC,
+                "prts$invokeServerAi", "()V", null, null);
+            invoke.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            invoke.instructions.add(original.clone(null));
+            invoke.instructions.add(new InsnNode(Opcodes.RETURN));
+            invoke.maxLocals = 1;
+            invoke.maxStack = 1;
+            method.instructions.set(original, new MethodInsnNode(Opcodes.INVOKESTATIC, PROGRAM,
+                "invokeServerAi", "(L" + OWNER + ";)V", false));
+            for (AbstractInsnNode insn : method.instructions.toArray()) {
+                if (insn instanceof MethodInsnNode call && OWNER.equals(call.owner)
+                    && PHASE_A.equals(call.name) && "(I)V".equals(call.desc)) {
+                    method.instructions.set(call, new MethodInsnNode(Opcodes.INVOKESTATIC, PROGRAM,
+                        "afterServerAi", "(L" + OWNER + ";I)V", false));
+                }
+            }
+            node.methods.add(invoke);
+            return;
+        }
     }
 
     /** The profiler pop whose next real instructions load "jump" and call push; the pop is kept in

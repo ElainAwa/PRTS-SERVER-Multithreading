@@ -66,12 +66,15 @@ public class ArclightImplementer implements ILaunchPluginService {
         this.implementers.put("prtsMobTickTail", new io.izzel.arclight.boot.asm.PrtsMobTickTail());
         this.implementers.put("prtsMobAiStepPrefix",
             new io.izzel.arclight.boot.asm.PrtsMobServerAiStepPrefix());
+        this.implementers.put("prtsMoveCollision", new io.izzel.arclight.boot.asm.PrtsMoveCollision());
         // The air cut runs last: it must see the final post-mixin tick shapes and every tail stage
         // the earlier extractors produced, so its moved regions keep those calls verbatim.
         this.implementers.put("prtsAirBaseTick",
             new io.izzel.arclight.boot.asm.PrtsAirBaseTick());
         this.implementers.put("prtsAirTickCallers",
             new io.izzel.arclight.boot.asm.PrtsAirTickCallers());
+        this.implementers.put("prtsVillagerGossip", new io.izzel.arclight.boot.asm.PrtsVillagerGossip());
+        this.implementers.put("prtsLevelTickTail", new PrtsLevelTickTail());
         if (this.logger) {
             this.implementers.put("logger", new LoggerTransformer());
         }

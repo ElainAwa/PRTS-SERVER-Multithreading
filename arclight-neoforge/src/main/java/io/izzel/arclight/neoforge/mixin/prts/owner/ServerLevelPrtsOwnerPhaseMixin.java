@@ -13,11 +13,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase;
-
-/** Behaviour: observe the final Pre verdict where the wrapper reads it, after dispatch. Why here: the
- * cancellation is final only at that point. Invariant: fire once, return the same event, record only a
- * pending row. Failure: nothing is re-fired or cancelled here. */
+/** Fences retained actors at entry and preserves the NeoForge event boundaries for admitted ticks. */
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelPrtsOwnerPhaseMixin {
 
@@ -31,6 +27,14 @@ public abstract class ServerLevelPrtsOwnerPhaseMixin {
         if (!ServerThreadOwnerPhase.awaitInFlightOnStop(5_000L)) {
             throw new IllegalStateException(
                 "owner batch bodies are still running; refusing to save the level");
+        }
+    }
+
+    // Retained actors must stop before the host advances their tick or dispatches Pre.
+    @Inject(method = "tickNonPassenger", at = @At("HEAD"), cancellable = true, require = 1)
+    private void prts$skipRetainedActor(Entity entity, CallbackInfo ci) {
+        if (ServerThreadOwnerPhase.skipRetainedHostEntry((ServerLevel) (Object) this, entity)) {
+            ci.cancel();
         }
     }
 

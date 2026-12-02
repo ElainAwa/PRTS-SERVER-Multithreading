@@ -11,7 +11,6 @@ import io.izzel.arclight.common.prts.kernel.commit.EffectRequestFactory;
 import io.izzel.arclight.common.prts.kernel.commit.EffectStore;
 import io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations;
 import io.izzel.arclight.common.prts.kernel.commit.IdentityWitness;
-import io.izzel.arclight.common.prts.kernel.config.OwnerScale;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations;
 import io.izzel.arclight.common.prts.kernel.plan.TickPlan;
 import io.izzel.arclight.common.prts.kernel.wiring.OwnerNativeCommitBinding;
@@ -30,17 +29,9 @@ public final class OwnerControlledWrite {
 
     private static final AtomicLong EFFECT_REFS = new AtomicLong(1L);
 
-    /** One frozen plan's entity seats by world and node key. The scale path looks a row up in this
-     * index instead of scanning the whole commit order for it; the scan stays for the default path.
-     * The plan is frozen and immutable, the owner thread is the only writer, and an index of another
-     * plan or another length is rebuilt instead of reused. */
-    private static volatile SeatIndex SEATS;
+    private static volatile SeatIndex seats;
 
-    private record SeatIndex(long planSequence, int steps,
-                             java.util.Map<String, SeatEntry> byNode) {
-    }
-
-    private record SeatEntry(String worldId, int position) {
+    private record SeatIndex(TickPlan plan, java.util.Map<FrozenDeclarations.NodeKey, Integer> positions) {
     }
 
     private static final String OPERATION_KIND = "entity-tick";
@@ -86,8 +77,7 @@ public final class OwnerControlledWrite {
             .generationOf(worldId, uuidHigh, uuidLow);
         String domain = FrozenDeclarations.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":"
             + generation;
-        int position = OwnerScale.enabled()
-            ? indexedPosition(plan, worldId, domain) : scannedPosition(plan, worldId, domain);
+        int position = positionOf(plan, worldId, domain);
         if (position < 0) {
             return null;
         }
@@ -146,37 +136,21 @@ public final class OwnerControlledWrite {
             declarations, identity);
     }
 
-    /** The seat of this row's node, read from the frozen commit order one step at a time. */
-    private static int scannedPosition(TickPlan plan, String worldId, String domain) {
-        for (TickPlan.CommitStep step : plan.commitOrder()) {
-            if (step.worldId().equals(worldId) && step.domainId().equals("entity")
-                && step.nodeKey().equals(domain)) {
-                return step.position();
-            }
-        }
-        return -1;
-    }
-
-    /** The same seat read from the index of the frozen plan; the first step of a node wins, exactly
-     * like the scan. */
-    private static int indexedPosition(TickPlan plan, String worldId, String domain) {
-        SeatIndex index = SEATS;
-        if (index == null || index.planSequence() != plan.planSequence()
-            || index.steps() != plan.commitOrder().size()) {
-            java.util.Map<String, SeatEntry> byNode = new java.util.HashMap<>();
+    static int positionOf(TickPlan plan, String worldId, String nodeKey) {
+        SeatIndex index = seats;
+        if (index == null || index.plan() != plan) {
+            var positions = new java.util.HashMap<FrozenDeclarations.NodeKey, Integer>();
             for (TickPlan.CommitStep step : plan.commitOrder()) {
                 if (step.domainId().equals("entity")) {
-                    byNode.putIfAbsent(step.nodeKey(),
-                        new SeatEntry(step.worldId(), step.position()));
+                    positions.putIfAbsent(new FrozenDeclarations.NodeKey(
+                        step.worldId(), step.domainId(), step.nodeKey()), step.position());
                 }
             }
-            index = new SeatIndex(plan.planSequence(), plan.commitOrder().size(), byNode);
-            SEATS = index;
+            index = new SeatIndex(plan, java.util.Map.copyOf(positions));
+            seats = index;
         }
-        // Node keys are unique inside one frozen plan, so the node key alone addresses the seat; the
-        // world is still checked, which keeps the answer of the composite key it replaced.
-        SeatEntry found = index.byNode().get(domain);
-        return found != null && found.worldId().equals(worldId) ? found.position() : -1;
+        return index.positions().getOrDefault(
+            new FrozenDeclarations.NodeKey(worldId, "entity", nodeKey), -1);
     }
 
     /** Runs the real walk body inside the controller's publish action on this thread. */

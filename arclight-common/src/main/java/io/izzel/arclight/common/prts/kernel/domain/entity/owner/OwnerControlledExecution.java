@@ -109,6 +109,21 @@ final class OwnerControlledExecution {
         return !PENDING.isEmpty();
     }
 
+    static boolean blocksNextBatch() {
+        for (OwnerControlledExecution record : PENDING) {
+            if (!record.settledIsolation()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    boolean settledIsolation() {
+        // The original actor stays isolated after its physical body and owner terminal have closed.
+        return stage == Stage.OWNER_DONE && retainedLease != null && publishingLease == null
+            && cleanupFailure == null && (handle == null || handle.future().isDone());
+    }
+
     static int pendingCount() {
         return PENDING.size();
     }

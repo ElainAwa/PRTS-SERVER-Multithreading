@@ -2,12 +2,16 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec;
 
 import io.izzel.arclight.common.bridge.core.world.level.chunk.LevelChunkSectionBridge;
+import io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry;
 import io.izzel.arclight.common.prts.kernel.auth.WriteLevel;
 import net.minecraft.core.SectionPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -170,11 +174,15 @@ public final class NativePathTerrain {
      * bridge cannot read, answers null rather than a fabricated reading. */
     public static LiveSource levelSource(Level level) {
         return (chunkX, chunkZ, sectionY) -> {
-            if (level == null) {
+            if (!(level instanceof ServerLevel serverLevel)) {
                 return null;
             }
             try {
-                ChunkAccess chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+                // getChunkNow returns null on workers. The visible map publishes existing holders
+                // without loading terrain or waiting for a chunk task.
+                var chunkMap = (PrtsChunkMapAccessor) (Object) serverLevel.getChunkSource().chunkMap;
+                var holder = chunkMap.prts$visibleChunk(ChunkPos.asLong(chunkX, chunkZ));
+                ChunkAccess chunk = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
                 return chunk == null ? null : read(chunk, sectionY);
             } catch (RuntimeException unavailable) {
                 return null;

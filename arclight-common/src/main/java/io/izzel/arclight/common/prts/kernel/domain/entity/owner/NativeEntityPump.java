@@ -2,8 +2,13 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerToken;
+import io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityRowIdentity;
+import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.VillagerGossipProgram;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeNeighborStage;
 import io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage;
@@ -55,6 +60,8 @@ final class NativeEntityPump {
     private static final long WAVE_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(5L);
     /** Wave identity: only the server thread runs a batch, so the counter has one writer. */
     private static final AtomicLong WAVE_IDS = new AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicInteger PENDING_WRITER_BATCHES =
+        new java.util.concurrent.atomic.AtomicInteger();
     private static final NativeEntityEvidence TOTALS = new NativeEntityEvidence();
 
     private NativeEntityPump() {
@@ -152,6 +159,7 @@ final class NativeEntityPump {
     enum Outcome {
         OK,
         FAULTED,
+        PENDING,
         FALLBACK
     }
 
@@ -280,11 +288,7 @@ final class NativeEntityPump {
                         var uuid = neighbour.getUUID();
                         long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
                             .shared().generationOf(worldId, uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
-                        if (generation <= 0L) {
-                            generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
-                                .shared().observe(worldId, worldEpoch, uuid.getMostSignificantBits(),
-                                    uuid.getLeastSignificantBits());
-                        }
+                        // Read planning must preserve the generation already carried by frozen seats.
                         neighbours.add(new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain(
                             worldId, io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT,
                             "entity-state:" + uuid.getMostSignificantBits() + ":" + uuid.getLeastSignificantBits()
@@ -292,10 +296,12 @@ final class NativeEntityPump {
                     }
                     var neighbourLease = registry.acquireRead(neighbours, worldEpoch);
                     if (neighbourLease == null) {
-                        rawNeighbours = null;
-                    } else {
-                        wave.retainReadLease(neighbourLease);
+                        // The original sensor would retry the same access without the lease.
+                        retainFault(wave, rows, admissions, registry, new IllegalStateException(
+                            "native neighbour resources are not available for stable reading"));
+                        return Outcome.FAULTED;
                     }
+                    wave.retainReadLease(neighbourLease);
                 }
                 boolean hasNeighbours = rawNeighbours != null && !rawNeighbours.isEmpty();
                 if (plan == null && !hasNeighbours) {
@@ -422,6 +428,7 @@ final class NativeEntityPump {
                 new ArrayList<>();
             java.util.Set<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain>
                 candidateDomains = new java.util.HashSet<>();
+            var actorDeclarations = actorDeclarations(frozenPlan.graph(), context.primarySite().siteId());
             for (ServerThreadOwnerPhase.DeferredRow row : rows) {
                 var admission = admissions.get(row);
                 var key = new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry
@@ -429,8 +436,7 @@ final class NativeEntityPump {
                         io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT,
                         admission.entry().nodeKey());
                 if (candidateDomains.add(key)) {
-                    if (!declaredActor(frozenPlan.graph(), admission.entry().nodeKey(),
-                        key.worldId(), key.domainId(), context.primarySite().siteId())) {
+                    if (!actorDeclarations.contains(key)) {
                         throw new IllegalStateException(
                             "a native actor has no matching frozen owner demand");
                     }
@@ -479,14 +485,23 @@ final class NativeEntityPump {
             long comparedBefore = shadow ? NativePathStage.comparedOrdinary() : 0L;
             long mismatchedBefore = shadow ? NativePathStage.mismatchedOrdinary() : 0L;
             NativeWritePump.Result result;
-            boolean faulted = false;
             Throwable primary = null;
+            boolean transferred = false;
             try {
-                result = NativeWritePump.run(pumpRows,
-                    () -> retention != null && retention.faultMarked());
-                faulted = result.faulted();
+                var frame = ServerAiStepPrefixProgram.writerFrame(rows.getFirst().level());
+                var pool = runtime.pool();
+                if (mode == NativeEntityPhase.Mode.PARALLEL && frame != null
+                    && retention != null && pool != null && pool.accepting()) {
+                    var batch = new OrderedWriterBatch(frame, pool, wave, retention,
+                        NativeWritePump.seatOrder(pumpRows).stream().map(NativePumpRow.class::cast).toList(),
+                        new BatchAccounting(witness, planned, plannedOrdinary, readNanos, planNanos, tick));
+                    frame.startWriterBatch(batch.cancel, batch::advance);
+                    PENDING_WRITER_BATCHES.incrementAndGet();
+                    transferred = true;
+                    return Outcome.PENDING;
+                }
+                result = runOrderedInline(pumpRows, wave, retention, registry);
             } catch (RuntimeException | Error failure) {
-                faulted = true;
                 primary = failure;
                 throw failure;
             } finally {
@@ -499,8 +514,8 @@ final class NativeEntityPump {
                     settlement = failure;
                 }
                 try {
-                    if (retention != null) {
-                        retention.finish(faulted || retention.faultMarked() || settlement != null);
+                    if (!transferred && retention != null) {
+                        settleWriteWave(retention, primary, settlement);
                     }
                 } catch (RuntimeException | Error failure) {
                     if (settlement == null) {
@@ -509,7 +524,7 @@ final class NativeEntityPump {
                         settlement.addSuppressed(failure);
                     }
                 }
-                for (NativePumpRow pumpRow : pumpRows) {
+                for (NativePumpRow pumpRow : transferred ? List.<NativePumpRow>of() : pumpRows) {
                     try {
                         NativeNeighborStage.discard(pumpRow.stageKey());
                         NativeGoalStage.discard(pumpRow.stageKey());
@@ -522,7 +537,11 @@ final class NativeEntityPump {
                     }
                 }
                 if (settlement != null) {
-                    if (primary != null) {
+                    if (transferred) {
+                        var frame = ServerAiStepPrefixProgram.pendingWriterFrame(rows.getFirst().level());
+                        frame.fail(settlement);
+                        frame.cancel.cancel();
+                    } else if (primary != null) {
                         primary.addSuppressed(settlement);
                     } else if (settlement instanceof RuntimeException runtimeFailure) {
                         throw runtimeFailure;
@@ -549,6 +568,331 @@ final class NativeEntityPump {
             return result.faulted() ? Outcome.FAULTED : Outcome.OK;
         } finally {
             wave.close();
+        }
+    }
+
+    private static NativeWritePump.Result runOrderedInline(List<NativePumpRow> rows, NativeReadWave<Path> wave,
+            WriteWaveRetention retention, OwnerRegistry registry) {
+        List<NativeWritePump.Row> seats = NativeWritePump.seatOrder(rows);
+        long started = System.nanoTime();
+        int pumped = 0;
+        int refused = 0;
+        boolean faulted = false;
+        for (int index = 0; index < seats.size(); index++) {
+            if (retention != null && retention.faultMarked()) {
+                Component debt = null;
+                for (int tail = index; tail < seats.size(); tail++) {
+                    debt = retainUnstarted(debt, (NativePumpRow) seats.get(tail), wave, registry);
+                }
+                faulted = true;
+                break;
+            }
+            NativePumpRow seat = (NativePumpRow) seats.get(index);
+            try {
+                var result = NativeWritePump.run(List.of(seat));
+                pumped += result.pumped();
+                refused += result.refused();
+                faulted |= result.faulted();
+            } catch (RuntimeException failure) {
+                if (retention == null || !retention.faultMarked() || !seat.recordedPartial()) {
+                    throw failure;
+                }
+                pumped++;
+                faulted = true;
+            }
+        }
+        return new NativeWritePump.Result(faulted || (retention != null && retention.faultMarked()),
+            pumped, refused, System.nanoTime() - started);
+    }
+
+    private static Component retainUnstarted(Component debt, NativePumpRow seat, NativeReadWave<Path> wave,
+            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry) {
+        var row = seat.deferredRow();
+        var admission = seat.admission();
+        if (debt == null) {
+            var position = admission.entry().seat();
+            debt = new Component(wave, position.worldId(), admission.entry().worldEpoch(),
+                position.planSequence(), 0L, row.phase().tick, registry, 0L);
+            retainFaulted(debt);
+        }
+        debt.unadmittedObligations.add(row);
+        debt.admissionByRow.put(row, admission);
+        var identity = admission.identity();
+        debt.order.add(NativeComponentIdentity.entityKey(identity.worldId(), identity.worldEpoch(),
+            identity.uuidHigh(), identity.uuidLow(), identity.generation(), identity.updateTick()));
+        return debt;
+    }
+
+    private record BatchAccounting(NativeReadWave.Witness witness, int planned, int plannedOrdinary,
+                                   long readNanos, long planNanos, long tick) {
+        void finish(int rows, int pumped, int refused, boolean faulted, long writeNanos) {
+            var result = new NativeWritePump.Result(faulted, pumped, refused, writeNanos);
+            record(TOTALS, witness, result, rows, planned, plannedOrdinary, 0, 0,
+                plannedOrdinary, readNanos, planNanos, tick);
+        }
+    }
+
+    private static final class OrderedWriterBatch {
+        private static final int SEATS_PER_PASS = 8;
+        private final ServerAiStepPrefixProgram.LevelFrame frame;
+        private final WorkerPool pool;
+        private final NativeReadWave<Path> wave;
+        private final WriteWaveRetention retention;
+        private final List<NativePumpRow> seats;
+        private final BatchAccounting accounting;
+        private final NativeReadToken cancel = new NativeReadToken();
+        private final long started = System.nanoTime();
+        private int next;
+        private int pumped;
+        private int refused;
+        private boolean faulted;
+        private Throwable seatFailure;
+        private Component unstarted;
+
+        OrderedWriterBatch(ServerAiStepPrefixProgram.LevelFrame frame, WorkerPool pool,
+                           NativeReadWave<Path> wave, WriteWaveRetention retention,
+                           List<NativePumpRow> seats, BatchAccounting accounting) {
+            this.frame = frame;
+            this.pool = pool;
+            this.wave = wave;
+            this.retention = retention;
+            this.seats = seats;
+            this.accounting = accounting;
+        }
+
+        boolean advance() {
+            return advance(null);
+        }
+
+        private boolean advance(java.util.function.BooleanSupplier settleExit) {
+            // A physical exit settles the current seat before the next seat can enter.
+            int remaining = SEATS_PER_PASS;
+            if (cancel.cancelled() && frame.failure == null) {
+                frame.fail(new java.util.concurrent.CancellationException("the native writer batch was cancelled"));
+            }
+            if (settleExit != null) {
+                if (settleExit.getAsBoolean()) return false;
+                remaining--;
+            }
+            while (remaining-- > 0 && next < seats.size()) {
+                NativePumpRow seat = seats.get(next++);
+                if (frame.failure != null || seatFailure != null || retention.faultMarked()) {
+                    retainUnstarted(seat);
+                    discard(seat);
+                } else if (start(seat)) {
+                    return false;
+                }
+            }
+            if (next < seats.size()) {
+                frame.readyWriterStep(this::advance);
+                return false;
+            }
+            finish();
+            return true;
+        }
+
+        private boolean start(NativePumpRow seat) {
+            WriteWaveBorrow scope = null;
+            boolean submitted = false;
+            try {
+                scope = WriteWaveBorrow.begin(retention);
+                if (!seat.begin()) {
+                    refused++;
+                    faulted = true;
+                } else if (!seat.applyPhaseA() || !seat.prefixClean()) {
+                    faulted = true;
+                    captureSeatFailure(seat);
+                } else if (seat.canUseAiWriter() && seat.captureAiWriter()) {
+                    OwnerToken token = seat.writerToken(retention);
+                    if (token == null) {
+                        throw new IllegalStateException("the AI writer lost its original actor grant");
+                    }
+                    seat.detachAiWriter();
+                    submit(seat, token);
+                    submitted = true;
+                } else {
+                    submitted = finishOrSubmitPair(seat, seat.applyPhaseB(retention));
+                }
+            } catch (RuntimeException | Error failure) {
+                if (seat.begun()) {
+                    seat.faultAiWriter(failure);
+                    rememberSeatFailure(failure);
+                } else {
+                    frame.fail(failure);
+                    retainUnstarted(seat);
+                }
+            } finally {
+                if (!submitted && seat.begun()) {
+                    finishSeat(seat);
+                } else if (!submitted) {
+                    discard(seat);
+                }
+                closeBorrow(scope);
+            }
+            return submitted;
+        }
+
+        private void submit(NativePumpRow seat, OwnerToken token) {
+            var result = new java.util.concurrent.atomic.AtomicReference<Throwable>(
+                new IllegalStateException("the AI writer never entered"));
+            var handle = pool.submitGeneric(ignored -> {
+                try {
+                    seat.writeAiLocal(retention, token);
+                    result.set(null);
+                } catch (RuntimeException | Error failure) {
+                    result.set(failure);
+                    throw failure;
+                }
+            }, cancel, () -> {
+                frame.readyWriterStep(() -> advance(() -> finishWriter(seat, result.get(),
+                    () -> seat.resumeAiWriter(retention, token))));
+                frame.wakeOwner.run();
+            });
+            if (handle == null) {
+                throw new IllegalStateException("the AI writer was refused");
+            }
+        }
+
+        private boolean finishOrSubmitPair(NativePumpRow seat, boolean applied) {
+            faulted |= !applied;
+            captureSeatFailure(seat);
+            var pair = seat.pendingGossip();
+            if (seatFailure != null || pair == null) return false;
+            seat.detachAiWriter();
+            submitPair(seat, pair);
+            return true;
+        }
+
+        private void submitPair(NativePumpRow seat, VillagerGossipProgram.Pair pair) {
+            var exits = new java.util.concurrent.atomic.AtomicInteger();
+            var firstFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            var secondFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            Runnable finished = () -> {
+                if (exits.incrementAndGet() == 2) {
+                    frame.readyWriterStep(() -> advance(() -> finishWriter(seat,
+                        Component.combine(firstFailure.get(), secondFailure.get()),
+                        () -> seat.resumeGossip(retention, pair.firstToken()))));
+                    frame.wakeOwner.run();
+                }
+            };
+            if (!pool.submitPair(pairAction(pair, pair.firstToken(), pair.first(), firstFailure, finished),
+                pairAction(pair, pair.secondToken(), pair.second(), secondFailure, finished))) {
+                throw new IllegalStateException("the native gossip writer pair was refused");
+            }
+        }
+
+        private WorkerPool.PairAction pairAction(VillagerGossipProgram.Pair pair, OwnerToken token,
+                Runnable write, java.util.concurrent.atomic.AtomicReference<Throwable> outcome, Runnable finished) {
+            NativeReadToken actionCancel = new NativeReadToken(cancel);
+            outcome.set(new java.util.concurrent.CancellationException("the native gossip store did not enter"));
+            return new WorkerPool.PairAction(ignored -> {
+                try {
+                    write.run();
+                    outcome.set(null);
+                } catch (RuntimeException | Error failure) {
+                    outcome.set(failure);
+                    throw failure;
+                }
+            }, actionCancel, () -> {
+                try {
+                    pair.physicalExit(token);
+                } catch (RuntimeException | Error failure) {
+                    outcome.set(Component.combine(outcome.get(), failure));
+                } finally {
+                    finished.run();
+                }
+            });
+        }
+
+        private boolean finishWriter(NativePumpRow seat, Throwable failure,
+                                     java.util.function.BooleanSupplier resume) {
+            Throwable cause = Component.combine(frame.failure, failure);
+            WriteWaveBorrow scope = null;
+            boolean submitted = false;
+            try {
+                if (cause == null) {
+                    scope = WriteWaveBorrow.begin(retention);
+                    submitted = finishOrSubmitPair(seat, resume.getAsBoolean());
+                }
+            } catch (RuntimeException | Error thrown) {
+                cause = Component.combine(cause, thrown);
+            } finally {
+                try {
+                    if (cause != null) {
+                        seat.faultAiWriter(cause);
+                        rememberSeatFailure(cause);
+                    }
+                    if (!submitted) finishSeat(seat);
+                } finally {
+                    closeBorrow(scope);
+                }
+            }
+            return submitted;
+        }
+
+        private void captureSeatFailure(NativePumpRow seat) {
+            Throwable failure = seat.writerFailure();
+            if (failure != null) {
+                rememberSeatFailure(failure);
+            }
+        }
+
+        private void rememberSeatFailure(Throwable failure) {
+            faulted = true;
+            seatFailure = Component.combine(seatFailure, failure);
+        }
+
+        private void finishSeat(NativePumpRow seat) {
+            pumped++;
+            try {
+                seat.complete();
+            } catch (RuntimeException | Error failure) {
+                frame.fail(failure);
+            } finally {
+                discard(seat);
+            }
+        }
+
+        private void closeBorrow(WriteWaveBorrow scope) {
+            try {
+                if (scope != null) {
+                    WriteWaveBorrow.end(scope);
+                }
+            } catch (RuntimeException | Error failure) {
+                frame.fail(failure);
+                cancel.cancel();
+            }
+        }
+
+        private void retainUnstarted(NativePumpRow seat) {
+            unstarted = NativeEntityPump.retainUnstarted(unstarted, seat, wave, retention.registry());
+        }
+
+        private void discard(NativePumpRow seat) {
+            Throwable failure = OwnerControlledWorkerScope.closeSteps(null,
+                () -> NativeNeighborStage.discard(seat.stageKey()), () -> NativeGoalStage.discard(seat.stageKey()));
+            if (failure != null) {
+                frame.fail(failure);
+            }
+        }
+
+        private void finish() {
+            boolean partial = retention.faultMarked();
+            try {
+                retention.finish(partial);
+            } catch (RuntimeException | Error failure) {
+                frame.fail(failure);
+            }
+            if (unstarted != null) {
+                unstarted.failure = frame.failure != null ? frame.failure : seatFailure;
+            }
+            try {
+                accounting.finish(seats.size(), pumped, refused, faulted || partial || frame.failure != null,
+                    System.nanoTime() - started);
+                frame.writerFaulted = faulted || partial;
+            } finally {
+                PENDING_WRITER_BATCHES.decrementAndGet();
+            }
         }
     }
 
@@ -802,6 +1146,7 @@ final class NativeEntityPump {
                 new java.util.ArrayList<>();
             java.util.Set<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain>
                 seen = new java.util.HashSet<>();
+            var actorDeclarations = actorDeclarations(frozenPlan.graph(), context.primarySite().siteId());
             for (ServerThreadOwnerPhase.DeferredRow row : controlled) {
                 var admission = admissions.get(row);
                 var key = new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry
@@ -811,8 +1156,7 @@ final class NativeEntityPump {
                 if (!seen.add(key)) {
                     continue;
                 }
-                if (!declaredActor(frozenPlan.graph(), admission.entry().nodeKey(), key.worldId(),
-                    key.domainId(), context.primarySite().siteId())) {
+                if (!actorDeclarations.contains(key)) {
                     faulted = true;
                     throw new IllegalStateException(
                         "a native actor has no matching frozen owner demand");
@@ -883,15 +1227,20 @@ final class NativeEntityPump {
             finalizeCleanup(failure);
         }
 
-        /** Settles the retention once and arms the physical-exit terminal. It never marks settled and
-         * never releases a lease while a read is still running: the {@link NativeReadWave#onClosed}
-         * hook settles when the last read has really exited. Any failure is kept on the component and
-         * closes the parent account PARTIAL, never swallowed and never faked as a clean settle. */
+        /** Arms physical close before settling component rights and obligations. */
         private void finalizeCleanup(Throwable sinkFailure) {
             if (sinkFailure != null) {
                 faulted = true;
                 failure = combine(failure, sinkFailure);
             }
+            if (settled || !closeArmed.compareAndSet(false, true)) {
+                return;
+            }
+            wave.onClosed(() -> OwnerHostEventDispatch.enqueueCompletion(this::settleClosedWave));
+            wave.close();
+        }
+
+        private void settleClosedWave() {
             if (retentionSettled.compareAndSet(false, true)) {
                 if (faulted || overdue) {
                     for (ServerThreadOwnerPhase.DeferredRow row : unstarted()) {
@@ -923,20 +1272,13 @@ final class NativeEntityPump {
                     }
                 }
             }
-            if (settled || !closeArmed.compareAndSet(false, true)) {
-                return;
-            }
-            // The hook runs on the thread that physically closes the wave; it only settles the
-            // component's accounting and tracking, never a world/owner mutation.
-            wave.onClosed(this::markSettled);
-            wave.close();
+            markSettled();
         }
 
         private synchronized void markSettled() {
             if (settled) {
                 return;
             }
-            settled = true;
             io.izzel.arclight.common.prts.kernel.jobs.WorkAccount account = parentAccount;
             String unit = parentUnit;
             if (account != null && unit != null) {
@@ -945,7 +1287,6 @@ final class NativeEntityPump {
                     : io.izzel.arclight.common.prts.kernel.jobs.WorkAccount.Outcome.DONE,
                     faulted ? "component-fault" : "component-done");
             }
-            PENDING_COMPONENTS.remove(this);
             if (retentionFailed || effectRetained || !unadmittedObligations.isEmpty()) {
                 // An unresolved retention or an unknown effect prefix still owns isolated tokens:
                 // keep the component for right tracking so the actors stay quarantined and the next
@@ -953,6 +1294,8 @@ final class NativeEntityPump {
                 // being closed is not the same as the fault being resolved.
                 RETAINED_FAULTS.add(this);
             }
+            settled = true;
+            PENDING_COMPONENTS.remove(this);
         }
 
         /** Cancels every pending graph node after a partial start; the physical reads still exit on
@@ -1026,7 +1369,7 @@ final class NativeEntityPump {
             if (base == null) {
                 return extra;
             }
-            if (base != extra) {
+            if (extra != null && base != extra) {
                 base.addSuppressed(extra);
             }
             return base;
@@ -1100,7 +1443,7 @@ final class NativeEntityPump {
             }
             String domain = "entity-state:" + identity.uuidHigh() + ":" + identity.uuidLow() + ":"
                 + identity.generation();
-            int seat = seatOf(plan, worldId, domain);
+            int seat = OwnerControlledWrite.positionOf(plan, worldId, domain);
             if (seat < 0) {
                 continue;
             }
@@ -1260,7 +1603,7 @@ final class NativeEntityPump {
         long uuidLow = identity.uuidLow();
         long generation = identity.generation();
         String domain = "entity-state:" + uuidHigh + ":" + uuidLow + ":" + generation;
-        int seat = seatOf(plan, worldId, domain);
+        int seat = OwnerControlledWrite.positionOf(plan, worldId, domain);
         if (seat < 0) {
             return null;
         }
@@ -1357,17 +1700,6 @@ final class NativeEntityPump {
             });
         return new Component.Issued(entityKey, rowKey, stageKey, seat, domain, frozenPlan,
             frozenTerrain, ordinary);
-    }
-
-    private static int seatOf(io.izzel.arclight.common.prts.kernel.plan.TickPlan plan, String worldId,
-                              String domain) {
-        for (io.izzel.arclight.common.prts.kernel.plan.TickPlan.CommitStep step : plan.commitOrder()) {
-            if (step.worldId().equals(worldId) && step.domainId().equals("entity")
-                && step.nodeKey().equals(domain)) {
-                return step.position();
-            }
-        }
-        return -1;
     }
 
     private static LiveRowSnapshot snapshot(Mob mob, EntityRowIdentity identity, long generation,
@@ -1469,6 +1801,9 @@ final class NativeEntityPump {
 
     /** Whether the runtime still owes a physical read or an owner-side settlement. */
     static boolean hasPendingComponents() {
+        if (PENDING_WRITER_BATCHES.get() != 0) {
+            return true;
+        }
         for (Component component : PENDING_COMPONENTS) {
             if (!component.settled) {
                 return true;
@@ -1523,36 +1858,29 @@ final class NativeEntityPump {
         return false;
     }
 
-    /** Whether the frozen graph declares this actor's exact object write to the expected site. A
-     * candidate is created only for a matched declaration; an unmatched row is refused. */
-    static boolean declaredActor(io.izzel.arclight.common.prts.kernel.jobs.JobGraph graph,
-                                 String expectedNodeKey, String worldId, String domainId,
-                                 String siteId) {
-        if (graph == null || expectedNodeKey == null || worldId == null || domainId == null
-            || siteId == null) {
-            return false;
-        }
+    static void settleWriteWave(
+            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention retention,
+            Throwable bodyFailure, Throwable cleanupFailure) {
+        // A refused begin faults the batch without leaving any new effect to isolate.
+        retention.finish(bodyFailure != null || cleanupFailure != null);
+    }
+
+    /** Indexes only the object writes a frozen node declares for its own actor and owner site. */
+    static Set<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain>
+    actorDeclarations(io.izzel.arclight.common.prts.kernel.jobs.JobGraph graph, String siteId) {
+        var domains = new java.util.HashSet<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain>();
         for (var node : graph.nodes()) {
-            // Only the exact frozen node may authorize its own actor domain; the node key must be
-            // the domain id as well, so another node declaring the same demand cannot grant it.
-            if (!worldId.equals(node.worldId()) || !expectedNodeKey.equals(node.key())
-                || !domainId.equals(node.key())) {
-                continue;
-            }
-            for (io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.OwnerDemand demand
-                : node.ownerDemands()) {
-                if (worldId.equals(demand.worldId())
-                    && demand.level()
-                        == io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT
-                    && domainId.equals(demand.domainId())
-                    && demand.holderKind()
-                        == io.izzel.arclight.common.prts.kernel.auth.HolderKind.REGISTERED
+            for (var demand : node.ownerDemands()) {
+                if (node.worldId().equals(demand.worldId()) && node.key().equals(demand.domainId())
+                    && demand.level() == io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT
+                    && demand.holderKind() == io.izzel.arclight.common.prts.kernel.auth.HolderKind.REGISTERED
                     && siteId.equals(demand.holderSiteId())) {
-                    return true;
+                    domains.add(new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain(
+                        demand.worldId(), demand.level(), demand.domainId()));
                 }
             }
         }
-        return false;
+        return domains;
     }
 
     private static NativeReadWave.Dispatch dispatch(SharedRuntime runtime) {
@@ -1693,9 +2021,19 @@ final class NativeEntityPump {
         private final java.util.concurrent.atomic.AtomicBoolean cancelled =
             new java.util.concurrent.atomic.AtomicBoolean();
 
+        private final NativeReadToken parent;
+
+        NativeReadToken() {
+            this(null);
+        }
+
+        NativeReadToken(NativeReadToken parent) {
+            this.parent = parent;
+        }
+
         @Override
         public boolean cancelled() {
-            return cancelled.get();
+            return cancelled.get() || (parent != null && parent.cancelled());
         }
 
         @Override
