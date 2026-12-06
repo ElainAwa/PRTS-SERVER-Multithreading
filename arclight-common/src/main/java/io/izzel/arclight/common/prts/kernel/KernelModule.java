@@ -1444,14 +1444,20 @@ public final class KernelModule {
             declarationRefusals++;
             return;
         }
-        List<FrozenDeclarations.Assignment> places = new ArrayList<>();
-        for (TickPlan.CommitStep step : plan.commitOrder()) {
+        List<TickPlan.CommitStep> commitOrder = plan.commitOrder();
+        List<FrozenDeclarations.Assignment> places = new ArrayList<>(commitOrder.size());
+        for (TickPlan.CommitStep step : commitOrder) {
             places.add(new FrozenDeclarations.Assignment(step.worldId(), step.domainId(),
                 step.nodeKey(), step.position()));
         }
-        List<FrozenDeclarations.Candidate> handed =
-            new ArrayList<>(pipelineJobs.candidateDeclarations());
-        handed.addAll(demandShadows.candidatesOf(demandShadows.lastCandidates()));
+        List<FrozenDeclarations.Candidate> pipelineCandidates = pipelineJobs.candidateDeclarations();
+        List<FrozenDeclarations.Candidate> shadowCandidates =
+            demandShadows.candidatesOf(demandShadows.lastCandidates());
+        int totalCandidates = pipelineCandidates.size() + shadowCandidates.size()
+            + (aiCandidates == null ? 0 : aiCandidates.size());
+        List<FrozenDeclarations.Candidate> handed = new ArrayList<>(totalCandidates);
+        handed.addAll(pipelineCandidates);
+        handed.addAll(shadowCandidates);
         if (aiCandidates != null) {
             handed.addAll(aiCandidates);
         }

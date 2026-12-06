@@ -345,7 +345,7 @@ public final class PrtsConfigManager {
         numbers.put("retry-budget", new IntSetting(2, 0, 16));
         numbers.put("worker-count", new IntSetting(0, 0, 16));
         numbers.put("commit-lanes", new IntSetting(0, 0, 16));
-        numbers.put("worker-queue-cap", new IntSetting(32, 1, 256));
+        numbers.put("worker-queue-cap", new IntSetting(32, 1, 4096));
         numbers.put("worker-batch-chunks", new IntSetting(4, 1, 64));
         numbers.put("worker-deadline-grace-ms", new IntSetting(0, 0, 1000));
         numbers.put("worker-retry-budget", new IntSetting(1, 0, 2));

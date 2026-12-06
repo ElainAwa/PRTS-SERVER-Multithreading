@@ -123,6 +123,9 @@ public final class OwnerHostEventDispatch {
     /** Dispatches every queued event on the calling (host) thread; one failing event does not hide
      * the others and the original throwable travels back to its worker. */
     public static void service() {
+        if (REQUESTS.isEmpty() && CALLS.isEmpty()) {
+            return;
+        }
         Boolean previous = ON_HOST.get();
         Request request;
         while ((request = REQUESTS.poll()) != null) {

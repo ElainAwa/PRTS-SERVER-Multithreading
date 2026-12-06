@@ -51,22 +51,23 @@ public final class EntityDeclarationIntake {
         KernelModule module = KernelModule.instance();
         String siteId = module.ownerContext().primarySite().siteId();
         long worldEpoch = module.guard().worldEpochs().epochOf(worldId);
+        String worldScope = "world:" + worldId;
+        List<JobDeclaration.DomainRef> entityRef =
+            List.of(new JobDeclaration.DomainRef(worldId, "entity", 0));
+        EntityObjectGenerations generations = EntityObjectGenerations.shared();
         List<JobDeclaration> declarations = new ArrayList<>(current.selected().size());
         List<FrozenDeclarations.Candidate> candidates = new ArrayList<>(current.selected().size());
         for (Mob villager : current.selected()) {
-            long uuidHigh = villager.getUUID().getMostSignificantBits();
-            long uuidLow = villager.getUUID().getLeastSignificantBits();
-            long generation = EntityObjectGenerations.shared()
-                .generationOf(worldId, uuidHigh, uuidLow);
-            String domain = FrozenDeclarations.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow
-                + ":" + generation;
+            java.util.UUID uuid = villager.getUUID();
+            EntityObjectGenerations.Entry entry = generations.entryOf(worldId, uuid);
+            String domain = entry != null ? entry.entityStateKey()
+                : FrozenDeclarations.ENTITY_STATE_PREFIX + uuid.getMostSignificantBits() + ":"
+                    + uuid.getLeastSignificantBits() + ":0";
             int chunkX = ((int) Math.floor(villager.getX())) >> 4;
             int chunkZ = ((int) Math.floor(villager.getZ())) >> 4;
             long packedChunk = net.minecraft.world.level.ChunkPos.asLong(chunkX, chunkZ);
             declarations.add(new JobDeclaration(domain, 0L, worldId, "entity", 0, List.of(), 0,
-                "world:" + worldId, "world:" + worldId,
-                List.of(new JobDeclaration.DomainRef(worldId, "entity", 0)),
-                List.of(new JobDeclaration.DomainRef(worldId, "entity", 0)),
+                worldScope, worldScope, entityRef, entityRef,
                 ShareClass.ENTITY, JobDeclaration.SiteClass.PARALLEL, 0, 1,
                 List.of(new JobDeclaration.OwnerDemand(worldId, WriteLevel.OBJECT, domain,
                     HolderKind.REGISTERED, siteId, 2)),

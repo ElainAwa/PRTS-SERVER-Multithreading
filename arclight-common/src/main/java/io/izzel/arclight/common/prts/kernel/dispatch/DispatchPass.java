@@ -294,8 +294,7 @@ public final class DispatchPass {
         public static Policy resolve() {
             int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
             int workers = workerCount(KernelSettings.workerCountDeclared(), cores);
-            int queueCap = OwnerScale.workerQueueCap(
-                KernelSettings.clamp(KernelSettings.workerQueueCap(), 1, QUEUE_CAP_MAX), workers);
+            int queueCap = OwnerScale.workerQueueCap(KernelSettings.workerQueueCap(), workers);
             int chunks = KernelSettings.clamp(KernelSettings.workerBatchChunks(), 1, BATCH_CHUNKS_MAX);
             int grace = KernelSettings.clamp(KernelSettings.workerDeadlineGraceMs(), 0,
                 DEADLINE_GRACE_MS_MAX);

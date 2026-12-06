@@ -300,7 +300,7 @@ public final class FrozenDeclarations {
         }
         List<Candidate> declared = candidates == null ? List.of() : candidates;
         List<Assignment> places = assignments == null ? List.of() : assignments;
-        Map<NodeKey, Candidate> byNode = new LinkedHashMap<>();
+        Map<NodeKey, Candidate> byNode = new LinkedHashMap<>(Math.max(16, declared.size() * 2));
         for (Candidate candidate : declared) {
             if (candidate == null) {
                 continue;
@@ -314,7 +314,7 @@ public final class FrozenDeclarations {
             }
         }
         Map<NodeKey, Integer> roles = rolesOf(places);
-        Map<Seat, Entry> sealed = new LinkedHashMap<>();
+        Map<Seat, Entry> sealed = new LinkedHashMap<>(Math.max(16, places.size() * 2));
         for (Assignment place : places) {
             NodeKey node = keyOf(place.worldId(), place.domainId(), place.nodeKey());
             Candidate candidate = byNode.get(node);
@@ -385,15 +385,38 @@ public final class FrozenDeclarations {
     /** The one-based rank every declared node carries, assigned after sorting the places by world,
      * domain and node key; a node named twice keeps its first rank. */
     public static Map<NodeKey, Integer> rolesOf(List<Assignment> places) {
-        Map<NodeKey, Integer> roles = new LinkedHashMap<>();
-        List<Assignment> ordered = new ArrayList<>(places == null ? List.<Assignment>of() : places);
-        ordered.sort(Comparator.comparing(Assignment::worldId).thenComparing(Assignment::domainId)
-            .thenComparing(Assignment::nodeKey));
+        if (places == null || places.isEmpty()) {
+            return new LinkedHashMap<>();
+        }
+        boolean sorted = true;
+        Assignment previous = null;
+        for (Assignment place : places) {
+            if (previous != null && compareAssignment(previous, place) > 0) {
+                sorted = false;
+                break;
+            }
+            previous = place;
+        }
+        List<Assignment> ordered = places;
+        if (!sorted) {
+            ordered = new ArrayList<>(places);
+            ordered.sort(FrozenDeclarations::compareAssignment);
+        }
+        Map<NodeKey, Integer> roles = new LinkedHashMap<>(Math.max(16, ordered.size() * 2));
         for (Assignment place : ordered) {
             roles.putIfAbsent(keyOf(place.worldId(), place.domainId(), place.nodeKey()),
                 roles.size() + 1);
         }
         return roles;
+    }
+
+    private static int compareAssignment(Assignment left, Assignment right) {
+        int cmp = left.worldId().compareTo(right.worldId());
+        if (cmp != 0) {
+            return cmp;
+        }
+        cmp = left.domainId().compareTo(right.domainId());
+        return cmp != 0 ? cmp : left.nodeKey().compareTo(right.nodeKey());
     }
 
     private static NodeKey keyOf(String worldId, String domainId, String nodeKey) {

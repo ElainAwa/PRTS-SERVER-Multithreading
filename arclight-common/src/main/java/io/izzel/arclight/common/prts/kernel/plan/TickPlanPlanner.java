@@ -166,16 +166,26 @@ public final class TickPlanPlanner {
         }
 
         List<Long> topologicalOrder = new ArrayList<>(graph.order());
-        List<TickPlan.CommitStep> commitOrder = new ArrayList<>();
+        List<TickPlan.CommitStep> commitOrder = new ArrayList<>(graph.nodes().size() + graph.splitIntents());
         int position = 0;
-        for (String world : worldOrder(input.worlds(), graph)) {
-            List<JobGraph.Node> ofWorld = new ArrayList<>();
+        List<String> orderedWorlds = worldOrder(input.worlds(), graph);
+        for (String world : orderedWorlds) {
+            List<JobGraph.Node> ofWorld = new ArrayList<>(orderedWorlds.size() == 1 ? graph.nodes().size() : 16);
+            boolean sorted = true;
+            int prevPosition = Integer.MIN_VALUE;
             for (JobGraph.Node node : graph.nodes()) {
                 if (node.worldId().equals(world)) {
+                    int nodePosition = node.position();
+                    if (nodePosition < prevPosition) {
+                        sorted = false;
+                    }
+                    prevPosition = nodePosition;
                     ofWorld.add(node);
                 }
             }
-            ofWorld.sort((left, right) -> Integer.compare(left.position(), right.position()));
+            if (!sorted) {
+                ofWorld.sort((left, right) -> Integer.compare(left.position(), right.position()));
+            }
             for (JobGraph.Node node : ofWorld) {
                 commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), node.domainId(),
                     node.key(), node.nodeId(), node.batchKind(), node.batchBound(), false));

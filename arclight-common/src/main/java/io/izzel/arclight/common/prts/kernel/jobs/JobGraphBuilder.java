@@ -212,14 +212,15 @@ public final class JobGraphBuilder {
     /** Counts the structural work of one dirty scan. Answers the number of changed nodes, or -1 when
      * the scan itself cannot finish inside its budget and the answer is unknown. */
     private static int dirtyScan(JobGraph previous, List<JobDeclaration> declarations, Work work) {
-        Map<String, JobGraph.Node> byKey = new LinkedHashMap<>();
+        int prevCount = previous.nodeCount();
+        Map<String, JobGraph.Node> byKey = new LinkedHashMap<>(Math.max(16, prevCount * 2));
         for (JobGraph.Node node : previous.nodes()) {
             if (!work.spend(1)) {
                 return -1;
             }
             byKey.put(node.key(), node);
         }
-        Set<String> seen = new LinkedHashSet<>();
+        Set<String> seen = new LinkedHashSet<>(Math.max(16, declarations.size() * 2));
         int changed = 0;
         int matched = 0;
         for (JobDeclaration declaration : declarations) {
@@ -324,7 +325,8 @@ public final class JobGraphBuilder {
     private static Freeze freeze(List<JobDeclaration> declarations, long tickIndex,
                                  long planSequence, long worldSetGeneration, int queueCap,
                                  Work work, PlanFanout fanout) {
-        List<JobDeclaration> input = new ArrayList<>();
+        int initialSize = declarations == null ? 0 : declarations.size();
+        List<JobDeclaration> input = new ArrayList<>(initialSize);
         for (JobDeclaration declaration : declarations == null ? List.<JobDeclaration>of()
             : declarations) {
             if (!work.spend(1)) {
@@ -340,7 +342,7 @@ public final class JobGraphBuilder {
                 "declarations=" + input.size() + " cap=" + cap, input.size());
         }
         int refused = 0;
-        Set<String> keys = new LinkedHashSet<>();
+        Set<String> keys = new LinkedHashSet<>(Math.max(16, input.size() * 2));
         for (JobDeclaration declaration : input) {
             if (!work.spend(1)) {
                 return exhausted(work);

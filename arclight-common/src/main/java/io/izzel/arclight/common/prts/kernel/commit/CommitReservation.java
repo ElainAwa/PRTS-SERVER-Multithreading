@@ -103,6 +103,9 @@ public final class CommitReservation {
     /** One prefix cursor per plan: the earlier seats each begin already accounts for, read once
      * instead of walking the whole declaration table for every row. */
     private final Map<String, SeatPrefix> seatPrefixes = new HashMap<>();
+    private String lastPrefixWorld;
+    private String lastPrefixDomain;
+    private SeatPrefix lastPrefix;
 
     /** The real state revision of one pair, read where a request is judged. A source that answers
      * {@link io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots#NOT_CARRIED} or another
@@ -128,7 +131,8 @@ public final class CommitReservation {
     private final it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<IdentityWitness.Obligation>
         obligations = new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>();
     private final Deque<TerminalEntry> ledger = new ArrayDeque<>();
-    private final Deque<Long> finished = new ArrayDeque<>();
+    private final it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet finished =
+        new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet(LEDGER_LIMIT + 8);
     /** The bounded record of settled faults: an obligation that could not be discharged stays
      * readable after its room and its ticket are gone. */
     private final Deque<Fault> faults = new ArrayDeque<>();
@@ -705,7 +709,7 @@ public final class CommitReservation {
             request.position())) {
             return Judged.refused(new Refusal(RejectCode.COMMIT_ORDER_VIOLATION, "duplicate-place"));
         }
-        for (CommitTicket.Terminal terminal : CommitTicket.Terminal.values()) {
+        for (CommitTicket.Terminal terminal : TERMINALS) {
             EffectStore.Effect variant = request.variantOf(terminal);
             if (variant == null || variant.effectRef() != identity.effectRef()
                 || EffectStore.normalizedRows(variant.rows()).size() != request.rows()) {
@@ -739,14 +743,15 @@ public final class CommitReservation {
     private static final java.util.concurrent.ConcurrentHashMap<ChargeKey, Long> CHARGE_BASES =
         new java.util.concurrent.ConcurrentHashMap<>();
 
+    private static final CommitTicket.Terminal[] TERMINALS = CommitTicket.Terminal.values();
+
     /** The column every terminal and note adds, priced once: the labels are the fixed terminal
      * names and {@link CommitTicket#NOTES}, so each charge is a constant of that pair. */
     private static final long[][] OUTCOME_CHARGES = outcomeCharges();
 
     private static long[][] outcomeCharges() {
-        CommitTicket.Terminal[] terminals = CommitTicket.Terminal.values();
-        long[][] charges = new long[terminals.length][CommitTicket.NOTES.size()];
-        for (CommitTicket.Terminal terminal : terminals) {
+        long[][] charges = new long[TERMINALS.length][CommitTicket.NOTES.size()];
+        for (CommitTicket.Terminal terminal : TERMINALS) {
             for (int note = 0; note < CommitTicket.NOTES.size(); note++) {
                 String text = CommitTicket.NOTES.get(note);
                 String label = text.isEmpty() ? terminal.name() : terminal.name() + "|" + text;
@@ -762,23 +767,40 @@ public final class CommitReservation {
     static CommitTicket.Covered covered(CommitTicket.ReserveRequest request) {
         long bytes = 0L;
         int records = 0;
-        for (CommitTicket.Terminal terminal : CommitTicket.Terminal.values()) {
+        String prevOp = null;
+        List<String> prevRows = null;
+        long prevBase = 0L;
+        int prevRecords = 0;
+        for (CommitTicket.Terminal terminal : TERMINALS) {
             EffectStore.Effect variant = request.variantOf(terminal);
-            List<String> content = EffectStore.normalizedRows(variant.rows());
-            records = Math.max(records, content.size());
-            // The outcome only adds one column to a charge whose rest is fixed by the rows, so the
-            // base is priced once per variant and each note only adds its own column.
-            ChargeKey chargeKey = new ChargeKey(variant.operationKind(), content);
-            Long cachedBase = CHARGE_BASES.get(chargeKey);
+            String op = variant.operationKind();
+            List<String> rawRows = variant.rows();
             long base;
-            if (cachedBase != null) {
-                base = cachedBase;
+            int variantRecords;
+            if (prevOp != null && prevOp.equals(op) && prevRows.equals(rawRows)) {
+                base = prevBase;
+                variantRecords = prevRecords;
             } else {
-                base = EffectStore.chargeBase(variant.operationKind(), content);
-                if (CHARGE_BASES.size() < CHARGE_BASE_CAP) {
-                    CHARGE_BASES.putIfAbsent(chargeKey, base);
+                List<String> content = EffectStore.normalizedRows(rawRows);
+                variantRecords = content.size();
+                // The outcome only adds one column to a charge whose rest is fixed by the rows, so
+                // the base is priced once per variant and each note only adds its own column.
+                ChargeKey chargeKey = new ChargeKey(op, content);
+                Long cachedBase = CHARGE_BASES.get(chargeKey);
+                if (cachedBase != null) {
+                    base = cachedBase;
+                } else {
+                    base = EffectStore.chargeBase(op, content);
+                    if (CHARGE_BASES.size() < CHARGE_BASE_CAP) {
+                        CHARGE_BASES.putIfAbsent(chargeKey, base);
+                    }
                 }
+                prevOp = op;
+                prevRows = rawRows;
+                prevBase = base;
+                prevRecords = variantRecords;
             }
+            records = Math.max(records, variantRecords);
             for (long outcomeCharge : OUTCOME_CHARGES[terminal.ordinal()]) {
                 bytes = Math.max(bytes, base + outcomeCharge);
             }
@@ -876,6 +898,10 @@ public final class CommitReservation {
 
     private SeatPrefix seatPrefix(FrozenDeclarations declarations, String worldId, String domainId,
                                   long planSequence) {
+        if (lastPrefix != null && lastPrefix.declarations == declarations
+            && worldId.equals(lastPrefixWorld) && domainId.equals(lastPrefixDomain)) {
+            return lastPrefix;
+        }
         // One prefix per world and domain, replaced when the freeze changes: a plan number in the
         // key would keep the whole declaration table of every tick alive until the next reset.
         String key = worldId + "\u0000" + domainId;
@@ -884,6 +910,9 @@ public final class CommitReservation {
             prefix = new SeatPrefix(declarations, worldId, domainId, planSequence);
             seatPrefixes.put(key, prefix);
         }
+        lastPrefixWorld = worldId;
+        lastPrefixDomain = domainId;
+        lastPrefix = prefix;
         return prefix;
     }
 
@@ -896,7 +925,9 @@ public final class CommitReservation {
     }
 
     private void unaccountSeat(String worldId, String domainId, long planSequence, int position) {
-        SeatPrefix prefix = seatPrefixes.get(worldId + "\u0000" + domainId);
+        SeatPrefix prefix = lastPrefix != null && worldId.equals(lastPrefixWorld)
+            && domainId.equals(lastPrefixDomain)
+            ? lastPrefix : seatPrefixes.get(worldId + "\u0000" + domainId);
         if (prefix != null && prefix.planSequence == planSequence) {
             prefix.unaccount(position);
         }
@@ -912,29 +943,54 @@ public final class CommitReservation {
         private final FrozenDeclarations.Entry[] entries;
         private final boolean[] accounted;
         private int cursor;
+        private int accountHint;
 
         private SeatPrefix(FrozenDeclarations declarations, String worldId, String domainId,
                            long planSequence) {
             this.declarations = declarations;
             this.planSequence = planSequence;
-            TreeMap<Integer, FrozenDeclarations.Entry> ordered = new TreeMap<>();
+            List<FrozenDeclarations.Entry> matched = new ArrayList<>();
+            boolean strictlyAscending = true;
+            int prevPos = Integer.MIN_VALUE;
             for (FrozenDeclarations.Entry entry : declarations.entries()) {
                 FrozenDeclarations.Seat seat = entry.seat();
                 if (seat == null || seat.planSequence() != planSequence
                     || !seat.worldId().equals(worldId) || !seat.domainId().equals(domainId)) {
                     continue;
                 }
-                ordered.putIfAbsent(seat.position(), entry);
+                int pos = seat.position();
+                if (pos <= prevPos) {
+                    strictlyAscending = false;
+                }
+                prevPos = pos;
+                matched.add(entry);
             }
-            this.positions = new int[ordered.size()];
-            this.entries = new FrozenDeclarations.Entry[ordered.size()];
-            this.accounted = new boolean[ordered.size()];
-            int index = 0;
-            for (Map.Entry<Integer, FrozenDeclarations.Entry> entry : ordered.entrySet()) {
-                this.positions[index] = entry.getKey();
-                this.entries[index] = entry.getValue();
-                this.accounted[index] = accountsNow(index);
-                index++;
+            if (strictlyAscending) {
+                int size = matched.size();
+                this.positions = new int[size];
+                this.entries = new FrozenDeclarations.Entry[size];
+                this.accounted = new boolean[size];
+                for (int index = 0; index < size; index++) {
+                    FrozenDeclarations.Entry entry = matched.get(index);
+                    this.positions[index] = entry.seat().position();
+                    this.entries[index] = entry;
+                    this.accounted[index] = accountsNow(index);
+                }
+            } else {
+                TreeMap<Integer, FrozenDeclarations.Entry> ordered = new TreeMap<>();
+                for (FrozenDeclarations.Entry entry : matched) {
+                    ordered.putIfAbsent(entry.seat().position(), entry);
+                }
+                this.positions = new int[ordered.size()];
+                this.entries = new FrozenDeclarations.Entry[ordered.size()];
+                this.accounted = new boolean[ordered.size()];
+                int index = 0;
+                for (Map.Entry<Integer, FrozenDeclarations.Entry> entry : ordered.entrySet()) {
+                    this.positions[index] = entry.getKey();
+                    this.entries[index] = entry.getValue();
+                    this.accounted[index] = accountsNow(index);
+                    index++;
+                }
             }
         }
 
@@ -947,6 +1003,9 @@ public final class CommitReservation {
         }
 
         private boolean hasLiveTicket(FrozenDeclarations.Seat seat) {
+            if (tickets.isEmpty()) {
+                return false;
+            }
             for (CommitTicket ticket : tickets.values()) {
                 if (ticket.planSequence() == seat.planSequence()
                     && ticket.position() == seat.position()
@@ -959,9 +1018,16 @@ public final class CommitReservation {
         }
 
         private void account(int position) {
+            int hint = accountHint;
+            if (hint < positions.length && positions[hint] == position) {
+                accounted[hint] = true;
+                accountHint = hint + 1;
+                return;
+            }
             int index = java.util.Arrays.binarySearch(positions, position);
             if (index >= 0) {
                 accounted[index] = true;
+                accountHint = index + 1;
             }
         }
 
@@ -972,6 +1038,7 @@ public final class CommitReservation {
                 // A seat given back may sit behind the scan point again: a later place must still
                 // see it as pending, not as a seat this begin already accounted for.
                 cursor = Math.min(cursor, index);
+                accountHint = Math.min(accountHint, index);
             }
         }
 
@@ -1120,8 +1187,10 @@ public final class CommitReservation {
         remember(ticket.ticketId());
         handOver(ticket.ticketId());
         finalized++;
-        UpdateIdentityTrace.line("terminal", "", "ticket=" + ticket.ticketId(),
-            "terminal=" + outcome.terminal(), "unit=" + outcome.unitCount());
+        if (UpdateIdentityTrace.on()) {
+            UpdateIdentityTrace.line("terminal", "", "ticket=" + ticket.ticketId(),
+                "terminal=" + outcome.terminal(), "unit=" + outcome.unitCount());
+        }
         int successBatch = outcome.terminal() == CommitTicket.Terminal.PUBLISHED ? 1 : 0;
         switch (outcome.terminal()) {
             case PUBLISHED -> {
@@ -1349,9 +1418,9 @@ public final class CommitReservation {
     }
 
     private void remember(long ticketId) {
-        finished.addLast(ticketId);
+        finished.add(ticketId);
         while (finished.size() > LEDGER_LIMIT) {
-            finished.removeFirst();
+            finished.removeFirstLong();
         }
     }
 
@@ -1390,6 +1459,9 @@ public final class CommitReservation {
         }
         int voided = giveBackUnpublished("VOIDED", "reset");
         seatPrefixes.clear();
+        lastPrefixWorld = null;
+        lastPrefixDomain = null;
+        lastPrefix = null;
         finished.clear();
         int publishing = publishing();
         resetDuringPublish += publishing;
@@ -1408,6 +1480,9 @@ public final class CommitReservation {
         closed = true;
         int givenBack = giveBackUnpublished("CLOSED", "close");
         seatPrefixes.clear();
+        lastPrefixWorld = null;
+        lastPrefixDomain = null;
+        lastPrefix = null;
         finished.clear();
         return new CloseResult(givenBack, pendings.size(), publishing());
     }

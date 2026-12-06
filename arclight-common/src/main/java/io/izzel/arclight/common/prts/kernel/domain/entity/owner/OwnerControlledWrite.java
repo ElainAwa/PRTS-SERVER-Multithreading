@@ -29,11 +29,6 @@ public final class OwnerControlledWrite {
 
     private static final AtomicLong EFFECT_REFS = new AtomicLong(1L);
 
-    private static volatile SeatIndex seats;
-
-    private record SeatIndex(TickPlan plan, java.util.Map<FrozenDeclarations.NodeKey, Integer> positions) {
-    }
-
     private static final String OPERATION_KIND = "entity-tick";
 
     public record Admission(CommitController controller, FrozenDeclarations.Entry entry,
@@ -54,103 +49,143 @@ public final class OwnerControlledWrite {
     private OwnerControlledWrite() {
     }
 
-    /** The admission for this row, or null when the chain, the plan, the declaration or the grant is
-     * not ready: null is a pre-effect refusal and the host keeps the row. */
-    public static Admission prepare(ServerLevel level, Entity entity) {
+    /** Per-world, per-tick invariant snapshot shared across one controlled batch prepare pass. */
+    public record PrepareContext(CommitController controller,
+                                 io.izzel.arclight.common.prts.kernel.plan.TickPlanStore plans,
+                                 TickPlan plan, long planSequence, long planLifecycle,
+                                 FrozenDeclarations declarations, String worldId, long version,
+                                 IdentityWitness.Source source, long liveEpoch,
+                                 CommitNamespaces.Namespace controllerNamespace,
+                                 String primarySiteId) {
+    }
+
+    /** Captures the per-world invariants for one batch of controlled entity admissions, or null when
+     * the commit chain, plan, declarations or region grant are not ready. */
+    public static PrepareContext prepareContext(ServerLevel level) {
+        if (level == null) {
+            return null;
+        }
         KernelModule module = KernelModule.instance();
         CommitController controller = module.commitController();
         if (controller == null || !controller.executable()) {
             return null;
         }
-        TickPlan plan = module.plans().latest();
+        var plans = module.plans();
+        TickPlan plan = plans.latest();
         FrozenDeclarations declarations = module.declarations();
-        if (plan == null) {
-            return null;
-        }
-        if (declarations == null) {
+        if (plan == null || declarations == null) {
             return null;
         }
         String worldId = level.dimension().location().toString();
-        long uuidHigh = entity.getUUID().getMostSignificantBits();
-        long uuidLow = entity.getUUID().getLeastSignificantBits();
-        long generation = EntityObjectGenerations.shared()
-            .generationOf(worldId, uuidHigh, uuidLow);
-        String domain = FrozenDeclarations.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":"
-            + generation;
-        int position = positionOf(plan, worldId, domain);
-        if (position < 0) {
-            return null;
-        }
-        FrozenDeclarations.Entry entry = declarations.entryAt(new FrozenDeclarations.Seat(worldId,
-            "entity", plan.planSequence(), position));
-        if (entry == null) {
-            return null;
-        }
-        if (entry.kind() != FrozenDeclarations.TargetKind.ENTITY) {
-            return null;
-        }
-        long version = module.versionSlots().grantedFor(plan.planSequence(), worldId,
+        long planSequence = plan.planSequence();
+        Long granted = module.versionSlots().grantedFor(planSequence, worldId,
             WriteLevel.REGION, "entity");
-        if (version <= 0L) {
+        if (granted == null || granted <= 0L) {
+            return null;
+        }
+        long version = granted;
+        if (module.versionSlots().peek(worldId, WriteLevel.REGION, "entity") != version) {
             return null;
         }
         IdentityWitness.Source source = module.commits().identitySource();
         long liveEpoch = source.liveWorldEpoch(worldId);
-        if (liveEpoch != entry.worldEpoch()) {
+        CommitNamespaces.Namespace controllerNamespace = controller.reservations().controller();
+        String primarySiteId = module.ownerContext().primarySite().siteId();
+        return new PrepareContext(controller, plans, plan, planSequence, plans.lifecycle(),
+            declarations, worldId, version, source, liveEpoch, controllerNamespace, primarySiteId);
+    }
+
+    /** The admission for this row, or null when the chain, the plan, the declaration or the grant is
+     * not ready: null is a pre-effect refusal and the host keeps the row. */
+    public static Admission prepare(ServerLevel level, Entity entity) {
+        PrepareContext context = prepareContext(level);
+        return context == null ? null : prepare(context, entity);
+    }
+
+    /** Whether a cached per-world context still matches the live plan, declarations, version slot
+     * and world incarnation. */
+    public static boolean contextCurrent(PrepareContext context) {
+        if (context == null) {
+            return false;
+        }
+        KernelModule module = KernelModule.instance();
+        return module.plans().latest() == context.plan()
+            && module.declarations() == context.declarations()
+            && module.versionSlots().peek(context.worldId(), WriteLevel.REGION, "entity")
+                == context.version()
+            && context.source().liveWorldEpoch(context.worldId()) == context.liveEpoch();
+    }
+
+    /** Lightweight admission check with the exact same validation rules as {@link #prepare},
+     * without allocating effect placeholders, namespaces or reserve requests. */
+    public static boolean canPrepare(PrepareContext context, Entity entity) {
+        return resolveAdmittedEntry(context, entity) != null;
+    }
+
+    private static FrozenDeclarations.Entry resolveAdmittedEntry(PrepareContext context,
+                                                                 Entity entity) {
+        if (context == null || entity == null) {
             return null;
         }
-        CommitNamespaces.Namespace carrier = controller.reservations().controller();
-        IdentityWitness.Authorization authorization = source.liveAuthorization(plan.planSequence(),
-            carrier, worldId, "entity", domain);
-        if (!authorization.admitted()) {
+        String worldId = context.worldId();
+        java.util.UUID uuid = entity.getUUID();
+        long uuidHigh = uuid.getMostSignificantBits();
+        long uuidLow = uuid.getLeastSignificantBits();
+        EntityObjectGenerations.Entry genEntry = EntityObjectGenerations.shared()
+            .entryOf(worldId, uuid);
+        long generation = genEntry == null ? 0L : genEntry.generation();
+        String domain = genEntry != null ? genEntry.entityStateKey()
+            : FrozenDeclarations.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":0";
+        var step = context.plans().resolveIn(context.planSequence(), context.planLifecycle(),
+            worldId, "entity", domain);
+        if (step == null || step.position() < 0) {
             return null;
         }
-        if (authorization.source().generation() != version) {
+        FrozenDeclarations.Entry entry = context.declarations().entryAt(
+            new FrozenDeclarations.Seat(worldId, "entity", context.planSequence(), step.position()));
+        if (entry == null || entry.kind() != FrozenDeclarations.TargetKind.ENTITY) {
             return null;
         }
-        long peek = module.versionSlots().peek(worldId, WriteLevel.REGION, "entity");
-        if (peek != version) {
+        if (context.liveEpoch() != entry.worldEpoch()) {
+            return null;
+        }
+        IdentityWitness.Authorization authorization = context.source().liveAuthorization(
+            context.planSequence(), context.controllerNamespace(), worldId, "entity", domain);
+        if (!authorization.admitted() || authorization.source().generation() != context.version()) {
             return null;
         }
         ServerThreadOwnerPhase.RowIdentity identity = ServerThreadOwnerPhase.frozenIdentity(entity);
         if (identity == null || !worldId.equals(identity.worldId())
-            || identity.uuidHigh() != entity.getUUID().getMostSignificantBits()
-            || identity.uuidLow() != entity.getUUID().getLeastSignificantBits()
+            || identity.uuidHigh() != uuidHigh || identity.uuidLow() != uuidLow
             || identity.generation() != generation) {
             // The frozen identity must name this exact object and generation: a reused numeric id
             // or a moved generation is a pre-effect refusal, never a new identity.
             return null;
         }
+        return entry;
+    }
+
+    /** Prepares one controlled admission against a per-tick world context, preserving every per-row
+     * identity, generation, declaration and authorization check. */
+    public static Admission prepare(PrepareContext context, Entity entity) {
+        FrozenDeclarations.Entry entry = resolveAdmittedEntry(context, entity);
+        if (entry == null) {
+            return null;
+        }
+        ServerThreadOwnerPhase.RowIdentity identity = ServerThreadOwnerPhase.frozenIdentity(entity);
+        String domain = entry.nodeKey();
         long effectRef = EFFECT_REFS.getAndIncrement();
         EffectStore.Effect published = effect(effectRef, "published");
         EffectStore.Effect partial = effect(effectRef, "partial");
         EffectStore.Effect failed = effect(effectRef, "failed");
-        CommitNamespaces.Namespace controllerNamespace = controller.reservations().controller();
         CommitNamespaces.Namespace producer = new CommitNamespaces.Namespace(
-            module.ownerContext().primarySite().siteId(), CommitNamespaces.Lifetimes.mint(),
-            controllerNamespace.resetEpoch(), CommitNamespaces.NO_THREAD);
-        CommitTicket.ReserveRequest request = EffectRequestFactory.request(entry, version, version,
-            (long) domain.hashCode(), CommitLog.Batch.Kind.APPLY, producer, controllerNamespace,
-            published, partial, failed).asPrepared();
-        return new Admission(controller, entry, request, published, partial, failed, version,
-            declarations, identity);
-    }
-
-    static int positionOf(TickPlan plan, String worldId, String nodeKey) {
-        SeatIndex index = seats;
-        if (index == null || index.plan() != plan) {
-            var positions = new java.util.HashMap<FrozenDeclarations.NodeKey, Integer>();
-            for (TickPlan.CommitStep step : plan.commitOrder()) {
-                if (step.domainId().equals("entity")) {
-                    positions.putIfAbsent(new FrozenDeclarations.NodeKey(
-                        step.worldId(), step.domainId(), step.nodeKey()), step.position());
-                }
-            }
-            index = new SeatIndex(plan, java.util.Map.copyOf(positions));
-            seats = index;
-        }
-        return index.positions().getOrDefault(
-            new FrozenDeclarations.NodeKey(worldId, "entity", nodeKey), -1);
+            context.primarySiteId(), CommitNamespaces.Lifetimes.mint(),
+            context.controllerNamespace().resetEpoch(), CommitNamespaces.NO_THREAD);
+        CommitTicket.ReserveRequest request = EffectRequestFactory.request(entry, context.version(),
+            context.version(), (long) domain.hashCode(), CommitLog.Batch.Kind.APPLY, producer,
+            context.controllerNamespace(), published, partial, failed).asPrepared();
+        return new Admission(context.controller(), entry, request, published, partial, failed,
+            context.version(), context.declarations(), identity);
     }
 
     /** Runs the real walk body inside the controller's publish action on this thread. */

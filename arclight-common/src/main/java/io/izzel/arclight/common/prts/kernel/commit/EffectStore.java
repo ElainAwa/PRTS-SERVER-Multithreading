@@ -5,9 +5,11 @@ import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -120,6 +122,7 @@ public final class EffectStore {
     };
     private final Map<Long, Slot> slots = new LinkedHashMap<>();
     private final Map<Long, CapacitySlot> capacitySlots = new LinkedHashMap<>();
+    private final Set<Long> reservedEffectRefs = new HashSet<>();
     /** The extra room each still-held capacity slot has grown by, keyed by that slot's ticket. The
      * slot value itself stays immutable and exact; only its effective bound moves. */
     private final Map<Long, Grow> additionalCapacity = new LinkedHashMap<>();
@@ -181,6 +184,7 @@ public final class EffectStore {
         Slot slot = new Slot(++tickets, effect.effectRef(), (int) charge, effect.operationKind(),
             effect.outcome(), digestOf(content), content);
         slots.put(slot.ticket(), slot);
+        reservedEffectRefs.add(slot.effectRef());
         reservedBytes += slot.bytes();
         return new Result(true, null, slot, null);
     }
@@ -209,6 +213,7 @@ public final class EffectStore {
             return new Result(false, RejectCode.VERSION_MISMATCH, null, null);
         }
         slots.remove(held.ticket());
+        reservedEffectRefs.remove(held.effectRef());
         reservedBytes -= held.bytes();
         Recorded record = new Recorded(effect.effectRef(), effect.operationKind(), effect.outcome(),
             declaredOf(content), content, held.contentDigest(), held.bytes(), ++sequence);
@@ -239,6 +244,7 @@ public final class EffectStore {
             return false;
         }
         slots.remove(held.ticket());
+        reservedEffectRefs.remove(held.effectRef());
         reservedBytes -= held.bytes();
         released++;
         return true;
@@ -265,6 +271,7 @@ public final class EffectStore {
         }
         CapacitySlot slot = new CapacitySlot(++tickets, effectRef, maxRecords, maxBytes, storeId);
         capacitySlots.put(slot.ticket(), slot);
+        reservedEffectRefs.add(effectRef);
         capacityReservedBytes += maxBytes;
         capacityReservedRecords += maxRecords;
         capacityReserved++;
@@ -296,6 +303,7 @@ public final class EffectStore {
             return new CapacityResult(false, RejectCode.QUEUE_CAP_EXCEEDED, held, null);
         }
         capacitySlots.remove(held.ticket());
+        reservedEffectRefs.remove(held.effectRef());
         additionalCapacity.remove(held.ticket());
         capacityReservedBytes -= maxBytes;
         capacityReservedRecords -= maxRecords;
@@ -326,6 +334,7 @@ public final class EffectStore {
             return false;
         }
         capacitySlots.remove(held.ticket());
+        reservedEffectRefs.remove(held.effectRef());
         Grow grow = additionalCapacity.remove(held.ticket());
         capacityReservedBytes -= held.maxBytes() + (grow == null ? 0 : grow.bytes());
         capacityReservedRecords -= held.maxRecords() + (grow == null ? 0 : grow.records());
@@ -396,8 +405,10 @@ public final class EffectStore {
         }
         if (record == null) {
             missing++;
-            UpdateIdentityTrace.line("effect", "", "effectRef=" + effectRef, "found=0");
-        } else {
+            if (UpdateIdentityTrace.on()) {
+                UpdateIdentityTrace.line("effect", "", "effectRef=" + effectRef, "found=0");
+            }
+        } else if (UpdateIdentityTrace.on()) {
             UpdateIdentityTrace.line("effect", "", "effectRef=" + effectRef, "found=1");
         }
         return record;
@@ -445,17 +456,7 @@ public final class EffectStore {
     }
 
     private boolean holdsTicketFor(long effectRef) {
-        for (Slot slot : slots.values()) {
-            if (slot.effectRef() == effectRef) {
-                return true;
-            }
-        }
-        for (CapacitySlot slot : capacitySlots.values()) {
-            if (slot.effectRef() == effectRef) {
-                return true;
-            }
-        }
-        return false;
+        return reservedEffectRefs.contains(effectRef);
     }
 
     /** The room one record of these rows is charged for, as the reservation will charge it: the
@@ -505,6 +506,12 @@ public final class EffectStore {
     }
 
     private static List<String> declaredOf(List<String> content) {
+        if (content.size() == 1) {
+            String row = content.get(0);
+            int equals = row.indexOf('=');
+            String name = (equals < 0 ? row : row.substring(0, equals)).trim();
+            return name.isEmpty() ? List.of() : List.of(name);
+        }
         TreeSet<String> names = new TreeSet<>();
         for (String row : content) {
             int equals = row.indexOf('=');
@@ -591,9 +598,24 @@ public final class EffectStore {
     private static String digestOf(List<String> content) {
         long hash = OFFSET_BASIS;
         for (String row : content) {
-            for (byte value : row.getBytes(StandardCharsets.UTF_8)) {
-                hash ^= (value & 0xff);
-                hash *= PRIME;
+            int length = row.length();
+            boolean ascii = true;
+            for (int index = 0; index < length; index++) {
+                if (row.charAt(index) >= 0x80) {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii) {
+                for (int index = 0; index < length; index++) {
+                    hash ^= (row.charAt(index) & 0xff);
+                    hash *= PRIME;
+                }
+            } else {
+                for (byte value : row.getBytes(StandardCharsets.UTF_8)) {
+                    hash ^= (value & 0xff);
+                    hash *= PRIME;
+                }
             }
             hash ^= '\n';
             hash *= PRIME;

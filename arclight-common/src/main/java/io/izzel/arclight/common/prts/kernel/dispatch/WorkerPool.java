@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /** The pool is never shared with the host or with a mod: it has a fixed size, its threads are
  * named so a result can be attributed to the thread that produced it, their priority never exceeds
@@ -95,7 +95,7 @@ public final class WorkerPool {
     private final Semaphore signals = new Semaphore(0);
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicInteger running = new AtomicInteger();
-    private final ReentrantLock drainLock = new ReentrantLock();
+    private final ReentrantReadWriteLock drainLock = new ReentrantReadWriteLock();
     private final AtomicLong newestEpoch = new AtomicLong();
     private final AtomicInteger active = new AtomicInteger();
     private final AtomicBoolean accepting = new AtomicBoolean(true);
@@ -165,7 +165,7 @@ public final class WorkerPool {
         WorkerHandle handle = new WorkerHandle(batch.batchId(), batch.batchEpoch());
         tokens.add(token);
         Item item = new Item(batch, token, body, slot, lease, handle, null, null, null, Thread.currentThread());
-        drainLock.lock();
+        drainLock.readLock().lock();
         try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
@@ -177,7 +177,7 @@ public final class WorkerPool {
             readings.noteQueueDepth(queued());
             signals.release();
         } finally {
-            drainLock.unlock();
+            drainLock.readLock().unlock();
         }
         return handle;
     }
@@ -243,7 +243,7 @@ public final class WorkerPool {
         tokens.add(token);
         CompletableFuture<Void> future = new CompletableFuture<>();
         Item item = genericItem(job, token, afterRelease, future);
-        drainLock.lock();
+        drainLock.readLock().lock();
         try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
@@ -254,7 +254,7 @@ public final class WorkerPool {
             readings.noteQueueDepth(queued());
             signals.release();
         } finally {
-            drainLock.unlock();
+            drainLock.readLock().unlock();
         }
         return new GenericHandle(future, token);
     }
@@ -271,7 +271,10 @@ public final class WorkerPool {
     /** Makes both actions visible together. A refusal leaves both actions with the caller. */
     public boolean submitPair(PairAction first, PairAction second) {
         if (first.token().equals(second.token()) || first.token().cancelled() || second.token().cancelled()
-            || !drainLock.tryLock()) return false;
+            || !accepting.get() || active.get() < 2 || spec.queueCap() < 2) {
+            return false;
+        }
+        drainLock.writeLock().lock();
         try {
             if (!accepting.get() || active.get() < 2 || spec.queueCap() < 2) return false;
             var left = genericItem(first.job(), first.token(), first.afterRelease(), new CompletableFuture<>());
@@ -288,7 +291,7 @@ public final class WorkerPool {
             signals.release(2);
             return true;
         } finally {
-            drainLock.unlock();
+            drainLock.writeLock().unlock();
         }
     }
 
@@ -316,7 +319,7 @@ public final class WorkerPool {
             inFlight.decrementAndGet();
             return false;
         }
-        drainLock.lock();
+        drainLock.readLock().lock();
         try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
@@ -335,19 +338,19 @@ public final class WorkerPool {
             readings.noteQueueDepth(queued());
             signals.release();
         } finally {
-            drainLock.unlock();
+            drainLock.readLock().unlock();
         }
         return true;
     }
 
     /** Runs one admitted frozen batch of the calling thread, if an eligible shard head is ready. */
     public boolean serviceFrozenBatch() {
-        if (FaultInjection.enabled() || !drainLock.tryLock()) return false;
+        if (FaultInjection.enabled() || !drainLock.writeLock().tryLock()) return false;
         Item item;
         try {
             item = claimFrozenBatch(Thread.currentThread());
         } finally {
-            drainLock.unlock();
+            drainLock.writeLock().unlock();
         }
         if (item == null) return false;
         runItem(item, false);
@@ -411,7 +414,7 @@ public final class WorkerPool {
     }
 
     private Item poll() {
-        drainLock.lock();
+        drainLock.readLock().lock();
         try {
             Item generic = genericQueue.poll();
             if (generic != null) {
@@ -427,7 +430,7 @@ public final class WorkerPool {
             }
             return null;
         } finally {
-            drainLock.unlock();
+            drainLock.readLock().unlock();
         }
     }
 
@@ -584,14 +587,14 @@ public final class WorkerPool {
 
     private int drainQueued() {
         List<Item> drained = new ArrayList<>();
-        drainLock.lock();
+        drainLock.writeLock().lock();
         try {
             genericQueue.drainTo(drained);
             for (LinkedBlockingQueue<Item> shard : shards.values()) {
                 shard.drainTo(drained);
             }
         } finally {
-            drainLock.unlock();
+            drainLock.writeLock().unlock();
         }
         for (Item item : drained) {
             inFlight.decrementAndGet();

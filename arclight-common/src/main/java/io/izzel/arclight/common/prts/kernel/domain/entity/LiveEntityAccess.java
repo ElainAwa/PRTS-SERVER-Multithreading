@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity;
 
+import io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor;
 import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerToken;
@@ -14,6 +15,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.schedule.Activity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.craftbukkit.v.CraftWorld;
@@ -84,20 +87,23 @@ public final class LiveEntityAccess {
         long sourceSection = SectionPos.asLong(BlockPos.containing(entity.getX(), entity.getY(),
             entity.getZ()));
         boolean sameSection = sourceSection == targetSection;
-        // getChunkNow answers only on the main thread; the owner body runs on a worker and would
-        // see null even for a loaded chunk. A move that stays in its own section cannot enter an
-        // unloaded chunk, so the query is only needed when the target section changes.
-        if (!sameSection
-            && level.getChunkSource().getChunkNow(SectionPos.x(targetSection),
-                SectionPos.z(targetSection)) == null) {
+        // getChunkNow returns null on workers even when the chunk is already FULL; check the
+        // visible ChunkMap holder so cross-section moves on worker threads see loaded chunks
+        // without triggering chunk loading or blocking on a chunk task.
+        if (!sameSection && !hasFullChunk(level, SectionPos.x(targetSection),
+            SectionPos.z(targetSection))) {
             return false;
         }
         String worldId = level.dimension().location().toString();
-        long uuidHigh = entity.getUUID().getMostSignificantBits();
-        long uuidLow = entity.getUUID().getLeastSignificantBits();
-        long generation = EntityObjectGenerations.shared().generationOf(worldId, uuidHigh, uuidLow);
-        if (!actor.worldId().equals(worldId) || !actor.domainId().equals(
-            EntityMoveResources.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation)) {
+        java.util.UUID uuid = entity.getUUID();
+        long uuidHigh = uuid.getMostSignificantBits();
+        long uuidLow = uuid.getLeastSignificantBits();
+        EntityObjectGenerations.Entry genEntry = EntityObjectGenerations.shared()
+            .entryOf(worldId, uuid);
+        long generation = genEntry == null ? 0L : genEntry.generation();
+        String expectedDomain = genEntry != null ? genEntry.entityStateKey()
+            : EntityMoveResources.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":0";
+        if (!actor.worldId().equals(worldId) || !actor.domainId().equals(expectedDomain)) {
             return false;
         }
         boolean targetExists = sameSection
@@ -110,12 +116,21 @@ public final class LiveEntityAccess {
         return NativePositionAdmission.admit(registry, versions, actor, move,
             level.getServer().getTickCount(), actor.expireTick(),
             () -> (move.sameSection()
-                    || level.getChunkSource().getChunkNow(SectionPos.x(targetSection),
-                        SectionPos.z(targetSection)) != null)
+                    || hasFullChunk(level, SectionPos.x(targetSection),
+                        SectionPos.z(targetSection)))
                 && (move.sameSection() || ((!move.targetSectionExists()
                     || EntityMoveGate.LIVE_FACTS.exists(level, targetSection))
                     && (move.sourceEmptiesAfter()
                         || !EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection)))), write);
+    }
+
+    private static boolean hasFullChunk(ServerLevel level, int chunkX, int chunkZ) {
+        Object chunkMap = level.getChunkSource().chunkMap;
+        if (chunkMap instanceof PrtsChunkMapAccessor accessor) {
+            var holder = accessor.prts$visibleChunk(ChunkPos.asLong(chunkX, chunkZ));
+            return holder != null && holder.getChunkIfPresent(ChunkStatus.FULL) != null;
+        }
+        return level.getChunkSource().getChunkNow(chunkX, chunkZ) != null;
     }
 
     /** Reads the whitelisted kinematics of one entity into a row; the identity fields of the row are

@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.kernel.plan;
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,7 +39,7 @@ public final class TickPlanStore {
     }
 
     private final int historyCap;
-    private final Map<Long, TickPlan> history = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, PublishedPlan> history = new LinkedHashMap<>();
     private Control control = Control.missing();
     private TickPlan latest;
     private long built;
@@ -53,28 +54,40 @@ public final class TickPlanStore {
     private long feedbackUnknownSites;
     /** The lifecycle a plan was published in; a reset starts another one and retires the plans before it. */
     private long lifecycle;
-    /** The key to step index of the newest plan, built once and dropped when another plan becomes
-     * newest; a miss falls back to the bounded scan so an older plan is still answerable. */
-    private volatile PlanIndex newestIndex;
-
-    private record PlanIndex(long planSequence, Map<String, Map<String, StepRef>> pairs) {
+    private record Pair(String worldId, String domainId) {
     }
 
-    /** The last pair prefix this store built: every row of one tick resolves against the same
-     * world and domain, so the prefix is built once per pair and not once per row. */
-    private volatile PairMemo lastPair;
+    /** Built lazily and retained only while its exact plan belongs to this store. */
+    private static final class PublishedPlan {
+        private final TickPlan plan;
+        private volatile Map<Pair, Map<String, StepRef>> index;
 
-    private record PairMemo(String worldId, String domainId, String key) {
-    }
-
-    private String pairKey(String worldId, String domainId) {
-        PairMemo last = lastPair;
-        if (last != null && last.worldId().equals(worldId) && last.domainId().equals(domainId)) {
-            return last.key();
+        private PublishedPlan(TickPlan plan) {
+            this.plan = plan;
         }
-        String key = worldId + "\u0000" + domainId;
-        lastPair = new PairMemo(worldId, domainId, key);
-        return key;
+
+        private StepRef resolve(Pair pair, String nodeKey) {
+            Map<Pair, Map<String, StepRef>> pairs = index;
+            if (pairs == null) {
+                pairs = buildIndex();
+            }
+            Map<String, StepRef> nodes = pairs.get(pair);
+            return nodes == null ? null : nodes.get(nodeKey);
+        }
+
+        private synchronized Map<Pair, Map<String, StepRef>> buildIndex() {
+            if (index != null) {
+                return index;
+            }
+            Map<Pair, Map<String, StepRef>> pairs = new HashMap<>();
+            for (TickPlan.CommitStep step : plan.commitOrder()) {
+                pairs.computeIfAbsent(new Pair(step.worldId(), step.domainId()),
+                    pair -> new HashMap<>()).putIfAbsent(step.nodeKey(),
+                    new StepRef(plan.planSequence(), step.position(), step.intent(), step.nodeKey()));
+            }
+            index = pairs;
+            return pairs;
+        }
     }
 
     public TickPlanStore(int historyCap) {
@@ -92,7 +105,7 @@ public final class TickPlanStore {
         latest = plan;
         built++;
         unknownSites += plan.unknownSites();
-        history.put(plan.planSequence(), plan);
+        history.put(plan.planSequence(), new PublishedPlan(plan));
         while (history.size() > historyCap) {
             Long oldest = history.keySet().iterator().next();
             history.remove(oldest);
@@ -123,11 +136,16 @@ public final class TickPlanStore {
     }
 
     public TickPlan planOf(long planSequence) {
-        return history.get(planSequence);
+        PublishedPlan published = history.get(planSequence);
+        return published == null ? null : published.plan;
     }
 
     public List<TickPlan> recent() {
-        return new ArrayList<>(history.values());
+        List<TickPlan> plans = new ArrayList<>(history.size());
+        for (PublishedPlan published : history.values()) {
+            plans.add(published.plan);
+        }
+        return plans;
     }
 
     /** The frame the next tick plans with. */
@@ -146,61 +164,25 @@ public final class TickPlanStore {
      * all answer nothing: this path never falls back to the newest plan that reused the key. */
     public StepRef resolveIn(long planSequence, long lifecycle, String worldId, String domainId,
                              String nodeKey) {
-        TickPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
-        if (plan != null) {
-            for (TickPlan.CommitStep step : plan.commitOrder()) {
-                if (step.worldId().equals(worldId) && step.domainId().equals(domainId)
-                    && step.nodeKey().equals(nodeKey)) {
-                    return new StepRef(plan.planSequence(), step.position(), step.intent(),
-                        step.nodeKey());
-                }
-            }
-        }
-        return null;
+        PublishedPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
+        return plan == null ? null : plan.resolve(new Pair(worldId, domainId), nodeKey);
     }
 
     /** The commit order of the exact plan and lifecycle a seal names, as an immutable copy; a plan
      * that fell out of the bounded history and a lifecycle the store has left both answer null, and
      * this path never falls back to the newest plan that reused the sequence. */
     public List<TickPlan.CommitStep> orderIn(long planSequence, long lifecycle) {
-        TickPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
+        TickPlan plan = lifecycle == this.lifecycle ? planOf(planSequence) : null;
         return plan == null ? null : List.copyOf(plan.commitOrder());
     }
 
-    /** Resolves the order of one commit by the key its job declared, newest plan first. The newest
-     * plan is indexed once; older plans are only scanned when the key is not in it. */
+    /** Resolves the order of one commit by the key its job declared, newest plan first. */
     public StepRef resolve(String worldId, String domainId, String nodeKey) {
-        List<TickPlan> plans = new ArrayList<>(history.values());
-        if (plans.isEmpty()) {
-            unresolved++;
-            return null;
-        }
-        TickPlan newest = plans.get(plans.size() - 1);
-        PlanIndex index = newestIndex;
-        if (index == null || index.planSequence() != newest.planSequence()) {
-            Map<String, Map<String, StepRef>> pairs = new java.util.HashMap<>();
-            for (TickPlan.CommitStep step : newest.commitOrder()) {
-                pairs.computeIfAbsent(pairKey(step.worldId(), step.domainId()),
-                    key -> new java.util.HashMap<>()).putIfAbsent(step.nodeKey(),
-                    new StepRef(newest.planSequence(), step.position(), step.intent(),
-                        step.nodeKey()));
-            }
-            index = new PlanIndex(newest.planSequence(), pairs);
-            newestIndex = index;
-        }
-        Map<String, StepRef> byNode = index.pairs().get(pairKey(worldId, domainId));
-        StepRef hit = byNode == null ? null : byNode.get(nodeKey);
-        if (hit != null) {
-            return hit;
-        }
-        for (int at = plans.size() - 2; at >= 0; at--) {
-            TickPlan plan = plans.get(at);
-            for (TickPlan.CommitStep step : plan.commitOrder()) {
-                if (step.worldId().equals(worldId) && step.domainId().equals(domainId)
-                    && step.nodeKey().equals(nodeKey)) {
-                    return new StepRef(plan.planSequence(), step.position(), step.intent(),
-                        step.nodeKey());
-                }
+        Pair pair = new Pair(worldId, domainId);
+        for (PublishedPlan plan : history.reversed().values()) {
+            StepRef step = plan.resolve(pair, nodeKey);
+            if (step != null) {
+                return step;
             }
         }
         unresolved++;

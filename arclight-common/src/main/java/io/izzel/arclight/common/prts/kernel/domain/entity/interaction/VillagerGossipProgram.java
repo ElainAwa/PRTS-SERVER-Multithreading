@@ -21,6 +21,7 @@ import net.minecraft.world.entity.npc.Villager;
 /** Carries the native gossip position through the original actor's retained write wave. */
 public final class VillagerGossipProgram {
     private static final ThreadLocal<Frame> ACTIVE = new ThreadLocal<>();
+    private static final int GATE_PRECHECK_LAYER = 4;
     private static final int TRADE = 6;
 
     private VillagerGossipProgram() {}
@@ -119,9 +120,13 @@ public final class VillagerGossipProgram {
         leave(5);
     }
 
+    static boolean gatePrecheckLayerValid(Frame frame) {
+        return frame != null && frame.layer == GATE_PRECHECK_LAYER;
+    }
+
     private static boolean retainedPair(Frame frame, Villager target) {
         try {
-            beforeTrade(frame.actor, frame.level, target);
+            validateRetainedPair(frame, frame.actor, frame.level, target, GATE_PRECHECK_LAYER);
             return true;
         } catch (IllegalStateException notRetained) {
             return false;
@@ -132,7 +137,12 @@ public final class VillagerGossipProgram {
     public static void beforeTrade(Villager actor, ServerLevel level, Villager target) {
         Frame frame = ACTIVE.get();
         if (frame == null) return;
-        if (frame.actor != actor || frame.layer != TRADE || frame.level != level || actor == target
+        validateRetainedPair(frame, actor, level, target, TRADE);
+    }
+
+    private static void validateRetainedPair(Frame frame, Villager actor, ServerLevel level,
+                                             Villager target, int expectedLayer) {
+        if (frame.actor != actor || frame.layer != expectedLayer || frame.level != level || actor == target
             || actor.getClass() != Villager.class || target.getClass() != Villager.class || target.level() != level
             || !(actor instanceof Clock) || !(target instanceof Clock)
             || WriteWaveBorrow.retention() != frame.retention || frame.token(actor) == null

@@ -20,10 +20,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * place, and reads and writes are refused until its holder resolves it. */
 public final class OwnerRegistry {
 
+    private static final WriteLevel[] WRITE_LEVELS = WriteLevel.values();
+
     private final Map<OwnershipDomain, OwnerToken> tokens = new ConcurrentHashMap<>();
     private final Map<OwnershipDomain, Set<ReadLease>> readers = new java.util.HashMap<>();
     private final Map<String, Integer> worldReaderCounts = new java.util.HashMap<>();
     private final Map<String, Long> readerEpochs = new java.util.HashMap<>();
+    private volatile boolean readersPresent;
 
     /** A scoped shared read. A write-wave handoff removes only its declared write domains from
      * {@link #held}; the remaining read-only domains stay until a later close. */
@@ -77,6 +80,7 @@ public final class OwnerRegistry {
             }
         }
         if (held != null && held.isEmpty()) readers.remove(domain);
+        if (readers.isEmpty()) readersPresent = false;
     }
 
     /**
@@ -110,7 +114,7 @@ public final class OwnerRegistry {
             OwnershipDomain domain = entry.getKey();
             OwnerToken candidate = entry.getValue();
             boolean covered = false;
-            for (WriteLevel level : WriteLevel.values()) {
+            for (WriteLevel level : WRITE_LEVELS) {
                 Set<ReadLease> levelReaders = readers.get(
                     new OwnershipDomain(domain.worldId(), level, domain.domainId()));
                 if (levelReaders == null || levelReaders.isEmpty()) {
@@ -149,7 +153,7 @@ public final class OwnerRegistry {
             if (isIsolated(domain.worldId(), domain.domainId()) || tokens.containsKey(domain)) {
                 return null;
             }
-            for (WriteLevel level : WriteLevel.values()) {
+            for (WriteLevel level : WRITE_LEVELS) {
                 if (level != domain.level() && tokens.containsKey(
                     new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
                     return null;
@@ -306,7 +310,7 @@ public final class OwnerRegistry {
             }
             Long heldEpoch = readerEpochs.get(domain.worldId());
             if (heldEpoch != null && heldEpoch != worldEpoch) return null;
-            for (WriteLevel level : WriteLevel.values()) {
+            for (WriteLevel level : WRITE_LEVELS) {
                 if (tokens.containsKey(new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
                     return null;
                 }
@@ -318,16 +322,24 @@ public final class OwnerRegistry {
             worldReaderCounts.merge(domain.worldId(), 1, Integer::sum);
             readerEpochs.put(domain.worldId(), worldEpoch);
         }
+        if (!readers.isEmpty()) {
+            readersPresent = true;
+        }
         return lease;
     }
 
-    synchronized boolean hasReaders(OwnershipDomain domain) {
-        for (WriteLevel level : WriteLevel.values()) {
-            if (readers.containsKey(new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
-                return true;
-            }
+    boolean hasReaders(OwnershipDomain domain) {
+        if (!readersPresent) {
+            return false;
         }
-        return false;
+        synchronized (this) {
+            for (WriteLevel level : WRITE_LEVELS) {
+                if (readers.containsKey(new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
     /** The newest retired generation of one domain: no token at or below it is installed again. */
     private final Map<OwnershipDomain, Long> retired = new ConcurrentHashMap<>();
@@ -661,18 +673,28 @@ public final class OwnerRegistry {
         return true;
     }
 
+    /** Whether any domain in this registry currently carries an isolation marker. */
+    public boolean hasAnyIsolated() {
+        return !isolated.isEmpty();
+    }
+
     /** Whether the state of a domain is unknown because of a partial effect. Another level of the
      * same world and identity is the same affected resource, so it is isolated as well. */
-    public synchronized boolean isIsolated(String worldId, String domainId) {
-        for (WriteLevel level : WriteLevel.values()) {
-            OwnershipDomain key = new OwnershipDomain(worldId, level, domainId);
-            Long epoch = isolated.get(key);
-            OwnerToken live = tokens.get(key);
-            if (epoch != null && live != null && epoch.longValue() == live.epoch()) {
-                return true;
-            }
+    public boolean isIsolated(String worldId, String domainId) {
+        if (isolated.isEmpty()) {
+            return false;
         }
-        return false;
+        synchronized (this) {
+            for (WriteLevel level : WRITE_LEVELS) {
+                OwnershipDomain key = new OwnershipDomain(worldId, level, domainId);
+                Long epoch = isolated.get(key);
+                OwnerToken live = tokens.get(key);
+                if (epoch != null && live != null && epoch.longValue() == live.epoch()) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private boolean isolationHolds(OwnershipDomain domain, OwnerToken live) {
@@ -793,14 +815,15 @@ public final class OwnerRegistry {
     }
 
     private boolean overlapsAnotherLevel(OwnerToken candidate) {
-        for (OwnerToken installed : tokens.values()) {
-            if (!installed.worldId().equals(candidate.worldId())
-                || !installed.domainId().equals(candidate.domainId())
-                || installed.level() == candidate.level()
-                || sameHolderSite(installed, candidate)) {
+        for (WriteLevel level : WRITE_LEVELS) {
+            if (level == candidate.level()) {
                 continue;
             }
-            return true;
+            OwnerToken installed = tokens.get(
+                new OwnershipDomain(candidate.worldId(), level, candidate.domainId()));
+            if (installed != null && !sameHolderSite(installed, candidate)) {
+                return true;
+            }
         }
         return false;
     }

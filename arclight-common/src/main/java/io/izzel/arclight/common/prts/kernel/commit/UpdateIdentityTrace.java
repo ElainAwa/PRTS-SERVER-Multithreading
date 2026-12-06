@@ -1,7 +1,8 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.commit;
 
 /**
- * Writes one identity line per update when the owner phase trace property is set.
+ * Writes one identity line per update when the per-update identity trace property is set.
  *
  * <p>The line carries the identity a later reconciliation needs: world id, entity uuid, object
  * generation and update tick, plus the ticket or effect reference of the step that produced it.
@@ -9,7 +10,7 @@ package io.izzel.arclight.common.prts.kernel.commit;
  */
 public final class UpdateIdentityTrace {
 
-    private static final String PROPERTY = "arclight.prts.ownerPhaseTrace";
+    private static final String PROPERTY = "arclight.prts.updateIdentityTrace";
     private static final boolean ON = Boolean.getBoolean(PROPERTY);
 
     private UpdateIdentityTrace() {

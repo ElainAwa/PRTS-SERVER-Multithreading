@@ -406,7 +406,7 @@ public final class KernelSettings {
     }
 
     public static int workerQueueCap() {
-        return clamp(number(WORKER_QUEUE_CAP), 1, WORKER_QUEUE_CAP_MAX);
+        return clamp(number(WORKER_QUEUE_CAP), 1, OwnerScale.workerQueueCapMax());
     }
 
     public static int workerBatchChunks() {
