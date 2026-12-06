@@ -115,6 +115,7 @@
     "owner.PrtsGateBehaviorMixin",
     "owner.PrtsResourceLocationMixin",
     "owner.PrtsNearestVisibleFastMixin",
+    "owner.PrtsSectionStorageMixin",
     "owner.PrtsPoiFastQueryMixin"
   ]
 }
