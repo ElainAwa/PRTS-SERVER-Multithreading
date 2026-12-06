@@ -12,12 +12,37 @@ public final class CommitNamespaces {
 
     public static final long NO_THREAD = -1L;
 
-    public record Namespace(String ownerId, long lifetime, long resetEpoch, long threadId) {
+    public static final class Namespace {
 
         public static final Namespace NONE = new Namespace("", NO_LIFETIME, 0L, NO_THREAD);
 
-        public Namespace {
-            ownerId = ownerId == null ? "" : ownerId;
+        private final String ownerId;
+        private final long lifetime;
+        private final long resetEpoch;
+        private final long threadId;
+        private String cachedLifecycleKey;
+
+        public Namespace(String ownerId, long lifetime, long resetEpoch, long threadId) {
+            this.ownerId = ownerId == null ? "" : ownerId;
+            this.lifetime = lifetime;
+            this.resetEpoch = resetEpoch;
+            this.threadId = threadId;
+        }
+
+        public String ownerId() {
+            return ownerId;
+        }
+
+        public long lifetime() {
+            return lifetime;
+        }
+
+        public long resetEpoch() {
+            return resetEpoch;
+        }
+
+        public long threadId() {
+            return threadId;
         }
 
         public boolean declared() {
@@ -33,11 +58,43 @@ public final class CommitNamespaces {
 
         /** The lifecycle this namespace belongs to: owner, lifetime and reset generation. */
         public String lifecycleKey() {
-            return ownerId + "/" + lifetime + "/" + resetEpoch;
+            String key = cachedLifecycleKey;
+            if (key == null) {
+                key = ownerId + "/" + lifetime + "/" + resetEpoch;
+                cachedLifecycleKey = key;
+            }
+            return key;
         }
 
         public String text() {
-            return ownerId + "/" + lifetime + "/" + resetEpoch + "/" + threadId;
+            return lifecycleKey() + "/" + threadId;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            return other instanceof Namespace that
+                && lifetime == that.lifetime
+                && resetEpoch == that.resetEpoch
+                && threadId == that.threadId
+                && ownerId.equals(that.ownerId);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = ownerId.hashCode();
+            result = 31 * result + Long.hashCode(lifetime);
+            result = 31 * result + Long.hashCode(resetEpoch);
+            result = 31 * result + Long.hashCode(threadId);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "Namespace[ownerId=" + ownerId + ", lifetime=" + lifetime
+                + ", resetEpoch=" + resetEpoch + ", threadId=" + threadId + "]";
         }
     }
 
@@ -52,6 +109,11 @@ public final class CommitNamespaces {
 
         public static long mint() {
             return SEED + NEXT.getAndIncrement();
+        }
+
+        /** Reserves a contiguous range of {@code count} unique lifetimes in one atomic step. */
+        public static long mintRange(int count) {
+            return SEED + NEXT.getAndAdd(Math.max(1, count));
         }
     }
 

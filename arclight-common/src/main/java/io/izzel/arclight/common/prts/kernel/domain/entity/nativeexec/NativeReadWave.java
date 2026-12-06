@@ -154,15 +154,65 @@ public final class NativeReadWave<R> {
         if (plan.tickIndex() != tick) {
             throw new IllegalArgumentException("a native read wave belongs to another logical tick");
         }
-        Map<String, Set<Integer>> seats = new LinkedHashMap<>();
-        for (var seat : plan.commitOrder()) {
-            if (seat.domainId().equals("entity")) {
-                seats.computeIfAbsent(seat.worldId(), key -> new java.util.HashSet<>()).add(seat.position());
+        if (!programs.isEmpty()) {
+            var commitOrder = plan.commitOrder();
+            int commitSize = commitOrder.size();
+            String singleWorld = null;
+            int entityStart = -1;
+            int entityCount = 0;
+            boolean contiguousSingleWorld = true;
+            for (int i = 0; i < commitSize; i++) {
+                var seat = commitOrder.get(i);
+                if ("entity".equals(seat.domainId())) {
+                    if (singleWorld == null) {
+                        singleWorld = seat.worldId();
+                        entityStart = i;
+                    } else if (!singleWorld.equals(seat.worldId())) {
+                        contiguousSingleWorld = false;
+                        break;
+                    }
+                    if (seat.position() != entityCount) {
+                        contiguousSingleWorld = false;
+                        break;
+                    }
+                    entityCount++;
+                } else if (entityStart >= 0) {
+                    contiguousSingleWorld = false;
+                    break;
+                }
             }
-        }
-        for (NativeRowProgram<R> program : programs.values()) {
-            if (!seats.getOrDefault(program.identity().worldId(), Set.of()).contains(program.seat())) {
-                throw new IllegalArgumentException("a native read seat is absent from its frozen plan");
+            if (contiguousSingleWorld && singleWorld != null) {
+                for (NativeRowProgram<R> program : programs.values()) {
+                    int pos = program.seat();
+                    if (pos < 0 || pos >= entityCount
+                        || !singleWorld.equals(program.identity().worldId())) {
+                        throw new IllegalArgumentException(
+                            "a native read seat is absent from its frozen plan");
+                    }
+                }
+            } else {
+                Map<String, it.unimi.dsi.fastutil.ints.IntOpenHashSet> seats = new LinkedHashMap<>();
+                for (int i = 0; i < commitSize; i++) {
+                    var seat = commitOrder.get(i);
+                    if ("entity".equals(seat.domainId())) {
+                        String w = seat.worldId();
+                        it.unimi.dsi.fastutil.ints.IntOpenHashSet set = seats.get(w);
+                        if (set == null) {
+                            set = new it.unimi.dsi.fastutil.ints.IntOpenHashSet(
+                                Math.max(16, commitSize));
+                            seats.put(w, set);
+                        }
+                        set.add(seat.position());
+                    }
+                }
+                for (NativeRowProgram<R> program : programs.values()) {
+                    it.unimi.dsi.fastutil.ints.IntOpenHashSet set =
+                        seats.get(program.identity().worldId());
+                    if (set == null || !set.contains(program.seat())) {
+                        throw new IllegalArgumentException(
+                            "a native read seat is absent from its frozen plan");
+                    }
+                }
             }
         }
         run(executor, plan.planSequence(), plan.worldSetGeneration());
@@ -186,11 +236,33 @@ public final class NativeReadWave<R> {
             }
             return;
         }
-        List<NativeRowProgram<R>> submitted = new ArrayList<>(programs.size());
-        List<CompletableFuture<Void>> futures = new ArrayList<>(programs.size());
+        long deadline = System.nanoTime() + deadlineNanos;
+        List<NativeRowProgram<R>> allPrograms = new ArrayList<>(programs.values());
+        if (allPrograms.isEmpty()) {
+            return;
+        }
+        int chunkCap = executor == null ? allPrograms.size() : executor.poolQueueCap();
+        if (chunkCap <= 0 || chunkCap >= allPrograms.size()) {
+            runChunk(allPrograms, executor, planSequence, worldSetGeneration, deadline);
+        } else {
+            // Submit large waves in bounded chunks that fit the pool queue so 2048-8000 row waves
+            // never fail with DISPATCH_REFUSED due to a single oversized cohort submission.
+            for (int from = 0; from < allPrograms.size(); from += chunkCap) {
+                int to = Math.min(allPrograms.size(), from + chunkCap);
+                runChunk(allPrograms.subList(from, to), executor, planSequence, worldSetGeneration,
+                    deadline);
+            }
+        }
+    }
+
+    private void runChunk(List<NativeRowProgram<R>> chunk,
+                          io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor,
+                          long planSequence, long worldSetGeneration, long deadline) {
+        List<NativeRowProgram<R>> submitted = new ArrayList<>(chunk.size());
+        List<CompletableFuture<Void>> futures = new ArrayList<>(chunk.size());
         Map<String, CompletableFuture<Void>> graphFutures = executor == null ? null
-            : submitGraph(executor, planSequence, worldSetGeneration);
-        for (NativeRowProgram<R> program : programs.values()) {
+            : submitGraph(executor, planSequence, worldSetGeneration, chunk);
+        for (NativeRowProgram<R> program : chunk) {
             CompletableFuture<Void> future;
             try {
                 future = graphFutures == null ? dispatch.submit(() -> execute(program))
@@ -209,43 +281,34 @@ public final class NativeReadWave<R> {
             submitted.add(program);
             futures.add(future);
         }
-        long deadline = System.nanoTime() + deadlineNanos;
+        if (futures.isEmpty()) {
+            return;
+        }
+        CompletableFuture<Void> all = CompletableFuture.allOf(
+            futures.toArray(new CompletableFuture<?>[0]));
+        if (!all.isDone()) {
+            long remaining = deadline - System.nanoTime();
+            boolean timedOutNow = remaining <= 0L;
+            if (!timedOutNow) {
+                try {
+                    all.get(remaining, java.util.concurrent.TimeUnit.NANOSECONDS);
+                } catch (java.util.concurrent.TimeoutException expired) {
+                    timedOutNow = true;
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    timedOutNow = true;
+                } catch (java.util.concurrent.ExecutionException ignored) {
+                    // Individual future failures are recorded per-row below.
+                }
+            }
+            if (timedOutNow && !all.isDone()) {
+                handleWaveTimeout(futures);
+            }
+        }
         for (int index = 0; index < futures.size(); index++) {
             CompletableFuture<Void> future = futures.get(index);
-            while (!future.isDone() && System.nanoTime() < deadline) {
-                Thread.yield();
-            }
             if (!future.isDone()) {
-                // A wave that misses its deadline still has to retire its lifecycle: cancel the
-                // pending futures, refuse every open slot and close the read scope before the
-                // exception leaves. A late node that still runs sees timedOut and refuses instead
-                // of staging a value a later tick could bind.
-                timedOut = true;
-                if (execution != null) {
-                    for (var node : execution.graph().nodes()) {
-                        execution.expire(node.key());
-                    }
-                }
-                if (execution == null) {
-                    for (CompletableFuture<Void> pending : futures) {
-                        pending.cancel(false);
-                    }
-                }
-                // The deadline invalidates every slot of this wave, including one that answered
-                // while the wave was already waiting: the write pump must not apply this wave.
-                for (NativeRowProgram<R> program : submitted) {
-                    program.refuse(NativeRowProgram.Refusal.NOT_RUN);
-                }
-                NativeNeighborStage.clearWave(waveId);
-                NativeGoalStage.clearWave(waveId);
-                // Do not retire the read scope under a task that is still running: a task that
-                // only notices the timeout after its read returns must lose its read right first.
-                closePending = true;
-                if (inFlight.get() == 0) {
-                    close();
-                }
-                throw new IllegalStateException(
-                    "the read wave did not close before its deadline");
+                handleWaveTimeout(futures);
             }
             try {
                 future.join();
@@ -258,6 +321,38 @@ public final class NativeReadWave<R> {
                 program.failure(cause);
             }
         }
+    }
+
+    private void handleWaveTimeout(List<CompletableFuture<Void>> futures) {
+        // A wave that misses its deadline still has to retire its lifecycle: cancel the
+        // pending futures, refuse every open slot and close the read scope before the
+        // exception leaves. A late node that still runs sees timedOut and refuses instead
+        // of staging a value a later tick could bind.
+        timedOut = true;
+        if (execution != null) {
+            for (var node : execution.graph().nodes()) {
+                execution.expire(node.key());
+            }
+        }
+        if (execution == null) {
+            for (CompletableFuture<Void> pending : futures) {
+                pending.cancel(false);
+            }
+        }
+        // The deadline invalidates every slot of this wave, including one that answered
+        // while the wave was already waiting: the write pump must not apply this wave.
+        for (NativeRowProgram<R> program : programs.values()) {
+            program.refuse(NativeRowProgram.Refusal.NOT_RUN);
+        }
+        NativeNeighborStage.clearWave(waveId);
+        NativeGoalStage.clearWave(waveId);
+        // Do not retire the read scope under a task that is still running: a task that
+        // only notices the timeout after its read returns must lose its read right first.
+        closePending = true;
+        if (inFlight.get() == 0) {
+            close();
+        }
+        throw new IllegalStateException("the read wave did not close before its deadline");
     }
 
     /** Supplies the owner-side continuation of one async wave: a barrier that owns seal/handoff and
@@ -347,27 +442,25 @@ public final class NativeReadWave<R> {
 
     private Map<String, CompletableFuture<Void>> submitGraph(
             io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor, long planSequence,
-            long worldSetGeneration) {
-        List<io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node> nodes = new ArrayList<>();
-        List<Long> order = new ArrayList<>();
-        Map<String, Runnable> bodies = new LinkedHashMap<>();
-        Map<String, String> keys = new LinkedHashMap<>();
-        java.util.Set<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef> resources =
-            new java.util.LinkedHashSet<>();
-        for (var lease : readLeases) {
-            for (var domain : lease.domains()) {
-                resources.add(new io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef(
-                    domain.worldId(), domain.domainId(), domain.level().ordinal()));
-            }
-        }
-        List<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef> reads = List.copyOf(resources);
+            long worldSetGeneration, List<NativeRowProgram<R>> chunk) {
+        int count = chunk.size();
+        List<io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node> nodes = new ArrayList<>(count);
+        List<Long> order = new ArrayList<>(count);
+        Map<String, Runnable> bodies = new LinkedHashMap<>(Math.max(16, count * 2));
+        Map<String, String> keys = new LinkedHashMap<>(Math.max(16, count * 2));
+        // Keep shared read leases wave-scoped in readLeases instead of cloning O(M) wave domains
+        // onto each of O(N) nodes; each node declares its own row read ref in O(1).
         long id = 0L;
-        for (NativeRowProgram<R> program : programs.values()) {
+        for (NativeRowProgram<R> program : chunk) {
             String key = "entity-read:" + waveId + ":" + program.rowKey();
             long nodeId = ++id;
+            List<io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef> nodeReads =
+                List.of(new io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.DomainRef(
+                    program.identity().worldId(), program.rowKey(),
+                    io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT.ordinal()));
             nodes.add(new io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node(nodeId, key, nodeId,
                 program.identity().worldId(), "entity", 0, List.of(), List.of(), 0, "", "",
-                reads, List.of(), List.of(),
+                nodeReads, List.of(), List.of(),
                 io.izzel.arclight.common.prts.kernel.shares.ShareClass.ENTITY,
                 io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.SiteClass.PARALLEL,
                 0, 1, false, program.seat(), tick));
@@ -385,7 +478,7 @@ public final class NativeReadWave<R> {
             nodes, order, order, List.of(), nodes.size(), 0);
         var submitted = executor.executeCohort(graph, bodies);
         execution = submitted.cohort();
-        Map<String, CompletableFuture<Void>> answers = new LinkedHashMap<>();
+        Map<String, CompletableFuture<Void>> answers = new LinkedHashMap<>(Math.max(16, count * 2));
         keys.forEach((row, key) -> answers.put(row, execution.handle(key).future()));
         return answers;
     }

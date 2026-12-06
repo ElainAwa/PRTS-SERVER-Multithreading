@@ -320,6 +320,78 @@ public final class KernelModule {
                                             String domainId, String nodeKey) {
             return resolveCommitOrderAt(planSequence, lifecycle, worldId, domainId, nodeKey);
         }
+
+        @Override
+        public CommitLog.OrderSource.DomainLookup latestDomainLookup(String worldId,
+                                                                     String domainId) {
+            TickPlan latest = plans.latest();
+            if (latest == null) {
+                return null;
+            }
+            long latestSeq = latest.planSequence();
+            long lifecycle = plans.lifecycle();
+            List<TickPlan.CommitStep> order = latest.commitOrder();
+            int detectedStart = -1;
+            int orderSize = order.size();
+            for (int i = 0; i < orderSize; i++) {
+                TickPlan.CommitStep step = order.get(i);
+                if (step.position() == 0 && step.worldId().equals(worldId)
+                    && step.domainId().equals(domainId)) {
+                    detectedStart = i;
+                    break;
+                }
+            }
+            int domainStart = detectedStart;
+            return new CommitLog.OrderSource.DomainLookup() {
+                private Map<String, TickPlanStore.StepRef> fallbackMap;
+                private boolean fallbackLoaded;
+
+                @Override
+                public boolean matches(String nodeKey, long planSequence, int position) {
+                    if (planSequence == latestSeq && domainStart >= 0 && position >= 0) {
+                        int idx = domainStart + position;
+                        if (idx < orderSize) {
+                            TickPlan.CommitStep step = order.get(idx);
+                            if (step.position() == position
+                                && (step.nodeKey() == nodeKey || step.nodeKey().equals(nodeKey))
+                                && (step.worldId() == worldId || step.worldId().equals(worldId))
+                                && (step.domainId() == domainId || step.domainId().equals(domainId))) {
+                                return true;
+                            }
+                        }
+                    }
+                    if (!fallbackLoaded) {
+                        fallbackMap = plans.resolveDomainMap(latestSeq, lifecycle, worldId, domainId);
+                        fallbackLoaded = true;
+                    }
+                    TickPlanStore.StepRef ref = fallbackMap == null ? null : fallbackMap.get(nodeKey);
+                    return ref != null && ref.planSequence() == planSequence
+                        && ref.position() == position;
+                }
+
+                @Override
+                public boolean matchesContiguous(List<CommitTicket.ReserveRequest> requests,
+                                                 long planSequence, int firstPos, int count) {
+                    if (planSequence == latestSeq && domainStart >= 0 && firstPos >= 0
+                        && domainStart + firstPos + count <= orderSize) {
+                        int base = domainStart + firstPos;
+                        for (int i = 0; i < count; i++) {
+                            TickPlan.CommitStep step = order.get(base + i);
+                            String nk = requests.get(i).nodeKey();
+                            if ((step.nodeKey() != nk && (nk == null || nk.isEmpty() || !step.nodeKey().equals(nk)))
+                                || step.position() != firstPos + i
+                                || (step.worldId() != worldId && !step.worldId().equals(worldId))
+                                || (step.domainId() != domainId && !step.domainId().equals(domainId))) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    return CommitLog.OrderSource.DomainLookup.super.matchesContiguous(
+                        requests, planSequence, firstPos, count);
+                }
+            };
+        }
     };
     /** Where a typed line's freeze is read from: the declarations this module sealed and the
      * generations live right now. The table is written by the freeze alone. */
@@ -345,6 +417,11 @@ public final class KernelModule {
         @Override
         public FrozenDeclarations.RangeSeal range(FrozenDeclarations.Seat seat, long cell) {
             return rangeSeals.locate(seat, cell);
+        }
+
+        @Override
+        public boolean hasAnyRange() {
+            return rangeSeals.hasAny();
         }
 
         @Override
@@ -436,7 +513,9 @@ public final class KernelModule {
     {
         // The body window of the scale path begins a later seat while an earlier body still runs; the
         // terminal order is untouched by that flag. Off, the log keeps the one-place-at-a-time begin.
-        ownCommits.setOverlappingBegins(OwnerScale.enabled());
+        ownCommits.setOverlappingBegins(OwnerScale.enabled()
+            || io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.mode()
+                == io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.Mode.PARALLEL);
     }
     /** The log in use: the module's own until a whole chain is adopted, and the log of that chain
      * afterwards. Only an install moves it, and an install moves it whole or not at all. */
@@ -650,16 +729,33 @@ public final class KernelModule {
                 tasks.forEach(Runnable::run);
                 return;
             }
+            int taskCount = tasks.size();
+            int workers = Math.min(12, Math.min(pool.count() - 1, taskCount - 1));
+            if (workers <= 0 || !pool.accepting()) {
+                for (int i = 0; i < taskCount; i++) {
+                    tasks.get(i).run();
+                }
+                return;
+            }
+            java.util.concurrent.atomic.AtomicInteger nextTask =
+                new java.util.concurrent.atomic.AtomicInteger(0);
             java.util.List<io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle>
-                handles = new java.util.ArrayList<>(tasks.size());
-            for (Runnable task : tasks) {
+                handles = new java.util.ArrayList<>(workers);
+            for (int w = 0; w < workers; w++) {
                 io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle handle =
-                    pool.submitGeneric(ignored -> task.run(), PLAN_TOKEN);
-                if (handle == null) {
-                    task.run();
-                } else {
+                    pool.submitGeneric(ignored -> {
+                        int idx;
+                        while ((idx = nextTask.getAndIncrement()) < taskCount) {
+                            tasks.get(idx).run();
+                        }
+                    }, PLAN_TOKEN);
+                if (handle != null) {
                     handles.add(handle);
                 }
+            }
+            int idx;
+            while ((idx = nextTask.getAndIncrement()) < taskCount) {
+                tasks.get(idx).run();
             }
             for (io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle handle
                 : handles) {
@@ -1453,20 +1549,25 @@ public final class KernelModule {
         List<FrozenDeclarations.Candidate> pipelineCandidates = pipelineJobs.candidateDeclarations();
         List<FrozenDeclarations.Candidate> shadowCandidates =
             demandShadows.candidatesOf(demandShadows.lastCandidates());
-        int totalCandidates = pipelineCandidates.size() + shadowCandidates.size()
-            + (aiCandidates == null ? 0 : aiCandidates.size());
-        List<FrozenDeclarations.Candidate> handed = new ArrayList<>(totalCandidates);
-        handed.addAll(pipelineCandidates);
-        handed.addAll(shadowCandidates);
-        if (aiCandidates != null) {
-            handed.addAll(aiCandidates);
+        List<FrozenDeclarations.Candidate> handed;
+        if (pipelineCandidates.isEmpty() && shadowCandidates.isEmpty() && aiCandidates != null) {
+            handed = aiCandidates;
+        } else {
+            int totalCandidates = pipelineCandidates.size() + shadowCandidates.size()
+                + (aiCandidates == null ? 0 : aiCandidates.size());
+            handed = new ArrayList<>(totalCandidates);
+            handed.addAll(pipelineCandidates);
+            handed.addAll(shadowCandidates);
+            if (aiCandidates != null) {
+                handed.addAll(aiCandidates);
+            }
         }
         String epochRefusal = declarationEpochRefusal(handed);
         if (!epochRefusal.isEmpty()) {
             declarationRefusals++;
         }
-        FrozenDeclarations.Sealed sealed = FrozenDeclarations.seal(live.next(), plan.planSequence(),
-            declarationInstances.mint(handed, places), places);
+        FrozenDeclarations.Sealed sealed = declarationInstances.mintAndSeal(live.next(),
+            plan.planSequence(), handed, places);
         if (!sealed.sealed()) {
             declarationRefusal = sealed.refusal();
             declarationRefusals++;
@@ -1486,14 +1587,21 @@ public final class KernelModule {
         if (candidates == null) {
             return "";
         }
-        for (FrozenDeclarations.Candidate candidate : candidates) {
+        long lastOkEpoch = Long.MIN_VALUE;
+        for (int i = 0, n = candidates.size(); i < n; i++) {
+            FrozenDeclarations.Candidate candidate = candidates.get(i);
             if (candidate == null || !candidate.artefactDeclared()) {
                 continue;
             }
-            String refusal = CommitLog.worldEpochRefusal(candidate.worldEpoch());
+            long epoch = candidate.worldEpoch();
+            if (epoch == lastOkEpoch) {
+                continue;
+            }
+            String refusal = CommitLog.worldEpochRefusal(epoch);
             if (!refusal.isEmpty()) {
                 return refusal;
             }
+            lastOkEpoch = epoch;
         }
         return "";
     }
@@ -4033,7 +4141,9 @@ public final class KernelModule {
             declared.effectCapacityRecords());
         CommitLog log = new CommitLog(KernelSettings::commitRingCap, commitOrderSource, store,
             commitIdentitySource);
-        log.setOverlappingBegins(OwnerScale.enabled());
+        log.setOverlappingBegins(OwnerScale.enabled()
+            || io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.mode()
+                == io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.Mode.PARALLEL);
         CommitReservation reservations = new CommitReservation(log, store, commitOrderSource,
             CHAIN_OWNER_ID, commitChainEpochs);
         CommitController.Publisher publisher = commitPublisher;

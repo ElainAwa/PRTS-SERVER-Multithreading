@@ -122,6 +122,94 @@ public final class PrtsEntityCapability {
         return verdict;
     }
 
+    /** Per-tick single-threaded accumulator that flushes census counters to LongAdders once at the
+     * end of EntityDueCapture instead of performing 4 striped-adder updates per entity. */
+    public static final class BatchCensus {
+        private int candidates;
+        private int noAiMobs;
+        private int ownerConflicts;
+        private final int[] reasonCounts = new int[REASONS];
+        private final int[] slotRows = new int[SLOTS];
+        private final int[] slotReasons = new int[SLOTS * REASONS];
+        private Class<?> lastClass;
+        private int lastSlot;
+        private ClassFacts lastFacts;
+        private Class<?> prevClass;
+        private int prevSlot;
+        private ClassFacts prevFacts;
+
+        public EntityEligibility.Reason record(Entity entity) {
+            Class<?> type = entity.getClass();
+            int slot;
+            ClassFacts facts;
+            if (type == lastClass) {
+                slot = lastSlot;
+                facts = lastFacts;
+            } else if (type == prevClass) {
+                slot = prevSlot;
+                facts = prevFacts;
+            } else {
+                slot = slotOf(type);
+                facts = CLASS_FACTS.get(type);
+                prevClass = lastClass;
+                prevSlot = lastSlot;
+                prevFacts = lastFacts;
+                lastClass = type;
+                lastSlot = slot;
+                lastFacts = facts;
+            }
+            EntityEligibility.Reason verdict = classifyWithFacts(entity, facts);
+            int reason = EntityEligibility.Capability.of(verdict);
+            candidates++;
+            reasonCounts[reason]++;
+            slotRows[slot]++;
+            slotReasons[slot * REASONS + reason]++;
+            if (entity instanceof Mob mob && mob.isNoAi()) {
+                noAiMobs++;
+            }
+            if (reason == RIDING) {
+                ownerConflicts++;
+            }
+            return verdict;
+        }
+
+        public void flush() {
+            if (candidates == 0) {
+                return;
+            }
+            CANDIDATES.add(candidates);
+            if (noAiMobs > 0) {
+                NO_AI_MOBS.add(noAiMobs);
+            }
+            if (ownerConflicts > 0) {
+                OWNER_CONFLICTS.add(ownerConflicts);
+            }
+            for (int r = 0; r < REASONS; r++) {
+                if (reasonCounts[r] > 0) {
+                    REASON_COUNTS[r].add(reasonCounts[r]);
+                    reasonCounts[r] = 0;
+                }
+            }
+            for (int s = 0; s < SLOTS; s++) {
+                if (slotRows[s] > 0) {
+                    SLOT_ROWS[s].add(slotRows[s]);
+                    slotRows[s] = 0;
+                    int base = s * REASONS;
+                    for (int r = 0; r < REASONS; r++) {
+                        int c = slotReasons[base + r];
+                        if (c > 0) {
+                            SLOT_REASONS[base + r].add(c);
+                            slotReasons[base + r] = 0;
+                        }
+                    }
+                }
+            }
+            candidates = 0;
+            noAiMobs = 0;
+            ownerConflicts = 0;
+        }
+    }
+
     /** Counts one player row the frame skipped. */
     public static void playerRow() {
         PLAYER_ROWS.increment();
@@ -177,13 +265,42 @@ public final class PrtsEntityCapability {
      * unread and the class-level answer is what this arm reports.
      */
     public static EntityEligibility.Reason classify(Entity entity) {
-        ClassFacts facts = CLASS_FACTS.get(entity.getClass());
+        return classifyWithFacts(entity, CLASS_FACTS.get(entity.getClass()));
+    }
+
+    private static EntityEligibility.Reason classifyWithFacts(Entity entity, ClassFacts facts) {
+        if (facts.player()) {
+            return EntityEligibility.Reason.PLAYER;
+        }
+        if (facts.foreignClass()) {
+            return EntityEligibility.Reason.THIRD_PARTY;
+        }
+        if (entity.isRemoved()) {
+            return EntityEligibility.Reason.LIFECYCLE;
+        }
         boolean riding = entity.isPassenger() || entity.isVehicle()
             || (entity instanceof Leashable leashable && leashable.isLeashed());
+        if (riding) {
+            return EntityEligibility.Reason.RIDING;
+        }
         boolean aiMob = entity instanceof Mob mob && !mob.isNoAi();
-        return EntityEligibility.classify(EntityEligibility.censusFacts(facts.player(),
-            facts.foreignClass(), entity.isRemoved(), riding, aiMob, facts.itemOrProjectile(),
-            facts.kind(), entity.isPushable()));
+        if (aiMob) {
+            // Active-AI mobs always classify as AI without querying entity.isPushable()
+            // (which triggers onClimbable() -> level.getBlockState() per entity).
+            return EntityEligibility.Reason.AI;
+        }
+        if (facts.itemOrProjectile()) {
+            return EntityEligibility.Reason.CALLBACK;
+        }
+        return switch (facts.kind()) {
+            case UNREAD -> EntityEligibility.Reason.ELIGIBLE;
+            case PURE -> entity.isPushable()
+                ? EntityEligibility.Reason.CROSS_ENTITY : EntityEligibility.Reason.ELIGIBLE;
+            case MOB -> entity.isPushable()
+                ? EntityEligibility.Reason.CROSS_ENTITY : EntityEligibility.Reason.UNKNOWN;
+            case ORB, LIVING -> EntityEligibility.Reason.CROSS_ENTITY;
+            case OTHER -> EntityEligibility.Reason.UNKNOWN;
+        };
     }
 
     /** Starts the host tick of one row; paired with {@link #endTick(Entity)}. */

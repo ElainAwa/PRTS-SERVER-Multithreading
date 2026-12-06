@@ -221,8 +221,9 @@ public record JobDeclaration(String key, long handle, String worldId, String dom
     /** Whether any declared reference belongs to another world than the job itself. A cross-world
      * write is never split silently: the two worlds have no common order, so it is refused. */
     public boolean crossesWorlds() {
-        for (DomainRef ref : writeSet) {
-            if (!ref.worldId().equals(worldId)) {
+        for (int i = 0, len = writeSet.size(); i < len; i++) {
+            DomainRef ref = writeSet.get(i);
+            if (ref.worldId() != worldId && !ref.worldId().equals(worldId)) {
                 return true;
             }
         }

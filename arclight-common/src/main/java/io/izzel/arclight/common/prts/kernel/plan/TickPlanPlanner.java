@@ -158,22 +158,82 @@ public final class TickPlanPlanner {
             }
             graph = recompute.graph();
         }
+        List<JobGraph.Node> allNodes = graph.nodes();
+        int nodeCount = allNodes.size();
         int unknownSites = 0;
-        for (JobGraph.Node node : graph.nodes()) {
-            if (node.siteClass() == JobDeclaration.SiteClass.UNKNOWN) {
+        Map<String, Long> nodesByDomain = new TreeMap<>();
+        String lastDomain = null;
+        long lastDomainCount = 0L;
+        Set<String> extraWorldSet = null;
+        Set<String> knownWorlds = new LinkedHashSet<>(input.worlds());
+        Set<String> domains = new LinkedHashSet<>(input.declaredDomains());
+        Map<String, PairSummary> byPair = new LinkedHashMap<>();
+        String lastPairWorld = null;
+        String lastPairDomain = null;
+        PairSummary lastPairSummary = null;
+        for (int i = 0; i < nodeCount; i++) {
+            JobGraph.Node node = allNodes.get(i);
+            JobDeclaration.SiteClass sc = node.siteClass();
+            if (sc == JobDeclaration.SiteClass.UNKNOWN) {
                 unknownSites++;
             }
+            String w = node.worldId();
+            String d = node.domainId();
+            if (!knownWorlds.contains(w)) {
+                if (extraWorldSet == null) {
+                    extraWorldSet = new LinkedHashSet<>();
+                }
+                extraWorldSet.add(w);
+            }
+            if (d.equals(lastDomain)) {
+                lastDomainCount++;
+            } else {
+                if (lastDomain != null) {
+                    nodesByDomain.merge(lastDomain, lastDomainCount, Long::sum);
+                }
+                lastDomain = d;
+                lastDomainCount = 1L;
+                domains.add(d);
+            }
+            PairSummary summary;
+            if (w.equals(lastPairWorld) && d.equals(lastPairDomain)) {
+                summary = lastPairSummary;
+            } else {
+                summary = byPair.computeIfAbsent(w + "/" + d, k -> new PairSummary());
+                lastPairWorld = w;
+                lastPairDomain = d;
+                lastPairSummary = summary;
+            }
+            if (sc == JobDeclaration.SiteClass.UNKNOWN) {
+                summary.unknown = true;
+            } else if (sc == JobDeclaration.SiteClass.SERIAL) {
+                summary.serial = true;
+            }
+            summary.shareClass = node.shareClass();
+        }
+        if (lastDomain != null) {
+            nodesByDomain.merge(lastDomain, lastDomainCount, Long::sum);
+        }
+        List<String> orderedWorlds;
+        if (extraWorldSet == null) {
+            orderedWorlds = new ArrayList<>(knownWorlds);
+        } else {
+            List<String> extra = new ArrayList<>(extraWorldSet);
+            extra.sort(String::compareTo);
+            knownWorlds.addAll(extra);
+            orderedWorlds = new ArrayList<>(knownWorlds);
         }
 
         List<Long> topologicalOrder = new ArrayList<>(graph.order());
-        List<TickPlan.CommitStep> commitOrder = new ArrayList<>(graph.nodes().size() + graph.splitIntents());
+        List<TickPlan.CommitStep> commitOrder = new ArrayList<>(nodeCount + graph.splitIntents());
         int position = 0;
-        List<String> orderedWorlds = worldOrder(input.worlds(), graph);
-        for (String world : orderedWorlds) {
-            List<JobGraph.Node> ofWorld = new ArrayList<>(orderedWorlds.size() == 1 ? graph.nodes().size() : 16);
+        for (int wIdx = 0, wLen = orderedWorlds.size(); wIdx < wLen; wIdx++) {
+            String world = orderedWorlds.get(wIdx);
+            List<JobGraph.Node> ofWorld = new ArrayList<>(wLen == 1 ? nodeCount : 16);
             boolean sorted = true;
             int prevPosition = Integer.MIN_VALUE;
-            for (JobGraph.Node node : graph.nodes()) {
+            for (int i = 0; i < nodeCount; i++) {
+                JobGraph.Node node = allNodes.get(i);
                 if (node.worldId().equals(world)) {
                     int nodePosition = node.position();
                     if (nodePosition < prevPosition) {
@@ -186,89 +246,58 @@ public final class TickPlanPlanner {
             if (!sorted) {
                 ofWorld.sort((left, right) -> Integer.compare(left.position(), right.position()));
             }
-            for (JobGraph.Node node : ofWorld) {
+            for (int i = 0, len = ofWorld.size(); i < len; i++) {
+                JobGraph.Node node = ofWorld.get(i);
                 commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), node.domainId(),
                     node.key(), node.nodeId(), node.batchKind(), node.batchBound(), false));
                 if (node.splitIntent()) {
-                    // A job whose write set spans domains is split into the in-domain job and an
-                    // intent: the intent gets its own frozen position, so the channel that executes
-                    // it later has an order to follow.
                     commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), "intent",
                         node.key(), node.nodeId(), node.batchKind(), node.batchBound(), true));
                 }
             }
         }
 
-        List<TickPlan.DomainMode> modes = modes(input, graph, unknownSites, feedback);
-        Map<String, Long> nodesByDomain = new TreeMap<>();
-        for (JobGraph.Node node : graph.nodes()) {
-            nodesByDomain.merge(node.domainId(), 1L, Long::sum);
-        }
+        List<TickPlan.DomainMode> modes = modes(input, orderedWorlds, domains, byPair, feedback);
         Map<String, Long> modesByDomain = new TreeMap<>();
         for (TickPlan.DomainMode mode : modes) {
             modesByDomain.merge(mode.domainId(), 1L, Long::sum);
         }
         ModeCounts counts = new ModeCounts(nodesByDomain, modesByDomain);
-        long hash = contentHash(input, graph, commitOrder, modes, unknownSites, feedback);
         TickPlan plan = new TickPlan(input.tickIndex(), input.planSequence(),
             input.worldSetGeneration(), input.worlds(), graph, topologicalOrder, commitOrder,
-            input.shareTable(), modes, unknownSites, graph.splitIntents(), hash, feedback);
+            input.shareTable(), modes, unknownSites, graph.splitIntents(), feedback);
         return new Result(plan, null, "", counts, recompute);
     }
 
-    /** Worlds in the order the world set gave them, then any world only a declaration named. */
-    private static List<String> worldOrder(List<String> worlds, JobGraph graph) {
-        Set<String> ordered = new LinkedHashSet<>(worlds);
-        List<String> extra = new ArrayList<>();
-        for (JobGraph.Node node : graph.nodes()) {
-            if (!ordered.contains(node.worldId())) {
-                extra.add(node.worldId());
-            }
-        }
-        extra.sort(String::compareTo);
-        ordered.addAll(extra);
-        return new ArrayList<>(ordered);
+    private static final class PairSummary {
+        boolean unknown;
+        boolean serial;
+        ShareClass shareClass;
     }
 
-    private static List<TickPlan.DomainMode> modes(Input input, JobGraph graph, int unknownSites,
+    private static List<TickPlan.DomainMode> modes(Input input, List<String> orderedWorlds,
+                                                  Set<String> domains,
+                                                  Map<String, PairSummary> byPair,
                                                   TickPlanStore.Feedback feedback) {
-        Map<String, List<JobGraph.Node>> byPair = new LinkedHashMap<>();
-        for (JobGraph.Node node : graph.nodes()) {
-            byPair.computeIfAbsent(node.worldId() + "/" + node.domainId(),
-                key -> new ArrayList<>()).add(node);
-        }
-        Set<String> domains = new LinkedHashSet<>(input.declaredDomains());
-        for (JobGraph.Node node : graph.nodes()) {
-            domains.add(node.domainId());
-        }
         List<String> sortedDomains = new ArrayList<>(domains);
         sortedDomains.sort(String::compareTo);
         boolean degraded = input.control() != null
             && input.control().degradeState() != null
             && input.control().degradeState().startsWith("degraded");
-        // The two readings the planning period used to publish and nobody consumed: a declared pair
-        // is held conservative for one tick after the previous plan was refused and for one tick
-        // after it met an unknown site. The carry is driven by the tick deltas, so it fades by
-        // itself; the totals and the rate travel with the plan as values it was planned against.
         boolean carryUnknown = feedback.observed() && feedback.tickUnknownSites() > 0L;
         boolean carryDegraded = feedback.observed() && feedback.tickFailures() > 0L;
-        List<TickPlan.DomainMode> modes = new ArrayList<>();
-        for (String world : worldOrder(input.worlds(), graph)) {
+        List<TickPlan.DomainMode> modes = new ArrayList<>(orderedWorlds.size() * sortedDomains.size());
+        for (String world : orderedWorlds) {
             for (String domain : sortedDomains) {
-                List<JobGraph.Node> nodes = byPair.get(world + "/" + domain);
-                if (nodes == null || nodes.isEmpty()) {
+                PairSummary summary = byPair.get(world + "/" + domain);
+                if (summary == null) {
                     modes.add(new TickPlan.DomainMode(world, domain, TickPlan.Mode.DEFERRED,
                         TickPlan.Reason.NO_DECLARATION));
                     continue;
                 }
-                boolean unknown = false;
-                boolean serial = false;
-                ShareClass shareClass = null;
-                for (JobGraph.Node node : nodes) {
-                    unknown |= node.siteClass() == JobDeclaration.SiteClass.UNKNOWN;
-                    serial |= node.siteClass() == JobDeclaration.SiteClass.SERIAL;
-                    shareClass = node.shareClass();
-                }
+                boolean unknown = summary.unknown;
+                boolean serial = summary.serial;
+                ShareClass shareClass = summary.shareClass;
                 if (carryUnknown || unknown) {
                     modes.add(new TickPlan.DomainMode(world, domain, TickPlan.Mode.CONSERVATIVE,
                         TickPlan.Reason.UNKNOWN_SITE));
@@ -311,14 +340,16 @@ public final class TickPlanPlanner {
      * orders. Each field is folded where it is read, so the hash is the same sequence of characters
      * the concatenation wrote without building any of them. Two plans of the same input fold to the
      * same value without either being kept. */
-    private static long contentHash(Input input, JobGraph graph, List<TickPlan.CommitStep> steps,
-                                    List<TickPlan.DomainMode> modes, int unknownSites,
-                                    TickPlanStore.Feedback feedback) {
+    static long computeContentHash(long tickIndex, long planSequence, long worldSetGeneration,
+                                   List<String> worlds, JobGraph graph,
+                                   List<TickPlan.CommitStep> steps,
+                                   List<TickPlan.DomainMode> modes, int unknownSites,
+                                   TickPlanStore.Feedback feedback) {
         long hash = OFFSET_BASIS;
-        hash = foldLong(hash, input.tickIndex());
-        hash = foldLong(hash, input.planSequence());
-        hash = foldLong(hash, input.worldSetGeneration());
-        for (String world : input.worlds()) {
+        hash = foldLong(hash, tickIndex);
+        hash = foldLong(hash, planSequence);
+        hash = foldLong(hash, worldSetGeneration);
+        for (String world : worlds) {
             hash = fold(hash, "w:");
             hash = fold(hash, world);
         }
@@ -381,22 +412,30 @@ public final class TickPlanPlanner {
     static long foldLong(long hash, long value) {
         if (value < 0L) {
             if (value == Long.MIN_VALUE) {
-                return fold(hash, Long.toString(value));
+                return fold(hash, "-9223372036854775808");
             }
-            hash = foldChar(hash, '-');
+            hash = (hash ^ '-') * PRIME;
             value = -value;
         }
-        if (value == 0L) {
-            return foldChar(hash, '0');
+        if (value < 10L) {
+            return (hash ^ (char) ('0' + (int) value)) * PRIME;
         }
-        long divisor = 1L;
-        long scaled = value;
-        while (scaled >= 10L) {
-            scaled /= 10L;
-            divisor *= 10L;
+        char[] digits = new char[20];
+        int pos = 20;
+        while (value > Integer.MAX_VALUE) {
+            long q = value / 10L;
+            digits[--pos] = (char) ('0' + (int) (value - q * 10L));
+            value = q;
         }
-        for (; divisor > 0L; divisor /= 10L) {
-            hash = foldChar(hash, (char) ('0' + (value / divisor) % 10L));
+        int v = (int) value;
+        while (v >= 10) {
+            int q = v / 10;
+            digits[--pos] = (char) ('0' + (v - q * 10));
+            v = q;
+        }
+        digits[--pos] = (char) ('0' + v);
+        for (int i = pos; i < 20; i++) {
+            hash = (hash ^ digits[i]) * PRIME;
         }
         return hash;
     }

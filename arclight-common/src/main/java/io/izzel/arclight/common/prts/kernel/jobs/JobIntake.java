@@ -71,6 +71,33 @@ public final class JobIntake {
         return new Admission(true, null, pending.size());
     }
 
+    /** Offers a batch of declarations under a single intake and work-account lock acquisition. */
+    public synchronized int submitAll(List<JobDeclaration> declarations) {
+        if (declarations == null || declarations.isEmpty()) {
+            return 0;
+        }
+        int cap = capacity();
+        int remaining = Math.max(0, cap - pending.size());
+        int accepted;
+        if (account != null) {
+            accepted = account.offerIntakeBatch(declarations, remaining,
+                RejectCode.QUEUE_CAP_EXCEEDED.text());
+        } else {
+            for (JobDeclaration declaration : declarations) {
+                if (declaration == null) {
+                    throw new IllegalArgumentException("an intake takes declarations");
+                }
+            }
+            accepted = Math.min(remaining, declarations.size());
+        }
+        for (int i = 0; i < accepted; i++) {
+            pending.add(declarations.get(i));
+        }
+        submitted += accepted;
+        refused += declarations.size() - accepted;
+        return accepted;
+    }
+
     /** Takes everything offered since the last take and clears the intake. */
     public synchronized List<JobDeclaration> take() {
         List<JobDeclaration> batch = List.copyOf(pending);

@@ -18,6 +18,9 @@ public final class OwnerSharedRandomSource implements RandomSource {
 
     private final RandomSource base;
     private final SharedStreamTable table = new SharedStreamTable();
+    private final ConcurrentInt2ObjectMap<SharedStream> preparedEntityStreams =
+        new ConcurrentInt2ObjectMap<>();
+    private volatile String cachedDimension;
 
     public OwnerSharedRandomSource(RandomSource base) {
         this.base = base;
@@ -33,6 +36,12 @@ public final class OwnerSharedRandomSource implements RandomSource {
                     .DRAW);
             return base;
         }
+        if (row.entityId() >= 0 && "entity".equals(row.business())) {
+            SharedStream cached = preparedEntityStreams.get(row.entityId());
+            if (cached != null) {
+                return cached;
+            }
+        }
         StreamKey key = StreamKey.of(row.worldSeed(), row.worldIdentity(),
             row.dimension(), row.business(), row.objectIdentity());
         SharedStream stream = table.peek(key);
@@ -42,6 +51,11 @@ public final class OwnerSharedRandomSource implements RandomSource {
         return table.stream(key);
     }
 
+    /** Thread-safe check whether an entity's stream is already cached for the default entity business. */
+    public boolean isEntityPrepared(net.minecraft.world.entity.Entity entity) {
+        return entity != null && preparedEntityStreams.containsKey(entity.getId());
+    }
+
     /** Creates the row's stream on the owner thread before any body of the window runs, so the
      * bodies only read a table that no longer changes while they draw. */
     public void prepareOwnerRow(net.minecraft.server.level.ServerLevel level,
@@ -49,9 +63,20 @@ public final class OwnerSharedRandomSource implements RandomSource {
         if (level == null || entity == null) {
             return;
         }
-        String dimension = level.dimension().location().toString();
-        table.stream(StreamKey.of(level.getSeed(), dimension, dimension, business,
-            OwnerRandomContext.objectIdentity(entity.getUUID())));
+        boolean entityBusiness = "entity".equals(business);
+        if (entityBusiness && preparedEntityStreams.containsKey(entity.getId())) {
+            return;
+        }
+        String dimension = cachedDimension;
+        if (dimension == null) {
+            dimension = level.dimension().location().toString();
+            cachedDimension = dimension;
+        }
+        SharedStream stream = table.stream(StreamKey.of(level.getSeed(), dimension, dimension,
+            business, OwnerRandomContext.objectIdentity(entity.getUUID())));
+        if (entityBusiness) {
+            preparedEntityStreams.put(entity.getId(), stream);
+        }
     }
 
     /** The persistent table of streams this level random has addressed, in first-use order. */
@@ -67,6 +92,7 @@ public final class OwnerSharedRandomSource implements RandomSource {
     /** Restores the stream positions of this level random; the next draws continue instead of
      * reseeding. */
     public void restore(List<StreamState> states) {
+        preparedEntityStreams.clear();
         table.restoreState(states);
     }
 

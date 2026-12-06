@@ -223,8 +223,13 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     private boolean isTickingEffects = false;
     private final List<Map.Entry<Either<MobEffectInstance, Holder<MobEffect>>, EntityPotionEffectEvent.Cause>> effectsToProcess = Lists.newArrayList();
 
-    @Inject(method = "tickEffects", at = @At("HEAD"))
+    @Inject(method = "tickEffects", at = @At("HEAD"), cancellable = true)
     private void arclight$startTicking(CallbackInfo ci) {
+        if (this.activeEffects.isEmpty() && !this.effectsDirty && this.effectsToProcess.isEmpty()
+            && !this.level().isClientSide) {
+            ci.cancel();
+            return;
+        }
         this.isTickingEffects = true;
     }
 
@@ -436,13 +441,36 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
         });
     }
 
+    @org.spongepowered.asm.mixin.Unique
+    private float prts$cachedHealth = 1.0F;
+
+    @org.spongepowered.asm.mixin.Unique
+    private boolean prts$healthCacheReady;
+
+    @Inject(method = "onSyncedDataUpdated", at = @At("TAIL"))
+    private void prts$syncCachedHealth(EntityDataAccessor<?> key, CallbackInfo ci) {
+        if (DATA_HEALTH_ID.equals(key)) {
+            this.prts$cachedHealth = this.entityData.get(DATA_HEALTH_ID);
+            this.prts$healthCacheReady = true;
+        }
+    }
+
     /**
      * @author IzzelAliz
-     * @reason
+     * @reason Cache DATA_HEALTH_ID on LivingEntity (updated via onSyncedDataUpdated) to avoid SynchedEntityData pointer chases in hot sensor scans.
      */
     @Overwrite
     public boolean isAlive() {
-        return !this.isRemoved() && this.entityData.get(DATA_HEALTH_ID) > 0.0F;
+        if (this.isRemoved()) {
+            return false;
+        }
+        if (this.prts$healthCacheReady) {
+            return this.prts$cachedHealth > 0.0F;
+        }
+        float h = this.entityData.get(DATA_HEALTH_ID);
+        this.prts$cachedHealth = h;
+        this.prts$healthCacheReady = true;
+        return h > 0.0F;
     }
 
     @Inject(method = "getHealth", cancellable = true, at = @At("HEAD"))

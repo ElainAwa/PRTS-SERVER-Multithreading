@@ -28,10 +28,13 @@ final class EntityUpdateSegmentPolicy {
     }
 
     static boolean admitsWorker(Segment segment) {
-        return segment != null && WORKER_SEGMENTS.contains(segment);
+        return segment == Segment.MOB_TICK_TAIL || segment == Segment.SERVER_AI_STEP_PREFIX;
     }
 
     static boolean admitsWorker(Collection<Segment> segments) {
+        if (segments == WORKER_SEGMENTS) {
+            return true;
+        }
         return segments != null && !segments.isEmpty() && WORKER_SEGMENTS.containsAll(segments);
     }
 

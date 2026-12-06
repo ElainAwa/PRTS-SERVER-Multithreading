@@ -17,6 +17,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelPrtsOwnerPhaseMixin {
 
+    @org.spongepowered.asm.mixin.Unique
+    private static final EntityTickEvent.Pre PRTS$UNCANCELED_PRE = new EntityTickEvent.Pre(null);
+
     /** Behaviour: a level write must not start while a stopped batch's body may still touch that
      * level. Why here: the save event fires after the write, so only this entry precedes it.
      * Invariant: the wait is bounded and a body still running aborts the write instead of letting it
@@ -43,8 +46,15 @@ public abstract class ServerLevelPrtsOwnerPhaseMixin {
             + "fireEntityTickPre(Lnet/minecraft/world/entity/Entity;)"
             + "Lnet/neoforged/neoforge/event/tick/EntityTickEvent$Pre;"))
     private EntityTickEvent.Pre prts$observePreVerdict(Entity entity) {
+        boolean pending = ServerThreadOwnerPhase.hasPending(entity);
+        if (pending && io.izzel.arclight.neoforge.prts.kernel.PrtsEntityOwnershipEvents
+            .isSoloPreListener()) {
+            io.izzel.arclight.neoforge.prts.kernel.PrtsEntityOwnershipEvents.recordFastPre();
+            ServerThreadOwnerPhase.observePreVerdict(entity, false);
+            return PRTS$UNCANCELED_PRE;
+        }
         EntityTickEvent.Pre pre = EventHooks.fireEntityTickPre(entity);
-        if (ServerThreadOwnerPhase.hasPending(entity)) {
+        if (pending) {
             ServerThreadOwnerPhase.observePreVerdict(entity, pre.isCanceled());
         }
         return pre;

@@ -11,6 +11,9 @@ import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.observe.MaterializedUnloadedReadings;
 import io.izzel.arclight.common.prts.kernel.observe.UnloadedReadReadings;
 import io.izzel.arclight.common.prts.support.PrtsChunkDemand;
+import net.minecraft.Util;
+import net.minecraft.util.profiling.ProfilerFiller;
+import net.minecraft.util.thread.BlockableEventLoop;
 import net.minecraft.world.level.ChunkPos;
 import io.izzel.arclight.common.prts.support.PrtsPipelineBatches;
 import net.minecraft.server.level.ChunkHolder;
@@ -22,11 +25,14 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import javax.annotation.Nullable;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
 /** The two entries of the cache that answer a chunk request: the synchronous ask and the future. The
@@ -49,12 +55,92 @@ public abstract class PrtsChunkDemandMixin {
     @Final
     private ChunkMap chunkMap;
 
+    @Shadow
+    @Final
+    private long[] lastChunkPos;
+
+    @Shadow
+    @Final
+    private ChunkStatus[] lastChunkStatus;
+
+    @Shadow
+    @Final
+    private ChunkAccess[] lastChunk;
+
+    @Shadow
+    @Nullable
+    protected abstract ChunkHolder getVisibleChunkIfPresent(long chunkPos);
+
+    @Shadow
+    protected abstract void storeInCache(long chunkPos, @Nullable ChunkAccess chunk, ChunkStatus status);
+
+    @Shadow
+    protected abstract CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(
+        int x, int z, ChunkStatus status, boolean load);
+
     @org.spongepowered.asm.mixin.Unique
     private boolean prts$absentAtCall;
 
     /** One cache belongs to one level; the id is built once and read for every later ask. */
     @org.spongepowered.asm.mixin.Unique
+    private static volatile java.lang.reflect.Field prts$currentlyLoadingField;
+
+    @org.spongepowered.asm.mixin.Unique
+    private static volatile boolean prts$currentlyLoadingResolved;
+
+    @org.spongepowered.asm.mixin.Unique
     private String prts$cachedWorldId;
+
+    @org.spongepowered.asm.mixin.Unique
+    @Nullable
+    private static ChunkAccess prts$currentlyLoading(ChunkHolder holder) {
+        if (!prts$currentlyLoadingResolved) {
+            try {
+                java.lang.reflect.Field f = ChunkHolder.class.getField("currentlyLoading");
+                f.setAccessible(true);
+                prts$currentlyLoadingField = f;
+            } catch (NoSuchFieldException ignored) {
+                prts$currentlyLoadingField = null;
+            }
+            prts$currentlyLoadingResolved = true;
+        }
+        java.lang.reflect.Field f = prts$currentlyLoadingField;
+        if (f == null) {
+            return null;
+        }
+        try {
+            return (ChunkAccess) f.get(holder);
+        } catch (IllegalAccessException ignored) {
+            return null;
+        }
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private BlockableEventLoop<Runnable> prts$cachedMainLoop;
+
+    @org.spongepowered.asm.mixin.Unique
+    @SuppressWarnings("unchecked")
+    private BlockableEventLoop<Runnable> prts$mainLoop() {
+        BlockableEventLoop<Runnable> loop = prts$cachedMainLoop;
+        if (loop == null) {
+            try {
+                for (java.lang.reflect.Field f : ServerChunkCache.class.getDeclaredFields()) {
+                    if (BlockableEventLoop.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        loop = (BlockableEventLoop<Runnable>) f.get(this);
+                        break;
+                    }
+                }
+            } catch (IllegalAccessException e) {
+                throw new IllegalStateException("unable to read ServerChunkCache mainThreadProcessor", e);
+            }
+            if (loop == null) {
+                throw new IllegalStateException("ServerChunkCache mainThreadProcessor field not found");
+            }
+            prts$cachedMainLoop = loop;
+        }
+        return loop;
+    }
 
     private String prts$worldId() {
         String cached = prts$cachedWorldId;
@@ -65,54 +151,101 @@ public abstract class PrtsChunkDemandMixin {
         return cached;
     }
 
-    @Inject(method = "getChunk", at = @At("HEAD"), cancellable = true)
-    private void prts$ownerReadDemand(int x, int z, ChunkStatus status, boolean blocking,
-                                      CallbackInfoReturnable<ChunkAccess> cir) {
-        if (Thread.currentThread() != mainThread
-            && io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.chunkDemand()) {
-            ServerChunkCache cache = (ServerChunkCache) (Object) this;
-            long chunkPos = ChunkPos.asLong(x, z);
-            ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap)
-                .prts$visibleChunk(chunkPos);
-            ChunkAccess loaded = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
-            if (loaded != null) {
-                // getChunkNow refuses every non-main thread, so the direct path has to read the
-                // visible holder itself. The chunk is already materialised at FULL: hand it to the
-                // worker instead of parking the host for a demand whose answer is already here.
-                cir.setReturnValue(loaded);
-                return;
+    /**
+     * @author PRTS
+     * @reason Serve admitted worker chunk reads through the lock-free wave cache and read-demand
+     *     bridge without per-call Mixin wrapper allocations while preserving the exact main-thread
+     *     lookup and demand-accounting path.
+     */
+    @Overwrite
+    @Nullable
+    public ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean blocking) {
+        Thread current = Thread.currentThread();
+        if (current != mainThread) {
+            if (current instanceof PrtsChunkDemand.WorkerChunkCache wt && wt.chunkDemandActive()) {
+                long chunkPos = ChunkPos.asLong(x, z);
+                Object cached = wt.lookupChunkCache(this, chunkPos);
+                if (cached != null) {
+                    return (ChunkAccess) cached;
+                }
+                ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap)
+                    .prts$visibleChunk(chunkPos);
+                ChunkAccess loaded = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
+                if (loaded != null) {
+                    wt.storeChunkCache(this, chunkPos, loaded);
+                    return loaded;
+                }
+                return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                    .await((ServerChunkCache) (Object) this, x, z, status, blocking);
             }
-            cir.setReturnValue(io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
-                .await(cache, x, z, status, blocking));
+            if (io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.chunkDemand()) {
+                long chunkPos = ChunkPos.asLong(x, z);
+                ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap)
+                    .prts$visibleChunk(chunkPos);
+                ChunkAccess loaded = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
+                if (loaded != null) {
+                    return loaded;
+                }
+                return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                    .await((ServerChunkCache) (Object) this, x, z, status, blocking);
+            }
+            return CompletableFuture.supplyAsync(
+                () -> this.getChunk(x, z, status, blocking), prts$mainLoop()).join();
         }
-    }
-
-    @Inject(method = "getChunk", at = @At("HEAD"))
-    private void prts$demandOpened(int x, int z, ChunkStatus status, boolean blocking,
-                                   CallbackInfoReturnable<ChunkAccess> cir) {
         ServerChunkCache cache = (ServerChunkCache) (Object) this;
-        prts$absentAtCall = cache.getChunkNow(x, z) == null;
-        if (blocking && Thread.currentThread() == mainThread) {
-            if (UnloadedReadReadings.shouldCount(true, true, !prts$absentAtCall)) {
+        boolean absent = cache.getChunkNow(x, z) == null;
+        if (blocking) {
+            if (UnloadedReadReadings.shouldCount(true, true, !absent)) {
                 UnloadedReadReadings.noteColdLoad();
             }
         }
-        if (PrtsChunkDemand.installed()) {
+        boolean demandInstalled = PrtsChunkDemand.installed();
+        if (demandInstalled) {
             PrtsChunkDemand.demandStarted(prts$worldId(), x, z, status.getName(), blocking);
         }
+        ChunkAccess result = prts$getChunkMainThread(x, z, status, blocking);
+        MaterializedUnloadedReadings.onSynchronousRead(prts$worldId(),
+            ChunkPos.asLong(x, z), blocking, absent, result != null);
+        if (demandInstalled) {
+            boolean satisfied = result != null && result.getPersistedStatus().isOrAfter(status);
+            PrtsChunkDemand.demandFinished(prts$worldId(), status.getName(), blocking, satisfied);
+        }
+        return result;
     }
 
-    @Inject(method = "getChunk", at = @At("RETURN"))
-    private void prts$demandClosed(int x, int z, ChunkStatus status, boolean blocking,
-                                   CallbackInfoReturnable<ChunkAccess> cir) {
-        MaterializedUnloadedReadings.onSynchronousRead(prts$worldId(),
-            ChunkPos.asLong(x, z), blocking, prts$absentAtCall, cir.getReturnValue() != null);
-        if (!PrtsChunkDemand.installed()) {
-            return;
+    @org.spongepowered.asm.mixin.Unique
+    @Nullable
+    private ChunkAccess prts$getChunkMainThread(int x, int z, ChunkStatus status, boolean blocking) {
+        ProfilerFiller profiler = this.level.getProfiler();
+        profiler.incrementCounter("getChunk");
+        long chunkPos = ChunkPos.asLong(x, z);
+        for (int i = 0; i < 4; i++) {
+            if (chunkPos == this.lastChunkPos[i] && status == this.lastChunkStatus[i]) {
+                ChunkAccess cached = this.lastChunk[i];
+                if (cached != null || !blocking) {
+                    return cached;
+                }
+            }
         }
-        ChunkAccess chunk = cir.getReturnValue();
-        boolean satisfied = chunk != null && chunk.getPersistedStatus().isOrAfter(status);
-        PrtsChunkDemand.demandFinished(prts$worldId(), status.getName(), blocking, satisfied);
+        ChunkHolder holder = this.getVisibleChunkIfPresent(chunkPos);
+        if (holder != null) {
+            ChunkAccess loading = prts$currentlyLoading(holder);
+            if (loading != null) {
+                return loading;
+            }
+        }
+        profiler.incrementCounter("getChunkCacheMiss");
+        CompletableFuture<ChunkResult<ChunkAccess>> future =
+            this.getChunkFutureMainThread(x, z, status, blocking);
+        prts$mainLoop().managedBlock(future::isDone);
+        ChunkResult<ChunkAccess> chunkResult = future.join();
+        ChunkAccess loaded = chunkResult.orElse(null);
+        if (loaded == null && blocking) {
+            throw Util.pauseInIde(new IllegalStateException(
+                "Chunk not there when requested: " + chunkResult.getError()));
+        }
+        this.storeInCache(chunkPos, loaded, status);
+        return loaded;
     }
 
     // The call's own name travels in a share: MixinExtras hands both handlers of one invocation the

@@ -99,7 +99,7 @@ public final class LiveEntityAccess {
         long uuidHigh = uuid.getMostSignificantBits();
         long uuidLow = uuid.getLeastSignificantBits();
         EntityObjectGenerations.Entry genEntry = EntityObjectGenerations.shared()
-            .entryOf(worldId, uuid);
+            .entryForEntity(worldId, entity.getId(), uuid);
         long generation = genEntry == null ? 0L : genEntry.generation();
         String expectedDomain = genEntry != null ? genEntry.entityStateKey()
             : EntityMoveResources.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":0";

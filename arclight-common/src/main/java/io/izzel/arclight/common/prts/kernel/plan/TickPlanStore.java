@@ -66,6 +66,14 @@ public final class TickPlanStore {
             this.plan = plan;
         }
 
+        private Map<String, StepRef> domainMap(Pair pair) {
+            Map<Pair, Map<String, StepRef>> pairs = index;
+            if (pairs == null) {
+                pairs = buildIndex();
+            }
+            return pairs.get(pair);
+        }
+
         private StepRef resolve(Pair pair, String nodeKey) {
             Map<Pair, Map<String, StepRef>> pairs = index;
             if (pairs == null) {
@@ -79,10 +87,30 @@ public final class TickPlanStore {
             if (index != null) {
                 return index;
             }
-            Map<Pair, Map<String, StepRef>> pairs = new HashMap<>();
-            for (TickPlan.CommitStep step : plan.commitOrder()) {
-                pairs.computeIfAbsent(new Pair(step.worldId(), step.domainId()),
-                    pair -> new HashMap<>()).putIfAbsent(step.nodeKey(),
+            List<TickPlan.CommitStep> steps = plan.commitOrder();
+            Map<Pair, Map<String, StepRef>> pairs = new HashMap<>(4);
+            String lastWorld = null;
+            String lastDomain = null;
+            Map<String, StepRef> lastNodes = null;
+            int expectedNodes = Math.max(16, steps.size() * 2);
+            for (TickPlan.CommitStep step : steps) {
+                String worldId = step.worldId();
+                String domainId = step.domainId();
+                Map<String, StepRef> nodes;
+                if (lastNodes != null && worldId.equals(lastWorld) && domainId.equals(lastDomain)) {
+                    nodes = lastNodes;
+                } else {
+                    Pair pair = new Pair(worldId, domainId);
+                    nodes = pairs.get(pair);
+                    if (nodes == null) {
+                        nodes = new HashMap<>(expectedNodes);
+                        pairs.put(pair, nodes);
+                    }
+                    lastWorld = worldId;
+                    lastDomain = domainId;
+                    lastNodes = nodes;
+                }
+                nodes.putIfAbsent(step.nodeKey(),
                     new StepRef(plan.planSequence(), step.position(), step.intent(), step.nodeKey()));
             }
             index = pairs;
@@ -157,6 +185,13 @@ public final class TickPlanStore {
      * being matched to a plan of this lifecycle that reused its sequence. */
     public long lifecycle() {
         return lifecycle;
+    }
+
+    /** Resolves the per-node map for one exact plan, lifecycle, world and domain in a single call. */
+    public Map<String, StepRef> resolveDomainMap(long planSequence, long lifecycle, String worldId,
+                                                 String domainId) {
+        PublishedPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
+        return plan == null ? null : plan.domainMap(new Pair(worldId, domainId));
     }
 
     /** Resolves the order of one commit in the exact plan and lifecycle a reporter names. A plan that

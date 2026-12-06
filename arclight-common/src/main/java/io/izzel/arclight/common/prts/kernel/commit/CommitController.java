@@ -194,6 +194,35 @@ public final class CommitController {
         return onLane(() -> beginControlBatchDirect(requests));
     }
 
+    /** Zero-allocation fast begin path for a uniform batch; writes admitted tickets directly into
+     * {@code outTickets[0..count-1]} and returns true on full admission, or returns false without
+     * mutating controller counters when any row needs the per-row {@link #beginControlBatch} path. */
+    public boolean beginControlBatchFast(List<CommitTicket.ReserveRequest> requests,
+                                         CommitTicket[] outTickets) {
+        CommitLane current = lane;
+        if (current == null || current.onLaneThread()) {
+            return beginControlBatchFastDirect(requests, outTickets);
+        }
+        return current.call(() -> beginControlBatchFastDirect(requests, outTickets));
+    }
+
+    private boolean beginControlBatchFastDirect(List<CommitTicket.ReserveRequest> requests,
+                                                CommitTicket[] outTickets) {
+        if (requests == null || outTickets == null) {
+            return false;
+        }
+        int count = requests.size();
+        if (count <= 1 || outTickets.length < count || !reservations.ownsThread()
+            || publisher == null || !dispositionGateReason().isEmpty()) {
+            return false;
+        }
+        if (reservations.tryReserveAndBeginPublishUniform(requests, outTickets)) {
+            submits += count;
+            return true;
+        }
+        return false;
+    }
+
     private List<BeginResult> beginControlBatchDirect(List<CommitTicket.ReserveRequest> requests) {
         if (requests == null || requests.isEmpty()) {
             return List.of();
@@ -230,6 +259,53 @@ public final class CommitController {
         // back before the next row asks for one, exactly as one beginControl call per row would.
         CommitReservation.SeatRun run = reservations.inspect(requests);
         List<BeginResult> answers = new ArrayList<>(count);
+        if (count > 1 && run.allPreReserved()) {
+            List<CommitTicket> admittedTickets = new ArrayList<>(count);
+            if (run.admitAndBeginPublishBatch(admittedTickets)) {
+                for (int index = 0; index < count; index++) {
+                    answers.add(new BeginResult(true, admittedTickets.get(index), null, "publishing"));
+                }
+                return answers;
+            }
+            admittedTickets.clear();
+            List<CommitReservation.ReserveResult> reservedList = new ArrayList<>(count);
+            boolean allAdmitted = true;
+            for (int index = 0; index < count; index++) {
+                CommitReservation.ReserveResult result = run.admit(index);
+                reservedList.add(result);
+                if (result.admitted()) {
+                    admittedTickets.add(result.ticket());
+                } else {
+                    allAdmitted = false;
+                }
+            }
+            if (allAdmitted && reservations.beginPublishBatch(admittedTickets)) {
+                for (int index = 0; index < count; index++) {
+                    answers.add(new BeginResult(true, admittedTickets.get(index), null, "publishing"));
+                }
+                return answers;
+            }
+            for (int index = 0; index < count; index++) {
+                CommitReservation.ReserveResult result = reservedList.get(index);
+                if (!result.admitted()) {
+                    refusals++;
+                    answers.add(new BeginResult(false, result.ticket(), result.code(),
+                        result.diagnostic()));
+                    continue;
+                }
+                CommitTicket ticket = result.ticket();
+                if (!reservations.beginPublish(ticket)) {
+                    reservations.release(ticket, CommitTicket.ReleaseReason.CANCELLED);
+                    refusals++;
+                    refusedStarts++;
+                    answers.add(new BeginResult(false, ticket, RejectCode.COMMIT_ORDER_VIOLATION,
+                        "publish-not-started"));
+                    continue;
+                }
+                answers.add(new BeginResult(true, ticket, null, "publishing"));
+            }
+            return answers;
+        }
         for (int index = 0; index < count; index++) {
             CommitReservation.ReserveResult result = run.admit(index);
             if (!result.admitted()) {
@@ -301,15 +377,86 @@ public final class CommitController {
         return onLane(() -> finishControlBatchDirect(finishes));
     }
 
+    /** Zero-allocation fast path for an all-PUBLISHED batch; returns true if every item was
+     * recorded as PUBLISHED, or false without mutating state so the caller falls back to
+     * {@link #finishControlBatch(List)}. */
+    public boolean finishControlBatchPublished(List<CommitTicket> tickets,
+                                               List<CommitTicket.Outcome> outcomes) {
+        return finishControlBatchPublished(tickets, outcomes, false);
+    }
+
+    /** Zero-allocation fast path for an all-PUBLISHED batch with optional immediate archival into
+     * the consumed ring when the caller has already verified that every row will consume cleanly. */
+    public boolean finishControlBatchPublished(List<CommitTicket> tickets,
+                                               List<CommitTicket.Outcome> outcomes,
+                                               boolean consumeImmediately) {
+        CommitLane current = lane;
+        if (current == null || current.onLaneThread()) {
+            return finishControlBatchPublishedDirect(tickets, outcomes, consumeImmediately);
+        }
+        return current.call(() -> finishControlBatchPublishedDirect(tickets, outcomes,
+            consumeImmediately));
+    }
+
+    private boolean finishControlBatchPublishedDirect(List<CommitTicket> tickets,
+                                                      List<CommitTicket.Outcome> outcomes,
+                                                      boolean consumeImmediately) {
+        if (tickets == null || outcomes == null || tickets.size() != outcomes.size()
+            || tickets.size() <= 1 || !reservations.ownsThread()) {
+            return false;
+        }
+        long[] totalUnits = new long[1];
+        if (!reservations.finalizeBatchPublished(tickets, outcomes, totalUnits,
+            consumeImmediately)) {
+            return false;
+        }
+        acceptedPublished += tickets.size();
+        publishedUnits += totalUnits[0];
+        return true;
+    }
+
     private List<SubmitResult> finishControlBatchDirect(List<Finish> finishes) {
         if (finishes == null || finishes.isEmpty()) {
             return List.of();
         }
-        List<SubmitResult> answers = new ArrayList<>(finishes.size());
-        for (Finish finish : finishes) {
-            answers.add(finishControlDirect(finish.ticket(), finish.outcome()));
+        int count = finishes.size();
+        if (count == 1 || !reservations.ownsThread()) {
+            List<SubmitResult> answers = new ArrayList<>(count);
+            for (Finish finish : finishes) {
+                answers.add(finishControlDirect(finish.ticket(), finish.outcome()));
+            }
+            return answers;
+        }
+        List<CommitTicket> tickets = new ArrayList<>(count);
+        List<CommitTicket.Outcome> outcomes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            Finish finish = finishes.get(i);
+            if (finish.ticket() == null || finish.outcome() == null) {
+                List<SubmitResult> answers = new ArrayList<>(count);
+                for (Finish f : finishes) {
+                    answers.add(finishControlDirect(f.ticket(), f.outcome()));
+                }
+                return answers;
+            }
+            tickets.add(finish.ticket());
+            outcomes.add(finish.outcome());
+        }
+        List<CommitReservation.FinalizeResult> doneList = reservations.finalizeBatch(tickets, outcomes);
+        List<SubmitResult> answers = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            CommitReservation.FinalizeResult done = doneList.get(i);
+            if (done.finalized() && done.terminal() == CommitTicket.Terminal.PUBLISHED) {
+                acceptedPublished++;
+                publishedUnits += done.unitCount();
+            }
+            answers.add(new SubmitResult(done.finalized(), done.terminal(), done.code(),
+                done.diagnostic(), done.successBatch(), done.unitCount(), tickets.get(i)));
         }
         return answers;
+    }
+
+    public boolean[] consumePublishedBatch(List<CommitTicket> tickets) {
+        return onLane(() -> reservations.consumePublishedBatch(tickets));
     }
 
     public boolean consumePublished(CommitTicket ticket) {

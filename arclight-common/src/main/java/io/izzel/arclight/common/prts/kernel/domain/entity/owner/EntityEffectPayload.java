@@ -84,6 +84,11 @@ final class EntityEffectPayload {
         return DUMPED.get();
     }
 
+    static boolean dumpEnabled() {
+        int limit = dumpTestLimit >= 0 ? dumpTestLimit : DUMP_LIMIT;
+        return limit > 0;
+    }
+
     /** Diagnostic only: at most the configured number of effect lines reach stdout. The limit is
      * read once at class initialization; absent/invalid/zero keeps the shipped path silent. */
     static void dump(long effectRef, long tick, String content) {
@@ -102,6 +107,8 @@ final class EntityEffectPayload {
             + "|content=" + (content == null ? "" : content));
     }
 
+    private static final String EMPTY_INVENTORY_8 = "-;-;-;-;-;-;-;-;";
+
     /** The state fields every admitted mob type shares; a type slice extends this instead of
      * copying the entity/pose/activity reads into its own capture. */
     record MobState(double x, double y, double z, double motionX, double motionY, double motionZ,
@@ -110,90 +117,191 @@ final class EntityEffectPayload {
 
     static MobState captureMob(Mob mob) {
         var brain = mob.getBrain();
+        var motion = mob.getDeltaMovement();
+        var activity = brain == null ? null : brain.getActiveNonCoreActivity().orElse(null);
         return new MobState(mob.getX(), mob.getY(), mob.getZ(),
-            mob.getDeltaMovement().x, mob.getDeltaMovement().y, mob.getDeltaMovement().z,
+            motion.x, motion.y, motion.z,
             mob.getHealth(), mob.getPose().name(),
-            brain == null ? "none"
-                : brain.getActiveNonCoreActivity().map(activity -> activity.getName()).orElse("none"));
+            activity == null ? "none" : activity.getName());
     }
 
     /** The effect line of one admitted non-villager mob: only the fields every mob shares; the
      * villager-only columns stay at their neutral values so no false change is reported. */
     static Snapshot captureShared(Mob mob) {
-        MobState common = captureMob(mob);
-        return new Snapshot(common.x(), common.y(), common.z(), common.motionX(), common.motionY(),
-            common.motionZ(), common.health(), 0, "", common.pose(), common.activity(),
-            "none", 0, "none", "none");
+        var brain = mob.getBrain();
+        var motion = mob.getDeltaMovement();
+        var activity = brain == null ? null : brain.getActiveNonCoreActivity().orElse(null);
+        return new Snapshot(mob.getX(), mob.getY(), mob.getZ(), motion.x, motion.y, motion.z,
+            mob.getHealth(), 0, "", mob.getPose(), activity, null, 0, null, null);
     }
 
     static Snapshot capture(Villager villager) {
-        MobState common = captureMob(villager);
+        var brain = villager.getBrain();
+        var motion = villager.getDeltaMovement();
+        var activity = brain == null ? null : brain.getActiveNonCoreActivity().orElse(null);
         var inventory = villager.getInventory();
-        StringBuilder items = new StringBuilder();
+        int size = inventory.getContainerSize();
         int itemCount = 0;
-        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+        boolean anyItem = false;
+        for (int slot = 0; slot < size; slot++) {
             var stack = inventory.getItem(slot);
             if (!stack.isEmpty()) {
+                anyItem = true;
                 itemCount += stack.getCount();
             }
-            items.append(stack.isEmpty() ? "-" : stack.getItem() + "x" + stack.getCount()).append(';');
         }
-        GlobalPos job = villager.getBrain().getMemory(MemoryModuleType.JOB_SITE).orElse(null);
-        GlobalPos home = villager.getBrain().getMemory(MemoryModuleType.HOME).orElse(null);
-        return new Snapshot(common.x(), common.y(), common.z(), common.motionX(), common.motionY(),
-            common.motionZ(), common.health(), itemCount, items.toString(), common.pose(),
-            common.activity(), villager.getVillagerData().getProfession().toString(),
-            villager.getVillagerXp(), globalPos(job), globalPos(home));
+        String itemsStr;
+        if (!anyItem && size == 8) {
+            itemsStr = EMPTY_INVENTORY_8;
+        } else {
+            StringBuilder items = new StringBuilder(size * 4);
+            for (int slot = 0; slot < size; slot++) {
+                var stack = inventory.getItem(slot);
+                items.append(stack.isEmpty() ? "-" : stack.getItem() + "x" + stack.getCount()).append(';');
+            }
+            itemsStr = items.toString();
+        }
+        GlobalPos job = null;
+        GlobalPos home = null;
+        if (brain != null) {
+            int mask = brain instanceof PrtsBrainConflictAccess access
+                ? access.prts$conflictMemoryMask()
+                : (PrtsBrainConflictAccess.BIT_JOB_SITE | PrtsBrainConflictAccess.BIT_HOME);
+            if ((mask & PrtsBrainConflictAccess.BIT_JOB_SITE) != 0) {
+                job = brain.getMemory(MemoryModuleType.JOB_SITE).orElse(null);
+            }
+            if ((mask & PrtsBrainConflictAccess.BIT_HOME) != 0) {
+                home = brain.getMemory(MemoryModuleType.HOME).orElse(null);
+            }
+        }
+        return new Snapshot(villager.getX(), villager.getY(), villager.getZ(),
+            motion.x, motion.y, motion.z, villager.getHealth(), itemCount, itemsStr,
+            villager.getPose(), activity, villager.getVillagerData().getProfession(),
+            villager.getVillagerXp(), job, home);
     }
 
     static String changedValues(Snapshot before, Snapshot after) {
-        List<String> changed = new ArrayList<>();
+        StringBuilder out = null;
         if (Double.compare(before.x, after.x) != 0 || Double.compare(before.y, after.y) != 0
             || Double.compare(before.z, after.z) != 0) {
-            changed.add("pos=" + delta(before.x, after.x) + "," + delta(before.y, after.y)
-                + "," + delta(before.z, after.z));
+            out = beginChanged(out);
+            out.append("pos=");
+            appendFixed3(out, after.x - before.x, true);
+            out.append(',');
+            appendFixed3(out, after.y - before.y, true);
+            out.append(',');
+            appendFixed3(out, after.z - before.z, true);
         }
         if (Double.compare(before.motionX, after.motionX) != 0
             || Double.compare(before.motionY, after.motionY) != 0
             || Double.compare(before.motionZ, after.motionZ) != 0) {
-            changed.add("motion=" + delta(before.motionX, after.motionX) + ","
-                + delta(before.motionY, after.motionY) + ","
-                + delta(before.motionZ, after.motionZ));
+            out = beginChanged(out);
+            out.append("motion=");
+            appendFixed3(out, after.motionX - before.motionX, true);
+            out.append(',');
+            appendFixed3(out, after.motionY - before.motionY, true);
+            out.append(',');
+            appendFixed3(out, after.motionZ - before.motionZ, true);
         }
         if (Double.compare(before.health, after.health) != 0) {
-            changed.add("health=" + number(before.health) + "->" + number(after.health));
+            out = beginChanged(out);
+            out.append("health=");
+            appendFixed3(out, before.health, false);
+            out.append("->");
+            appendFixed3(out, after.health, false);
         }
         if (before.inventoryCount != after.inventoryCount
-            || !before.inventory.equals(after.inventory)) {
-            changed.add("inventory=" + before.inventoryCount + "->" + after.inventoryCount);
+            || (before.inventory != after.inventory && !before.inventory.equals(after.inventory))) {
+            out = beginChanged(out);
+            out.append("inventory=").append(before.inventoryCount).append("->").append(after.inventoryCount);
         }
-        if (!before.pose.equals(after.pose)) {
-            changed.add("pose=" + before.pose + "->" + after.pose);
+        if (before.pose != after.pose
+            && !java.util.Objects.equals(before.pose, after.pose)) {
+            out = beginChanged(out);
+            out.append("pose=").append(formatPose(before.pose))
+                .append("->").append(formatPose(after.pose));
         }
-        if (!before.activity.equals(after.activity)) {
-            changed.add("activity=" + before.activity + "->" + after.activity);
+        if (before.activity != after.activity
+            && !java.util.Objects.equals(before.activity, after.activity)) {
+            out = beginChanged(out);
+            out.append("activity=").append(formatActivity(before.activity))
+                .append("->").append(formatActivity(after.activity));
         }
-        if (!before.profession.equals(after.profession)) {
-            changed.add("profession=" + before.profession + "->" + after.profession);
+        if (before.profession != after.profession
+            && !java.util.Objects.equals(before.profession, after.profession)) {
+            out = beginChanged(out);
+            out.append("profession=").append(formatProfession(before.profession))
+                .append("->").append(formatProfession(after.profession));
         }
         if (before.xp != after.xp) {
-            changed.add("xp=" + before.xp + "->" + after.xp);
+            out = beginChanged(out);
+            out.append("xp=").append(before.xp).append("->").append(after.xp);
         }
-        if (!before.jobSite.equals(after.jobSite)) {
-            changed.add("brain_job_site=" + before.jobSite + "->" + after.jobSite);
+        if (before.jobSite != after.jobSite
+            && !java.util.Objects.equals(before.jobSite, after.jobSite)) {
+            out = beginChanged(out);
+            out.append("brain_job_site=").append(formatGlobalPos(before.jobSite))
+                .append("->").append(formatGlobalPos(after.jobSite));
         }
-        if (!before.home.equals(after.home)) {
-            changed.add("brain_home=" + before.home + "->" + after.home);
+        if (before.home != after.home
+            && !java.util.Objects.equals(before.home, after.home)) {
+            out = beginChanged(out);
+            out.append("brain_home=").append(formatGlobalPos(before.home))
+                .append("->").append(formatGlobalPos(after.home));
         }
-        return changed.isEmpty() ? "none" : String.join(",", changed);
+        return out == null ? "none" : out.toString();
     }
 
-    private static String delta(double before, double after) {
-        return String.format(Locale.ROOT, "%+.3f", after - before);
+    private static String formatPose(Object pose) {
+        if (pose == null) return "none";
+        return pose instanceof Pose p ? p.name() : pose.toString();
     }
 
-    private static String number(double value) {
-        return String.format(Locale.ROOT, "%.3f", value);
+    private static String formatActivity(Object activity) {
+        if (activity == null) return "none";
+        return activity instanceof net.minecraft.world.entity.schedule.Activity a
+            ? a.getName() : activity.toString();
+    }
+
+    private static String formatProfession(Object profession) {
+        return profession == null ? "none" : profession.toString();
+    }
+
+    private static String formatGlobalPos(Object pos) {
+        if (pos == null) return "none";
+        return pos instanceof GlobalPos gp ? globalPos(gp) : pos.toString();
+    }
+
+    private static StringBuilder beginChanged(StringBuilder out) {
+        if (out == null) {
+            return new StringBuilder(64);
+        }
+        out.append(',');
+        return out;
+    }
+
+    private static void appendFixed3(StringBuilder out, double value, boolean signed) {
+        if (!Double.isFinite(value)) {
+            out.append(String.format(Locale.ROOT, signed ? "%+.3f" : "%.3f", value));
+            return;
+        }
+        long scaled = Math.round(value * 1000.0D);
+        if (scaled < 0L) {
+            out.append('-');
+            scaled = -scaled;
+        } else if (signed) {
+            out.append('+');
+        }
+        long whole = scaled / 1000L;
+        long frac = scaled % 1000L;
+        out.append(whole).append('.');
+        if (frac < 10L) {
+            out.append("00").append(frac);
+        } else if (frac < 100L) {
+            out.append('0').append(frac);
+        } else {
+            out.append(frac);
+        }
     }
 
     private static String globalPos(GlobalPos pos) {
@@ -205,8 +313,8 @@ final class EntityEffectPayload {
     }
 
     record Snapshot(double x, double y, double z, double motionX, double motionY, double motionZ,
-                    double health, int inventoryCount, String inventory, String pose, String activity,
-                    String profession, int xp, String jobSite, String home) {
+                    double health, int inventoryCount, String inventory, Object pose,
+                    Object activity, Object profession, int xp, Object jobSite, Object home) {
     }
 
     /**
@@ -253,13 +361,22 @@ final class EntityEffectPayload {
 
         static Collector activate(Collector collector) {
             Collector previous = ACTIVE.get();
-            ACTIVE.set(collector);
+            if (previous == collector) {
+                return previous;
+            }
+            if (collector == null) {
+                ACTIVE.remove();
+            } else {
+                ACTIVE.set(collector);
+            }
             return previous;
         }
 
         static void restore(Collector previous) {
             if (previous == null) {
-                ACTIVE.remove();
+                if (ACTIVE.get() != null) {
+                    ACTIVE.remove();
+                }
             } else {
                 ACTIVE.set(previous);
             }

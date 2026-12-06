@@ -96,8 +96,22 @@ public final class CommitReservation {
     private final CommitNamespaces.Namespace controller;
     private final CommitNamespaces.ResetEpochs epochs;
     private final VersionSource versionSource;
-    private final it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<CommitTicket> tickets =
-        new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>();
+    /** Per-ticket state kept in one non-shrinking open-addressing map to avoid 3x probes and
+     * per-tick grow/shrink rehashing at 4k-8k concurrent tickets. */
+    private static final class TicketSlot {
+        final CommitTicket ticket;
+        Phase phase;
+        IdentityWitness.Obligation obligation;
+
+        TicketSlot(CommitTicket ticket, Phase phase, IdentityWitness.Obligation obligation) {
+            this.ticket = ticket;
+            this.phase = phase;
+            this.obligation = obligation;
+        }
+    }
+
+    private final MonotonicLongMaps.ObjMap<TicketSlot> ticketSlots =
+        new MonotonicLongMaps.ObjMap<>();
     /** The held seat of each ticket, indexed so a place-held query does not scan every ticket in
      * the process-wide holder. A scale tick holds thousands of them at once. */
     /** One prefix cursor per plan: the earlier seats each begin already accounts for, read once
@@ -106,6 +120,10 @@ public final class CommitReservation {
     private String lastPrefixWorld;
     private String lastPrefixDomain;
     private SeatPrefix lastPrefix;
+    private int[] scratchPositions = new int[256];
+    private long[] scratchRefs = new long[256];
+    private int[] scratchMaxRecs = new int[256];
+    private int[] scratchMaxBytes = new int[256];
 
     /** The real state revision of one pair, read where a request is judged. A source that answers
      * {@link io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots#NOT_CARRIED} or another
@@ -122,17 +140,12 @@ public final class CommitReservation {
             return io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED;
         }
     }
-    private final it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<Phase> phases =
-        new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>();
     private final it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<Pending> pendings =
         new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>();
-    /** What every ticket in flight owes: the freeze its seat was verified in. It is handed to the log
-     * when the terminal line is stored and given up when the ticket is given back. */
-    private final it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<IdentityWitness.Obligation>
-        obligations = new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>();
     private final Deque<TerminalEntry> ledger = new ArrayDeque<>();
     private final it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet finished =
         new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet(LEDGER_LIMIT + 8);
+    private long maxFinishedTicketId = Long.MIN_VALUE;
     /** The bounded record of settled faults: an obligation that could not be discharged stays
      * readable after its room and its ticket are gone. */
     private final Deque<Fault> faults = new ArrayDeque<>();
@@ -239,14 +252,14 @@ public final class CommitReservation {
             dispositionRefusals++;
             return DispositionResult.refused("seat-held-or-stored");
         }
-        for (CommitTicket ticket : tickets.values()) {
+        for (TicketSlot slot : ticketSlots.values()) {
+            CommitTicket ticket = slot.ticket;
             if (ticket.planSequence() != planSequence || ticket.position() != position
                 || !ticket.batch().worldId().equals(worldId)
                 || !ticket.batch().domainId().equals(domainId)) {
                 continue;
             }
-            Phase phase = phases.get(ticket.ticketId());
-            if (phase != Phase.FINISHED) {
+            if (slot.phase != Phase.FINISHED) {
                 dispositionRefusals++;
                 return DispositionResult.refused("ticket-in-flight");
             }
@@ -276,7 +289,7 @@ public final class CommitReservation {
 
     /** Whether this exact seat of this exact freeze already has a native no-effect terminal. */
     public boolean seatDisposed(FrozenDeclarations declarations, FrozenDeclarations.Entry entry) {
-        if (declarations == null || entry == null || entry.seat() == null) {
+        if (seatDispositions.isEmpty() || declarations == null || entry == null || entry.seat() == null) {
             return false;
         }
         DispositionSlot slot = new DispositionSlot(controller().lifecycleKey(), epochs.current(),
@@ -325,7 +338,7 @@ public final class CommitReservation {
      * while a reservation is in flight: the holder and the controller that judges by it must not end
      * up naming two threads. */
     public boolean bindOwnerThread(Thread thread) {
-        if (!tickets.isEmpty()) {
+        if (!ticketSlots.isEmpty()) {
             return false;
         }
         this.ownerThread = thread == null ? Thread.currentThread() : thread;
@@ -370,6 +383,37 @@ public final class CommitReservation {
     /** Moves one published effect record into the published archive and frees its live room: the
      * line keeps the reference readable while the capacity is available for later rows. Only a
      * published terminal may be consumed; the caller runs on the owner thread. */
+    public boolean[] consumePublishedBatch(List<CommitTicket> batch) {
+        int count = batch.size();
+        boolean[] answers = new boolean[count];
+        if (!ownsThread()) {
+            offThreadRefusals += count;
+            return answers;
+        }
+        long[] refs = new long[count];
+        int[] indices = new int[count];
+        int valid = 0;
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batch.get(i);
+            if (ticket != null && ticket.identity() != null) {
+                refs[valid] = ticket.identity().effectRef();
+                indices[valid] = i;
+                valid++;
+            }
+        }
+        if (valid == 0) {
+            return answers;
+        }
+        boolean[] storeResults = store.consumeBatch(refs, valid);
+        for (int j = 0; j < valid; j++) {
+            if (storeResults[j]) {
+                answers[indices[j]] = true;
+                consumedPublished++;
+            }
+        }
+        return answers;
+    }
+
     public boolean consumePublished(CommitTicket ticket) {
         if (!ownsThread()) {
             offThreadRefusals++;
@@ -435,6 +479,237 @@ public final class CommitReservation {
         return answers;
     }
 
+    /** Fused uniform-batch validation, slot & capacity reservation, and publish start writing
+     * directly into {@code outTickets[0..count-1]} with zero intermediate run/result wrappers.
+     * Leaves all state unchanged and returns false on any edge case so callers fall back to the
+     * per-row {@link #inspect} + {@link SeatRun#admit} path. */
+    boolean tryReserveAndBeginPublishUniform(List<CommitTicket.ReserveRequest> requests,
+                                             CommitTicket[] outTickets) {
+        int count = requests.size();
+        if (count <= 1 || outTickets == null || outTickets.length < count
+            || Thread.currentThread() != ownerThread || closed
+            || store.halted() || !seatDispositions.isEmpty()) {
+            return false;
+        }
+        IdentityWitness.Source source = log.identitySource();
+        if (source == null || source.hasAnyRange()) {
+            return false;
+        }
+        CommitTicket.ReserveRequest first = requests.get(0);
+        if (first == null || !first.prepared() || first.identity() == null
+            || first.worldId() == null || first.domainId() == null
+            || first.worldId().isEmpty() || first.domainId().isEmpty()
+            || first.nodeKey() == null || first.nodeKey().isEmpty() || first.kind() == null) {
+            return false;
+        }
+        CommitNamespaces.Namespace liveCtrl = controller();
+        CommitNamespaces.Namespace reqCtrl = first.controller();
+        if (reqCtrl == null || !sameLifecycle(reqCtrl, liveCtrl)
+            || liveCtrl.lifetime() != controller.lifetime()
+            || liveCtrl.resetEpoch() != epochs.current()) {
+            return false;
+        }
+        String worldId = first.worldId();
+        String domainId = first.domainId();
+        long planSeq = first.planSequence();
+        CommitLog.OrderSource.DomainLookup domainLookup = plans == null ? null
+            : plans.latestDomainLookup(worldId, domainId);
+        if (domainLookup == null) {
+            return false;
+        }
+        CommitLog.BatchPairState pairState = log.batchPairState(worldId, domainId);
+        long expectedRev = versionSource == null ? first.expectedVersion()
+            : versionSource.revisionOf(worldId, domainId);
+        if (versionSource != null
+            && expectedRev == io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED) {
+            return false;
+        }
+        FrozenDeclarations declarations = source.declarations(worldId, domainId, planSeq);
+        IdentityWitness.Authorization auth = source.liveAuthorization(
+            planSeq, liveCtrl, worldId, domainId, first.nodeKey());
+        if (!auth.admitted() || !auth.refusal().isEmpty() || !auth.validity().carries()) {
+            return false;
+        }
+        long expectedAuthGen = auth.source().generation();
+        if (expectedAuthGen == CommitLog.NO_AUTHORIZATION_GENERATION
+            || auth.validity().generation() != expectedAuthGen) {
+            return false;
+        }
+        int firstPos = first.position();
+        if (!pairState.placeAscending(planSeq, firstPos) || pairState.placeSpent(planSeq, firstPos)) {
+            return false;
+        }
+        long firstWorldEpoch = first.identity().worldEpoch();
+        if (!CommitLog.liveWorldEpoch(firstWorldEpoch)
+            || source.liveWorldEpoch(worldId) != firstWorldEpoch) {
+            return false;
+        }
+        boolean checkHeld = pairState.hasHeldAtOrAfter(planSeq, firstPos);
+        long maxRecordedInst = pairState.maxRecordedInstanceId();
+        if (scratchPositions.length < count) {
+            scratchPositions = new int[count];
+            scratchRefs = new long[count];
+            scratchMaxRecs = new int[count];
+            scratchMaxBytes = new int[count];
+        }
+        int[] positions = scratchPositions;
+        long[] refs = scratchRefs;
+        int[] maxRecs = scratchMaxRecs;
+        int[] maxBytes = scratchMaxBytes;
+        CommitTicket.Covered lastCovered = null;
+        EffectStore.Effect lastPub = null;
+        int prevPos = firstPos - 1;
+        boolean contiguous = true;
+        boolean needPerRowLookup = false;
+        for (int i = 0; i < count; i++) {
+            CommitTicket.ReserveRequest req = requests.get(i);
+            if (req == null || !req.prepared() || req.kind() == null
+                || req.planSequence() != planSeq
+                || (versionSource != null && req.expectedVersion() != expectedRev)
+                || (req.worldId() != worldId && !worldId.equals(req.worldId()))
+                || (req.domainId() != domainId && !domainId.equals(req.domainId()))
+                || (req.controller() != reqCtrl && !reqCtrl.equals(req.controller()))) {
+                return false;
+            }
+            int pos = req.position();
+            if (pos <= prevPos) {
+                return false;
+            }
+            if (pos != firstPos + i) {
+                contiguous = false;
+                needPerRowLookup = true;
+            }
+            prevPos = pos;
+            if (needPerRowLookup) {
+                String nodeKey = req.nodeKey();
+                if (nodeKey == null || nodeKey.isEmpty()
+                    || !domainLookup.matches(nodeKey, planSeq, pos)) {
+                    return false;
+                }
+            }
+            CommitLog.Identity id = req.identity();
+            if (id == null || !id.declaredTyped()
+                || id.schemaVersion() != CommitLog.SCHEMA_TYPED
+                || id.worldEpoch() != firstWorldEpoch
+                || id.authorizationGeneration() != expectedAuthGen
+                || (id.instanceId() <= maxRecordedInst && pairState.instanceCollides(id))
+                || (checkHeld && pairState.placeHeld(planSeq, pos))) {
+                return false;
+            }
+            long expectedRef = id.effectRef();
+            if (req.terminalsValidated()) {
+                positions[i] = pos;
+                refs[i] = expectedRef;
+                maxRecs[i] = req.cachedMaxRecords();
+                maxBytes[i] = req.cachedMaxBytes();
+                continue;
+            }
+            int expectedRows = req.rows();
+            EffectStore.Effect pub = req.published();
+            EffectStore.Effect par = req.partial();
+            EffectStore.Effect fail = req.failed();
+            if (pub == null || pub.effectRef() != expectedRef
+                || pub.normalizedRowCount() != expectedRows
+                || par == null || par.effectRef() != expectedRef
+                || par.normalizedRowCount() != expectedRows
+                || fail == null || fail.effectRef() != expectedRef
+                || fail.normalizedRowCount() != expectedRows) {
+                return false;
+            }
+            CommitTicket.Covered cov;
+            if (lastCovered != null && pub.rows() == lastPub.rows()
+                && pub.operationKind().equals(lastPub.operationKind())
+                && par.rows() == lastPub.rows()
+                && fail.rows() == lastPub.rows()) {
+                cov = lastCovered;
+            } else {
+                cov = covered(req);
+                lastCovered = cov;
+                lastPub = pub;
+            }
+            positions[i] = pos;
+            refs[i] = expectedRef;
+            maxRecs[i] = cov.maxRecords();
+            maxBytes[i] = cov.maxBytes();
+        }
+        if (contiguous) {
+            if (!domainLookup.matchesContiguous(requests, planSeq, firstPos, count)) {
+                return false;
+            }
+        } else {
+            for (int i = 0; i < count && positions[i] == firstPos + i; i++) {
+                String nodeKey = requests.get(i).nodeKey();
+                if (nodeKey == null || nodeKey.isEmpty()
+                    || !domainLookup.matches(nodeKey, planSeq, positions[i])) {
+                    return false;
+                }
+            }
+        }
+        SeatPrefix prefix = declarations == null ? null
+            : seatPrefix(declarations, worldId, domainId, planSeq);
+        if (prefix != null && contiguous && prefix.contiguousPositions
+            && prefix.hasPendingBefore(firstPos)) {
+            return false;
+        }
+        CommitLog.RingSlot[] bulk = log.reserveSlotsArray(worldId, domainId, planSeq, positions,
+            count);
+        if (bulk == null) {
+            return false;
+        }
+        if (!log.placesRunnableAscending(worldId, domainId, planSeq, firstPos, count)) {
+            for (int i = 0; i < count; i++) {
+                log.releaseSlot(bulk[i]);
+            }
+            return false;
+        }
+        EffectStore.CapacitySlot[] capSlots = store.reserveCapacitySlotsArray(refs, maxRecs,
+            maxBytes, count);
+        if (capSlots == null) {
+            for (int i = 0; i < count; i++) {
+                log.releaseSlot(bulk[i]);
+            }
+            return false;
+        }
+        if (prefix != null) {
+            if (contiguous && prefix.contiguousPositions) {
+                prefix.accountContiguous(firstPos, count);
+            } else {
+                for (int i = 0; i < count; i++) {
+                    prefix.account(positions[i]);
+                }
+                for (int i = 0; i < count; i++) {
+                    if (prefix.hasPendingBefore(positions[i])) {
+                        for (int u = 0; u < count; u++) {
+                            prefix.unaccount(positions[u]);
+                        }
+                        for (int u = 0; u < count; u++) {
+                            store.releaseCapacity(capSlots[u]);
+                            log.releaseSlot(bulk[u]);
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        long logLife = log.logLifetime();
+        long baseTid = ticketIds.getAndAdd(count);
+        for (int i = 0; i < count; i++) {
+            CommitTicket.ReserveRequest req = requests.get(i);
+            CommitLog.Batch batch = req.cachedBatch();
+            if (batch == null) {
+                batch = new CommitLog.Batch(req.worldId(), req.domainId(), req.nodeKey(),
+                    req.kind(), req.expectedVersion(), req.writeSetDigest(), req.rows());
+            }
+            CommitTicket ticket = new CommitTicket(baseTid + i + 1L, logLife,
+                batch, req.identity(), planSeq, positions[i], bulk[i], capSlots[i], liveCtrl);
+            IdentityWitness.Obligation obligation = source.oblige(declarations);
+            ticketSlots.put(ticket.ticketId(), new TicketSlot(ticket, Phase.PUBLISHING, obligation));
+            outTickets[i] = ticket;
+        }
+        reserveSuccess += count;
+        return true;
+    }
+
     /** Judges a run and takes its seats, without taking any effect room or ticket yet: the caller
      * admits each row in turn, so a row that cannot start hands its room back before the next row
      * asks for one, exactly as one call per row would. */
@@ -449,7 +724,7 @@ public final class CommitReservation {
                 decided[index] = new ReserveResult(false, RejectCode.COUNTER_MISSING,
                     "off-owner-thread", null);
             }
-            return new SeatRun(requests, judgeds, decided, slots);
+            return new SeatRun(requests, judgeds, decided, slots, null);
         }
         if (closed) {
             requestRefusals += count;
@@ -457,20 +732,37 @@ public final class CommitReservation {
                 decided[index] = new ReserveResult(false, RejectCode.QUEUE_CAP_EXCEEDED,
                     "lifecycle-closed", null);
             }
-            return new SeatRun(requests, judgeds, decided, slots);
+            return new SeatRun(requests, judgeds, decided, slots, null);
         }
-        List<Integer> valid = new ArrayList<>(count);
+        int[] valid = new int[count];
+        int validCount = 0;
+        boolean hasDisposed = !seatDispositions.isEmpty();
+        boolean batchHalted = store.halted();
+        CommitNamespaces.Namespace batchCtrl = controller();
+        boolean batchHasAnyRange = count > 1 && !batchHalted && log.identitySource().hasAnyRange();
+        if (count > 1 && !batchHalted && !batchHasAnyRange && !hasDisposed) {
+            SeatRun fast = tryInspectUniformBatch(requests, judgeds, decided, slots, batchCtrl);
+            if (fast != null) {
+                return fast;
+            }
+        }
+        BatchValidationCache cache = count > 1 && !batchHalted && !batchHasAnyRange
+            ? new BatchValidationCache(batchCtrl) : null;
         for (int index = 0; index < count; index++) {
             CommitTicket.ReserveRequest request = requests.get(index);
-            Judged judged = validate(request);
+            Judged judged = cache != null ? validateCached(request, cache) : validate(request);
             if (judged.refusal() != null) {
                 requestRefusals++;
                 decided[index] = new ReserveResult(false, judged.refusal().code(),
                     judged.refusal().diagnostic(), null);
                 continue;
             }
-            if (!log.placeAscending(request.worldId(), request.domainId(), request.planSequence(),
-                request.position())) {
+            CommitLog.BatchPairState pairState = cache != null ? cache.pairState : null;
+            boolean ascending = pairState != null
+                ? pairState.placeAscending(request.planSequence(), request.position())
+                : log.placeAscending(request.worldId(), request.domainId(), request.planSequence(),
+                    request.position());
+            if (!ascending) {
                 // The place the plan gave this line is one the pair has already passed: a reservation
                 // for it could only end in a refusal, so none is taken.
                 requestRefusals++;
@@ -478,16 +770,20 @@ public final class CommitReservation {
                     "place-passed", null);
                 continue;
             }
-            if (log.placeSpent(request.worldId(), request.domainId(), request.planSequence(),
-                request.position())) {
+            boolean spent = pairState != null
+                ? pairState.placeSpent(request.planSequence(), request.position())
+                : log.placeSpent(request.worldId(), request.domainId(), request.planSequence(),
+                    request.position());
+            if (spent) {
                 // A stored line owns its seat: a second request for the same place cannot run twice.
                 requestRefusals++;
                 decided[index] = new ReserveResult(false, RejectCode.COMMIT_ORDER_VIOLATION,
                     "place-spent", null);
                 continue;
             }
-            if (log.placeHeld(request.worldId(), request.domainId(), request.planSequence(),
-                request.position())) {
+            if (pairState == null
+                && log.placeHeld(request.worldId(), request.domainId(), request.planSequence(),
+                    request.position())) {
                 // The seat is already handed to another reservation: running this effect would produce
                 // a write the log cannot take, so the request is refused before anything moves.
                 requestRefusals++;
@@ -495,7 +791,7 @@ public final class CommitReservation {
                     "place-held", null);
                 continue;
             }
-            if (judged.declarations() != null) {
+            if (hasDisposed && judged.declarations() != null) {
                 FrozenDeclarations.Entry entry = judged.declarations().entryAt(
                     new FrozenDeclarations.Seat(request.worldId(), request.domainId(),
                         request.planSequence(), request.position()));
@@ -509,10 +805,208 @@ public final class CommitReservation {
                 }
             }
             judgeds[index] = judged;
-            valid.add(index);
+            valid[validCount++] = index;
         }
-        seatRun(requests, valid, slots);
-        return new SeatRun(requests, judgeds, decided, slots);
+        seatRun(requests, valid, validCount, slots);
+        EffectStore.CapacityResult[] preReserved = null;
+        if (validCount > 1 && validCount == count && slots[0] != null) {
+            long[] refs = new long[count];
+            int[] maxRecs = new int[count];
+            int[] maxBytes = new int[count];
+            boolean allSlots = true;
+            CommitTicket.Covered lastCovered = null;
+            EffectStore.Effect lastPub = null;
+            for (int index = 0; index < count; index++) {
+                if (slots[index] == null) {
+                    allSlots = false;
+                    break;
+                }
+                CommitTicket.ReserveRequest request = requests.get(index);
+                CommitTicket.Covered cov;
+                if (lastCovered != null && lastPub != null
+                    && request.published().operationKind().equals(lastPub.operationKind())
+                    && request.published().rows() == lastPub.rows()
+                    && request.partial().rows() == lastPub.rows()
+                    && request.failed().rows() == lastPub.rows()) {
+                    cov = lastCovered;
+                } else {
+                    cov = covered(request);
+                    lastCovered = cov;
+                    lastPub = request.published();
+                }
+                refs[index] = request.identity().effectRef();
+                maxRecs[index] = cov.maxRecords();
+                maxBytes[index] = cov.maxBytes();
+            }
+            if (allSlots) {
+                preReserved = store.reserveCapacityBatch(refs, maxRecs, maxBytes, count);
+            }
+        }
+        return new SeatRun(requests, judgeds, decided, slots, preReserved, false, false);
+    }
+
+    /** Single-pass uniform-batch validation + seat & effect reservation. Mutates nothing and returns
+     * null on any mismatch so the exact per-row inspection path handles refusals identically. */
+    private SeatRun tryInspectUniformBatch(List<CommitTicket.ReserveRequest> requests,
+                                           Judged[] judgeds, ReserveResult[] decided,
+                                           CommitLog.RingSlot[] slots,
+                                           CommitNamespaces.Namespace liveCtrl) {
+        int count = requests.size();
+        CommitTicket.ReserveRequest first = requests.get(0);
+        if (first == null || !first.prepared() || first.identity() == null
+            || first.worldId() == null || first.domainId() == null
+            || first.worldId().isEmpty() || first.domainId().isEmpty()
+            || first.nodeKey() == null || first.nodeKey().isEmpty() || first.kind() == null) {
+            return null;
+        }
+        CommitNamespaces.Namespace reqCtrl = first.controller();
+        if (reqCtrl == null || !sameLifecycle(reqCtrl, liveCtrl)) {
+            return null;
+        }
+        String worldId = first.worldId();
+        String domainId = first.domainId();
+        long planSeq = first.planSequence();
+        CommitLog.OrderSource.DomainLookup domainLookup = plans == null ? null
+            : plans.latestDomainLookup(worldId, domainId);
+        if (domainLookup == null) {
+            return null;
+        }
+        CommitLog.BatchPairState pairState = log.batchPairState(worldId, domainId);
+        long expectedRev = versionSource == null ? first.expectedVersion()
+            : versionSource.revisionOf(worldId, domainId);
+        if (versionSource != null
+            && expectedRev == io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED) {
+            return null;
+        }
+        FrozenDeclarations declarations = log.identitySource().declarations(worldId, domainId, planSeq);
+        IdentityWitness.Authorization auth = log.identitySource().liveAuthorization(
+            planSeq, reqCtrl, worldId, domainId, first.nodeKey());
+        if (!auth.admitted()) {
+            return null;
+        }
+        long expectedAuthGen = auth.source().generation();
+        if (expectedAuthGen == CommitLog.NO_AUTHORIZATION_GENERATION) {
+            return null;
+        }
+        int firstPos = first.position();
+        if (!pairState.placeAscending(planSeq, firstPos) || pairState.placeSpent(planSeq, firstPos)) {
+            return null;
+        }
+        long firstWorldEpoch = first.identity().worldEpoch();
+        if (!CommitLog.liveWorldEpoch(firstWorldEpoch)) {
+            return null;
+        }
+        boolean checkHeld = pairState.hasHeldAtOrAfter(planSeq, firstPos);
+        long maxRecordedInst = pairState.maxRecordedInstanceId();
+        int[] positions = new int[count];
+        long[] refs = new long[count];
+        int[] maxRecs = new int[count];
+        int[] maxBytes = new int[count];
+        CommitTicket.Covered lastCovered = null;
+        EffectStore.Effect lastPub = null;
+        int prevPos = firstPos - 1;
+        boolean contiguous = true;
+        boolean needPerRowLookup = false;
+        for (int i = 0; i < count; i++) {
+            CommitTicket.ReserveRequest req = requests.get(i);
+            if (req == null || !req.prepared() || req.kind() == null
+                || req.planSequence() != planSeq
+                || (versionSource != null && req.expectedVersion() != expectedRev)
+                || (req.worldId() != worldId && !worldId.equals(req.worldId()))
+                || (req.domainId() != domainId && !domainId.equals(req.domainId()))
+                || (req.controller() != reqCtrl && !reqCtrl.equals(req.controller()))) {
+                return null;
+            }
+            int pos = req.position();
+            if (pos <= prevPos) {
+                return null;
+            }
+            if (pos != firstPos + i) {
+                contiguous = false;
+                needPerRowLookup = true;
+            }
+            prevPos = pos;
+            if (needPerRowLookup) {
+                String nodeKey = req.nodeKey();
+                if (nodeKey == null || nodeKey.isEmpty()
+                    || !domainLookup.matches(nodeKey, planSeq, pos)) {
+                    return null;
+                }
+            }
+            CommitLog.Identity id = req.identity();
+            if (id == null || !id.declaredTyped()
+                || id.schemaVersion() != CommitLog.SCHEMA_TYPED
+                || id.worldEpoch() != firstWorldEpoch
+                || id.authorizationGeneration() != expectedAuthGen
+                || (id.instanceId() <= maxRecordedInst && pairState.instanceCollides(id))
+                || (checkHeld && pairState.placeHeld(planSeq, pos))) {
+                return null;
+            }
+            long expectedRef = id.effectRef();
+            if (req.terminalsValidated()) {
+                positions[i] = pos;
+                refs[i] = expectedRef;
+                maxRecs[i] = req.cachedMaxRecords();
+                maxBytes[i] = req.cachedMaxBytes();
+                continue;
+            }
+            int expectedRows = req.rows();
+            EffectStore.Effect pub = req.published();
+            EffectStore.Effect par = req.partial();
+            EffectStore.Effect fail = req.failed();
+            if (pub == null || pub.effectRef() != expectedRef
+                || pub.normalizedRowCount() != expectedRows
+                || par == null || par.effectRef() != expectedRef
+                || par.normalizedRowCount() != expectedRows
+                || fail == null || fail.effectRef() != expectedRef
+                || fail.normalizedRowCount() != expectedRows) {
+                return null;
+            }
+            CommitTicket.Covered cov;
+            if (lastCovered != null && lastPub != null
+                && (pub.operationKind() == lastPub.operationKind()
+                    || pub.operationKind().equals(lastPub.operationKind()))
+                && pub.rows() == lastPub.rows()
+                && par.rows() == lastPub.rows()
+                && fail.rows() == lastPub.rows()) {
+                cov = lastCovered;
+            } else {
+                cov = covered(req);
+                lastCovered = cov;
+                lastPub = pub;
+            }
+            positions[i] = pos;
+            refs[i] = expectedRef;
+            maxRecs[i] = cov.maxRecords();
+            maxBytes[i] = cov.maxBytes();
+        }
+        if (contiguous) {
+            if (!domainLookup.matchesContiguous(requests, planSeq, firstPos, count)) {
+                return null;
+            }
+        } else {
+            // Verify any leading prefix rows before the first non-contiguous position.
+            for (int i = 0; i < count && positions[i] == firstPos + i; i++) {
+                String nodeKey = requests.get(i).nodeKey();
+                if (nodeKey == null || nodeKey.isEmpty()
+                    || !domainLookup.matches(nodeKey, planSeq, positions[i])) {
+                    return null;
+                }
+            }
+        }
+        CommitLog.RingSlot[] bulk = log.reserveSlotsArray(worldId, domainId, planSeq, positions, count);
+        if (bulk == null) {
+            return null;
+        }
+        EffectStore.CapacityResult[] preReserved = store.reserveCapacityBatch(refs, maxRecs, maxBytes,
+            count);
+        Judged okJudged = new Judged(null, declarations, null);
+        for (int i = 0; i < count; i++) {
+            judgeds[i] = okJudged;
+            slots[i] = bulk[i];
+        }
+        return new SeatRun(requests, judgeds, decided, slots, preReserved,
+            preReserved != null, contiguous);
     }
 
     /** One judged run. Rows already refused carry their answer; every other row waits for
@@ -523,13 +1017,172 @@ public final class CommitReservation {
         private final Judged[] judgeds;
         private final ReserveResult[] decided;
         private final CommitLog.RingSlot[] slots;
+        private final EffectStore.CapacityResult[] preReserved;
+        private final boolean uniformValidated;
+        private final boolean uniformContiguous;
 
         private SeatRun(List<CommitTicket.ReserveRequest> requests, Judged[] judgeds,
-                        ReserveResult[] decided, CommitLog.RingSlot[] slots) {
+                        ReserveResult[] decided, CommitLog.RingSlot[] slots,
+                        EffectStore.CapacityResult[] preReserved) {
+            this(requests, judgeds, decided, slots, preReserved, false, false);
+        }
+
+        private SeatRun(List<CommitTicket.ReserveRequest> requests, Judged[] judgeds,
+                        ReserveResult[] decided, CommitLog.RingSlot[] slots,
+                        EffectStore.CapacityResult[] preReserved, boolean uniformValidated,
+                        boolean uniformContiguous) {
             this.requests = requests;
             this.judgeds = judgeds;
             this.decided = decided;
             this.slots = slots;
+            this.preReserved = preReserved;
+            this.uniformValidated = uniformValidated;
+            this.uniformContiguous = uniformContiguous;
+        }
+
+        boolean allPreReserved() {
+            return preReserved != null;
+        }
+
+        /** Fused admit + beginPublish for a uniform, contiguous, pre-reserved run; mutates nothing
+         * and returns false on any edge case so the caller falls back to per-row admission. */
+        boolean admitAndBeginPublishBatch(List<CommitTicket> outTickets) {
+            return admitAndBeginPublishInto(outTickets, null);
+        }
+
+        boolean admitAndBeginPublishArray(CommitTicket[] outTickets) {
+            return admitAndBeginPublishInto(null, outTickets);
+        }
+
+        private boolean admitAndBeginPublishInto(List<CommitTicket> outList,
+                                                 CommitTicket[] outArray) {
+            int count = requests.size();
+            if (preReserved == null || count <= 1 || Thread.currentThread() != ownerThread) {
+                return false;
+            }
+            CommitTicket.ReserveRequest firstReq = requests.get(0);
+            Judged firstJudged = judgeds[0];
+            if (decided[0] != null || slots[0] == null || preReserved[0] == null
+                || !preReserved[0].admitted() || firstJudged == null
+                || firstJudged.range() != null || firstReq == null) {
+                return false;
+            }
+            String worldId = firstReq.worldId();
+            String domainId = firstReq.domainId();
+            long planSeq = firstReq.planSequence();
+            int firstPos = firstReq.position();
+            long expectedVer = firstReq.expectedVersion();
+            CommitLog.Identity firstId = firstReq.identity();
+            if (firstId == null || firstId.schemaVersion() != CommitLog.SCHEMA_TYPED) {
+                return false;
+            }
+            long worldEpoch = firstId.worldEpoch();
+            long authGen = firstId.authorizationGeneration();
+            FrozenDeclarations decl = firstJudged.declarations();
+            long logLife = log.logLifetime();
+            long storeId = store.storeId();
+            CommitNamespaces.Namespace ctrl = controller();
+            long ctrlLife = controller.lifetime();
+            long curEpoch = epochs.current();
+            if (ctrl.lifetime() != ctrlLife || ctrl.resetEpoch() != curEpoch) {
+                return false;
+            }
+            boolean contiguous = uniformValidated ? uniformContiguous : true;
+            if (!uniformValidated) {
+                int prevPos = firstPos - 1;
+                for (int i = 0; i < count; i++) {
+                    if (decided[i] != null || slots[i] == null || preReserved[i] == null
+                        || !preReserved[i].admitted()) {
+                        return false;
+                    }
+                    EffectStore.CapacitySlot capSlot = preReserved[i].slot();
+                    if (capSlot == null || capSlot.storeId() != storeId) {
+                        return false;
+                    }
+                    Judged j = judgeds[i];
+                    if (j == null || j.range() != null || j.declarations() != decl) {
+                        return false;
+                    }
+                    CommitTicket.ReserveRequest req = requests.get(i);
+                    CommitLog.Identity id = req.identity();
+                    int pos = req.position();
+                    if (pos <= prevPos || req.planSequence() != planSeq
+                        || req.expectedVersion() != expectedVer
+                        || id.schemaVersion() != CommitLog.SCHEMA_TYPED
+                        || id.worldEpoch() != worldEpoch
+                        || id.authorizationGeneration() != authGen
+                        || (req.worldId() != worldId && !worldId.equals(req.worldId()))
+                        || (req.domainId() != domainId && !domainId.equals(req.domainId()))) {
+                        return false;
+                    }
+                    if (pos != firstPos + i) {
+                        contiguous = false;
+                    }
+                    prevPos = pos;
+                }
+            }
+            IdentityWitness.Source source = log.identitySource();
+            if (source == null || source.liveWorldEpoch(worldId) != worldEpoch) {
+                return false;
+            }
+            IdentityWitness.Authorization auth = source.liveAuthorization(planSeq, ctrl,
+                worldId, domainId, firstReq.nodeKey());
+            if (!auth.refusal().isEmpty() || !auth.validity().carries()
+                || auth.validity().generation() != authGen) {
+                return false;
+            }
+            if (versionSource != null) {
+                long rev = versionSource.revisionOf(worldId, domainId);
+                if (rev == io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED
+                    || rev != expectedVer) {
+                    return false;
+                }
+            }
+            if (!log.placesRunnableAscending(worldId, domainId, planSeq, firstPos, count)) {
+                return false;
+            }
+            SeatPrefix prefix = decl == null ? null : seatPrefix(decl, worldId, domainId, planSeq);
+            if (prefix != null) {
+                if (contiguous && prefix.contiguousPositions) {
+                    if (prefix.hasPendingBefore(firstPos)) {
+                        return false;
+                    }
+                    prefix.accountContiguous(firstPos, count);
+                } else {
+                    for (int i = 0; i < count; i++) {
+                        prefix.account(requests.get(i).position());
+                    }
+                    for (int i = 0; i < count; i++) {
+                        if (prefix.hasPendingBefore(requests.get(i).position())) {
+                            for (int u = 0; u < count; u++) {
+                                prefix.unaccount(requests.get(u).position());
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+            long baseTid = ticketIds.getAndAdd(count);
+            for (int i = 0; i < count; i++) {
+                CommitTicket.ReserveRequest req = requests.get(i);
+                CommitLog.Batch batch = req.cachedBatch();
+                if (batch == null) {
+                    batch = new CommitLog.Batch(req.worldId(), req.domainId(), req.nodeKey(),
+                        req.kind(), req.expectedVersion(), req.writeSetDigest(), req.rows());
+                }
+                CommitTicket ticket = new CommitTicket(baseTid + i + 1L, logLife,
+                    batch, req.identity(), planSeq, req.position(), slots[i],
+                    preReserved[i].slot(), ctrl);
+                IdentityWitness.Obligation obligation = source.oblige(decl);
+                ticketSlots.put(ticket.ticketId(), new TicketSlot(ticket, Phase.PUBLISHING, obligation));
+                if (outArray != null) {
+                    outArray[i] = ticket;
+                } else {
+                    outList.add(ticket);
+                }
+            }
+            reserveSuccess += count;
+            return true;
         }
 
         ReserveResult admit(int index) {
@@ -560,9 +1213,14 @@ public final class CommitReservation {
                 slots[index] = slot;
             }
             Judged judged = judgeds[index];
-            CommitTicket.Covered covered = covered(request);
-            EffectStore.CapacityResult room = store.reserveCapacity(request.identity().effectRef(),
-                covered.maxRecords(), covered.maxBytes());
+            EffectStore.CapacityResult room;
+            if (preReserved != null && preReserved[index] != null) {
+                room = preReserved[index];
+            } else {
+                CommitTicket.Covered covered = covered(request);
+                room = store.reserveCapacity(request.identity().effectRef(),
+                    covered.maxRecords(), covered.maxBytes());
+            }
             if (!room.admitted()) {
                 log.releaseSlot(slot);
                 reservationRefusals++;
@@ -576,17 +1234,15 @@ public final class CommitReservation {
                     request.rows()),
                 request.identity(), request.planSequence(), request.position(), slot,
                 room.slot(), controller());
-            tickets.put(ticket.ticketId(), ticket);
             accountSeat(judged.declarations(), request.worldId(), request.domainId(),
                 request.planSequence(), request.position());
-            phases.put(ticket.ticketId(), Phase.RESERVED);
             IdentityWitness.Obligation obligation =
                 log.identitySource().oblige(judged.declarations());
             if (judged.range() != null) {
                 obligation = IdentityWitness.combine(obligation,
                     log.identitySource().oblige(judged.range()));
             }
-            obligations.put(ticket.ticketId(), obligation);
+            ticketSlots.put(ticket.ticketId(), new TicketSlot(ticket, Phase.RESERVED, obligation));
             reserveSuccess++;
             decided[index] = new ReserveResult(true, null, "reserved", ticket);
             return decided[index];
@@ -597,15 +1253,16 @@ public final class CommitReservation {
      * places rise in request order; otherwise each row takes its seat when it is admitted. The floor
      * a bulk call leaves is then the first row's place, the same floor the per-row order has when
      * that row's turn comes. */
-    private void seatRun(List<CommitTicket.ReserveRequest> requests, List<Integer> valid,
+    private void seatRun(List<CommitTicket.ReserveRequest> requests, int[] valid, int validCount,
                          CommitLog.RingSlot[] slots) {
-        if (valid.isEmpty()) {
+        if (validCount == 0) {
             return;
         }
-        CommitTicket.ReserveRequest first = requests.get(valid.get(0));
+        CommitTicket.ReserveRequest first = requests.get(valid[0]);
         int previous = Integer.MIN_VALUE;
-        for (int index : valid) {
-            CommitTicket.ReserveRequest request = requests.get(index);
+        int[] positions = new int[validCount];
+        for (int at = 0; at < validCount; at++) {
+            CommitTicket.ReserveRequest request = requests.get(valid[at]);
             if (!request.worldId().equals(first.worldId())
                 || !request.domainId().equals(first.domainId())
                 || request.planSequence() != first.planSequence()
@@ -613,19 +1270,116 @@ public final class CommitReservation {
                 return;
             }
             previous = request.position();
+            positions[at] = previous;
         }
-        List<Integer> positions = new ArrayList<>(valid.size());
-        for (int index : valid) {
-            positions.add(requests.get(index).position());
-        }
-        List<CommitLog.RingSlot> bulk = log.reserveSlots(first.worldId(), first.domainId(),
-            first.planSequence(), positions);
+        CommitLog.RingSlot[] bulk = log.reserveSlotsArray(first.worldId(), first.domainId(),
+            first.planSequence(), positions, validCount);
         if (bulk == null) {
             return;
         }
-        for (int at = 0; at < valid.size(); at++) {
-            slots[valid.get(at)] = bulk.get(at);
+        for (int at = 0; at < validCount; at++) {
+            slots[valid[at]] = bulk[at];
         }
+    }
+
+    private static final class BatchValidationCache {
+        final CommitNamespaces.Namespace liveController;
+        String worldId;
+        String domainId;
+        long planSequence = Long.MIN_VALUE;
+        CommitNamespaces.Namespace requestController;
+        CommitLog.OrderSource.DomainLookup domainLookup;
+        CommitLog.BatchPairState pairState;
+        long revision = Long.MIN_VALUE;
+        FrozenDeclarations declarations;
+        IdentityWitness.Authorization authorization;
+        Judged okJudged;
+
+        BatchValidationCache(CommitNamespaces.Namespace liveController) {
+            this.liveController = liveController;
+        }
+    }
+
+    private Judged validateCached(CommitTicket.ReserveRequest request, BatchValidationCache cache) {
+        if (request == null || !request.prepared() || request.identity() == null
+            || request.worldId() == null || request.domainId() == null
+            || request.worldId().isEmpty() || request.domainId().isEmpty()
+            || request.nodeKey() == null || request.nodeKey().isEmpty() || request.kind() == null) {
+            cache.pairState = null;
+            return validate(request);
+        }
+        CommitLog.Identity identity = request.identity();
+        CommitNamespaces.Namespace reqCtrl = request.controller();
+        if (!identity.declaredTyped() || !CommitLog.supportedSchema(identity.schemaVersion())
+            || !CommitLog.liveWorldEpoch(identity.worldEpoch())
+            || reqCtrl == null
+            || (reqCtrl != cache.requestController && !sameLifecycle(reqCtrl, cache.liveController))
+            || identity.authorizationGeneration() == CommitLog.NO_AUTHORIZATION_GENERATION) {
+            cache.pairState = null;
+            return validate(request);
+        }
+        String w = request.worldId();
+        String d = request.domainId();
+        boolean sameKey = request.planSequence() == cache.planSequence
+            && (w == cache.worldId || w.equals(cache.worldId))
+            && (d == cache.domainId || d.equals(cache.domainId))
+            && (reqCtrl == cache.requestController || reqCtrl.equals(cache.requestController));
+        if (!sameKey) {
+            cache.worldId = w;
+            cache.domainId = d;
+            cache.planSequence = request.planSequence();
+            cache.requestController = reqCtrl;
+            cache.domainLookup = plans == null ? null : plans.latestDomainLookup(w, d);
+            cache.pairState = log.batchPairState(w, d);
+            cache.revision = versionSource == null ? Long.MIN_VALUE
+                : versionSource.revisionOf(w, d);
+            cache.declarations = log.identitySource().declarations(w, d, request.planSequence());
+            cache.authorization = log.identitySource().liveAuthorization(
+                request.planSequence(), reqCtrl, w, d, request.nodeKey());
+            cache.okJudged = new Judged(null, cache.declarations, null);
+        }
+        if (cache.domainLookup != null) {
+            if (!cache.domainLookup.matches(request.nodeKey(), request.planSequence(),
+                request.position())) {
+                return Judged.refused(new Refusal(RejectCode.COMMIT_ORDER_VIOLATION, "plan-ref-mismatch"));
+            }
+        } else {
+            CommitLog.Resolved resolved = plans == null ? null
+                : plans.resolve(request.worldId(), request.domainId(), request.nodeKey());
+            if (resolved == null || resolved.planSequence() != request.planSequence()
+                || resolved.position() != request.position()) {
+                return Judged.refused(new Refusal(RejectCode.COMMIT_ORDER_VIOLATION, "plan-ref-mismatch"));
+            }
+        }
+        if (versionSource != null && (cache.revision
+                == io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED
+            || cache.revision != request.expectedVersion())) {
+            return Judged.refused(new Refusal(RejectCode.VERSION_MISMATCH, "state-revision-mismatch"));
+        }
+        if (cache.pairState.instanceCollides(identity)) {
+            return Judged.refused(new Refusal(RejectCode.VERSION_MISMATCH, "instance-collision"));
+        }
+        if (cache.pairState.placeHeld(request.planSequence(), request.position())) {
+            return Judged.refused(new Refusal(RejectCode.COMMIT_ORDER_VIOLATION, "duplicate-place"));
+        }
+        long expectedRef = identity.effectRef();
+        int expectedRows = request.rows();
+        EffectStore.Effect pub = request.published();
+        EffectStore.Effect par = request.partial();
+        EffectStore.Effect fail = request.failed();
+        if (pub == null || pub.effectRef() != expectedRef
+            || pub.normalizedRowCount() != expectedRows
+            || par == null || par.effectRef() != expectedRef
+            || par.normalizedRowCount() != expectedRows
+            || fail == null || fail.effectRef() != expectedRef
+            || fail.normalizedRowCount() != expectedRows) {
+            return Judged.refused(new Refusal(RejectCode.VERSION_MISMATCH, "terminal-payload-mismatch"));
+        }
+        if (!cache.authorization.admitted()
+            || cache.authorization.source().generation() != identity.authorizationGeneration()) {
+            return Judged.refused(new Refusal(RejectCode.VERSION_MISMATCH, "authorization-mismatch"));
+        }
+        return cache.okJudged;
     }
 
     private Judged validate(CommitTicket.ReserveRequest request) {
@@ -677,13 +1431,15 @@ public final class CommitReservation {
         }
         // The seat is looked up after the plan reference was checked and before a slot or a room is
         // taken; the namespace agreement is asked of the holder's current controller.
-        FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(request.worldId(),
-            request.domainId(), resolved.planSequence(), resolved.position());
-        FrozenDeclarations.RangeSeal range = log.identitySource().range(seat,
-            identity.chunkPos());
-        if (range == null && log.identitySource().hasRange(seat)) {
-            // The seat published a range this request names no seal of: no entry-path attribution.
-            return Judged.refused(new Refusal(RejectCode.VERSION_MISMATCH, "range-seal-missing"));
+        FrozenDeclarations.RangeSeal range = null;
+        if (log.identitySource().hasAnyRange()) {
+            FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(request.worldId(),
+                request.domainId(), resolved.planSequence(), resolved.position());
+            range = log.identitySource().range(seat, identity.chunkPos());
+            if (range == null && log.identitySource().hasRange(seat)) {
+                // The seat published a range this request names no seal of: no entry-path attribution.
+                return Judged.refused(new Refusal(RejectCode.VERSION_MISMATCH, "range-seal-missing"));
+            }
         }
         FrozenDeclarations sealed = log.identitySource().declarations(request.worldId(),
             request.domainId(), resolved.planSequence());
@@ -765,6 +1521,14 @@ public final class CommitReservation {
      * outcome column may carry. The charge depends on the rows and operation kind, never on the
      * reference number, so the base is computed once per variant and reused while it is cached. */
     static CommitTicket.Covered covered(CommitTicket.ReserveRequest request) {
+        if (request.terminalsValidated()) {
+            return new CommitTicket.Covered(request.cachedMaxRecords(), request.cachedMaxBytes());
+        }
+        return covered(request.published(), request.partial(), request.failed());
+    }
+
+    static CommitTicket.Covered covered(EffectStore.Effect published, EffectStore.Effect partial,
+                                        EffectStore.Effect failed) {
         long bytes = 0L;
         int records = 0;
         String prevOp = null;
@@ -772,7 +1536,11 @@ public final class CommitReservation {
         long prevBase = 0L;
         int prevRecords = 0;
         for (CommitTicket.Terminal terminal : TERMINALS) {
-            EffectStore.Effect variant = request.variantOf(terminal);
+            EffectStore.Effect variant = switch (terminal) {
+                case PUBLISHED -> published;
+                case PARTIAL -> partial;
+                case FAILED -> failed;
+            };
             String op = variant.operationKind();
             List<String> rawRows = variant.rows();
             long base;
@@ -818,7 +1586,8 @@ public final class CommitReservation {
             offThreadRefusals++;
             return false;
         }
-        if (ticket == null || tickets.get(ticket.ticketId()) != ticket) {
+        TicketSlot slot = ticket == null ? null : ticketSlots.get(ticket.ticketId());
+        if (slot == null || slot.ticket != ticket) {
             unknownTicket++;
             return false;
         }
@@ -847,7 +1616,7 @@ public final class CommitReservation {
                 return false;
             }
         }
-        if (phases.get(ticket.ticketId()) != Phase.RESERVED) {
+        if (slot.phase != Phase.RESERVED) {
             return false;
         }
         if (!log.placeRunnable(ticket.batch().worldId(), ticket.batch().domainId(),
@@ -873,7 +1642,80 @@ public final class CommitReservation {
             publishRefusals++;
             return false;
         }
-        phases.put(ticket.ticketId(), Phase.PUBLISHING);
+        slot.phase = Phase.PUBLISHING;
+        return true;
+    }
+
+    /** Starts an ordered batch of RESERVED tickets sharing one pair, plan and lifecycle under one
+     * invariant check; falls back to per-ticket {@link #beginPublish} on any mismatch. */
+    boolean beginPublishBatch(List<CommitTicket> batch) {
+        int count = batch.size();
+        if (count <= 1 || Thread.currentThread() != ownerThread) {
+            return false;
+        }
+        CommitTicket first = batch.get(0);
+        if (first == null || first.identity() == null
+            || first.identity().schemaVersion() != CommitLog.SCHEMA_TYPED) {
+            return false;
+        }
+        String worldId = first.batch().worldId();
+        String domainId = first.batch().domainId();
+        long planSeq = first.planSequence();
+        long worldEpoch = first.identity().worldEpoch();
+        long authGen = first.identity().authorizationGeneration();
+        long expectedVer = first.batch().expectedVersion();
+        CommitNamespaces.Namespace ctrl = first.controller();
+        long logLife = log.logLifetime();
+        long storeId = store.storeId();
+        long ctrlLife = controller.lifetime();
+        long curEpoch = epochs.current();
+        if (first.logLifetime() != logLife || first.effectSlot().storeId() != storeId
+            || ctrl.lifetime() != ctrlLife || ctrl.resetEpoch() != curEpoch) {
+            return false;
+        }
+        if (frozenValuesMoved(first)) {
+            return false;
+        }
+        if (versionSource != null) {
+            long rev = versionSource.revisionOf(worldId, domainId);
+            if (rev == io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED
+                || rev != expectedVer) {
+                return false;
+            }
+        }
+        if (!log.placesRunnableBatch(worldId, domainId, planSeq, batch)) {
+            return false;
+        }
+        FrozenDeclarations decl = log.identitySource().declarations(worldId, domainId, planSeq);
+        SeatPrefix prefix = decl == null ? null : seatPrefix(decl, worldId, domainId, planSeq);
+        TicketSlot[] matchedSlots = new TicketSlot[count];
+        int prevPos = Integer.MIN_VALUE;
+        for (int i = 0; i < count; i++) {
+            CommitTicket t = batch.get(i);
+            TicketSlot slot = t == null ? null : ticketSlots.get(t.ticketId());
+            if (slot == null || slot.ticket != t
+                || slot.phase != Phase.RESERVED
+                || t.logLifetime() != logLife || t.effectSlot().storeId() != storeId
+                || t.controller().lifetime() != ctrlLife || t.controller().resetEpoch() != curEpoch
+                || t.planSequence() != planSeq
+                || t.position() <= prevPos
+                || t.identity().schemaVersion() != CommitLog.SCHEMA_TYPED
+                || t.identity().worldEpoch() != worldEpoch
+                || t.identity().authorizationGeneration() != authGen
+                || t.batch().expectedVersion() != expectedVer
+                || !worldId.equals(t.batch().worldId())
+                || !domainId.equals(t.batch().domainId())) {
+                return false;
+            }
+            if (prefix != null && prefix.hasPendingBefore(t.position())) {
+                return false;
+            }
+            matchedSlots[i] = slot;
+            prevPos = t.position();
+        }
+        for (int i = 0; i < count; i++) {
+            matchedSlots[i].phase = Phase.PUBLISHING;
+        }
         return true;
     }
 
@@ -942,6 +1784,7 @@ public final class CommitReservation {
         private final int[] positions;
         private final FrozenDeclarations.Entry[] entries;
         private final boolean[] accounted;
+        private final boolean contiguousPositions;
         private int cursor;
         private int accountHint;
 
@@ -949,10 +1792,28 @@ public final class CommitReservation {
                            long planSequence) {
             this.declarations = declarations;
             this.planSequence = planSequence;
+            boolean hasStored = log.hasStoredSeatsForPlan(worldId, domainId, planSequence);
+            boolean hasTickets = !ticketSlots.isEmpty();
+            boolean hasDisposed = !seatDispositions.isEmpty();
+            FrozenDeclarations.Entry[] fast = declarations.contiguousEntries(worldId, domainId,
+                planSequence);
+            if (fast != null) {
+                this.positions = null;
+                this.entries = fast;
+                this.accounted = new boolean[fast.length];
+                this.contiguousPositions = true;
+                if (hasStored || hasTickets || hasDisposed) {
+                    for (int index = 0; index < fast.length; index++) {
+                        this.accounted[index] = accountsNow(index, hasStored, hasTickets, hasDisposed);
+                    }
+                }
+                return;
+            }
+            this.contiguousPositions = false;
             List<FrozenDeclarations.Entry> matched = new ArrayList<>();
             boolean strictlyAscending = true;
             int prevPos = Integer.MIN_VALUE;
-            for (FrozenDeclarations.Entry entry : declarations.entries()) {
+            for (FrozenDeclarations.Entry entry : declarations.rawEntries()) {
                 FrozenDeclarations.Seat seat = entry.seat();
                 if (seat == null || seat.planSequence() != planSequence
                     || !seat.worldId().equals(worldId) || !seat.domainId().equals(domainId)) {
@@ -974,7 +1835,8 @@ public final class CommitReservation {
                     FrozenDeclarations.Entry entry = matched.get(index);
                     this.positions[index] = entry.seat().position();
                     this.entries[index] = entry;
-                    this.accounted[index] = accountsNow(index);
+                    this.accounted[index] = (hasStored || hasTickets || hasDisposed)
+                        && accountsNow(index, hasStored, hasTickets, hasDisposed);
                 }
             } else {
                 TreeMap<Integer, FrozenDeclarations.Entry> ordered = new TreeMap<>();
@@ -988,25 +1850,32 @@ public final class CommitReservation {
                 for (Map.Entry<Integer, FrozenDeclarations.Entry> entry : ordered.entrySet()) {
                     this.positions[index] = entry.getKey();
                     this.entries[index] = entry.getValue();
-                    this.accounted[index] = accountsNow(index);
+                    this.accounted[index] = (hasStored || hasTickets || hasDisposed)
+                        && accountsNow(index, hasStored, hasTickets, hasDisposed);
                     index++;
                 }
             }
         }
 
         private boolean accountsNow(int index) {
+            return accountsNow(index, true, !ticketSlots.isEmpty(), !seatDispositions.isEmpty());
+        }
+
+        private boolean accountsNow(int index, boolean checkStored, boolean checkTickets,
+                                    boolean checkDisposed) {
             FrozenDeclarations.Seat seat = entries[index].seat();
-            return log.seatStored(seat.worldId(), seat.domainId(), seat.planSequence(),
-                seat.position())
-                || hasLiveTicket(seat)
-                || seatDisposed(declarations, entries[index]);
+            return (checkStored && log.seatStored(seat.worldId(), seat.domainId(),
+                    seat.planSequence(), seat.position()))
+                || (checkTickets && hasLiveTicket(seat))
+                || (checkDisposed && seatDisposed(declarations, entries[index]));
         }
 
         private boolean hasLiveTicket(FrozenDeclarations.Seat seat) {
-            if (tickets.isEmpty()) {
+            if (ticketSlots.isEmpty()) {
                 return false;
             }
-            for (CommitTicket ticket : tickets.values()) {
+            for (TicketSlot slot : ticketSlots.values()) {
+                CommitTicket ticket = slot.ticket;
                 if (ticket.planSequence() == seat.planSequence()
                     && ticket.position() == seat.position()
                     && ticket.batch().worldId().equals(seat.worldId())
@@ -1017,7 +1886,20 @@ public final class CommitReservation {
             return false;
         }
 
+        private void accountContiguous(int startPos, int count) {
+            int end = Math.min(accounted.length, startPos + count);
+            if (startPos < end && startPos >= 0) {
+                java.util.Arrays.fill(accounted, startPos, end, true);
+            }
+        }
+
         private void account(int position) {
+            if (contiguousPositions) {
+                if (position >= 0 && position < accounted.length) {
+                    accounted[position] = true;
+                }
+                return;
+            }
             int hint = accountHint;
             if (hint < positions.length && positions[hint] == position) {
                 accounted[hint] = true;
@@ -1032,7 +1914,9 @@ public final class CommitReservation {
         }
 
         private void unaccount(int position) {
-            int index = java.util.Arrays.binarySearch(positions, position);
+            int index = contiguousPositions
+                ? (position >= 0 && position < accounted.length ? position : -1)
+                : java.util.Arrays.binarySearch(positions, position);
             if (index >= 0) {
                 accounted[index] = false;
                 // A seat given back may sit behind the scan point again: a later place must still
@@ -1043,6 +1927,20 @@ public final class CommitReservation {
         }
 
         private boolean hasPendingBefore(int position) {
+            if (contiguousPositions) {
+                int limit = Math.min(accounted.length, position);
+                while (cursor < limit) {
+                    if (!accounted[cursor]) {
+                        if (accountsNow(cursor)) {
+                            accounted[cursor] = true;
+                        } else {
+                            return true;
+                        }
+                    }
+                    cursor++;
+                }
+                return false;
+            }
             while (cursor < positions.length && positions[cursor] < position) {
                 if (!accounted[cursor]) {
                     if (accountsNow(cursor)) {
@@ -1092,7 +1990,8 @@ public final class CommitReservation {
             offThreadRefusals++;
             return new ReleaseResult(false, "off-owner-thread");
         }
-        if (ticket == null || tickets.get(ticket.ticketId()) != ticket) {
+        TicketSlot slot = ticket == null ? null : ticketSlots.get(ticket.ticketId());
+        if (slot == null || slot.ticket != ticket) {
             unknownTicket++;
             return new ReleaseResult(false, "unknown-ticket");
         }
@@ -1102,7 +2001,7 @@ public final class CommitReservation {
             staleRefusals++;
             return new ReleaseResult(false, "stale-ticket");
         }
-        if (phases.get(ticket.ticketId()) != Phase.PUBLISHING) {
+        if (slot.phase != Phase.PUBLISHING) {
             requestRefusals++;
             return new ReleaseResult(false, "not-publishing");
         }
@@ -1124,11 +2023,13 @@ public final class CommitReservation {
             unknownTicket++;
             return refused(RejectCode.COUNTER_MISSING, "unknown-ticket", null);
         }
-        if (finished.contains(ticket.ticketId())) {
+        long tid = ticket.ticketId();
+        if (tid <= maxFinishedTicketId && finished.contains(tid)) {
             doubleFinalize++;
             return refused(RejectCode.COUNTER_MISSING, "already-finalized", outcome.terminal());
         }
-        if (tickets.get(ticket.ticketId()) != ticket) {
+        TicketSlot slot = ticketSlots.get(tid);
+        if (slot == null || slot.ticket != ticket) {
             unknownTicket++;
             return refused(RejectCode.COUNTER_MISSING, "unknown-ticket", outcome.terminal());
         }
@@ -1139,19 +2040,19 @@ public final class CommitReservation {
         }
         if (ticket.controller().resetEpoch() != epochs.current()) {
             staleRefusals++;
-            if (phases.get(ticket.ticketId()) == Phase.PUBLISHING) {
+            if (slot.phase == Phase.PUBLISHING) {
                 // Its side effect has run and this lifecycle can no longer write its line: the item is
                 // carried as one waiting for a disposition, not as a publish still in flight.
-                phases.put(ticket.ticketId(), Phase.UNRECORDED);
+                slot.phase = Phase.UNRECORDED;
                 pend(ticket, RejectCode.COUNTER_MISSING, "stale-ticket");
             }
             return refused(RejectCode.COUNTER_MISSING, "stale-ticket", outcome.terminal());
         }
-        if (phases.get(ticket.ticketId()) == Phase.FINISHED) {
+        if (slot.phase == Phase.FINISHED) {
             doubleFinalize++;
             return refused(RejectCode.COUNTER_MISSING, "already-finalized", outcome.terminal());
         }
-        Phase phase = phases.get(ticket.ticketId());
+        Phase phase = slot.phase;
         if (phase != Phase.PUBLISHING && phase != Phase.UNRECORDED) {
             requestRefusals++;
             return refused(RejectCode.COMMIT_ORDER_VIOLATION, "not-publishing", outcome.terminal());
@@ -1160,7 +2061,7 @@ public final class CommitReservation {
         if (malformed != null) {
             // A terminal that cannot be read is not a terminal. The item stops reading as a publish and
             // is carried as one whose line is not written, with the reason it is waiting on.
-            phases.put(ticket.ticketId(), Phase.UNRECORDED);
+            slot.phase = Phase.UNRECORDED;
             pend(ticket, RejectCode.VERSION_MISMATCH, malformed);
             return refused(RejectCode.VERSION_MISMATCH, malformed, outcome.terminal());
         }
@@ -1168,7 +2069,7 @@ public final class CommitReservation {
         try {
             verdict = log.recordTicket(ticket, outcome);
         } catch (RuntimeException | Error thrown) {
-            phases.put(ticket.ticketId(), Phase.UNRECORDED);
+            slot.phase = Phase.UNRECORDED;
             pend(ticket, RejectCode.COUNTER_MISSING, "record-threw");
             return refused(RejectCode.COUNTER_MISSING, "record-threw", outcome.terminal());
         }
@@ -1177,18 +2078,21 @@ public final class CommitReservation {
             // state for the one that says so and is readable as an item still waiting for its line;
             // a later call may still write it, and the counters say how often it was tried.
             RejectCode refusedCode = verdict.code() == null ? RejectCode.COUNTER_MISSING : verdict.code();
-            phases.put(ticket.ticketId(), Phase.UNRECORDED);
+            slot.phase = Phase.UNRECORDED;
             pend(ticket, refusedCode, "record-refused");
             return refused(refusedCode, "record-refused", outcome.terminal());
         }
-        phases.remove(ticket.ticketId());
-        tickets.remove(ticket.ticketId());
-        pendings.remove(ticket.ticketId());
-        remember(ticket.ticketId());
-        handOver(ticket.ticketId());
+        ticketSlots.remove(tid);
+        if (!pendings.isEmpty()) {
+            pendings.remove(tid);
+        }
+        remember(tid);
+        if (slot.obligation != null) {
+            log.holdUnread(slot.obligation);
+        }
         finalized++;
         if (UpdateIdentityTrace.on()) {
-            UpdateIdentityTrace.line("terminal", "", "ticket=" + ticket.ticketId(),
+            UpdateIdentityTrace.line("terminal", "", "ticket=" + tid,
                 "terminal=" + outcome.terminal(), "unit=" + outcome.unitCount());
         }
         int successBatch = outcome.terminal() == CommitTicket.Terminal.PUBLISHED ? 1 : 0;
@@ -1206,7 +2110,7 @@ public final class CommitReservation {
                 failedUnits += outcome.unitCount();
             }
         }
-        append(new TerminalEntry(ticket.ticketId(), ticket.identity().effectRef(),
+        append(new TerminalEntry(tid, ticket.identity().effectRef(),
             outcome.terminal().name(), ticket.planSequence(), ticket.position(),
             outcome.unitCount(), successBatch, outcome.note()));
         if (versionSource != null && outcome.terminal() == CommitTicket.Terminal.PUBLISHED) {
@@ -1217,6 +2121,229 @@ public final class CommitReservation {
         }
         return new FinalizeResult(true, null, "recorded", outcome.terminal(), successBatch,
             outcome.unitCount());
+    }
+
+    /** Writes an ordered run of clean publishing tickets in one EffectStore/CommitLog batch. Falls
+     * back seamlessly to per-ticket {@link #finalize} if any ticket requires individual handling. */
+    public List<FinalizeResult> finalizeBatch(List<CommitTicket> batchTickets,
+                                              List<CommitTicket.Outcome> batchOutcomes) {
+        int count = batchTickets.size();
+        if (count <= 1 || Thread.currentThread() != ownerThread) {
+            List<FinalizeResult> single = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                single.add(finalize(batchTickets.get(i), batchOutcomes.get(i)));
+            }
+            return single;
+        }
+        long currentEpoch = epochs.current();
+        long currentLogLife = log.logLifetime();
+        long currentStoreId = store.storeId();
+        long currentCtrlLife = controller.lifetime();
+        long maxFin = maxFinishedTicketId;
+        TicketSlot[] matchedSlots = new TicketSlot[count];
+        boolean allClean = true;
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batchTickets.get(i);
+            CommitTicket.Outcome outcome = batchOutcomes.get(i);
+            if (ticket == null || outcome == null) {
+                allClean = false;
+                break;
+            }
+            long tid = ticket.ticketId();
+            if (tid <= maxFin && finished.contains(tid)) {
+                allClean = false;
+                break;
+            }
+            TicketSlot slot = ticketSlots.get(tid);
+            if (slot == null || slot.ticket != ticket
+                || slot.phase != Phase.PUBLISHING
+                || ticket.logLifetime() != currentLogLife
+                || ticket.effectSlot().storeId() != currentStoreId
+                || ticket.controller().lifetime() != currentCtrlLife
+                || ticket.controller().resetEpoch() != currentEpoch
+                || malformedOutcome(outcome, ticket) != null) {
+                allClean = false;
+                break;
+            }
+            matchedSlots[i] = slot;
+        }
+        if (!allClean) {
+            List<FinalizeResult> fallback = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                fallback.add(finalize(batchTickets.get(i), batchOutcomes.get(i)));
+            }
+            return fallback;
+        }
+        List<CommitLog.Verdict> verdicts;
+        try {
+            verdicts = log.recordTicketBatch(batchTickets, batchOutcomes);
+        } catch (RuntimeException | Error thrown) {
+            List<FinalizeResult> fallback = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                fallback.add(finalize(batchTickets.get(i), batchOutcomes.get(i)));
+            }
+            return fallback;
+        }
+        boolean traceOn = UpdateIdentityTrace.on();
+        boolean hasPendings = !pendings.isEmpty();
+        List<FinalizeResult> results = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batchTickets.get(i);
+            CommitTicket.Outcome outcome = batchOutcomes.get(i);
+            CommitLog.Verdict verdict = verdicts.get(i);
+            TicketSlot slot = matchedSlots[i];
+            long tid = ticket.ticketId();
+            if (!verdict.logged()) {
+                RejectCode refusedCode = verdict.code() == null ? RejectCode.COUNTER_MISSING
+                    : verdict.code();
+                slot.phase = Phase.UNRECORDED;
+                pend(ticket, refusedCode, "record-refused");
+                results.add(refused(refusedCode, "record-refused", outcome.terminal()));
+                continue;
+            }
+            ticketSlots.remove(tid);
+            if (hasPendings) {
+                pendings.remove(tid);
+            }
+            remember(tid);
+            if (slot.obligation != null) {
+                log.holdUnread(slot.obligation);
+            }
+            finalized++;
+            if (traceOn) {
+                UpdateIdentityTrace.line("terminal", "", "ticket=" + tid,
+                    "terminal=" + outcome.terminal(), "unit=" + outcome.unitCount());
+            }
+            int successBatch = outcome.terminal() == CommitTicket.Terminal.PUBLISHED ? 1 : 0;
+            switch (outcome.terminal()) {
+                case PUBLISHED -> {
+                    publishedTotal++;
+                    unitTotal += outcome.unitCount();
+                }
+                case PARTIAL -> {
+                    partialTotal++;
+                    partialUnits += outcome.unitCount();
+                }
+                case FAILED -> {
+                    failedTotal++;
+                    failedUnits += outcome.unitCount();
+                }
+            }
+            append(new TerminalEntry(tid, ticket.identity().effectRef(),
+                outcome.terminal().name(), ticket.planSequence(), ticket.position(),
+                outcome.unitCount(), successBatch, outcome.note()));
+            if (versionSource != null && outcome.terminal() == CommitTicket.Terminal.PUBLISHED) {
+                versionSource.advance(ticket.batch().worldId(), ticket.batch().domainId());
+            }
+            results.add(new FinalizeResult(true, null, "recorded", outcome.terminal(), successBatch,
+                outcome.unitCount()));
+        }
+        return results;
+    }
+
+    /** Zero-allocation batch finalization for an all-PUBLISHED clean run; returns false without
+     * mutating state if any precondition fails so the caller falls back to {@link #finalizeBatch}. */
+    boolean finalizeBatchPublished(List<CommitTicket> batchTickets,
+                                   List<CommitTicket.Outcome> batchOutcomes,
+                                   long[] outTotalUnits) {
+        return finalizeBatchPublished(batchTickets, batchOutcomes, outTotalUnits, false);
+    }
+
+    boolean finalizeBatchPublished(List<CommitTicket> batchTickets,
+                                   List<CommitTicket.Outcome> batchOutcomes,
+                                   long[] outTotalUnits, boolean consumeImmediately) {
+        int count = batchTickets.size();
+        if (count <= 1 || Thread.currentThread() != ownerThread) {
+            return false;
+        }
+        long currentEpoch = epochs.current();
+        long currentLogLife = log.logLifetime();
+        long currentStoreId = store.storeId();
+        long currentCtrlLife = controller.lifetime();
+        long maxFin = maxFinishedTicketId;
+        TicketSlot[] matchedSlots = new TicketSlot[count];
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batchTickets.get(i);
+            CommitTicket.Outcome outcome = batchOutcomes.get(i);
+            if (ticket == null || outcome == null
+                || outcome.terminal() != CommitTicket.Terminal.PUBLISHED) {
+                return false;
+            }
+            long tid = ticket.ticketId();
+            if (tid <= maxFin && finished.contains(tid)) {
+                return false;
+            }
+            TicketSlot slot = ticketSlots.get(tid);
+            if (slot == null || slot.ticket != ticket
+                || slot.phase != Phase.PUBLISHING
+                || ticket.logLifetime() != currentLogLife
+                || ticket.effectSlot().storeId() != currentStoreId
+                || ticket.controller().lifetime() != currentCtrlLife
+                || ticket.controller().resetEpoch() != currentEpoch
+                || malformedOutcome(outcome, ticket) != null) {
+                return false;
+            }
+            matchedSlots[i] = slot;
+        }
+        if (!log.recordTicketBatchPublished(batchTickets, batchOutcomes, consumeImmediately)) {
+            return false;
+        }
+        boolean traceOn = UpdateIdentityTrace.on();
+        boolean hasPendings = !pendings.isEmpty();
+        boolean bulkEvictLedger = count >= LEDGER_LIMIT;
+        int ledgerStart = bulkEvictLedger ? count - LEDGER_LIMIT : 0;
+        if (bulkEvictLedger) {
+            ledgerEvicted += ledger.size() + ledgerStart;
+            ledger.clear();
+            finished.clear();
+        }
+        long units = 0L;
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batchTickets.get(i);
+            CommitTicket.Outcome outcome = batchOutcomes.get(i);
+            TicketSlot slot = matchedSlots[i];
+            long tid = ticket.ticketId();
+            ticketSlots.remove(tid);
+            if (hasPendings) {
+                pendings.remove(tid);
+            }
+            if (bulkEvictLedger) {
+                if (tid > maxFinishedTicketId) {
+                    maxFinishedTicketId = tid;
+                }
+                if (i >= ledgerStart) {
+                    finished.add(tid);
+                }
+            } else {
+                remember(tid);
+            }
+            if (slot.obligation != null) {
+                log.holdUnread(slot.obligation);
+            }
+            if (traceOn) {
+                UpdateIdentityTrace.line("terminal", "", "ticket=" + tid,
+                    "terminal=PUBLISHED", "unit=" + outcome.unitCount());
+            }
+            units += outcome.unitCount();
+            if (i >= ledgerStart) {
+                TerminalEntry entry = new TerminalEntry(tid, ticket.identity().effectRef(),
+                    "PUBLISHED", ticket.planSequence(), ticket.position(),
+                    outcome.unitCount(), 1, outcome.note());
+                if (bulkEvictLedger) {
+                    ledger.addLast(entry);
+                } else {
+                    append(entry);
+                }
+            }
+            if (versionSource != null) {
+                versionSource.advance(ticket.batch().worldId(), ticket.batch().domainId());
+            }
+        }
+        finalized += count;
+        publishedTotal += count;
+        unitTotal += units;
+        outTotalUnits[0] = units;
+        return true;
     }
 
     /** Settles one ticket whose side effect may have run and whose terminal line is not written: one
@@ -1239,8 +2366,9 @@ public final class CommitReservation {
             unknownTicket++;
             return faultRefused(RejectCode.COUNTER_MISSING, "unknown-ticket", null);
         }
-        if (tickets.get(ticket.ticketId()) != ticket) {
-            if (finished.contains(ticket.ticketId())) {
+        TicketSlot slot = ticketSlots.get(ticket.ticketId());
+        if (slot == null || slot.ticket != ticket) {
+            if (ticket.ticketId() <= maxFinishedTicketId && finished.contains(ticket.ticketId())) {
                 doubleFinalize++;
                 return faultRefused(RejectCode.COUNTER_MISSING, "already-finalized", ticket);
             }
@@ -1256,7 +2384,7 @@ public final class CommitReservation {
             staleRefusals++;
             return faultRefused(RejectCode.COUNTER_MISSING, "stale-ticket", ticket);
         }
-        Phase phase = phases.get(ticket.ticketId());
+        Phase phase = slot.phase;
         if (phase == Phase.PUBLISHING) {
             // The side effect is still running: the same safe point that gates a reset gates this
             // record, so the fault waits instead of writing over a publish that has not ended.
@@ -1294,10 +2422,11 @@ public final class CommitReservation {
         // The fault line is stored first: only now does the room go back, and the obligation the
         // ticket could not discharge stays readable in the fault ledger rather than with the room.
         boolean released = store.releaseCapacity(ticket.effectSlot());
-        phases.remove(ticket.ticketId());
-        tickets.remove(ticket.ticketId());
+        ticketSlots.remove(ticket.ticketId());
         pendings.remove(ticket.ticketId());
-        handOver(ticket.ticketId());
+        if (slot.obligation != null) {
+            log.holdUnread(slot.obligation);
+        }
         remember(ticket.ticketId());
         finalized++;
         faultSettled++;
@@ -1316,7 +2445,8 @@ public final class CommitReservation {
             offThreadRefusals++;
             return new ReleaseResult(false, "off-owner-thread");
         }
-        if (ticket == null || tickets.get(ticket.ticketId()) != ticket) {
+        TicketSlot slot = ticket == null ? null : ticketSlots.get(ticket.ticketId());
+        if (slot == null || slot.ticket != ticket) {
             unknownTicket++;
             return new ReleaseResult(false, "unknown-ticket");
         }
@@ -1324,7 +2454,7 @@ public final class CommitReservation {
             staleRefusals++;
             return new ReleaseResult(false, "stale-ticket");
         }
-        Phase phase = phases.get(ticket.ticketId());
+        Phase phase = slot.phase;
         if (phase == Phase.FINISHED) {
             doubleFinalize++;
             return new ReleaseResult(false, "already-finalized");
@@ -1348,8 +2478,8 @@ public final class CommitReservation {
             offThreadRefusals++;
             return new ReleaseResult(false, "off-owner-thread");
         }
-        if (ticket == null || tickets.get(ticket.ticketId()) != ticket
-            || phases.get(ticket.ticketId()) != Phase.RESERVED) {
+        TicketSlot slot = ticket == null ? null : ticketSlots.get(ticket.ticketId());
+        if (slot == null || slot.ticket != ticket || slot.phase != Phase.RESERVED) {
             return new ReleaseResult(false, "not-reserved");
         }
         CommitLog.Resolved resolved = plans == null ? null
@@ -1367,26 +2497,11 @@ public final class CommitReservation {
         log.releaseSlot(ticket.ringSlot());
         unaccountSeat(ticket.batch().worldId(), ticket.batch().domainId(), ticket.planSequence(),
             ticket.position());
-        phases.remove(ticket.ticketId());
-        tickets.remove(ticket.ticketId());
+        TicketSlot removed = ticketSlots.remove(ticket.ticketId());
         pendings.remove(ticket.ticketId());
         // A reservation that wrote no line owes no freeze: the obligation ends with the ticket.
-        settle(ticket.ticketId());
-    }
-
-    /** Gives the obligation of one ticket to the log once its terminal line is stored: from there the
-     * unread line is what keeps the freeze readable, and the log settles it when it reads it. */
-    private void handOver(long ticketId) {
-        IdentityWitness.Obligation held = obligations.remove(ticketId);
-        if (held != null) {
-            log.holdUnread(held);
-        }
-    }
-
-    private void settle(long ticketId) {
-        IdentityWitness.Obligation held = obligations.remove(ticketId);
-        if (held != null) {
-            held.settle();
+        if (removed != null && removed.obligation != null) {
+            removed.obligation.settle();
         }
     }
 
@@ -1419,6 +2534,9 @@ public final class CommitReservation {
 
     private void remember(long ticketId) {
         finished.add(ticketId);
+        if (ticketId > maxFinishedTicketId) {
+            maxFinishedTicketId = ticketId;
+        }
         while (finished.size() > LEDGER_LIMIT) {
             finished.removeFirstLong();
         }
@@ -1463,6 +2581,7 @@ public final class CommitReservation {
         lastPrefixDomain = null;
         lastPrefix = null;
         finished.clear();
+        maxFinishedTicketId = Long.MIN_VALUE;
         int publishing = publishing();
         resetDuringPublish += publishing;
         return new ResetResult(voided, publishing);
@@ -1484,6 +2603,7 @@ public final class CommitReservation {
         lastPrefixDomain = null;
         lastPrefix = null;
         finished.clear();
+        maxFinishedTicketId = Long.MIN_VALUE;
         return new CloseResult(givenBack, pendings.size(), publishing());
     }
 
@@ -1491,37 +2611,34 @@ public final class CommitReservation {
      * entry for each. What it gave back is counted as released: the balance of the lifecycle closes
      * over a reset and over a close alike. */
     private int giveBackUnpublished(String state, String note) {
-        List<Long> voided = new ArrayList<>();
-        for (Map.Entry<Long, Phase> entry : phases.entrySet()) {
-            if (entry.getValue() == Phase.RESERVED) {
-                voided.add(entry.getKey());
+        List<CommitTicket> voided = new ArrayList<>();
+        for (TicketSlot slot : ticketSlots.values()) {
+            if (slot.phase == Phase.RESERVED) {
+                voided.add(slot.ticket);
             }
         }
-        for (Long id : voided) {
-            CommitTicket ticket = tickets.get(id);
-            if (ticket == null) {
-                continue;
-            }
+        voided.sort(java.util.Comparator.comparingLong(CommitTicket::ticketId));
+        for (CommitTicket ticket : voided) {
             giveBack(ticket);
             released++;
             resetVoided++;
-            append(new TerminalEntry(id, ticket.identity().effectRef(), state, ticket.planSequence(),
-                ticket.position(), 0, 0, note));
+            append(new TerminalEntry(ticket.ticketId(), ticket.identity().effectRef(), state,
+                ticket.planSequence(), ticket.position(), 0, 0, note));
         }
         return voided.size();
     }
 
     /** The reservations still in flight, by the state they are in. */
     public int outstanding() {
-        return tickets.size();
+        return ticketSlots.size();
     }
 
     /** The lines whose side effect is running right now. An item whose record was refused is not
      * one of them: it waits for a disposition and is read through {@link #pendingDispositions()}. */
     public int publishing() {
         int count = 0;
-        for (Phase phase : phases.values()) {
-            if (phase == Phase.PUBLISHING) {
+        for (TicketSlot slot : ticketSlots.values()) {
+            if (slot.phase == Phase.PUBLISHING) {
                 count++;
             }
         }
@@ -1556,13 +2673,14 @@ public final class CommitReservation {
     /** The ticket one item is carried under, or null once it has ended. A disposed item leaves
      * nothing behind, so the identity a caller held is only good while the item waits. */
     public CommitTicket ticket(long ticketId) {
-        return tickets.get(ticketId);
+        TicketSlot slot = ticketSlots.get(ticketId);
+        return slot == null ? null : slot.ticket;
     }
 
     /** The entries this holder keeps for the reservations in flight: an ended ticket leaves none
      * behind, so the table cannot grow with the number of lines a lifecycle took. */
     public int stateEntries() {
-        return tickets.size() + phases.size() + pendings.size();
+        return ticketSlots.size() * 2 + pendings.size();
     }
 
     /** The ids of the tickets that ended recently, kept only to answer a repeated terminal. */

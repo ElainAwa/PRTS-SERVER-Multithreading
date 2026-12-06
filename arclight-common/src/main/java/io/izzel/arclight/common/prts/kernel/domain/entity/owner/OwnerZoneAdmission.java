@@ -20,6 +20,11 @@ public final class OwnerZoneAdmission {
         return baseAdmission(row);
     }
 
+    /** Frozen-row admission when the caller has already verified EntityRowOwnershipWindow.enabled(). */
+    static boolean admitsUnchecked(EntityDueWindow.Row row) {
+        return carriesRow(row) && isAi(row);
+    }
+
     /** Whether the optional walking slice is declared for this owner process. */
     public static boolean walkSlice() {
         return Boolean.getBoolean(WALK_SLICE_PROPERTY);

@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * ticket, the real body result and the owner hand-off until the terminal is written. A worker
  * future being done only means the body node ended; this record stays responsible for the owner
  * finish or fault and for the save/stop fence. */
-final class OwnerControlledExecution {
+final class OwnerControlledExecution implements GenericCancel {
 
     /** The stages a controlled body passes; only OWNER_DONE and ABANDONED end the responsibility. */
     enum Stage {
@@ -28,51 +28,102 @@ final class OwnerControlledExecution {
         ABANDONED
     }
 
-    /** The real body's monotone effect witness, written by the worker immediately before the first
-     * controlled write and never by a default token method. */
+    /** Standalone witness kept for unit tests; production records implement {@link GenericCancel}
+     * directly to avoid per-row wrapper allocations. */
     static final class EffectWitness implements GenericCancel {
 
-        private final AtomicBoolean cancelled = new AtomicBoolean();
-        private final AtomicBoolean effectPossible = new AtomicBoolean();
+        private volatile boolean cancelled;
+        private volatile boolean effectPossible;
 
         @Override
         public boolean cancelled() {
-            return cancelled.get();
+            return cancelled;
         }
 
         @Override
         public synchronized boolean cancel() {
-            return cancelled.compareAndSet(false, true);
+            if (cancelled) {
+                return false;
+            }
+            cancelled = true;
+            return true;
         }
 
         @Override
         public synchronized void markEffectPossible() {
-            if (cancelled.get() && !effectPossible.get()) {
+            if (cancelled && !effectPossible) {
                 throw new java.util.concurrent.CancellationException(
                     "controlled body cancelled before its first effect");
             }
-            effectPossible.set(true);
+            effectPossible = true;
         }
 
         @Override
         public boolean effectPossible() {
-            return effectPossible.get();
+            return effectPossible;
         }
     }
 
-    private static final Set<OwnerControlledExecution> PENDING = ConcurrentHashMap.newKeySet();
+    private volatile boolean witnessCancelled;
+    private volatile boolean witnessEffectPossible;
+
+    @Override
+    public boolean cancelled() {
+        return witnessCancelled;
+    }
+
+    @Override
+    public synchronized boolean cancel() {
+        if (witnessCancelled) {
+            return false;
+        }
+        witnessCancelled = true;
+        return true;
+    }
+
+    @Override
+    public synchronized void markEffectPossible() {
+        if (witnessCancelled && !witnessEffectPossible) {
+            throw new java.util.concurrent.CancellationException(
+                "controlled body cancelled before its first effect");
+        }
+        witnessEffectPossible = true;
+    }
+
+    @Override
+    public boolean effectPossible() {
+        return witnessEffectPossible;
+    }
+
+    private static final Object PENDING_LOCK = new Object();
+    private static OwnerControlledExecution pendingHead;
+    private static OwnerControlledExecution pendingTail;
+    private static int pendingSize;
     private static final ThreadLocal<OwnerControlledExecution> WAITING = new ThreadLocal<>();
+
+    private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<OwnerControlledExecution>
+        LATE_SCHEDULED = java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(
+            OwnerControlledExecution.class, "lateScheduled");
+
+    private OwnerControlledExecution prevPending;
+    private OwnerControlledExecution nextPending;
+    private boolean inPending;
 
     final ServerThreadOwnerPhase.DeferredRow row;
     final OwnerControlledWrite.Admission admission;
     final CommitTicket ticket;
-    final EffectWitness witness = new EffectWitness();
-    /** The bounded point-of-interest capacity prefixes this execution really reached. It is bound, on
-     * the coordinator thread before the body, to the exact effect slot of {@link #ticket}; the body
-     * then only grows that slot through the store's own monitor. */
-    final EntityEffectPayload.PoiCapacityPrefixes.Collector poiCapacity =
-        new EntityEffectPayload.PoiCapacityPrefixes.Collector();
-    final AtomicBoolean lateScheduled = new AtomicBoolean();
+    final GenericCancel witness = this;
+    /** Lazily allocated bounded point-of-interest capacity collector; null while POI capacity
+     * tracking is off so hot entity waves avoid per-row collector allocations. */
+    EntityEffectPayload.PoiCapacityPrefixes.Collector poiCapacity;
+
+    java.util.List<String> poiTokens() {
+        return poiCapacity == null ? java.util.List.of() : poiCapacity.tokens();
+    }
+    private volatile int lateScheduled;
+    int entityId;
+    Class<?> entityClass;
+    boolean hasPortal;
 
     volatile Stage stage = Stage.BEGUN;
     volatile boolean ownerWaiting;
@@ -96,26 +147,103 @@ final class OwnerControlledExecution {
     }
 
     static void register(OwnerControlledExecution record) {
-        PENDING.add(record);
+        synchronized (PENDING_LOCK) {
+            if (record.inPending) {
+                return;
+            }
+            record.inPending = true;
+            record.prevPending = pendingTail;
+            record.nextPending = null;
+            if (pendingTail != null) {
+                pendingTail.nextPending = record;
+            } else {
+                pendingHead = record;
+            }
+            pendingTail = record;
+            pendingSize++;
+        }
+    }
+
+    /** Registers a slice of non-null execution records under one lock acquisition. */
+    static void registerBatch(OwnerControlledExecution[] records, int from, int to) {
+        synchronized (PENDING_LOCK) {
+            for (int i = from; i < to; i++) {
+                OwnerControlledExecution record = records[i];
+                if (record == null || record.inPending) {
+                    continue;
+                }
+                record.inPending = true;
+                record.prevPending = pendingTail;
+                record.nextPending = null;
+                if (pendingTail != null) {
+                    pendingTail.nextPending = record;
+                } else {
+                    pendingHead = record;
+                }
+                pendingTail = record;
+                pendingSize++;
+            }
+        }
     }
 
     static void retire(OwnerControlledExecution record) {
         if (record.retainedLease == null && record.publishingLease == null) {
-            PENDING.remove(record);
+            synchronized (PENDING_LOCK) {
+                unlinkLocked(record);
+            }
         }
+    }
+
+    /** Retires a batch of settled execution records under one lock acquisition. */
+    static void retireBatch(java.util.List<OwnerControlledExecution> records) {
+        synchronized (PENDING_LOCK) {
+            for (int i = 0, len = records.size(); i < len; i++) {
+                OwnerControlledExecution record = records.get(i);
+                if (record.retainedLease == null && record.publishingLease == null) {
+                    unlinkLocked(record);
+                }
+            }
+        }
+    }
+
+    private static void unlinkLocked(OwnerControlledExecution record) {
+        if (!record.inPending) {
+            return;
+        }
+        record.inPending = false;
+        OwnerControlledExecution prev = record.prevPending;
+        OwnerControlledExecution next = record.nextPending;
+        if (prev != null) {
+            prev.nextPending = next;
+        } else {
+            pendingHead = next;
+        }
+        if (next != null) {
+            next.prevPending = prev;
+        } else {
+            pendingTail = prev;
+        }
+        record.prevPending = null;
+        record.nextPending = null;
+        pendingSize--;
     }
 
     static boolean anyPending() {
-        return !PENDING.isEmpty();
+        synchronized (PENDING_LOCK) {
+            return pendingSize > 0;
+        }
     }
 
     static boolean blocksNextBatch() {
-        for (OwnerControlledExecution record : PENDING) {
-            if (!record.settledIsolation()) {
-                return true;
+        synchronized (PENDING_LOCK) {
+            for (OwnerControlledExecution record = pendingHead; record != null;
+                 record = record.nextPending) {
+                if (!record.settledIsolation()) {
+                    return true;
+                }
             }
+            return false;
         }
-        return false;
     }
 
     boolean settledIsolation() {
@@ -125,20 +253,25 @@ final class OwnerControlledExecution {
     }
 
     static int pendingCount() {
-        return PENDING.size();
+        synchronized (PENDING_LOCK) {
+            return pendingSize;
+        }
     }
 
     static boolean hasIsolatedFault() {
-        for (OwnerControlledExecution record : PENDING) {
-            // A right carried by an unknown effect stays isolated; a terminal that was stored but
-            // still holds a publication right (or a cleanup fault) is an unresolved publication.
-            if (record.retainedLease != null
-                || (record.stage == Stage.OWNER_DONE
-                    && (record.cleanupFailure != null || record.publishingLease != null))) {
-                return true;
+        synchronized (PENDING_LOCK) {
+            for (OwnerControlledExecution record = pendingHead; record != null;
+                 record = record.nextPending) {
+                // A right carried by an unknown effect stays isolated; a terminal that was stored but
+                // still holds a publication right (or a cleanup fault) is an unresolved publication.
+                if (record.retainedLease != null
+                    || (record.stage == Stage.OWNER_DONE
+                        && (record.cleanupFailure != null || record.publishingLease != null))) {
+                    return true;
+                }
             }
+            return false;
         }
-        return false;
     }
 
     /** Releases the publication right the ordinary worker retained through the owner terminal and
@@ -172,11 +305,14 @@ final class OwnerControlledExecution {
 
     static java.util.List<OwnerControlledExecution> pendingInOrder(OwnerControlledExecution trigger) {
         java.util.List<OwnerControlledExecution> records = new java.util.ArrayList<>();
-        for (OwnerControlledExecution record : PENDING) {
-            if (record.controller() == trigger.controller()
-                && record.ticket.batch().worldId().equals(trigger.ticket.batch().worldId())
-                && record.ticket.batch().domainId().equals(trigger.ticket.batch().domainId())) {
-                records.add(record);
+        synchronized (PENDING_LOCK) {
+            for (OwnerControlledExecution record = pendingHead; record != null;
+                 record = record.nextPending) {
+                if (record.controller() == trigger.controller()
+                    && record.ticket.batch().worldId().equals(trigger.ticket.batch().worldId())
+                    && record.ticket.batch().domainId().equals(trigger.ticket.batch().domainId())) {
+                    records.add(record);
+                }
             }
         }
         records.sort(java.util.Comparator.comparingLong(
@@ -187,10 +323,22 @@ final class OwnerControlledExecution {
 
     static void handOverPending(java.util.Collection<ServerThreadOwnerPhase.DeferredRow> rows) {
         doneWaiting();
+        java.util.List<OwnerControlledExecution> snapshot;
+        synchronized (PENDING_LOCK) {
+            if (pendingSize == 0) {
+                return;
+            }
+            snapshot = new java.util.ArrayList<>(pendingSize);
+            for (OwnerControlledExecution record = pendingHead; record != null;
+                 record = record.nextPending) {
+                snapshot.add(record);
+            }
+        }
         Set<ServerThreadOwnerPhase.DeferredRow> selected =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         selected.addAll(rows);
-        for (OwnerControlledExecution record : PENDING) {
+        for (int i = 0; i < snapshot.size(); i++) {
+            OwnerControlledExecution record = snapshot.get(i);
             if (selected.contains(record.row)) {
                 record.witness.cancel();
                 record.handOverOwnerWait();
@@ -229,7 +377,7 @@ final class OwnerControlledExecution {
     void scheduleLateCompletion() {
         if (!ownerWaiting && (handle == null || handle.future().isDone())
             && stage != Stage.OWNER_DONE && stage != Stage.ABANDONED
-            && lateScheduled.compareAndSet(false, true)) {
+            && LATE_SCHEDULED.compareAndSet(this, 0, 1)) {
             OwnerHostEventDispatch.enqueueCompletion(
                 () -> ServerThreadOwnerPhase.completeLateControlled(this));
         }
@@ -255,7 +403,12 @@ final class OwnerControlledExecution {
         CommitController controller = admission.controller();
         EffectStore store = controller == null ? null : controller.reservations().store();
         if (store != null) {
-            poiCapacity.bind(store, ticket.effectSlot(), ticket.batch().worldId(),
+            EntityEffectPayload.PoiCapacityPrefixes.Collector collector = poiCapacity;
+            if (collector == null) {
+                collector = new EntityEffectPayload.PoiCapacityPrefixes.Collector();
+                poiCapacity = collector;
+            }
+            collector.bind(store, ticket.effectSlot(), ticket.batch().worldId(),
                 ticket.identity().worldEpoch());
         }
     }

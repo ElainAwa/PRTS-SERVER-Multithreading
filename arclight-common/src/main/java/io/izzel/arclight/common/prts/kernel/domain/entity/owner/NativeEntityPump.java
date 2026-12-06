@@ -47,8 +47,11 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** The first native slice on one batch of deferred walk rows: the host freezes one path search per
  * row, the wave searches them, and the seat pump applies every row on the server thread in seat
@@ -62,6 +65,13 @@ final class NativeEntityPump {
         ReadPermit.FieldGroup.IDENTITY, ReadPermit.FieldGroup.POSITION,
         ReadPermit.FieldGroup.ROTATION, ReadPermit.FieldGroup.MOTION,
         ReadPermit.FieldGroup.NAVIGATION);
+    private static final int PARALLEL_PREP_MIN = 256;
+    private static final GenericCancel PREP_CANCEL = new GenericCancel() {
+        @Override public boolean cancelled() { return false; }
+        @Override public boolean cancel() { return false; }
+        @Override public void markEffectPossible() { }
+        @Override public boolean effectPossible() { return false; }
+    };
     private static final long WAVE_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(5L);
     /** Wave identity: only the server thread runs a batch, so the counter has one writer. */
     private static final AtomicLong WAVE_IDS = new AtomicLong();
@@ -159,6 +169,139 @@ final class NativeEntityPump {
         return null;
     }
 
+    private static void prepareActorSlice(
+            List<ServerThreadOwnerPhase.DeferredRow> rows,
+            Map<ServerThreadOwnerPhase.DeferredRow, OwnerControlledWrite.Admission> admissions,
+            long tick, long frozenSequence,
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
+            OwnershipDomain[] actorDomainArr, NativePumpRow[] prebuiltPumpArr,
+            boolean[] delayedRecompArr, AtomicBoolean delayedFlag,
+            AtomicReference<RuntimeException> prepError, int from, int to) {
+        boolean localDelayed = false;
+        for (int i = from; i < to; i++) {
+            if (prepError.get() != null) {
+                return;
+            }
+            var row = rows.get(i);
+            var admission = row.admission() != null ? row.admission() : admissions.get(row);
+            if (admission == null || row.phase().tick != tick
+                || admission.entry().seat().planSequence() != frozenSequence) {
+                prepError.compareAndSet(null,
+                    new IllegalStateException("a native batch must retain one logical plan"));
+                return;
+            }
+            var known = row.phase().identities.get(row.entity().getId());
+            if (known == null) {
+                prepError.compareAndSet(null,
+                    new IllegalStateException("a native reader has no frozen object identity"));
+                return;
+            }
+            OwnershipDomain domain;
+            var entry = known.genEntry();
+            if (entry == null) {
+                entry = generations.entryOf(known.worldId(), row.entity().getUUID());
+            }
+            String nodeKey = admission.entry().nodeKey();
+            if (entry != null && (entry.entityStateKey() == nodeKey
+                || entry.entityStateKey().equals(nodeKey))) {
+                domain = entry.actorDomain();
+            } else {
+                domain = new OwnershipDomain(known.worldId(), WriteLevel.OBJECT, nodeKey);
+            }
+            actorDomainArr[i] = domain;
+            if (prebuiltPumpArr != null) {
+                prebuiltPumpArr[i] = new NativePumpRow(row, admission, "", null, null, false,
+                    false, null);
+            }
+            if (delayedRecompArr != null
+                && row.mob().getNavigation() instanceof
+                    io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativePathState nav
+                && nav.prts$hasDelayedRecomputation()) {
+                delayedRecompArr[i] = true;
+                localDelayed = true;
+            }
+        }
+        if (localDelayed) {
+            delayedFlag.set(true);
+        }
+    }
+
+    private static void prepareCandidateSlice(
+            List<ServerThreadOwnerPhase.DeferredRow> rows,
+            Map<ServerThreadOwnerPhase.DeferredRow, OwnerControlledWrite.Admission> admissions,
+            OwnershipDomain[] actorDomainArr, List<JobGraph.Node> graphNodes, int graphNodeCount,
+            int graphDomainOffset, String primarySiteId, String firstWorldId,
+            long firstWorldEpochLive, OwnerRegistry registry,
+            io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots versions, long tick,
+            OwnerToken[] candArr, AtomicBoolean fallback, int from, int to) {
+        int prevSeatPos = Integer.MIN_VALUE;
+        if (from > 0) {
+            var prior = rows.get(from - 1);
+            var priorAdm = prior.admission() != null ? prior.admission() : admissions.get(prior);
+            if (priorAdm == null || priorAdm.identity() == null) {
+                fallback.set(true);
+                return;
+            }
+            prevSeatPos = priorAdm.entry().seat().position();
+        }
+        String cachedWorld = firstWorldId;
+        long cachedEpoch = firstWorldEpochLive;
+        for (int rowIndex = from; rowIndex < to; rowIndex++) {
+            if (fallback.get()) {
+                return;
+            }
+            ServerThreadOwnerPhase.DeferredRow row = rows.get(rowIndex);
+            var admission = row.admission() != null ? row.admission() : admissions.get(row);
+            if (admission == null || admission.identity() == null) {
+                fallback.set(true);
+                return;
+            }
+            String worldId = admission.entry().seat().worldId();
+            String nodeKey = admission.entry().nodeKey();
+            int seatPos = admission.entry().seat().position();
+            if (seatPos <= prevSeatPos) {
+                fallback.set(true);
+                return;
+            }
+            prevSeatPos = seatPos;
+            boolean declaredMatch = false;
+            int graphIndex = graphDomainOffset + seatPos;
+            if (seatPos >= 0 && graphIndex >= 0 && graphIndex < graphNodeCount) {
+                JobGraph.Node candidateNode = graphNodes.get(graphIndex);
+                if ((candidateNode.key() == nodeKey || nodeKey.equals(candidateNode.key()))
+                    && (candidateNode.worldId() == worldId || worldId.equals(candidateNode.worldId()))) {
+                    var demands = candidateNode.ownerDemands();
+                    for (int d = 0, dLen = demands.size(); d < dLen; d++) {
+                        var demand = demands.get(d);
+                        if (demand.level() == WriteLevel.OBJECT
+                            && demand.holderKind() == HolderKind.REGISTERED
+                            && (demand.holderSiteId() == primarySiteId || primarySiteId.equals(demand.holderSiteId()))
+                            && (demand.worldId() == worldId || worldId.equals(demand.worldId()))
+                            && (demand.domainId() == nodeKey || nodeKey.equals(demand.domainId()))) {
+                            declaredMatch = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!declaredMatch) {
+                fallback.set(true);
+                return;
+            }
+            if (worldId != cachedWorld && !worldId.equals(cachedWorld)) {
+                cachedWorld = worldId;
+                cachedEpoch = registry.worldEpochOf(worldId);
+            }
+            OwnershipDomain domain = actorDomainArr[rowIndex];
+            if ((domain.domainId() != nodeKey && !nodeKey.equals(domain.domainId()))
+                || (domain.worldId() != worldId && !worldId.equals(domain.worldId()))) {
+                domain = new OwnershipDomain(worldId, WriteLevel.OBJECT, nodeKey);
+            }
+            candArr[rowIndex] = OwnerBodyLease.candidatePrepared(registry, versions, primarySiteId,
+                domain, cachedEpoch, tick, admission.entry().seat().planSequence());
+        }
+    }
+
     /** What one native batch handed back: OK means every pumped row published, FAULTED means one
      * did not, FALLBACK means a refused read wave handed nothing and the caller runs the rows. */
     enum Outcome {
@@ -176,33 +319,56 @@ final class NativeEntityPump {
         NativeEntityPhase.Mode mode = NativeEntityPhase.mode();
         boolean shadow = mode == NativeEntityPhase.Mode.SHADOW;
         long tick = rows.get(0).phase().tick;
-        long frozenSequence = admissions.get(rows.get(0)).entry().seat().planSequence();
-        for (var row : rows) {
-            var admission = admissions.get(row);
-            if (admission == null || row.phase().tick != tick
-                || admission.entry().seat().planSequence() != frozenSequence) {
-                throw new IllegalStateException("a native batch must retain one logical plan");
-            }
-        }
+        OwnerControlledWrite.Admission firstAdmission = rows.get(0).admission() != null
+            ? rows.get(0).admission() : admissions.get(rows.get(0));
+        long frozenSequence = firstAdmission.entry().seat().planSequence();
         long readStarted = System.nanoTime();
         NativeReadWave<Path> wave = NativeReadWave.open(mode, WAVE_IDS.incrementAndGet(), tick,
             READ_GROUPS, mode == NativeEntityPhase.Mode.PARALLEL ? dispatch(runtime) : null,
             WAVE_DEADLINE_NANOS);
         var registry = io.izzel.arclight.common.prts.kernel.KernelModule.instance().owners();
-        List<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain> readDomains =
-            new ArrayList<>();
-        for (var row : rows) {
-            String worldId = row.level().dimension().location().toString();
-            var known = row.phase().identities.get(row.entity().getId());
-            if (known == null) {
-                throw new IllegalStateException("a native reader has no frozen object identity");
+        var generations = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
+            .shared();
+        int rowCount = rows.size();
+        WorkerPool prepPool = runtime == null ? null : runtime.pool();
+        boolean useParallelPrep = rowCount >= PARALLEL_PREP_MIN && prepPool != null
+            && prepPool.accepting() && prepPool.count() > 1;
+        OwnershipDomain[] actorDomainArr = new OwnershipDomain[rowCount];
+        NativePumpRow[] prebuiltPumpArr = useParallelPrep ? new NativePumpRow[rowCount] : null;
+        boolean[] delayedRecompArr = mode == NativeEntityPhase.Mode.PARALLEL
+            ? new boolean[rowCount] : null;
+        boolean[] anyDelayedRecomp = mode == NativeEntityPhase.Mode.PARALLEL
+            ? new boolean[1] : null;
+        if (useParallelPrep) {
+            AtomicReference<RuntimeException> prepError = new AtomicReference<>();
+            AtomicBoolean delayedFlag = new AtomicBoolean();
+            prepPool.parallelFor(rowCount, 256, (from, to) ->
+                prepareActorSlice(rows, admissions, tick, frozenSequence, generations,
+                    actorDomainArr, prebuiltPumpArr, delayedRecompArr, delayedFlag, prepError,
+                    from, to));
+            RuntimeException err = prepError.get();
+            if (err != null) {
+                throw err;
             }
-            readDomains.add(new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain(
-                worldId, io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT,
-                "entity-state:" + known.uuidHigh() + ":" + known.uuidLow() + ":" + known.generation()));
+            if (anyDelayedRecomp != null) {
+                anyDelayedRecomp[0] = delayedFlag.get();
+            }
+        } else {
+            AtomicReference<RuntimeException> prepError = new AtomicReference<>();
+            AtomicBoolean delayedFlag = new AtomicBoolean();
+            prepareActorSlice(rows, admissions, tick, frozenSequence, generations,
+                actorDomainArr, null, delayedRecompArr, delayedFlag, prepError, 0, rowCount);
+            RuntimeException err = prepError.get();
+            if (err != null) {
+                throw err;
+            }
+            if (anyDelayedRecomp != null) {
+                anyDelayedRecomp[0] = delayedFlag.get();
+            }
         }
-        long worldEpoch = admissions.get(rows.get(0)).entry().worldEpoch();
-        var readLease = registry.acquireRead(readDomains, worldEpoch);
+        List<OwnershipDomain> actorDomains = java.util.Arrays.asList(actorDomainArr);
+        long worldEpoch = firstAdmission.entry().worldEpoch();
+        var readLease = registry.acquireRead(actorDomains, worldEpoch);
         if (readLease == null) {
             // A safely refusable read keeps the component's debt and stops its writes; the rest
             // of the instance keeps running instead of ending the tick.
@@ -211,142 +377,167 @@ final class NativeEntityPump {
             return Outcome.FAULTED;
         }
         wave.retainReadLease(readLease);
-        Map<ServerThreadOwnerPhase.DeferredRow, NativePathNode.Plan> plans =
-            new IdentityHashMap<>();
-        Map<ServerThreadOwnerPhase.DeferredRow, NativePathTerrain.Coverage> terrains =
-            new IdentityHashMap<>();
-        Set<ServerThreadOwnerPhase.DeferredRow> ordinaryRows =
-            Collections.newSetFromMap(new IdentityHashMap<>());
+        Map<ServerThreadOwnerPhase.DeferredRow, NativePathNode.Plan> plans = null;
+        Map<ServerThreadOwnerPhase.DeferredRow, NativePathTerrain.Coverage> terrains = null;
+        Set<ServerThreadOwnerPhase.DeferredRow> ordinaryRows = null;
         int planned = 0;
         int plannedOrdinary = 0;
         try {
-            for (ServerThreadOwnerPhase.DeferredRow row : rows) {
-                NativePathNode.Plan attempt;
-                try {
-                    attempt = NativePathNode.plan(row.level(), row.mob());
-                } catch (RuntimeException absent) {
-                    // A row whose plan cannot be frozen keeps its whole body and counts as plan-refused.
-                    attempt = null;
-                }
-                boolean ordinary = false;
-                if (attempt == null && mode != NativeEntityPhase.Mode.OFF) {
-                    // A normal start prediction is a real read demand: delayed recomputation alone is
-                    // almost never flagged in a live world, which left the wave with planned=0. In the
-                    // parallel mode the staged answer is consumed by the reuse mixin, so predicting it
-                    // here both drives the wave and removes the inline search; shadow still compares.
-                    try {
-                        attempt = NativePathNode.planStartSearch(row.level(), row.mob());
-                    } catch (RuntimeException absent) {
-                        attempt = null;
+            // Stage 1 of read planning: freeze path plans, terrain coverages, and neighbour scans,
+            // then acquire deduplicated wave-scoped terrain and neighbour read leases in two batched
+            // calls instead of thousands of per-row registry acquisitions.
+            NativePathTerrain.LiveSource cachedTerrainSource = null;
+            ServerLevel cachedTerrainLevel = null;
+            List<ServerThreadOwnerPhase.DeferredRow> terrainPlannedRows = null;
+            Set<OwnershipDomain> batchedTerrainDomains = null;
+            Map<ServerThreadOwnerPhase.DeferredRow, List<net.minecraft.world.entity.LivingEntity>>
+                rawNeighboursByRow = null;
+            Set<OwnershipDomain> batchedNeighbourDomains = null;
+            if (mode != NativeEntityPhase.Mode.PARALLEL || anyDelayedRecomp[0]) {
+                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+                    if (mode == NativeEntityPhase.Mode.PARALLEL && !delayedRecompArr[rowIndex]) {
+                        continue;
                     }
-                    ordinary = attempt != null;
-                }
-                NativePathNode.Plan plan = attempt;
-                OwnerControlledWrite.Admission admission = admissions.get(row);
-                // A staged path search reads terrain; it may publish only while the wave holds the
-                // real block-section rights of the region's actual chunks. A region with a missing
-                // chunk slot is refused, not searched over fabricated air, and a refused right or a
-                // coverage that moved before the acquire drops the plan to the inline whole body.
-                NativePathTerrain.Coverage terrain = null;
-                if (plan != null) {
-                    terrain = NativePathTerrain.cover(plan.request().region(),
-                        row.level().dimension().location().toString(), admission.entry().worldEpoch(),
-                        registry, NativePathTerrain.levelSource(row.level()));
-                    if (terrain.usable()) {
-                        var terrainLease = registry.acquireRead(terrain.domains(),
-                            admission.entry().worldEpoch());
-                        if (terrainLease == null || !terrain.stillValid()) {
-                            if (terrainLease != null) {
-                                terrainLease.close();
-                            }
-                            terrain = null;
-                        } else {
-                            wave.retainReadLease(terrainLease);
+                    ServerThreadOwnerPhase.DeferredRow row = rows.get(rowIndex);
+                    NativePathNode.Plan attempt = null;
+                    boolean ordinary = false;
+                    if (mode == NativeEntityPhase.Mode.PARALLEL) {
+                        try {
+                            attempt = NativePathNode.plan(row.level(), row.mob());
+                        } catch (RuntimeException absent) {
+                            attempt = null;
                         }
                     } else {
-                        terrain = null;
-                    }
-                    if (terrain == null) {
-                        plan = null;
-                        ordinary = false;
-                    }
-                }
-                String key = rowKey(row, admission);
-                // A staging key carries the wave identity: a late node of an old wave can never be bound
-                // by a later tick that happens to reuse the same row/seat key.
-                String stageKey = key + "|wave=" + wave.waveId();
-                // Only stage a neighbour scan when the sensor will actually tick this turn: an idle
-                // sensor would pay the scan with no consumer. The host freezes the set; a worker sorts it.
-                List<net.minecraft.world.entity.LivingEntity> rawNeighbours = null;
-                if (mode == NativeEntityPhase.Mode.PARALLEL && neighbourSensorDue(row)) {
-                    net.minecraft.world.phys.AABB bounds = row.mob().getBoundingBox()
-                        .inflate(16.0D, 16.0D, 16.0D);
-                    rawNeighbours = row.level().getEntitiesOfClass(
-                        net.minecraft.world.entity.LivingEntity.class, bounds,
-                        candidate -> candidate != row.mob() && candidate.isAlive());
-                }
-                if (rawNeighbours != null && !rawNeighbours.isEmpty()) {
-                    List<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain> neighbours =
-                        new ArrayList<>();
-                    String worldId = row.level().dimension().location().toString();
-                    for (var neighbour : rawNeighbours) {
-                        var uuid = neighbour.getUUID();
-                        long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
-                            .shared().generationOf(worldId, uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
-                        // Read planning must preserve the generation already carried by frozen seats.
-                        neighbours.add(new io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain(
-                            worldId, io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT,
-                            "entity-state:" + uuid.getMostSignificantBits() + ":" + uuid.getLeastSignificantBits()
-                                + ":" + generation));
-                    }
-                    var neighbourLease = registry.acquireRead(neighbours, worldEpoch);
-                    if (neighbourLease == null) {
-                        // The original sensor would retry the same access without the lease.
-                        retainFault(wave, rows, admissions, registry, new IllegalStateException(
-                            "native neighbour resources are not available for stable reading"));
-                        return Outcome.FAULTED;
-                    }
-                    wave.retainReadLease(neighbourLease);
-                }
-                boolean hasNeighbours = rawNeighbours != null && !rawNeighbours.isEmpty();
-                if (plan == null && !hasNeighbours) {
-                    continue;
-                }
-                final NativePathNode.Plan frozenPlan = plan;
-                final NativePathTerrain.Coverage frozenTerrain = terrain;
-                final List<net.minecraft.world.entity.LivingEntity> frozenNeighbours = rawNeighbours;
-                plans.put(row, plan);
-                if (terrain != null) {
-                    terrains.put(row, terrain);
-                }
-                if (ordinary) {
-                    ordinaryRows.add(row);
-                    plannedOrdinary++;
-                }
-                planned++;
-                wave.issue(key, admission.entry().seat().position(),
-                    identity(row), generation(row), snapshot(row, identity(row), generation(row)),
-                    () -> {
-                        Path path = frozenPlan == null ? null : NativePathNode.search(frozenPlan, frozenTerrain);
-                        if (frozenNeighbours != null) {
-                            java.util.List<net.minecraft.world.entity.LivingEntity> sorted =
-                                NativeNeighborStage.order(frozenNeighbours, row.mob());
-                            NativeNeighborStage.stage(stageKey, sorted);
-                            // The villager's look-and-interact goal only targets nearby players within
-                            // four blocks; prefilter that predicate here so the seat pump runs the
-                            // remaining line-of-sight test on a tiny set instead of every neighbour.
-                            java.util.List<net.minecraft.world.entity.LivingEntity> players =
-                                new java.util.ArrayList<>();
-                            for (net.minecraft.world.entity.LivingEntity candidate : sorted) {
-                                if (candidate.getType() == net.minecraft.world.entity.EntityType.PLAYER
-                                    && candidate.distanceToSqr(row.mob()) <= 16.0D) {
-                                    players.add(candidate);
-                                }
-                            }
-                            NativeGoalStage.stage(stageKey, players);
+                        try {
+                            attempt = NativePathNode.plan(row.level(), row.mob());
+                        } catch (RuntimeException absent) {
+                            attempt = null;
                         }
-                        return path;
-                    });
+                        if (attempt == null && mode != NativeEntityPhase.Mode.OFF) {
+                            try {
+                                attempt = NativePathNode.planStartSearch(row.level(), row.mob());
+                            } catch (RuntimeException absent) {
+                                attempt = null;
+                            }
+                            ordinary = attempt != null;
+                        }
+                    }
+                    if (attempt != null) {
+                        OwnerControlledWrite.Admission admission = row.admission() != null
+                            ? row.admission() : admissions.get(row);
+                        if (row.level() != cachedTerrainLevel) {
+                            cachedTerrainLevel = row.level();
+                            cachedTerrainSource = NativePathTerrain.levelSource(cachedTerrainLevel);
+                        }
+                        String rowWorldId = admission.entry().seat().worldId();
+                        NativePathTerrain.Coverage terrain = NativePathTerrain.cover(
+                            attempt.request().region(), rowWorldId, admission.entry().worldEpoch(),
+                            registry, cachedTerrainSource);
+                        if (terrain.usable()) {
+                            if (plans == null) {
+                                plans = new IdentityHashMap<>();
+                                terrains = new IdentityHashMap<>();
+                                ordinaryRows = Collections.newSetFromMap(new IdentityHashMap<>());
+                                terrainPlannedRows = new ArrayList<>();
+                                batchedTerrainDomains = new java.util.LinkedHashSet<>();
+                            }
+                            plans.put(row, attempt);
+                            terrains.put(row, terrain);
+                            if (ordinary) {
+                                ordinaryRows.add(row);
+                            }
+                            terrainPlannedRows.add(row);
+                            batchedTerrainDomains.addAll(terrain.domains());
+                        }
+                    }
+                }
+            }
+            if (batchedTerrainDomains != null && !batchedTerrainDomains.isEmpty()) {
+                var terrainLease = registry.acquireRead(new ArrayList<>(batchedTerrainDomains),
+                    worldEpoch);
+                if (terrainLease != null) {
+                    wave.retainReadLease(terrainLease);
+                    for (ServerThreadOwnerPhase.DeferredRow row : terrainPlannedRows) {
+                        NativePathTerrain.Coverage terrain = terrains.get(row);
+                        if (terrain == null || !terrain.stillValid()) {
+                            plans.remove(row);
+                            terrains.remove(row);
+                            ordinaryRows.remove(row);
+                        }
+                    }
+                } else {
+                    // One contested chunk section must not drop unrelated rows' path plans: fall
+                    // back to per-row terrain read acquisition only when the wave batch failed.
+                    for (ServerThreadOwnerPhase.DeferredRow row : terrainPlannedRows) {
+                        NativePathTerrain.Coverage terrain = terrains.get(row);
+                        OwnerControlledWrite.Admission admission = row.admission() != null
+                            ? row.admission() : admissions.get(row);
+                        var rowLease = terrain == null ? null
+                            : registry.acquireRead(terrain.domains(), admission.entry().worldEpoch());
+                        if (rowLease == null || !terrain.stillValid()) {
+                            if (rowLease != null) {
+                                rowLease.close();
+                            }
+                            plans.remove(row);
+                            terrains.remove(row);
+                            ordinaryRows.remove(row);
+                        } else {
+                            wave.retainReadLease(rowLease);
+                        }
+                    }
+                }
+            }
+            if (batchedNeighbourDomains != null && !batchedNeighbourDomains.isEmpty()) {
+                var neighbourLease = registry.acquireRead(new ArrayList<>(batchedNeighbourDomains),
+                    worldEpoch);
+                if (neighbourLease == null) {
+                    retainFault(wave, rows, admissions, registry, new IllegalStateException(
+                        "native neighbour resources are not available for stable reading"));
+                    return Outcome.FAULTED;
+                }
+                wave.retainReadLease(neighbourLease);
+            }
+            if (plans != null || rawNeighboursByRow != null) {
+                for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+                    NativePathNode.Plan frozenPlan = plans == null ? null : plans.get(row);
+                    NativePathTerrain.Coverage frozenTerrain = terrains == null ? null : terrains.get(row);
+                    List<net.minecraft.world.entity.LivingEntity> frozenNeighbours =
+                        rawNeighboursByRow == null ? null : rawNeighboursByRow.get(row);
+                    boolean hasNeighbours = frozenNeighbours != null && !frozenNeighbours.isEmpty();
+                    if (frozenPlan == null && !hasNeighbours) {
+                        continue;
+                    }
+                    if (frozenPlan != null && ordinaryRows != null && ordinaryRows.contains(row)) {
+                        plannedOrdinary++;
+                    }
+                    planned++;
+                    OwnerControlledWrite.Admission admission = row.admission() != null
+                        ? row.admission() : admissions.get(row);
+                    String key = rowKey(row, admission);
+                    String stageKey = key + "|wave=" + wave.waveId();
+                    EntityRowIdentity rowId = identity(row);
+                    long rowGen = generation(row);
+                    wave.issue(key, admission.entry().seat().position(),
+                        rowId, rowGen, snapshot(row, rowId, rowGen),
+                        () -> {
+                            Path path = frozenPlan == null ? null : NativePathNode.search(frozenPlan, frozenTerrain);
+                            if (frozenNeighbours != null) {
+                                java.util.List<net.minecraft.world.entity.LivingEntity> sorted =
+                                    NativeNeighborStage.order(frozenNeighbours, row.mob());
+                                NativeNeighborStage.stage(stageKey, sorted);
+                                java.util.List<net.minecraft.world.entity.LivingEntity> players =
+                                    new java.util.ArrayList<>();
+                                for (net.minecraft.world.entity.LivingEntity candidate : sorted) {
+                                    if (candidate.getType() == net.minecraft.world.entity.EntityType.PLAYER
+                                        && candidate.distanceToSqr(row.mob()) <= 16.0D) {
+                                        players.add(candidate);
+                                    }
+                                }
+                                NativeGoalStage.stage(stageKey, players);
+                            }
+                            return path;
+                        });
+                }
             }
             long planNanos = System.nanoTime() - readStarted;
             if (mode == NativeEntityPhase.Mode.PARALLEL) {
@@ -410,18 +601,31 @@ final class NativeEntityPump {
                 return Outcome.FAULTED;
             }
             long readNanos = System.nanoTime() - readStarted;
-            List<NativePumpRow> pumpRows = new ArrayList<>(rows.size());
-            for (ServerThreadOwnerPhase.DeferredRow row : rows) {
-                OwnerControlledWrite.Admission admission = admissions.get(row);
-                NativeRowProgram<Path> program = wave.program(rowKey(row, admission));
-                boolean ready = cleanWitness
-                    && program != null && program.state() == NativeRowProgram.State.READY;
-                NativePathNode.Plan plan = ready ? plans.get(row) : null;
-                boolean ordinary = plan != null && ordinaryRows.contains(row);
-                String stageKey = rowKey(row, admission) + "|wave=" + wave.waveId();
-                pumpRows.add(new NativePumpRow(row, admission, stageKey,
-                    plan == null ? null : plan.request(), ready ? program.result() : null, ready,
-                    ordinary, ready ? terrains.get(row) : null));
+            boolean hasStagedPrograms = planned > 0;
+            List<NativePumpRow> pumpRows;
+            if (!hasStagedPrograms && prebuiltPumpArr != null) {
+                pumpRows = java.util.Arrays.asList(prebuiltPumpArr);
+            } else {
+                pumpRows = new ArrayList<>(rowCount);
+                for (ServerThreadOwnerPhase.DeferredRow row : rows) {
+                    OwnerControlledWrite.Admission admission = row.admission() != null
+                        ? row.admission() : admissions.get(row);
+                    if (!hasStagedPrograms) {
+                        pumpRows.add(new NativePumpRow(row, admission, "", null, null, false, false,
+                            null));
+                        continue;
+                    }
+                    String key = rowKey(row, admission);
+                    NativeRowProgram<Path> program = wave.program(key);
+                    boolean ready = cleanWitness
+                        && program != null && program.state() == NativeRowProgram.State.READY;
+                    NativePathNode.Plan plan = ready ? plans.get(row) : null;
+                    boolean ordinary = plan != null && ordinaryRows.contains(row);
+                    String stageKey = key + "|wave=" + wave.waveId();
+                    pumpRows.add(new NativePumpRow(row, admission, stageKey,
+                        plan == null ? null : plan.request(), ready ? program.result() : null,
+                        ready, ordinary, ready ? terrains.get(row) : null));
+                }
             }
             var frozenPlan = io.izzel.arclight.common.prts.kernel.KernelModule.instance().plans()
                 .planOf(frozenSequence);
@@ -429,24 +633,112 @@ final class NativeEntityPump {
                 throw new IllegalStateException("the write wave lost its frozen graph");
             }
             var context = io.izzel.arclight.common.prts.kernel.KernelModule.instance().ownerContext();
-            Set<OwnershipDomain> declared = declaredActors(frozenPlan.graph(),
-                context.primarySite().siteId());
-            List<io.izzel.arclight.common.prts.kernel.auth.OwnerToken> candidates =
-                new ArrayList<>();
-            Set<OwnershipDomain> seen = new HashSet<>();
-            for (ServerThreadOwnerPhase.DeferredRow row : rows) {
-                var admission = admissions.get(row);
-                var key = new OwnershipDomain(admission.entry().seat().worldId(), WriteLevel.OBJECT,
-                    admission.entry().nodeKey());
-                if (!seen.add(key)) {
-                    continue;
+            var versions = context.versions();
+            versions.refresh(true);
+            String primarySiteId = context.primarySite().siteId();
+            List<JobGraph.Node> graphNodes = frozenPlan.graph().nodes();
+            int graphNodeCount = graphNodes.size();
+            String firstWorldId = firstAdmission.entry().seat().worldId();
+            String firstDomainId = firstAdmission.entry().seat().domainId();
+            int graphDomainOffset = 0;
+            for (int g = 0; g < graphNodeCount; g++) {
+                JobGraph.Node n = graphNodes.get(g);
+                if (firstWorldId.equals(n.worldId()) && firstDomainId.equals(n.domainId())) {
+                    graphDomainOffset = g;
+                    break;
                 }
-                if (!declared.contains(key)) {
-                    throw new IllegalStateException(
-                        "a native actor has no matching frozen owner demand");
+            }
+            List<io.izzel.arclight.common.prts.kernel.auth.OwnerToken> candidates = null;
+            if (useParallelPrep && cleanWitness) {
+                OwnerToken[] candArr = new OwnerToken[rowCount];
+                long firstWorldEpochLive = registry.worldEpochOf(firstWorldId);
+                AtomicBoolean candFallback = new AtomicBoolean();
+                final int domainOffset = graphDomainOffset;
+                prepPool.parallelFor(rowCount, 256, (from, to) ->
+                    prepareCandidateSlice(rows, admissions, actorDomainArr, graphNodes,
+                        graphNodeCount, domainOffset, primarySiteId, firstWorldId,
+                        firstWorldEpochLive, registry, versions, tick, candArr, candFallback,
+                        from, to));
+                if (!candFallback.get()) {
+                    candidates = java.util.Arrays.asList(candArr);
                 }
-                candidates.add(OwnerBodyLease.candidate(registry, context, key.worldId(),
-                    key.domainId(), tick, admission.entry().seat().planSequence()));
+            }
+            if (candidates == null) {
+                Set<String> declaredKeys = null;
+                candidates = new ArrayList<>(rows.size());
+                Set<String> seenKeys = null;
+                int prevSeatPos = Integer.MIN_VALUE;
+                String cachedCandWorld = null;
+                long cachedCandEpoch = 0L;
+                for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
+                    ServerThreadOwnerPhase.DeferredRow row = rows.get(rowIndex);
+                    var admission = row.admission() != null ? row.admission() : admissions.get(row);
+                    if (admission == null || admission.identity() == null) {
+                        retainFault(wave, rows, admissions, registry,
+                            new IllegalStateException("a write wave row has no frozen identity"));
+                        wave.close();
+                        return Outcome.FAULTED;
+                    }
+                    String worldId = admission.entry().seat().worldId();
+                    String nodeKey = admission.entry().nodeKey();
+                    int seatPos = admission.entry().seat().position();
+                    if (seenKeys != null) {
+                        if (!seenKeys.add(nodeKey)) {
+                            continue;
+                        }
+                    } else if (seatPos > prevSeatPos) {
+                        prevSeatPos = seatPos;
+                    } else {
+                        seenKeys = new HashSet<>(Math.max(16, rows.size() * 2));
+                        for (int k = 0; k < rowIndex; k++) {
+                            var prior = rows.get(k).admission() != null
+                                ? rows.get(k).admission() : admissions.get(rows.get(k));
+                            seenKeys.add(prior.entry().nodeKey());
+                        }
+                        if (!seenKeys.add(nodeKey)) {
+                            continue;
+                        }
+                    }
+                    boolean declaredMatch = false;
+                    int graphIndex = graphDomainOffset + seatPos;
+                    if (seatPos >= 0 && graphIndex >= 0 && graphIndex < graphNodeCount) {
+                        JobGraph.Node candidateNode = graphNodes.get(graphIndex);
+                        if ((candidateNode.key() == nodeKey || nodeKey.equals(candidateNode.key()))
+                            && (candidateNode.worldId() == worldId || worldId.equals(candidateNode.worldId()))) {
+                            var demands = candidateNode.ownerDemands();
+                            for (int d = 0, dLen = demands.size(); d < dLen; d++) {
+                                var demand = demands.get(d);
+                                if (demand.level() == WriteLevel.OBJECT
+                                    && demand.holderKind() == HolderKind.REGISTERED
+                                    && (demand.holderSiteId() == primarySiteId || primarySiteId.equals(demand.holderSiteId()))
+                                    && (demand.worldId() == worldId || worldId.equals(demand.worldId()))
+                                    && (demand.domainId() == nodeKey || nodeKey.equals(demand.domainId()))) {
+                                    declaredMatch = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!declaredMatch) {
+                        if (declaredKeys == null) {
+                            declaredKeys = declaredActorKeys(frozenPlan.graph(), primarySiteId);
+                        }
+                        if (!declaredKeys.contains(nodeKey)) {
+                            throw new IllegalStateException(
+                                "a native actor has no matching frozen owner demand");
+                        }
+                    }
+                    if (!worldId.equals(cachedCandWorld)) {
+                        cachedCandWorld = worldId;
+                        cachedCandEpoch = registry.worldEpochOf(worldId);
+                    }
+                    OwnershipDomain domain = actorDomains.get(rowIndex);
+                    if (!nodeKey.equals(domain.domainId()) || !worldId.equals(domain.worldId())) {
+                        domain = new OwnershipDomain(worldId, WriteLevel.OBJECT, nodeKey);
+                    }
+                    candidates.add(OwnerBodyLease.candidatePrepared(registry, versions, primarySiteId,
+                        domain, cachedCandEpoch, tick, admission.entry().seat().planSequence()));
+                }
             }
             io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.WriteWaveRetention retention =
                 !cleanWitness || candidates.isEmpty()
@@ -454,34 +746,6 @@ final class NativeEntityPump {
             if (retention == null && !candidates.isEmpty() && cleanWitness) {
                 throw new IllegalStateException(
                     "the write wave could not transfer its declared actor domains");
-            }
-            if (retention != null) {
-                for (ServerThreadOwnerPhase.DeferredRow row : rows) {
-                    OwnerControlledWrite.Admission admission = admissions.get(row);
-                    ServerThreadOwnerPhase.RowIdentity identity =
-                        admission == null ? null : admission.identity();
-                    if (identity == null) {
-                        retainFault(wave, rows, admissions, registry,
-                            new IllegalStateException("a write wave row has no frozen identity"));
-                        wave.close();
-                        retention.finish(false);
-                        return Outcome.FAULTED;
-                    }
-                    String domainId = io.izzel.arclight.common.prts.kernel.commit
-                        .FrozenDeclarations.ENTITY_STATE_PREFIX + identity.uuidHigh() + ":"
-                        + identity.uuidLow() + ":" + identity.generation();
-                    if (retention.tokenFor(new io.izzel.arclight.common.prts.kernel.auth
-                        .OwnerRegistry.OwnershipDomain(identity.worldId(),
-                            io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT, domainId))
-                        == null) {
-                        // The wave's own retention does not lend this actor: refuse before begin.
-                        retainFault(wave, rows, admissions, registry,
-                            new IllegalStateException("the write wave does not declare " + domainId));
-                        wave.close();
-                        retention.finish(false);
-                        return Outcome.FAULTED;
-                    }
-                }
             }
             io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow scope = retention == null
                 ? null : io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow.begin(retention);
@@ -491,19 +755,16 @@ final class NativeEntityPump {
             Throwable primary = null;
             boolean transferred = false;
             try {
-                var frame = ServerAiStepPrefixProgram.writerFrame(rows.getFirst().level());
                 var pool = runtime.pool();
-                if (mode == NativeEntityPhase.Mode.PARALLEL && frame != null
-                    && retention != null && pool != null && pool.accepting()) {
-                    var batch = new OrderedWriterBatch(frame, pool, wave, retention,
-                        NativeWritePump.seatOrder(pumpRows).stream().map(NativePumpRow.class::cast).toList(),
-                        new BatchAccounting(witness, planned, plannedOrdinary, readNanos, planNanos, tick));
-                    frame.startWriterBatch(batch.cancel, batch::advance);
-                    PENDING_WRITER_BATCHES.incrementAndGet();
-                    transferred = true;
-                    return Outcome.PENDING;
+                if (mode == NativeEntityPhase.Mode.PARALLEL && retention != null
+                    && pool != null && pool.accepting()) {
+                    // Cross-seat parallel write wave: independent actors and distinct conflict
+                    // components execute concurrently on the worker pool while borrowing actor
+                    // rights from retention, then publish in frozen seat order on this thread.
+                    result = NativeParallelWriteWave.run(runtime, pumpRows, retention);
+                } else {
+                    result = runOrderedInline(pumpRows, wave, retention, registry);
                 }
-                result = runOrderedInline(pumpRows, wave, retention, registry);
             } catch (RuntimeException | Error failure) {
                 primary = failure;
                 throw failure;
@@ -527,15 +788,17 @@ final class NativeEntityPump {
                         settlement.addSuppressed(failure);
                     }
                 }
-                for (NativePumpRow pumpRow : transferred ? List.<NativePumpRow>of() : pumpRows) {
-                    try {
-                        NativeNeighborStage.discard(pumpRow.stageKey());
-                        NativeGoalStage.discard(pumpRow.stageKey());
-                    } catch (RuntimeException | Error failure) {
-                        if (settlement == null) {
-                            settlement = failure;
-                        } else {
-                            settlement.addSuppressed(failure);
+                if (!transferred && (NativeNeighborStage.staged() > 0L || NativeGoalStage.staged() > 0L)) {
+                    for (NativePumpRow pumpRow : pumpRows) {
+                        try {
+                            NativeNeighborStage.discard(pumpRow.stageKey());
+                            NativeGoalStage.discard(pumpRow.stageKey());
+                        } catch (RuntimeException | Error failure) {
+                            if (settlement == null) {
+                                settlement = failure;
+                            } else {
+                                settlement.addSuppressed(failure);
+                            }
                         }
                     }
                 }
@@ -560,14 +823,13 @@ final class NativeEntityPump {
             int unusedOrdinary = unusedOrdinary(plannedOrdinary, comparedOrdinary);
             record(TOTALS, witness, result, rows.size(), planned, plannedOrdinary, comparedOrdinary,
                 mismatchOrdinary, unusedOrdinary, readNanos, planNanos, tick);
-            System.out.println("[PRTS] native-neighbor staged="
-                + io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeNeighborStage.staged()
-                + " consumed="
-                + io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeNeighborStage.consumed());
-            System.out.println("[PRTS] native-goal staged="
-                + io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage.staged()
-                + " consumed="
-                + io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeGoalStage.consumed());
+            if (NativeNeighborStage.staged() > 0L || NativeGoalStage.staged() > 0L
+                || ServerThreadOwnerPhase.trace()) {
+                System.out.println("[PRTS] native-neighbor staged="
+                    + NativeNeighborStage.staged() + " consumed=" + NativeNeighborStage.consumed());
+                System.out.println("[PRTS] native-goal staged="
+                    + NativeGoalStage.staged() + " consumed=" + NativeGoalStage.consumed());
+            }
             return result.faulted() ? Outcome.FAULTED : Outcome.OK;
         } finally {
             wave.close();
@@ -1870,9 +2132,37 @@ final class NativeEntityPump {
                 WriteLevel.OBJECT, domainId));
     }
 
+    /** Index the exact object node keys declared by their own graph node for this owner site. */
+    static Set<String> declaredActorKeys(JobGraph graph, String siteId) {
+        Set<String> declared = new HashSet<>(
+            graph == null ? 16 : Math.max(16, graph.nodes().size() * 2));
+        if (graph == null || siteId == null) {
+            return declared;
+        }
+        for (var node : graph.nodes()) {
+            String worldId = node.worldId();
+            String key = node.key();
+            if (worldId == null || key == null) {
+                continue;
+            }
+            for (var demand : node.ownerDemands()) {
+                if (demand.level() == WriteLevel.OBJECT
+                    && demand.holderKind() == HolderKind.REGISTERED
+                    && siteId.equals(demand.holderSiteId())
+                    && worldId.equals(demand.worldId())
+                    && key.equals(demand.domainId())) {
+                    declared.add(key);
+                    break;
+                }
+            }
+        }
+        return declared;
+    }
+
     /** Index the exact object writes declared by their own graph node for this owner site. */
     static Set<OwnershipDomain> declaredActors(JobGraph graph, String siteId) {
-        Set<OwnershipDomain> declared = new HashSet<>();
+        Set<OwnershipDomain> declared = new HashSet<>(
+            graph == null ? 16 : Math.max(16, graph.nodes().size() * 2));
         if (graph == null || siteId == null) {
             return declared;
         }

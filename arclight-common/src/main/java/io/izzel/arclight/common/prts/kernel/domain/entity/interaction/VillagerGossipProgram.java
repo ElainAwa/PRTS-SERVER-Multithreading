@@ -9,6 +9,7 @@ import io.izzel.arclight.common.prts.kernel.auth.WriteWaveBorrow;
 import io.izzel.arclight.common.prts.kernel.commit.CommitTicket;
 import io.izzel.arclight.common.prts.kernel.commit.EffectStore;
 import io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations;
 import java.util.ArrayDeque;
 import java.nio.charset.StandardCharsets;
@@ -38,23 +39,47 @@ public final class VillagerGossipProgram {
         return new Frame(actor, level, retention, ticket, store);
     }
 
+    private static Frame currentFrame() {
+        if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
+            return (Frame) wt.gossipFrame;
+        }
+        return ACTIVE.get();
+    }
+
+    private static void setCurrentFrame(Frame frame) {
+        if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
+            wt.gossipFrame = frame;
+            return;
+        }
+        if (frame == null) {
+            ACTIVE.remove();
+        } else {
+            ACTIVE.set(frame);
+        }
+    }
+
     /** Binds a position to its owner thread while original code is running. */
     public static void bind(Frame frame) {
-        if (frame.owner != Thread.currentThread() || ACTIVE.get() != null) {
+        if (frame.owner != Thread.currentThread() || currentFrame() != null) {
             throw new IllegalStateException("gossip position cannot bind on this thread");
         }
-        ACTIVE.set(frame);
+        setCurrentFrame(frame);
     }
 
     /** Removes only the calling update's binding. */
     public static void unbind(Frame frame) {
-        if (ACTIVE.get() != frame) throw new IllegalStateException("gossip position is not bound");
-        ACTIVE.remove();
+        if (currentFrame() != frame) throw new IllegalStateException("gossip position is not bound");
+        setCurrentFrame(null);
+    }
+
+    /** Whether a native gossip position is bound to the calling thread. */
+    public static boolean active() {
+        return currentFrame() != null;
     }
 
     /** Records entry through an extracted native caller. */
     public static void enter(int layer) {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         if (frame != null) {
             frame.callers.addLast(frame.layer);
             frame.layer = frame.layer == layer - 1 ? layer : -1;
@@ -63,7 +88,7 @@ public final class VillagerGossipProgram {
 
     /** Records exit through the corresponding extracted native caller. */
     public static void leave(int layer) {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         if (frame != null) {
             if (frame.callers.isEmpty() || (frame.layer != -1 && frame.layer != layer)) {
                 throw new IllegalStateException("gossip caller stack is out of order");
@@ -74,8 +99,10 @@ public final class VillagerGossipProgram {
 
     /** Runs the singleton native trade gate and preserves normal stream dispatch outside the admitted chain. */
     public static <T> void gateEach(Stream<T> stream, Consumer<? super T> child) {
-        Frame frame = ACTIVE.get();
-        if (frame == null || frame.layer != 4) {
+        Frame frame = currentFrame();
+        if (frame == null || frame.layer != 4
+            || !frame.actor.getBrain().hasMemoryValue(
+                net.minecraft.world.entity.ai.memory.MemoryModuleType.INTERACTION_TARGET)) {
             stream.forEach(child);
             return;
         }
@@ -94,7 +121,7 @@ public final class VillagerGossipProgram {
             child.accept(value);
             return;
         }
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         if (frame != null) {
             // start writes both brains before tick; a target this wave does not retain must not be
             // traded under native grants, so refuse before the behavior touches either brain.
@@ -135,7 +162,7 @@ public final class VillagerGossipProgram {
 
     /** Validates the cross-actor trade before its first write to either brain. */
     public static void beforeTrade(Villager actor, ServerLevel level, Villager target) {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         if (frame == null) return;
         validateRetainedPair(frame, actor, level, target, TRADE);
     }
@@ -153,7 +180,7 @@ public final class VillagerGossipProgram {
 
     /** Reserves both store outcomes before the gossip transfer can run. */
     public static void prepare(Villager actor, ServerLevel level, Villager target, long time) {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         if (frame == null) return;
         beforeTrade(actor, level, target);
         if (frame.prepared != null || frame.pair != null || frame.applied != null) {
@@ -173,7 +200,7 @@ public final class VillagerGossipProgram {
 
     /** Saves the original golem suffix and holds both stores for the ordered owner driver. */
     public static boolean capture(Villager actor, ServerLevel level, Villager target, long time, Runnable golem) {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         if (frame == null || frame.prepared == null) return false;
         Pair pair = frame.prepared;
         if (pair.actor != actor || pair.target != target || frame.level != level || pair.time != time
@@ -188,14 +215,15 @@ public final class VillagerGossipProgram {
 
     /** Reports whether the current native caller must yield to the owner driver. */
     public static boolean suspended() {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         return frame != null && frame.pair != null;
     }
 
     /** Queues an already reached original successor when the pair has suspended its caller. */
     public static boolean defer(Runnable suffix) {
-        if (!suspended()) return false;
-        ACTIVE.get().suffixes.addLast(suffix);
+        Frame frame = currentFrame();
+        if (frame == null || frame.pair == null) return false;
+        frame.suffixes.addLast(suffix);
         return true;
     }
 
@@ -208,11 +236,11 @@ public final class VillagerGossipProgram {
 
     /** Continues the same Brain iterator under its original parent position. */
     public static void deferBrain(Runnable loop) {
-        ACTIVE.get().suffixes.addLast(() -> resumeLayer(2, loop));
+        currentFrame().suffixes.addLast(() -> resumeLayer(2, loop));
     }
 
     private static void resumeLayer(int layer, Runnable suffix) {
-        Frame frame = ACTIVE.get();
+        Frame frame = currentFrame();
         int previous = frame.layer;
         frame.layer = layer;
         try {
@@ -270,7 +298,7 @@ public final class VillagerGossipProgram {
 
         /** Runs saved successors after the owner has observed both physical worker exits. */
         public void resume() {
-            if (ACTIVE.get() != this || pair == null || layer != 0 || !pair.bothApplied()
+            if (currentFrame() != this || pair == null || layer != 0 || !pair.bothApplied()
                 || WriteWaveBorrow.retention() != retention || !store.holdsCapacitySlot(ticket.effectSlot())
                 || !pair.first.equals(token(pair.actor)) || !pair.second.equals(token(pair.target))) {
                 throw new IllegalStateException("gossip successors require both original stores");

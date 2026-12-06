@@ -221,6 +221,22 @@ public final class EntityTickOwnership {
         TakeoverWhitelist.noteOwnerSkipped(entity);
     }
 
+    /** Records an owner-executed row while deferring the shared skip counter to a batch add. */
+    public static void noteOwnerBodyExecutedBatched(net.minecraft.world.entity.Entity entity) {
+        TakeoverWhitelist.noteOwnerSkipped(entity);
+    }
+
+    /** Adds a batch of owner-executed skips to the shared counters in one update. */
+    public static void noteOwnerSkips(int count) {
+        if (count > 0) {
+            CANDIDATES.add(count);
+            CLAIMED.add(count);
+            ISSUED.add(count);
+            HOST_SKIPPED.add(count);
+            DECIDED_SKIP.add(count);
+        }
+    }
+
     /** Owner plan/freeze cost; the existing plan_nanos sink stays the same key. */
     public static void noteOwnerPlanNanos(long nanos) {
         if (nanos > 0L) {
@@ -916,7 +932,7 @@ public final class EntityTickOwnership {
 
     /** Closes the legacy host pre-tick scope opened last on this thread. */
     public static void endLegacyPoiScope() {
-        if (!poiEnabled()) {
+        if (!poiEverBound || !poiEnabled()) {
             return;
         }
         java.util.ArrayDeque<Long> tokens = LEGACY_TOKENS.get();

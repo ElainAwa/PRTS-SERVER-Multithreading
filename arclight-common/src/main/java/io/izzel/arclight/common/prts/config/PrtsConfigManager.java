@@ -343,13 +343,13 @@ public final class PrtsConfigManager {
         numbers.put("degrade-rollback-ticks", new IntSetting(3, 1, 600));
         numbers.put("wait-rollback-ticks", new IntSetting(3, 1, 600));
         numbers.put("retry-budget", new IntSetting(2, 0, 16));
-        numbers.put("worker-count", new IntSetting(0, 0, 16));
+        numbers.put("worker-count", new IntSetting(0, 0, 32));
         numbers.put("commit-lanes", new IntSetting(0, 0, 16));
         numbers.put("worker-queue-cap", new IntSetting(32, 1, 4096));
         numbers.put("worker-batch-chunks", new IntSetting(4, 1, 64));
         numbers.put("worker-deadline-grace-ms", new IntSetting(0, 0, 1000));
         numbers.put("worker-retry-budget", new IntSetting(1, 0, 2));
-        numbers.put("job-queue-cap", new IntSetting(256, 1, 8192));
+        numbers.put("job-queue-cap", new IntSetting(256, 1, 16384));
         numbers.put("commit-ring-cap", new IntSetting(512, 1, 65536));
         numbers.put("plan-history-cap", new IntSetting(8, 1, 64));
         numbers.put("product-schema-version", new IntSetting(-1, -1, 255));
@@ -449,6 +449,14 @@ public final class PrtsConfigManager {
             throw new NullPointerException("listener");
         }
         RELOAD_LISTENERS.addIfAbsent(listener);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicInteger REVISION =
+        new java.util.concurrent.atomic.AtomicInteger(1);
+
+    /** Monotone counter incremented on every config load/reload for lock-free caller caching. */
+    public static int revision() {
+        return REVISION.get();
     }
 
     /** @return true after {@link #ensureAndLoad()} has run */
@@ -792,6 +800,7 @@ public final class PrtsConfigManager {
         for (Map.Entry<String, Entry> entry : ENTRIES.entrySet()) {
             ENABLED.put(entry.getKey(), read(entry.getKey(), entry.getValue()));
         }
+        REVISION.incrementAndGet();
     }
 
     private static boolean read(String category, Entry entry) {

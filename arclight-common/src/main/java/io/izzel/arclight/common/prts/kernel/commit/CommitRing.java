@@ -76,6 +76,18 @@ public final class CommitRing {
         return new Push(true, null, size);
     }
 
+    /** Zero-allocation fast push for a batch already validated by the owning CommitLog. */
+    boolean pushFast(CommitLog.Entry entry, long expectedLifetime, Object expectedKey) {
+        if (entry == null || expectedLifetime != logLifetime || expectedKey != logKey
+            || size >= capacity) {
+            return false;
+        }
+        slots[(head + size) % capacity] = entry;
+        size++;
+        pushed++;
+        return true;
+    }
+
     /** The entry the static traversal reads next. */
     public CommitLog.Entry peek() {
         return size == 0 ? null : slots[head];
@@ -96,6 +108,33 @@ public final class CommitRing {
         size--;
         popped++;
         return entry;
+    }
+
+    /** Drains every queued entry in FIFO order under one permission check. */
+    CommitLog.Entry[] drainAll(CommitLog.RingAuthority authority) {
+        if (!allows(authority, CommitLog.RingAuthority.Kind.READ)) {
+            permissionRefusals++;
+            return null;
+        }
+        int n = size;
+        if (n == 0) {
+            return new CommitLog.Entry[0];
+        }
+        CommitLog.Entry[] out = new CommitLog.Entry[n];
+        int h = head;
+        int cap = capacity;
+        int first = Math.min(n, cap - h);
+        System.arraycopy(slots, h, out, 0, first);
+        java.util.Arrays.fill(slots, h, h + first, null);
+        if (first < n) {
+            int rem = n - first;
+            System.arraycopy(slots, 0, out, first, rem);
+            java.util.Arrays.fill(slots, 0, rem, null);
+        }
+        head = (h + n) % cap;
+        size = 0;
+        popped += n;
+        return out;
     }
 
     /** Empties the ring, under a permission to clear this ring. */

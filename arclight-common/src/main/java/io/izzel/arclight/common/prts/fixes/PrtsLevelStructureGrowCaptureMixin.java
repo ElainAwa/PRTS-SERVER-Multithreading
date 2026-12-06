@@ -12,12 +12,13 @@ import io.izzel.arclight.common.prts.support.PrtsDeferredWrites;
 import io.izzel.arclight.common.prts.support.PrtsStructureGrowCapture;
 import io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.spongepowered.asm.mixin.Overwrite;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(Level.class)
@@ -65,13 +66,20 @@ public abstract class PrtsLevelStructureGrowCaptureMixin {
         }
     }
 
-    /** The read side of the capture: only the level that started the grow answers from the capture
-     * list, so every other block read pays one field read. */
-    @Inject(method = "getBlockState", cancellable = true, at = @At("HEAD"))
-    private void prts$readCapturedTreeBlock(BlockPos pos, CallbackInfoReturnable<BlockState> cir) {
-        BlockState captured = PrtsStructureGrowCapture.capturedState((Level) (Object) this, pos);
+    /** @author PRTS
+     * @reason Check tree-grow overrides without CallbackInfoReturnable allocation on worker reads. */
+    @Overwrite
+    public BlockState getBlockState(BlockPos pos) {
+        Level self = (Level) (Object) this;
+        BlockState captured = PrtsStructureGrowCapture.capturedState(self, pos);
         if (captured != null) {
-            cir.setReturnValue(captured);
+            return captured;
         }
+        if (self.isOutsideBuildHeight(pos)) {
+            return Blocks.VOID_AIR.defaultBlockState();
+        }
+        LevelChunk chunk = self.getChunk(SectionPos.blockToSectionCoord(pos.getX()),
+            SectionPos.blockToSectionCoord(pos.getZ()));
+        return chunk.getBlockState(pos);
     }
 }

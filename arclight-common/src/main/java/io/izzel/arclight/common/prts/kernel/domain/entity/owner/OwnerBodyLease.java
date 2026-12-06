@@ -29,20 +29,58 @@ public final class OwnerBodyLease {
     public static final String AUTHORITY_PROPERTY = "arclight.prts.ownerBatchAuthority";
 
     private static final String ENTITY_STATE_PREFIX = "entity-state:";
-    /** The lease one body holds on the thread that runs it; a native setter borrows it there. */
-    private static final ThreadLocal<OwnerBodyLease> CURRENT = new ThreadLocal<>();
-    /** The exact credential an owner thread binds while it replays the host Post of a published
-     * row after the worker thread already detached. Native setters then borrow the same token
-     * instead of minting a second host credential for the same object. */
-    private static final ThreadLocal<ReplayBinding> REPLAY = new ThreadLocal<>();
 
     private record ReplayBinding(OwnerBodyLease lease, ReplayBinding previous) {
     }
-    /** The host-position credential this thread acquired for one actor while no body lease exists. */
-    private static final ThreadLocal<HostCredential> HOST = new ThreadLocal<>();
 
     private record HostCredential(OwnerRegistry registry, WriteVersionSlots versions,
                                   OwnerToken token, HostCredential previous) {
+    }
+
+    private static final class ThreadState {
+        OwnerBodyLease current;
+        ReplayBinding replay;
+        HostCredential host;
+    }
+
+    private record FastHost(Thread thread, ThreadState state) {
+    }
+
+    private static final ThreadLocal<ThreadState> STATE = ThreadLocal.withInitial(ThreadState::new);
+    private static volatile FastHost fastHost;
+
+    /** View over the current thread's replay stack kept as a ThreadLocal for diagnostic inspection. */
+    private static final ThreadLocal<ReplayBinding> REPLAY = new ThreadLocal<>() {
+        @Override
+        public ReplayBinding get() {
+            return threadState().replay;
+        }
+
+        @Override
+        public void set(ReplayBinding value) {
+            threadState().replay = value;
+        }
+    };
+
+    private static ThreadState threadState() {
+        Thread current = Thread.currentThread();
+        if (current instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            ThreadState st = (ThreadState) wt.ownerLeaseState;
+            if (st == null) {
+                st = new ThreadState();
+                wt.ownerLeaseState = st;
+            }
+            return st;
+        }
+        FastHost fh = fastHost;
+        if (fh != null && fh.thread == current) {
+            return fh.state;
+        }
+        ThreadState st = STATE.get();
+        if ("Server thread".equals(current.getName())) {
+            fastHost = new FastHost(current, st);
+        }
+        return st;
     }
 
     private final OwnerRegistry registry;
@@ -51,6 +89,13 @@ public final class OwnerBodyLease {
     /** The wave retention this lease borrows from, or null when it owns its own token. Captured at
      * construction so a fault isolated after the borrow scope ended still marks the wave. */
     private final OwnerRegistry.WriteWaveRetention borrowedRetention;
+    /** Reusable top-level replay node for the common non-nested replay path. */
+    private ReplayBinding baseReplayBinding;
+    /** When true, faulting this borrowed lease isolates only this actor's domain in the retention
+     * instead of faulting the entire write wave. */
+    private boolean isolateSingleDomain;
+    private boolean attached;
+    private boolean replayBound;
     /** The lease the thread held before this one, restored when this body ends. */
     private OwnerBodyLease previous;
 
@@ -94,6 +139,21 @@ public final class OwnerBodyLease {
             context.primarySite().siteId(), planSequence, worldEpoch);
     }
 
+    /** Fast-path candidate construction for a batch that already refreshed versions and resolved
+     * world epoch and cached domain key. */
+    static OwnerToken candidatePrepared(OwnerRegistry registry, WriteVersionSlots versions,
+                                        String siteId, OwnerRegistry.OwnershipDomain domain,
+                                        long worldEpoch, long tick, long planSequence) {
+        long expectedVersion = versions.grant(domain);
+        if (expectedVersion <= 0L || worldEpoch <= 0L) {
+            throw new IllegalStateException(
+                "an actor candidate needs a positive version and world incarnation");
+        }
+        return new OwnerToken(domain.worldId(), WriteLevel.OBJECT, domain.domainId(),
+            registry.mintEpoch(), expectedVersion, tick, tick + 2L, HolderKind.REGISTERED,
+            siteId, planSequence, worldEpoch);
+    }
+
     /** Acquires the real object-domain lease for one row; a refusal is terminal. */
     public static OwnerBodyLease acquire(ServerLevel level, Entity entity, long tick,
                                          long planOrder) {
@@ -111,12 +171,16 @@ public final class OwnerBodyLease {
         OwnerContext context = KernelModule.instance().ownerContext();
         OwnerRegistry registry = context.registry();
         String worldId = level.dimension().location().toString();
-        long uuidHigh = entity.getUUID().getMostSignificantBits();
-        long uuidLow = entity.getUUID().getLeastSignificantBits();
-        long generation = EntityObjectGenerations.shared()
-            .generationOf(worldId, uuidHigh, uuidLow);
-        String domainId = frozenDomainId != null ? frozenDomainId
-            : ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
+        String domainId;
+        if (frozenDomainId != null) {
+            domainId = frozenDomainId;
+        } else {
+            long uuidHigh = entity.getUUID().getMostSignificantBits();
+            long uuidLow = entity.getUUID().getLeastSignificantBits();
+            long generation = EntityObjectGenerations.shared()
+                .generationOf(worldId, uuidHigh, uuidLow);
+            domainId = ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
+        }
         if (WriteWaveBorrow.present()) {
             if (WriteWaveBorrow.registry() != registry || !WriteWaveBorrow.active()) {
                 // A borrow scope of another registry or an already-settled retention must never
@@ -132,8 +196,10 @@ public final class OwnerBodyLease {
             }
             OwnerBodyLease lease = new OwnerBodyLease(registry, borrowedToken, context.versions(),
                 WriteWaveBorrow.retention());
-            lease.previous = CURRENT.get();
-            CURRENT.set(lease);
+            ThreadState state = threadState();
+            lease.previous = state.current;
+            state.current = lease;
+            lease.attached = true;
             io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.bindLease(domainId);
             return lease;
         }
@@ -155,8 +221,10 @@ public final class OwnerBodyLease {
         StageCounters.note("ownerBatchLeaseHeld");
         io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.bindLease(domainId);
         OwnerBodyLease lease = new OwnerBodyLease(registry, token, context.versions());
-        lease.previous = CURRENT.get();
-        CURRENT.set(lease);
+        ThreadState state = threadState();
+        lease.previous = state.current;
+        state.current = lease;
+        lease.attached = true;
         if (Boolean.getBoolean(AUTHORITY_PROPERTY)) {
             WriteAttempt attempt = WriteAttempt
                 .builder(KernelModule.instance().authority().nextAttemptId(), worldId,
@@ -182,12 +250,23 @@ public final class OwnerBodyLease {
         return lease;
     }
 
+    void enablePerDomainIsolation() {
+        this.isolateSingleDomain = true;
+    }
+
     void isolate() {
         try {
-            // A borrowed lease owns no token of its own: mark the captured retention so a clean
-            // finish still retains this unknown prefix, even when the borrow scope already ended.
+            // A borrowed lease owns no token of its own: parallel write waves isolate only this
+            // actor's domain so unrelated healthy siblings keep publishing; legacy whole-wave
+            // callers keep wave-wide fault marking.
             if (borrowedRetention != null) {
-                borrowedRetention.markFault();
+                if (isolateSingleDomain) {
+                    if (!borrowedRetention.isolateDomain(token.domain())) {
+                        throw new IllegalStateException("owner batch fault could not retain its domain");
+                    }
+                } else {
+                    borrowedRetention.markFault();
+                }
             } else if (!registry.isolate(token)) {
                 throw new IllegalStateException("owner batch fault could not retain its domain");
             }
@@ -208,7 +287,19 @@ public final class OwnerBodyLease {
      * row's host Post. A native setter then borrows the same token instead of minting a host
      * credential for an object a publishing body still owns. */
     void bindForReplay() {
-        REPLAY.set(new ReplayBinding(this, REPLAY.get()));
+        ThreadState state = threadState();
+        ReplayBinding prev = state.replay;
+        if (prev == null) {
+            ReplayBinding base = baseReplayBinding;
+            if (base == null) {
+                base = new ReplayBinding(this, null);
+                baseReplayBinding = base;
+            }
+            state.replay = base;
+        } else {
+            state.replay = new ReplayBinding(this, prev);
+        }
+        replayBound = true;
     }
 
     void unbindForReplay() {
@@ -218,6 +309,9 @@ public final class OwnerBodyLease {
     /** Releases the lease; a refusal here is terminal because the domain must not stay installed.
      * A successful release also clears the publication pin of this exact generation. */
     public void release() {
+        if (borrowedRetention != null && !attached && !replayBound) {
+            return;
+        }
         try {
             // A borrowed lease returns only the borrow; the wave retention owns the token.
             if (borrowedRetention == null && !registry.release(token)) {
@@ -225,8 +319,16 @@ public final class OwnerBodyLease {
                 throw new IllegalStateException("owner batch lease release refused");
             }
         } finally {
-            clearCurrent(this);
-            clearReplay(this);
+            if (attached || replayBound) {
+                ThreadState state = threadState();
+                if (state.current == this) {
+                    state.current = this.previous;
+                }
+                attached = false;
+                if (replayBound) {
+                    clearReplay(state, this);
+                }
+            }
         }
         if (borrowedRetention == null) {
             StageCounters.note("ownerBatchLeaseReleased");
@@ -234,20 +336,27 @@ public final class OwnerBodyLease {
     }
 
     private static void clearCurrent(OwnerBodyLease lease) {
-        if (CURRENT.get() == lease) {
-            if (lease.previous != null) {
-                CURRENT.set(lease.previous);
-            } else {
-                CURRENT.remove();
-            }
+        if (!lease.attached) {
+            return;
         }
+        ThreadState state = threadState();
+        if (state.current == lease) {
+            state.current = lease.previous;
+        }
+        lease.attached = false;
     }
 
     private static void clearReplay(OwnerBodyLease lease) {
-        ReplayBinding binding = REPLAY.get();
+        clearReplay(threadState(), lease);
+    }
+
+    private static void clearReplay(ThreadState state, OwnerBodyLease lease) {
+        ReplayBinding binding = state.replay;
         if (binding != null && binding.lease() == lease) {
-            if (binding.previous() == null) REPLAY.remove();
-            else REPLAY.set(binding.previous());
+            state.replay = binding.previous();
+        }
+        if (state.replay == null) {
+            lease.replayBound = false;
         }
     }
 
@@ -255,20 +364,23 @@ public final class OwnerBodyLease {
      * replay binding counts as held: it is the exact credential the owner retained through the
      * host Post and must not be replaced by a freshly minted host credential. */
     private static OwnerBodyLease currentMatching(Entity entity) {
-        for (OwnerBodyLease held = CURRENT.get(); held != null; held = held.previous) {
+        ThreadState state = threadState();
+        for (OwnerBodyLease held = state.current; held != null; held = held.previous) {
             if (credentialCovers(held.token, entity)) {
                 return held;
             }
         }
-        for (ReplayBinding replay = REPLAY.get(); replay != null; replay = replay.previous()) {
-            if (credentialCovers(replay.lease().token, entity)) return replay.lease();
+        for (ReplayBinding replay = state.replay; replay != null; replay = replay.previous()) {
+            if (credentialCovers(replay.lease().token, entity)) {
+                return replay.lease();
+            }
         }
         return null;
     }
 
     /** The host-position credential of this thread for exactly this actor, else null. */
     private static HostCredential currentHostMatching(Entity entity) {
-        for (HostCredential held = HOST.get(); held != null; held = held.previous()) {
+        for (HostCredential held = threadState().host; held != null; held = held.previous()) {
             if (credentialCovers(held.token(), entity)) {
                 return held;
             }
@@ -283,13 +395,17 @@ public final class OwnerBodyLease {
             return false;
         }
         String worldId = level.dimension().location().toString();
+        if (!token.worldId().equals(worldId)) {
+            return false;
+        }
+        EntityObjectGenerations.Entry entry = EntityObjectGenerations.shared()
+            .entryForEntity(worldId, entity.getId(), entity.getUUID());
+        if (entry != null) {
+            return token.domainId().equals(entry.entityStateKey());
+        }
         long uuidHigh = entity.getUUID().getMostSignificantBits();
         long uuidLow = entity.getUUID().getLeastSignificantBits();
-        long generation = EntityObjectGenerations.shared()
-            .generationOf(worldId, uuidHigh, uuidLow);
-        return token.worldId().equals(worldId)
-            && token.domainId().equals(ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":"
-                + generation);
+        return token.domainId().equals(ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":0");
     }
 
     /**
@@ -300,7 +416,8 @@ public final class OwnerBodyLease {
                                             Runnable write) {
         OwnerBodyLease lease = currentMatching(entity);
         if (lease == null) {
-            if (CURRENT.get() != null || REPLAY.get() != null
+            ThreadState state = threadState();
+            if (state.current != null || state.replay != null
                 || io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.active()) {
                 return false;
             }
@@ -328,8 +445,8 @@ public final class OwnerBodyLease {
                         context.registry().worldEpochOf(world));
                     if (!context.registry().acquire(token)) return false;
                     HostCredential credential = new HostCredential(context.registry(),
-                        context.versions(), token, HOST.get());
-                    HOST.set(credential);
+                        context.versions(), token, state.host);
+                    state.host = credential;
                     boolean completed = false;
                     try {
                         boolean admitted = LiveEntityAccess.admitNativeSetPos(entity, x, y, z, write,
@@ -337,12 +454,8 @@ public final class OwnerBodyLease {
                         completed = true;
                         return admitted;
                     } finally {
-                        if (HOST.get() == credential) {
-                            if (credential.previous() != null) {
-                                HOST.set(credential.previous());
-                            } else {
-                                HOST.remove();
-                            }
+                        if (state.host == credential) {
+                            state.host = credential.previous();
                         }
                         if (completed) {
                             if (!context.registry().release(token)) {

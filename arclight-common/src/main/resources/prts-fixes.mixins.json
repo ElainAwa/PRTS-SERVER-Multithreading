@@ -102,6 +102,19 @@
     "owner.PrtsPathTypeCacheMixin",
     "owner.PrtsOwnerProfilerMixin",
     "owner.PrtsOwnerGoalProfilerMixin",
-    "owner.PrtsPathfindingContextMixin"
+    "owner.PrtsPathfindingContextMixin",
+    "owner.PrtsEntityTickListMixin",
+    "owner.PrtsEntityLookupMixin",
+    "owner.PrtsEntitySectionStorageMixin",
+    "owner.PrtsServerLevelEntityRegistriesMixin",
+    "owner.PrtsChunkMapEntityMapMixin",
+    "owner.PrtsBrainFastTickMixin",
+    "owner.PrtsMemoryModuleIndexMixin",
+    "owner.PrtsBehaviorFastCheckMixin",
+    "owner.PrtsShufflingListAccessMixin",
+    "owner.PrtsGateBehaviorMixin",
+    "owner.PrtsResourceLocationMixin",
+    "owner.PrtsNearestVisibleFastMixin",
+    "owner.PrtsPoiFastQueryMixin"
   ]
 }

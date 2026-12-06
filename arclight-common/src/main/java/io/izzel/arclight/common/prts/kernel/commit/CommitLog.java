@@ -3,6 +3,11 @@ package io.izzel.arclight.common.prts.kernel.commit;
 
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 import it.unimi.dsi.fastutil.longs.Long2IntAVLTreeMap;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.util.BitSet;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -99,28 +104,116 @@ public final class CommitLog {
 
     /** The typed columns of one line. A line of the plain path carries {@link Identity#NONE}, which
      * declares nothing: no schema, no instance, no effect. */
-    public record Identity(int schemaVersion, long instanceId, long worldEpoch, long chunkPos,
-                           String targetStatus, long authorizationGeneration, long effectRef,
-                           CommitNamespaces.Namespace producer,
-                           CommitNamespaces.Namespace controller) {
+    public static final class Identity {
 
         public static final Identity NONE = new Identity(SCHEMA_UNDECLARED, NO_INSTANCE, NO_WORLD_EPOCH,
             NO_CHUNK_POSITION, "", NO_AUTHORIZATION_GENERATION, NO_EFFECT,
             CommitNamespaces.Namespace.NONE, CommitNamespaces.Namespace.NONE);
 
-        public Identity {
-            targetStatus = targetStatus == null ? "" : targetStatus;
-            producer = producer == null ? CommitNamespaces.Namespace.NONE : producer;
-            controller = controller == null ? CommitNamespaces.Namespace.NONE : controller;
+        private final int schemaVersion;
+        private final long instanceId;
+        private final long worldEpoch;
+        private final long chunkPos;
+        private final String targetStatus;
+        private final long authorizationGeneration;
+        private final long effectRef;
+        private final CommitNamespaces.Namespace producer;
+        private final CommitNamespaces.Namespace controller;
+        private final boolean declaredTypedCached;
+
+        public Identity(int schemaVersion, long instanceId, long worldEpoch, long chunkPos,
+                        String targetStatus, long authorizationGeneration, long effectRef,
+                        CommitNamespaces.Namespace producer,
+                        CommitNamespaces.Namespace controller) {
+            this.schemaVersion = schemaVersion;
+            this.instanceId = instanceId;
+            this.worldEpoch = worldEpoch;
+            this.chunkPos = chunkPos;
+            this.targetStatus = targetStatus == null ? "" : targetStatus;
+            this.authorizationGeneration = authorizationGeneration;
+            this.effectRef = effectRef;
+            this.producer = producer == null ? CommitNamespaces.Namespace.NONE : producer;
+            this.controller = controller == null ? CommitNamespaces.Namespace.NONE : controller;
+            this.declaredTypedCached = schemaVersion == SCHEMA_TYPED && liveInstance(instanceId)
+                && liveWorldEpoch(worldEpoch) && !this.targetStatus.isEmpty()
+                && authorizationGeneration != NO_AUTHORIZATION_GENERATION && effectRef != NO_EFFECT
+                && this.producer.declared() && this.controller.declared();
+        }
+
+        public int schemaVersion() {
+            return schemaVersion;
+        }
+
+        public long instanceId() {
+            return instanceId;
+        }
+
+        public long worldEpoch() {
+            return worldEpoch;
+        }
+
+        public long chunkPos() {
+            return chunkPos;
+        }
+
+        public String targetStatus() {
+            return targetStatus;
+        }
+
+        public long authorizationGeneration() {
+            return authorizationGeneration;
+        }
+
+        public long effectRef() {
+            return effectRef;
+        }
+
+        public CommitNamespaces.Namespace producer() {
+            return producer;
+        }
+
+        public CommitNamespaces.Namespace controller() {
+            return controller;
         }
 
         /** Whether every column a versioned line has to declare is there. A missing column is a
          * refusal, not a default that reads as a value: both namespaces are read. */
         public boolean declaredTyped() {
-            return schemaVersion == SCHEMA_TYPED && liveInstance(instanceId)
-                && liveWorldEpoch(worldEpoch) && !targetStatus.isEmpty()
-                && authorizationGeneration != NO_AUTHORIZATION_GENERATION && effectRef != NO_EFFECT
-                && producer.declared() && controller.declared();
+            return declaredTypedCached;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof Identity that)) {
+                return false;
+            }
+            return schemaVersion == that.schemaVersion
+                && instanceId == that.instanceId
+                && worldEpoch == that.worldEpoch
+                && chunkPos == that.chunkPos
+                && authorizationGeneration == that.authorizationGeneration
+                && effectRef == that.effectRef
+                && targetStatus.equals(that.targetStatus)
+                && producer.equals(that.producer)
+                && controller.equals(that.controller);
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Objects.hash(schemaVersion, instanceId, worldEpoch, chunkPos,
+                targetStatus, authorizationGeneration, effectRef, producer, controller);
+        }
+
+        @Override
+        public String toString() {
+            return "Identity[schemaVersion=" + schemaVersion + ", instanceId=" + instanceId
+                + ", worldEpoch=" + worldEpoch + ", chunkPos=" + chunkPos + ", targetStatus="
+                + targetStatus + ", authorizationGeneration=" + authorizationGeneration
+                + ", effectRef=" + effectRef + ", producer=" + producer + ", controller="
+                + controller + "]";
         }
     }
 
@@ -255,6 +348,28 @@ public final class CommitLog {
                                    String nodeKey) {
             return null;
         }
+
+        /** Optional per-(world, domain) batch lookup avoiding repeated outer map traversals. */
+        interface DomainLookup {
+            boolean matches(String nodeKey, long planSequence, int position);
+
+            /** Optional fast check for a contiguous slice of requests starting at {@code firstPos}. */
+            default boolean matchesContiguous(List<CommitTicket.ReserveRequest> requests,
+                                              long planSequence, int firstPos, int count) {
+                for (int i = 0; i < count; i++) {
+                    String nodeKey = requests.get(i).nodeKey();
+                    if (nodeKey == null || nodeKey.isEmpty()
+                        || !matches(nodeKey, planSequence, firstPos + i)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
+        default DomainLookup latestDomainLookup(String worldId, String domainId) {
+            return null;
+        }
     }
 
     /** The order one commit was given by the planning period. A {@code null} answer means no plan
@@ -343,7 +458,7 @@ public final class CommitLog {
     private final Map<String, Long> worldEpochs = new LinkedHashMap<>();
     /** The exact seats that already carry a stored line, by world and domain: the prefix witness
      * reads this instead of the monotonic watermark, which a line at a later place also raises. */
-    private final Map<String, Map<String, Map<Long, Set<Integer>>>> storedSeats = new LinkedHashMap<>();
+    private final Map<String, Map<String, Map<Long, BitSet>>> storedSeats = new LinkedHashMap<>();
     private final Map<String, Long> lastPlanOfRing = new LinkedHashMap<>();
     private final Map<String, Integer> lastPositionOfRing = new LinkedHashMap<>();
     private long sequence;
@@ -373,12 +488,173 @@ public final class CommitLog {
     private final Object ringKey = new Object();
     /** What the rings still owe: a stored typed line holds the freeze it was judged against until read. */
     private final List<IdentityWitness.Obligation> unread = new ArrayList<>();
-    private final Map<Long, RingSlot> heldSlots = new LinkedHashMap<>();
-    private final Map<Long, long[]> heldPlans = new LinkedHashMap<>();
+    private final MonotonicLongMaps.ObjMap<RingSlot> heldSlots = new MonotonicLongMaps.ObjMap<>();
+    private final MonotonicLongMaps.LongMap heldPlans = new MonotonicLongMaps.LongMap(Long.MIN_VALUE);
     private final Map<String, long[]> reservedFloors = new LinkedHashMap<>();
+    /** Per-pair ordered held-place multiset with an O(1) circular ring fast path for strictly
+     * ascending FIFO seat reservation/consumption, promoting to an AVL tree on any out-of-order op. */
+    private static final class HeldPlaceQueue {
+        private long[] ring = new long[256];
+        private int head;
+        private int size;
+        private Long2IntAVLTreeMap tree;
+
+        boolean isEmpty() {
+            return tree != null ? tree.isEmpty() : size == 0;
+        }
+
+        int size() {
+            return tree != null ? tree.size() : size;
+        }
+
+        long firstLongKey() {
+            return tree != null ? tree.firstLongKey() : ring[head];
+        }
+
+        long lastLongKey() {
+            if (tree != null) {
+                return tree.lastLongKey();
+            }
+            return ring[(head + size - 1) & (ring.length - 1)];
+        }
+
+        boolean containsKey(long place) {
+            if (tree != null) {
+                return tree.containsKey(place);
+            }
+            if (size == 0) {
+                return false;
+            }
+            long first = ring[head];
+            long last = ring[(head + size - 1) & (ring.length - 1)];
+            if (place < first || place > last) {
+                return false;
+            }
+            // Binary search over strictly ascending circular ring.
+            int lo = 0;
+            int hi = size - 1;
+            int mask = ring.length - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                long v = ring[(head + mid) & mask];
+                if (v == place) {
+                    return true;
+                }
+                if (v < place) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return false;
+        }
+
+        void addOne(long place) {
+            if (tree != null) {
+                tree.addTo(place, 1);
+                return;
+            }
+            if (size == 0 || place > ring[(head + size - 1) & (ring.length - 1)]) {
+                if (size == ring.length) {
+                    grow();
+                }
+                ring[(head + size) & (ring.length - 1)] = place;
+                size++;
+                return;
+            }
+            promoteToTree();
+            tree.addTo(place, 1);
+        }
+
+        void removeOne(long place) {
+            if (tree != null) {
+                if (tree.addTo(place, -1) <= 1) {
+                    tree.remove(place);
+                }
+                return;
+            }
+            if (size == 0) {
+                return;
+            }
+            if (ring[head] == place) {
+                head = (head + 1) & (ring.length - 1);
+                size--;
+                return;
+            }
+            promoteToTree();
+            if (tree.addTo(place, -1) <= 1) {
+                tree.remove(place);
+            }
+        }
+
+        boolean matchesPrefix(long planSeq, List<CommitTicket> batchTickets, int count) {
+            if (tree != null) {
+                if (tree.size() < count) {
+                    return false;
+                }
+                int checked = 0;
+                var it = tree.long2IntEntrySet().iterator();
+                while (it.hasNext() && checked < count) {
+                    var e = it.next();
+                    long expected = packedPlace(planSeq, batchTickets.get(checked).position());
+                    if (e.getLongKey() != expected || e.getIntValue() != 1) {
+                        return false;
+                    }
+                    checked++;
+                }
+                return checked == count;
+            }
+            if (size < count) {
+                return false;
+            }
+            int mask = ring.length - 1;
+            for (int i = 0; i < count; i++) {
+                if (ring[(head + i) & mask] != packedPlace(planSeq, batchTickets.get(i).position())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void removeExactHead(long place) {
+            if (tree != null) {
+                tree.remove(place);
+                return;
+            }
+            if (size > 0 && ring[head] == place) {
+                head = (head + 1) & (ring.length - 1);
+                size--;
+                return;
+            }
+            removeOne(place);
+        }
+
+        private void grow() {
+            int newCap = ring.length << 1;
+            long[] next = new long[newCap];
+            int mask = ring.length - 1;
+            for (int i = 0; i < size; i++) {
+                next[i] = ring[(head + i) & mask];
+            }
+            ring = next;
+            head = 0;
+        }
+
+        private void promoteToTree() {
+            tree = new Long2IntAVLTreeMap();
+            int mask = ring.length - 1;
+            for (int i = 0; i < size; i++) {
+                tree.addTo(ring[(head + i) & mask], 1);
+            }
+            ring = null;
+            size = 0;
+            head = 0;
+        }
+    }
+
     /** The places each pair currently holds, ordered by place: the pair's floor is the first key and
      * a held place is a lookup, so neither reads by walking every slot the log holds. */
-    private final Map<String, Long2IntAVLTreeMap> heldPlaces = new LinkedHashMap<>();
+    private final Map<String, HeldPlaceQueue> heldPlaces = new LinkedHashMap<>();
     /** The last pair key this log built: one tick writes one pair thousands of times, and every one
      * of those lines names the same pair. The memo is immutable and replaced whole, so a concurrent
      * reader never sees two ids paired with the key of another pair. */
@@ -387,7 +663,222 @@ public final class CommitLog {
      * {@link #placeRunnable}. Off is the historical one-place-at-a-time begin. */
     private boolean overlappingBegins;
     private final Map<String, Integer> slotsByKey = new LinkedHashMap<>();
-    private final Map<String, String> instanceNamespaces = new LinkedHashMap<>();
+    private static final int INSTANCE_NAMESPACE_CAP = 16384;
+    private static final int INSTANCE_GEN_CAP = INSTANCE_NAMESPACE_CAP / 2;
+    private record InstanceBinding(String producerOwner, long producerLifetime, long producerReset,
+                                   String controllerOwner, long controllerLifetime, long controllerReset,
+                                   long chunkPos, String targetStatus,
+                                   String spaceDigest, String statusMapDigest) {
+        boolean matchesUnranged(Identity identity) {
+            if (spaceDigest != null || statusMapDigest != null) {
+                return false;
+            }
+            CommitNamespaces.Namespace prod = identity.producer();
+            CommitNamespaces.Namespace ctrl = identity.controller();
+            return producerLifetime == prod.lifetime()
+                && producerReset == prod.resetEpoch()
+                && controllerLifetime == ctrl.lifetime()
+                && controllerReset == ctrl.resetEpoch()
+                && chunkPos == identity.chunkPos()
+                && java.util.Objects.equals(producerOwner, prod.ownerId())
+                && java.util.Objects.equals(controllerOwner, ctrl.ownerId())
+                && java.util.Objects.equals(targetStatus, identity.targetStatus());
+        }
+    }
+    /** Bounded two-generation instance table with modulo power-of-two ring for monotonic ids.
+     * Stores raw Identity objects directly for unranged entries to avoid per-ticket InstanceBinding
+     * allocations on the hot commit path. */
+    private static final class InstanceRing {
+        private static final long EMPTY = Long.MIN_VALUE;
+        private static final int INITIAL_CAP = 256;
+        private static final int MAX_CAP = 32768;
+        private Long2ObjectOpenHashMap<InstanceBinding> current;
+        private Long2ObjectOpenHashMap<InstanceBinding> previous;
+        private long[] fastKeys;
+        private Object[] fastTable;
+        private int[] fastGen;
+        private int mask;
+        private int generation = 1;
+        private int currentCount;
+        private long maxRecordedInstanceId = Long.MIN_VALUE;
+
+        private static InstanceBinding toBinding(Object slot) {
+            if (slot instanceof InstanceBinding binding) {
+                return binding;
+            }
+            return slot instanceof Identity id ? instanceOf(id, null) : null;
+        }
+
+        private static boolean slotMatchesUnranged(Object slot, Identity identity) {
+            if (slot == identity) {
+                return true;
+            }
+            if (slot instanceof Identity prior) {
+                return prior.chunkPos() == identity.chunkPos()
+                    && prior.producer().lifetime() == identity.producer().lifetime()
+                    && prior.producer().resetEpoch() == identity.producer().resetEpoch()
+                    && prior.controller().lifetime() == identity.controller().lifetime()
+                    && prior.controller().resetEpoch() == identity.controller().resetEpoch()
+                    && java.util.Objects.equals(prior.producer().ownerId(),
+                        identity.producer().ownerId())
+                    && java.util.Objects.equals(prior.controller().ownerId(),
+                        identity.controller().ownerId())
+                    && java.util.Objects.equals(prior.targetStatus(), identity.targetStatus());
+            }
+            return slot instanceof InstanceBinding binding && binding.matchesUnranged(identity);
+        }
+
+        InstanceBinding get(long instanceId) {
+            if (instanceId > maxRecordedInstanceId) {
+                return null;
+            }
+            if (instanceId != EMPTY && fastKeys != null) {
+                int s = (int) instanceId & mask;
+                if (fastKeys[s] == instanceId && fastGen[s] >= generation - 1) {
+                    return toBinding(fastTable[s]);
+                }
+            }
+            if (current != null) {
+                InstanceBinding value = current.get(instanceId);
+                if (value != null) {
+                    return value;
+                }
+            }
+            return previous == null ? null : previous.get(instanceId);
+        }
+
+        void put(long instanceId, InstanceBinding binding) {
+            putRaw(instanceId, binding);
+        }
+
+        private void putRaw(long instanceId, Object value) {
+            if (instanceId > maxRecordedInstanceId) {
+                maxRecordedInstanceId = instanceId;
+            }
+            if (instanceId != EMPTY) {
+                if (fastKeys == null) {
+                    fastKeys = new long[INITIAL_CAP];
+                    java.util.Arrays.fill(fastKeys, EMPTY);
+                    fastTable = new Object[INITIAL_CAP];
+                    fastGen = new int[INITIAL_CAP];
+                    mask = INITIAL_CAP - 1;
+                }
+                int s = (int) instanceId & mask;
+                long existing = fastKeys[s];
+                if (existing == instanceId) {
+                    if (fastGen[s] != generation) {
+                        fastGen[s] = generation;
+                        currentCount++;
+                    }
+                    fastTable[s] = value;
+                    maybeRotate();
+                    return;
+                }
+                boolean slotFree = existing == EMPTY || fastGen[s] < generation - 1;
+                if (!slotFree && fastKeys.length < MAX_CAP) {
+                    growRing();
+                    s = (int) instanceId & mask;
+                    existing = fastKeys[s];
+                    slotFree = existing == EMPTY || fastGen[s] < generation - 1;
+                }
+                if (slotFree) {
+                    fastKeys[s] = instanceId;
+                    fastTable[s] = value;
+                    fastGen[s] = generation;
+                    currentCount++;
+                    if (currentCount > (fastKeys.length >>> 2) && fastKeys.length < MAX_CAP) {
+                        growRing();
+                    }
+                    maybeRotate();
+                    return;
+                }
+            }
+            if (current == null) {
+                current = new Long2ObjectOpenHashMap<>(64);
+            }
+            if (current.put(instanceId, toBinding(value)) == null) {
+                currentCount++;
+            }
+            maybeRotate();
+        }
+
+        void putUnranged(Identity identity) {
+            long instanceId = identity.instanceId();
+            if (instanceId > maxRecordedInstanceId) {
+                if (instanceId != EMPTY && fastKeys != null && fastKeys.length == MAX_CAP) {
+                    maxRecordedInstanceId = instanceId;
+                    int s = (int) instanceId & mask;
+                    long existing = fastKeys[s];
+                    if (existing == EMPTY || fastGen[s] < generation - 1) {
+                        fastKeys[s] = instanceId;
+                        fastTable[s] = identity;
+                        fastGen[s] = generation;
+                        currentCount++;
+                        if (currentCount >= INSTANCE_GEN_CAP) {
+                            maybeRotate();
+                        }
+                        return;
+                    }
+                }
+                putRaw(instanceId, identity);
+                return;
+            }
+            if (instanceId != EMPTY && fastKeys != null) {
+                int s = (int) instanceId & mask;
+                if (fastKeys[s] == instanceId && fastGen[s] == generation
+                    && slotMatchesUnranged(fastTable[s], identity)) {
+                    return;
+                }
+            }
+            putRaw(instanceId, identity);
+        }
+
+        private void growRing() {
+            int newCap = Math.min(MAX_CAP, fastKeys.length << 1);
+            long[] oldKeys = fastKeys;
+            Object[] oldTable = fastTable;
+            int[] oldGen = fastGen;
+            fastKeys = new long[newCap];
+            java.util.Arrays.fill(fastKeys, EMPTY);
+            fastTable = new Object[newCap];
+            fastGen = new int[newCap];
+            mask = newCap - 1;
+            int minKeep = generation - 1;
+            for (int i = 0; i < oldKeys.length; i++) {
+                long k = oldKeys[i];
+                int g = oldGen[i];
+                if (k != EMPTY && g >= minKeep) {
+                    int s = (int) k & mask;
+                    if (fastKeys[s] == EMPTY) {
+                        fastKeys[s] = k;
+                        fastTable[s] = oldTable[i];
+                        fastGen[s] = g;
+                    } else if (g == generation) {
+                        if (current == null) {
+                            current = new Long2ObjectOpenHashMap<>(64);
+                        }
+                        current.put(k, toBinding(oldTable[i]));
+                    } else {
+                        if (previous == null) {
+                            previous = new Long2ObjectOpenHashMap<>(64);
+                        }
+                        previous.put(k, toBinding(oldTable[i]));
+                    }
+                }
+            }
+        }
+
+        private void maybeRotate() {
+            if (currentCount >= INSTANCE_GEN_CAP) {
+                previous = current;
+                current = null;
+                generation++;
+                currentCount = 0;
+            }
+        }
+    }
+    private final Map<String, InstanceRing> instanceNamespaces =
+        new LinkedHashMap<>();
     private SchemaReplay lastSchema;
     private SchemaReplay lastReset;
     private long slotTickets;
@@ -562,25 +1053,86 @@ public final class CommitLog {
     /** Closes the tick: the rings are walked in a fixed order and what they read is folded. */
     public Replay closeTick() {
         ticks++;
+        int keyCount = rings.size();
         List<String> keys = new ArrayList<>(rings.keySet());
-        keys.sort(String::compareTo);
-        List<Entry.Step> steps = new ArrayList<>();
+        if (keyCount > 1) {
+            keys.sort(String::compareTo);
+        }
+        int totalDepth = 0;
+        for (int k = 0; k < keyCount; k++) {
+            totalDepth += rings.get(keys.get(k)).depth();
+        }
+        List<Entry.Step> steps = new ArrayList<>(totalDepth);
         List<Entry.Step> plain = new ArrayList<>();
-        List<TypedStep> typed = new ArrayList<>();
+        List<TypedStep> typed = new ArrayList<>(totalDepth);
+        char[] numBuf = new char[20];
+        long cachedPlanSeq = Long.MIN_VALUE;
+        char[] cachedPlanChars = null;
         long hash = OFFSET_BASIS;
         int read = 0;
-        for (String key : keys) {
-            CommitRing ring = rings.get(key);
+        int unresolved = 0;
+        for (int k = 0; k < keyCount; k++) {
+            CommitRing ring = rings.get(keys.get(k));
             RingAuthority permission = read(ring);
-            Entry entry;
-            while ((entry = ring.pop(permission)) != null) {
-                steps.add(entry.step());
-                hash = fold(hash, entry.planSequence() + ":" + entry.position() + ":"
-                    + entry.writeSetDigest() + ":" + entry.disposition());
+            Entry[] drained = ring.drainAll(permission);
+            if (drained == null || drained.length == 0) {
+                continue;
+            }
+            int n = drained.length;
+            EffectStore.Recorded[] resolvedRecords = null;
+            int[] typedPositions = null;
+            if (effects != null) {
+                long[] effectRefs = null;
+                int effectCount = 0;
+                for (int i = 0; i < n; i++) {
+                    long ref = drained[i].identity().effectRef();
+                    if (ref != NO_EFFECT) {
+                        if (effectRefs == null) {
+                            effectRefs = new long[n];
+                            typedPositions = new int[n];
+                        }
+                        effectRefs[effectCount] = ref;
+                        typedPositions[effectCount] = i;
+                        effectCount++;
+                    }
+                }
+                if (effectCount > 0) {
+                    resolvedRecords = new EffectStore.Recorded[effectCount];
+                    effects.takeAndUnpinBatch(effectRefs, resolvedRecords, effectCount);
+                }
+            }
+            int typedCursor = 0;
+            for (int i = 0; i < n; i++) {
+                Entry entry = drained[i];
+                Entry.Step step = entry.step();
+                steps.add(step);
+                long planSeq = entry.planSequence();
+                if (planSeq != cachedPlanSeq) {
+                    cachedPlanSeq = planSeq;
+                    cachedPlanChars = (planSeq + ":").toCharArray();
+                }
+                hash = foldStepCached(hash, cachedPlanChars, entry.position(),
+                    entry.writeSetDigest(), entry.disposition(), numBuf);
                 if (entry.identity().effectRef() != NO_EFFECT) {
-                    typed.add(typedStep(entry));
+                    EffectStore.Recorded record;
+                    if (resolvedRecords != null && typedPositions[typedCursor] == i) {
+                        record = resolvedRecords[typedCursor++];
+                    } else {
+                        record = null;
+                    }
+                    if (record == null) {
+                        effectMissingSteps++;
+                    }
+                    TypedStep ts = new TypedStep(entry.planSequence(), entry.position(),
+                        entry.writeSetDigest(), entry.worldId(), entry.domainId(), entry.nodeKey(),
+                        entry.expectedVersion(), entry.rows(), entry.identity(),
+                        entry.disposition(), record);
+                    if (!ts.effectResolved()) {
+                        unresolved++;
+                    }
+                    typed.add(ts);
                 } else {
-                    plain.add(entry.step());
+                    plain.add(step);
                 }
                 read++;
             }
@@ -589,9 +1141,119 @@ public final class CommitLog {
             hash, steps, watermarks);
         last = replay;
         lastSchema = new SchemaReplay(typed.isEmpty() ? SCHEMA_UNDECLARED : SCHEMA_TYPED, plain, typed,
-            unresolvedOf(typed));
+            unresolved);
         settleUnread();
         return replay;
+    }
+
+    private static final char[][] DISPOSITION_CHARS = dispositionChars();
+    private static final char[] DIGIT_TENS = digitTens();
+    private static final char[] DIGIT_ONES = digitOnes();
+
+    private static char[][] dispositionChars() {
+        Entry.Disposition[] vals = Entry.Disposition.values();
+        char[][] out = new char[vals.length][];
+        for (int i = 0; i < vals.length; i++) {
+            out[i] = vals[i].name().toCharArray();
+        }
+        return out;
+    }
+
+    private static char[] digitTens() {
+        char[] out = new char[100];
+        for (int i = 0; i < 100; i++) {
+            out[i] = (char) ('0' + (i / 10));
+        }
+        return out;
+    }
+
+    private static char[] digitOnes() {
+        char[] out = new char[100];
+        for (int i = 0; i < 100; i++) {
+            out[i] = (char) ('0' + (i % 10));
+        }
+        return out;
+    }
+
+    private static long foldStepCached(long hash, char[] planPrefix, int position, long digest,
+                                       Entry.Disposition disposition, char[] numBuf) {
+        long value = hash;
+        for (int i = 0; i < planPrefix.length; i++) {
+            value = (value ^ planPrefix[i]) * PRIME;
+        }
+        value = foldInt(value, position, numBuf);
+        value = (value ^ ':') * PRIME;
+        value = foldLong(value, digest, numBuf);
+        value = (value ^ ':') * PRIME;
+        char[] dispChars = DISPOSITION_CHARS[disposition.ordinal()];
+        for (int i = 0; i < dispChars.length; i++) {
+            value = (value ^ dispChars[i]) * PRIME;
+        }
+        return value;
+    }
+
+    private static long foldInt(long hash, int number, char[] buf) {
+        long value = hash;
+        int n = number;
+        if (n < 0) {
+            if (n == Integer.MIN_VALUE) {
+                return fold(hash, "-2147483648");
+            }
+            value = (value ^ '-') * PRIME;
+            n = -n;
+        }
+        int pos = buf.length;
+        while (n >= 100) {
+            int q = n / 100;
+            int r = n - q * 100;
+            buf[--pos] = DIGIT_ONES[r];
+            buf[--pos] = DIGIT_TENS[r];
+            n = q;
+        }
+        if (n >= 10) {
+            buf[--pos] = DIGIT_ONES[n];
+            buf[--pos] = DIGIT_TENS[n];
+        } else {
+            buf[--pos] = (char) ('0' + n);
+        }
+        for (int i = pos; i < buf.length; i++) {
+            value = (value ^ buf[i]) * PRIME;
+        }
+        return value;
+    }
+
+    private static long foldLong(long hash, long number, char[] buf) {
+        if (number >= Integer.MIN_VALUE && number <= Integer.MAX_VALUE) {
+            return foldInt(hash, (int) number, buf);
+        }
+        if (number == Long.MIN_VALUE) {
+            return fold(hash, "-9223372036854775808");
+        }
+        long value = hash;
+        long n = number;
+        if (n < 0L) {
+            value = (value ^ '-') * PRIME;
+            n = -n;
+        }
+        int pos = buf.length;
+        while (n >= 100L) {
+            long q = n / 100L;
+            int r = (int) (n - q * 100L);
+            buf[--pos] = DIGIT_ONES[r];
+            buf[--pos] = DIGIT_TENS[r];
+            n = q;
+        }
+        int rem = (int) n;
+        if (rem >= 10) {
+            buf[--pos] = DIGIT_ONES[rem];
+            buf[--pos] = DIGIT_TENS[rem];
+        } else {
+            buf[--pos] = (char) ('0' + rem);
+        }
+        for (int i = pos; i < buf.length; i++) {
+            value = (value ^ buf[i]) * PRIME;
+        }
+        return value;
     }
 
     private static int unresolvedOf(List<TypedStep> typed) {
@@ -677,16 +1339,19 @@ public final class CommitLog {
             orderViolations++;
             return typedRefusal(RejectCode.COMMIT_ORDER_VIOLATION, position);
         }
-        FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(batch.worldId(), batch.domainId(),
-            resolved.planSequence(), position);
-        FrozenDeclarations.RangeSeal range = identitySource.range(seat, identity.chunkPos());
-        if (range == null && identitySource.hasRange(seat)) {
-            // The seat published a range this line names no seal of: no entry-path fallback.
-            return typedRefusal(RejectCode.VERSION_MISMATCH, position);
+        FrozenDeclarations.RangeSeal range = null;
+        if (identitySource.hasAnyRange()) {
+            FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(batch.worldId(),
+                batch.domainId(), resolved.planSequence(), position);
+            range = identitySource.range(seat, identity.chunkPos());
+            if (range == null && identitySource.hasRange(seat)) {
+                // The seat published a range this line names no seal of: no entry-path fallback.
+                return typedRefusal(RejectCode.VERSION_MISMATCH, position);
+            }
         }
-        String instance = instanceOf(identity, range);
-        String instanceKey = instanceKeyOf(batch.worldId(), batch.domainId(), identity.instanceId());
-        String held = instanceNamespaces.get(instanceKey);
+        String pairKey = key(batch.worldId(), batch.domainId());
+        InstanceBinding instance = instanceOf(identity, range);
+        InstanceBinding held = lookupInstanceNamespace(pairKey, identity.instanceId());
         if (held != null && !held.equals(instance)) {
             // One instance number names one instance: lifecycle plus artefact or range folds.
             identityCollisions++;
@@ -739,7 +1404,7 @@ public final class CommitLog {
         lastPlanOfRing.put(key(batch.worldId(), batch.domainId()), resolved.planSequence());
         lastPositionOfRing.put(key(batch.worldId(), batch.domainId()), position);
         noteStoredSeat(batch.worldId(), batch.domainId(), resolved.planSequence(), position);
-        instanceNamespaces.put(instanceKey, instance);
+        recordInstanceNamespace(pairKey, identity.instanceId(), instance);
         switch (disposition) {
             case ACCEPTED -> accepted++;
             case MERGED -> merged++;
@@ -783,8 +1448,8 @@ public final class CommitLog {
             crossLogRefusals++;
             return ticketRefusal(RejectCode.COUNTER_MISSING, ticket.position());
         }
-        long[] frozen = heldPlans.get(ringSlot.ticket());
-        if (frozen == null || frozen[0] != ticket.planSequence() || frozen[1] != ticket.position()
+        long frozen = heldPlans.get(ringSlot.ticket());
+        if (frozen == Long.MIN_VALUE || frozen != packedPlace(ticket.planSequence(), ticket.position())
             || !ascending(ticket.batch().worldId(), ticket.batch().domainId(), ticket.planSequence(),
                 ticket.position())
             || holdsAnEarlierPlace(pairKey, ticket.planSequence(), ticket.position())) {
@@ -795,13 +1460,15 @@ public final class CommitLog {
             orderViolations++;
             return ticketRefusal(RejectCode.COMMIT_ORDER_VIOLATION, ticket.position());
         }
-        FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(ticket.batch().worldId(),
-            ticket.batch().domainId(), ticket.planSequence(), ticket.position());
-        FrozenDeclarations.RangeSeal range = identitySource.range(seat,
-            ticket.identity().chunkPos());
-        if (range == null && identitySource.hasRange(seat)) {
-            // The seat published a range and this identity names no seal of its cell.
-            return ticketRefusal(RejectCode.VERSION_MISMATCH, ticket.position());
+        FrozenDeclarations.RangeSeal range = null;
+        if (identitySource.hasAnyRange()) {
+            FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(ticket.batch().worldId(),
+                ticket.batch().domainId(), ticket.planSequence(), ticket.position());
+            range = identitySource.range(seat, ticket.identity().chunkPos());
+            if (range == null && identitySource.hasRange(seat)) {
+                // The seat published a range and this identity names no seal of its cell.
+                return ticketRefusal(RejectCode.VERSION_MISMATCH, ticket.position());
+            }
         }
         EffectStore.CapacityResult finished = effects.finalizeCapacity(ticket.effectSlot(),
             outcome.asEffect(ticket.identity().effectRef()));
@@ -841,8 +1508,8 @@ public final class CommitLog {
         lastPositionOfRing.put(pairKey, ticket.position());
         noteStoredSeat(ticket.batch().worldId(), ticket.batch().domainId(), ticket.planSequence(),
             ticket.position());
-        instanceNamespaces.put(instanceKeyOf(ticket.batch().worldId(), ticket.batch().domainId(),
-            ticket.identity().instanceId()), instanceOf(ticket.identity(), range));
+        recordInstanceNamespace(pairKey, ticket.identity().instanceId(),
+            instanceOf(ticket.identity(), range));
         switch (disposition) {
             case ACCEPTED -> accepted++;
             case MERGED -> merged++;
@@ -858,6 +1525,337 @@ public final class CommitLog {
         ticketStored++;
         watermarks = Math.max(watermarks, ring.depth());
         return new Verdict(true, disposition, null, sequence, ticket.position());
+    }
+
+    /** Records an ordered run of clean tickets for the same pair under one EffectStore batch lock.
+     * Falls back seamlessly to per-ticket {@link #recordTicket} if any row needs special handling. */
+    public List<Verdict> recordTicketBatch(List<CommitTicket> batchTickets,
+                                           List<CommitTicket.Outcome> batchOutcomes) {
+        int count = batchTickets.size();
+        if (count == 0) {
+            return List.of();
+        }
+        if (count == 1 || effects == null || identitySource.hasAnyRange()) {
+            List<Verdict> single = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                single.add(recordTicket(batchTickets.get(i), batchOutcomes.get(i)));
+            }
+            return single;
+        }
+        CommitTicket first = batchTickets.get(0);
+        if (first == null || first.batch() == null) {
+            List<Verdict> fallback = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                fallback.add(recordTicket(batchTickets.get(i), batchOutcomes.get(i)));
+            }
+            return fallback;
+        }
+        String worldId = first.batch().worldId();
+        String domainId = first.batch().domainId();
+        long planSeq = first.planSequence();
+        String pairKey = key(worldId, domainId);
+        // Fast pre-check: all tickets share pair & plan, are strictly ascending, and match held slots.
+        boolean canFastBatch = true;
+        int prevPos = Integer.MIN_VALUE;
+        for (int i = 0; i < count; i++) {
+            CommitTicket t = batchTickets.get(i);
+            CommitTicket.Outcome o = batchOutcomes.get(i);
+            if (t == null || o == null || t.logLifetime() != lifetime
+                || t.effectSlot().storeId() != effects.storeId()
+                || o.rows().size() != t.batch().rows()
+                || t.planSequence() != planSeq
+                || !worldId.equals(t.batch().worldId())
+                || !domainId.equals(t.batch().domainId())) {
+                canFastBatch = false;
+                break;
+            }
+            RingSlot rs = t.ringSlot();
+            RingSlot held = heldSlots.get(rs.ticket());
+            if (held == null || !held.equals(rs) || held.lifetime() != lifetime
+                || held.resetEpoch() != resetEpoch
+                || !worldId.equals(rs.worldId()) || !domainId.equals(rs.domainId())) {
+                canFastBatch = false;
+                break;
+            }
+            int pos = t.position();
+            long packed = packedPlace(planSeq, pos);
+            if (heldPlans.get(rs.ticket()) != packed || pos <= prevPos) {
+                canFastBatch = false;
+                break;
+            }
+            prevPos = pos;
+        }
+        if (canFastBatch) {
+            int firstPos = first.position();
+            if (!ascending(worldId, domainId, planSeq, firstPos)
+                || holdsAnEarlierPlace(pairKey, planSeq, firstPos)) {
+                canFastBatch = false;
+            } else {
+                // Ensure no non-batch held place sits between firstPos and lastPos.
+                HeldPlaceQueue places = heldPlaces.get(pairKey);
+                if (places == null || !places.matchesPrefix(planSeq, batchTickets, count)) {
+                    canFastBatch = false;
+                }
+            }
+        }
+        if (!canFastBatch) {
+            List<Verdict> fallback = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                fallback.add(recordTicket(batchTickets.get(i), batchOutcomes.get(i)));
+            }
+            return fallback;
+        }
+        EffectStore.CapacitySlot[] effectSlots = new EffectStore.CapacitySlot[count];
+        EffectStore.Effect[] terminalEffects = new EffectStore.Effect[count];
+        for (int i = 0; i < count; i++) {
+            CommitTicket t = batchTickets.get(i);
+            effectSlots[i] = t.effectSlot();
+            terminalEffects[i] = batchOutcomes.get(i).asEffect(t.identity().effectRef());
+        }
+        EffectStore.CapacityResult[] finalized = effects.finalizeCapacityBatch(effectSlots,
+            terminalEffects, count);
+        CommitRing ring = ring(worldId, domainId);
+        HeldPlaceQueue places = heldPlaces.get(pairKey);
+        Map<String, Map<Long, BitSet>> byDomain = storedSeats.computeIfAbsent(worldId,
+            k -> new LinkedHashMap<>());
+        Map<Long, BitSet> byPlan = byDomain.computeIfAbsent(domainId, k -> new LinkedHashMap<>());
+        BitSet seats = byPlan.get(planSeq);
+        if (seats == null) {
+            if (!byPlan.isEmpty()) {
+                byPlan.keySet().removeIf(plan -> plan < planSeq);
+            }
+            seats = new BitSet(Math.max(64, prevPos + 1));
+            byPlan.put(planSeq, seats);
+        }
+        InstanceRing nsTable = instanceNamespaces.get(pairKey);
+        if (nsTable == null) {
+            nsTable = new InstanceRing();
+            instanceNamespaces.put(pairKey, nsTable);
+        }
+        List<Verdict> verdicts = new ArrayList<>(count);
+        int consumedCount = 0;
+        int lastStoredPos = -1;
+        boolean clearIfAll = places != null && places.size() == count;
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batchTickets.get(i);
+            CommitTicket.Outcome outcome = batchOutcomes.get(i);
+            EffectStore.CapacityResult finished = finalized[i];
+            if (!finished.admitted()) {
+                clearIfAll = false;
+                integrityFaults++;
+                verdicts.add(ticketRefusal(finished.code() == null ? RejectCode.QUEUE_CAP_EXCEEDED
+                    : finished.code(), ticket.position()));
+                // Stop batch fast-path if a capacity fault occurred; remaining finalized effects
+                // should not happen in normal runs, fall back safely if needed.
+                continue;
+            }
+            CommitTicket.Terminal terminal = outcome.terminal();
+            Entry.Disposition disposition = switch (terminal) {
+                case PUBLISHED -> dispositionOf(ticket.batch().kind());
+                case PARTIAL -> Entry.Disposition.PARTIAL;
+                case FAILED -> Entry.Disposition.DROPPED;
+            };
+            Batch.Kind recordedKind = terminal == CommitTicket.Terminal.FAILED
+                ? Batch.Kind.DROP : ticket.batch().kind();
+            Entry entry = new Entry(++sequence, tickIndex, planSeq, ticket.position(),
+                worldId, domainId, ticket.batch().nodeKey(), 0L,
+                recordedKind, ticket.batch().expectedVersion(),
+                ticket.batch().writeSetDigest(), ticket.batch().rows(), disposition, null, false,
+                ticket.identity());
+            RingSlot ringSlot = ticket.ringSlot();
+            CommitRing.Push push = store(ring, ringSlot.ticket(), entry);
+            if (!push.stored()) {
+                clearIfAll = false;
+                giveBack(ticket.identity().effectRef(), ringSlot);
+                verdicts.add(ticketRefusal(push.code(), ticket.position()));
+                continue;
+            }
+            heldSlots.remove(ringSlot.ticket());
+            long removedPlace = heldPlans.remove(ringSlot.ticket());
+            if (!clearIfAll && removedPlace != Long.MIN_VALUE && places != null) {
+                places.removeExactHead(removedPlace);
+            }
+            consumedCount++;
+            lastStoredPos = ticket.position();
+            seats.set(ticket.position());
+            nsTable.putUnranged(ticket.identity());
+            switch (disposition) {
+                case ACCEPTED -> accepted++;
+                case MERGED -> merged++;
+                case INTENT -> intents++;
+                case PARTIAL -> partial++;
+                case FAULT -> fault++;
+                case RETRIED -> retried++;
+                case DROPPED -> dropped++;
+            }
+            if (ticket.identity().schemaVersion() == SCHEMA_TYPED) {
+                typedStored++;
+            }
+            ticketStored++;
+            verdicts.add(new Verdict(true, disposition, null, sequence, ticket.position()));
+        }
+        if (consumedCount > 0) {
+            if (clearIfAll && consumedCount == count) {
+                heldPlaces.remove(pairKey);
+            } else if (places != null && places.isEmpty()) {
+                heldPlaces.remove(pairKey);
+            }
+            reservationsConsumed += consumedCount;
+            Integer slotCount = slotsByKey.get(pairKey);
+            if (slotCount == null || slotCount <= consumedCount) {
+                slotsByKey.remove(pairKey);
+            } else {
+                slotsByKey.put(pairKey, slotCount - consumedCount);
+            }
+            lowerFloor(pairKey);
+            lastPlanOfRing.put(pairKey, planSeq);
+            lastPositionOfRing.put(pairKey, lastStoredPos);
+            watermarks = Math.max(watermarks, ring.depth());
+        }
+        return verdicts;
+    }
+
+    /** Zero-allocation fast batch recording for an all-PUBLISHED single-pair ascending batch.
+     * Returns false without mutating state if any precondition is not met, so the caller can
+     * transparently fall back to {@link #recordTicketBatch}. */
+    boolean recordTicketBatchPublished(List<CommitTicket> batchTickets,
+                                       List<CommitTicket.Outcome> batchOutcomes) {
+        return recordTicketBatchPublished(batchTickets, batchOutcomes, false);
+    }
+
+    boolean recordTicketBatchPublished(List<CommitTicket> batchTickets,
+                                       List<CommitTicket.Outcome> batchOutcomes,
+                                       boolean consumeImmediately) {
+        int count = batchTickets.size();
+        if (count <= 1 || effects == null || identitySource.hasAnyRange()) {
+            return false;
+        }
+        CommitTicket first = batchTickets.get(0);
+        if (first == null || first.batch() == null || !first.lines().isEmpty()) {
+            return false;
+        }
+        String worldId = first.worldId();
+        String domainId = first.domainId();
+        long planSeq = first.planSequence();
+        long expectedStoreId = effects.storeId();
+        String pairKey = key(worldId, domainId);
+        int prevPos = Integer.MIN_VALUE;
+        for (int i = 0; i < count; i++) {
+            CommitTicket t = batchTickets.get(i);
+            CommitTicket.Outcome o = batchOutcomes.get(i);
+            if (t == null || o == null || o.terminal() != CommitTicket.Terminal.PUBLISHED
+                || !t.lines().isEmpty()
+                || t.logLifetime() != lifetime || t.planSequence() != planSeq
+                || t.ringSlot() == null || t.effectSlot() == null
+                || t.effectSlot().storeId() != expectedStoreId
+                || o.rows().size() != t.batch().rows()
+                || (t.worldId() != worldId && !worldId.equals(t.worldId()))
+                || (t.domainId() != domainId && !domainId.equals(t.domainId()))) {
+                return false;
+            }
+            RingSlot rs = t.ringSlot();
+            RingSlot held = heldSlots.get(rs.ticket());
+            if (held == null || (held != rs && !held.equals(rs)) || held.lifetime() != lifetime
+                || held.resetEpoch() != resetEpoch
+                || (rs.worldId() != worldId && !worldId.equals(rs.worldId()))
+                || (rs.domainId() != domainId && !domainId.equals(rs.domainId()))) {
+                return false;
+            }
+            int pos = t.position();
+            long packed = packedPlace(planSeq, pos);
+            if (heldPlans.get(rs.ticket()) != packed || pos <= prevPos) {
+                return false;
+            }
+            prevPos = pos;
+        }
+        int firstPos = first.position();
+        if (!ascending(worldId, domainId, planSeq, firstPos)
+            || holdsAnEarlierPlace(pairKey, planSeq, firstPos)) {
+            return false;
+        }
+        HeldPlaceQueue places = heldPlaces.get(pairKey);
+        if (places == null || !places.matchesPrefix(planSeq, batchTickets, count)) {
+            return false;
+        }
+        CommitRing ring = ring(worldId, domainId);
+        if (ring.depth() + count > ring.capacity()) {
+            return false;
+        }
+        if (!effects.finalizeCapacityBatchFast(batchTickets, batchOutcomes, count,
+            consumeImmediately)) {
+            return false;
+        }
+        Map<String, Map<Long, BitSet>> byDomain = storedSeats.computeIfAbsent(worldId,
+            k -> new LinkedHashMap<>());
+        Map<Long, BitSet> byPlan = byDomain.computeIfAbsent(domainId, k -> new LinkedHashMap<>());
+        BitSet seats = byPlan.get(planSeq);
+        if (seats == null) {
+            if (!byPlan.isEmpty()) {
+                byPlan.keySet().removeIf(plan -> plan < planSeq);
+            }
+            seats = new BitSet(Math.max(64, prevPos + 1));
+            byPlan.put(planSeq, seats);
+        }
+        InstanceRing nsTable = instanceNamespaces.get(pairKey);
+        if (nsTable == null) {
+            nsTable = new InstanceRing();
+            instanceNamespaces.put(pairKey, nsTable);
+        }
+        boolean clearIfAll = places.size() == count;
+        int lastStoredPos = -1;
+        for (int i = 0; i < count; i++) {
+            CommitTicket ticket = batchTickets.get(i);
+            Batch batch = ticket.batch();
+            Batch.Kind kind = batch.kind();
+            Entry.Disposition disposition = dispositionOf(kind);
+            Identity identity = ticket.identity();
+            int pos = ticket.position();
+            Entry entry = new Entry(++sequence, tickIndex, planSeq, pos,
+                worldId, domainId, batch.nodeKey(), 0L, kind, batch.expectedVersion(),
+                batch.writeSetDigest(), batch.rows(), disposition, null, false, identity);
+            if (!ring.pushFast(entry, lifetime, ringKey)) {
+                throw new IllegalStateException("validated commit ring push failed");
+            }
+            long slotTicket = ticket.ringSlot().ticket();
+            heldSlots.remove(slotTicket);
+            long removedPlace = heldPlans.remove(slotTicket);
+            if (!clearIfAll && removedPlace != Long.MIN_VALUE) {
+                places.removeExactHead(removedPlace);
+            }
+            lastStoredPos = pos;
+            seats.set(pos);
+            nsTable.putUnranged(identity);
+            switch (disposition) {
+                case ACCEPTED -> accepted++;
+                case MERGED -> merged++;
+                case INTENT -> intents++;
+                case PARTIAL -> partial++;
+                case FAULT -> fault++;
+                case RETRIED -> retried++;
+                case DROPPED -> dropped++;
+            }
+            if (identity.schemaVersion() == SCHEMA_TYPED) {
+                typedStored++;
+            }
+            ticketStored++;
+        }
+        if (clearIfAll) {
+            heldPlaces.remove(pairKey);
+        } else if (places.isEmpty()) {
+            heldPlaces.remove(pairKey);
+        }
+        reservationsConsumed += count;
+        Integer slotCount = slotsByKey.get(pairKey);
+        if (slotCount == null || slotCount <= count) {
+            slotsByKey.remove(pairKey);
+        } else {
+            slotsByKey.put(pairKey, slotCount - count);
+        }
+        lowerFloor(pairKey);
+        lastPlanOfRing.put(pairKey, planSeq);
+        lastPositionOfRing.put(pairKey, lastStoredPos);
+        watermarks = Math.max(watermarks, ring.depth());
+        return true;
     }
 
     /** Records one window ticket in seat order, one line per row, each with its own seat, identity,
@@ -910,20 +1908,22 @@ public final class CommitLog {
             crossLogRefusals++;
             return ticketRefusal(RejectCode.COUNTER_MISSING, ticket.position());
         }
-        long[] frozen = heldPlans.get(ringSlot.ticket());
-        if (frozen == null || frozen[0] != ticket.planSequence() || frozen[1] != ticket.position()
+        long frozen = heldPlans.get(ringSlot.ticket());
+        if (frozen == Long.MIN_VALUE || frozen != packedPlace(ticket.planSequence(), ticket.position())
             || !ascending(ticket.batch().worldId(), ticket.batch().domainId(), ticket.planSequence(),
                 ticket.position())
             || holdsAnEarlierPlace(pairKey, ticket.planSequence(), ticket.position())) {
             orderViolations++;
             return ticketRefusal(RejectCode.COMMIT_ORDER_VIOLATION, ticket.position());
         }
-        FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(ticket.batch().worldId(),
-            ticket.batch().domainId(), ticket.planSequence(), ticket.position());
-        FrozenDeclarations.RangeSeal range = identitySource.range(seat,
-            ticket.identity().chunkPos());
-        if (range == null && identitySource.hasRange(seat)) {
-            return ticketRefusal(RejectCode.VERSION_MISMATCH, ticket.position());
+        FrozenDeclarations.RangeSeal range = null;
+        if (identitySource.hasAnyRange()) {
+            FrozenDeclarations.Seat seat = new FrozenDeclarations.Seat(ticket.batch().worldId(),
+                ticket.batch().domainId(), ticket.planSequence(), ticket.position());
+            range = identitySource.range(seat, ticket.identity().chunkPos());
+            if (range == null && identitySource.hasRange(seat)) {
+                return ticketRefusal(RejectCode.VERSION_MISMATCH, ticket.position());
+            }
         }
         RejectCode faultCode = code == null ? RejectCode.COUNTER_MISSING : code;
         Entry entry = new Entry(++sequence, tickIndex, ticket.planSequence(), ticket.position(),
@@ -941,8 +1941,8 @@ public final class CommitLog {
         lastPositionOfRing.put(pairKey, ticket.position());
         noteStoredSeat(ticket.batch().worldId(), ticket.batch().domainId(), ticket.planSequence(),
             ticket.position());
-        instanceNamespaces.put(instanceKeyOf(ticket.batch().worldId(), ticket.batch().domainId(),
-            ticket.identity().instanceId()), instanceOf(ticket.identity(), range));
+        recordInstanceNamespace(pairKey, ticket.identity().instanceId(),
+            instanceOf(ticket.identity(), range));
         fault++;
         ticketStored++;
         watermarks = Math.max(watermarks, ring.depth());
@@ -958,12 +1958,22 @@ public final class CommitLog {
     /** The same question for a range line: the mapping is the lifecycle and the two range folds. */
     public boolean instanceCollision(String worldId, String domainId, Identity identity,
                                      FrozenDeclarations.RangeSeal range) {
-        String held = instanceNamespaces.get(instanceKeyOf(worldId, domainId, identity.instanceId()));
+        InstanceBinding held = lookupInstanceNamespace(key(worldId, domainId), identity.instanceId());
         return held != null && !held.equals(instanceOf(identity, range));
     }
 
-    private String instanceKeyOf(String worldId, String domainId, long instanceId) {
-        return key(worldId, domainId) + "/" + instanceId;
+    private InstanceBinding lookupInstanceNamespace(String pairKey, long instanceId) {
+        InstanceRing table = instanceNamespaces.get(pairKey);
+        return table == null ? null : table.get(instanceId);
+    }
+
+    private void recordInstanceNamespace(String pairKey, long instanceId, InstanceBinding instance) {
+        InstanceRing table = instanceNamespaces.get(pairKey);
+        if (table == null) {
+            table = new InstanceRing();
+            instanceNamespaces.put(pairKey, table);
+        }
+        table.put(instanceId, instance);
     }
 
     /** Holds the freeze, and for a range line the seal, while the line waits unread. */
@@ -1028,9 +2038,10 @@ public final class CommitLog {
         String pairKey = key(worldId, domainId);
         slotsByKey.merge(pairKey, 1, Integer::sum);
         if (plan != null) {
-            heldPlans.put(slot.ticket(), plan);
-            heldPlaces.computeIfAbsent(pairKey, pair -> new Long2IntAVLTreeMap())
-                .addTo(packedPlace(plan[0], (int) plan[1]), 1);
+            long place = packedPlace(plan[0], (int) plan[1]);
+            heldPlans.put(slot.ticket(), place);
+            heldPlaces.computeIfAbsent(pairKey, pair -> new HeldPlaceQueue())
+                .addOne(place);
             raiseFloor(pairKey, plan[0], (int) plan[1]);
         }
         reservationsTaken++;
@@ -1046,36 +2057,81 @@ public final class CommitLog {
         if (positions == null || positions.isEmpty()) {
             return List.of();
         }
-        String pairKey = key(worldId, domainId);
-        CommitRing ring = ring(worldId, domainId);
-        if (freeSlots(ring) < positions.size()) {
+        int len = positions.size();
+        int[] raw = new int[len];
+        for (int i = 0; i < len; i++) {
+            raw[i] = positions.get(i);
+        }
+        RingSlot[] reserved = reserveSlotsArray(worldId, domainId, planSequence, raw, len);
+        if (reserved == null) {
             return null;
         }
-        Long2IntAVLTreeMap places = heldPlaces.get(pairKey);
-        java.util.HashSet<Long> seen = new java.util.HashSet<>();
-        for (int position : positions) {
-            long place = packedPlace(planSequence, position);
-            if (!ascending(worldId, domainId, planSequence, position)
-                || (places != null && places.containsKey(place))
-                || !seen.add(place)) {
+        return java.util.Arrays.asList(reserved);
+    }
+
+    RingSlot[] reserveSlotsArray(String worldId, String domainId, long planSequence,
+                                 int[] positions, int len) {
+        if (len == 0) {
+            return new RingSlot[0];
+        }
+        String pairKey = key(worldId, domainId);
+        CommitRing ring = ring(worldId, domainId);
+        if (freeSlots(ring) < len) {
+            return null;
+        }
+        HeldPlaceQueue places = heldPlaces.get(pairKey);
+        boolean strictlyAscending = true;
+        int prevPosition = Integer.MIN_VALUE;
+        for (int i = 0; i < len; i++) {
+            int pos = positions[i];
+            if (pos <= prevPosition) {
+                strictlyAscending = false;
+                break;
+            }
+            prevPosition = pos;
+        }
+        if (strictlyAscending) {
+            int firstPos = positions[0];
+            if (!ascending(worldId, domainId, planSequence, firstPos)) {
                 return null;
             }
+            if (places != null && !places.isEmpty()
+                && places.lastLongKey() >= packedPlace(planSequence, firstPos)) {
+                for (int i = 0; i < len; i++) {
+                    if (places.containsKey(packedPlace(planSequence, positions[i]))) {
+                        return null;
+                    }
+                }
+            }
+        } else {
+            LongOpenHashSet seen = new LongOpenHashSet(Math.max(16, len * 2));
+            for (int i = 0; i < len; i++) {
+                int position = positions[i];
+                long place = packedPlace(planSequence, position);
+                if (!ascending(worldId, domainId, planSequence, position)
+                    || (places != null && places.containsKey(place))
+                    || !seen.add(place)) {
+                    return null;
+                }
+            }
         }
-        List<RingSlot> slots = new ArrayList<>(positions.size());
-        Long2IntAVLTreeMap tree = heldPlaces.computeIfAbsent(pairKey,
-            pair -> new Long2IntAVLTreeMap());
+        RingSlot[] slots = new RingSlot[len];
+        HeldPlaceQueue tree = heldPlaces.computeIfAbsent(pairKey,
+            pair -> new HeldPlaceQueue());
         int floorPosition = Integer.MAX_VALUE;
-        for (int position : positions) {
+        for (int i = 0; i < len; i++) {
+            int position = positions[i];
             RingSlot slot = new RingSlot(worldId, domainId, ++slotTickets, lifetime, resetEpoch);
+            long place = packedPlace(planSequence, position);
             heldSlots.put(slot.ticket(), slot);
-            heldPlans.put(slot.ticket(), new long[] {planSequence, position});
-            tree.addTo(packedPlace(planSequence, position), 1);
-            slots.add(slot);
+            heldPlans.put(slot.ticket(), place);
+            tree.addOne(place);
+            slots[i] = slot;
             floorPosition = Math.min(floorPosition, position);
         }
-        slotsByKey.merge(pairKey, positions.size(), Integer::sum);
+        slotsByKey.merge(pairKey, len, Integer::sum);
         raiseFloor(pairKey, planSequence, floorPosition);
-        reservationsTaken += positions.size();
+        reservationsTaken += len;
         return slots;
     }
 
@@ -1098,34 +2154,179 @@ public final class CommitLog {
         return planSequence < plan || (planSequence == plan && position <= lastPosition);
     }
 
-    /** Whether one exact seat already carries a stored line. Unlike the pair's watermark this is not
-     * raised by a line at a later place, so a declared prefix is not read as done by a gap. */
-    public boolean seatStored(String worldId, String domainId, long planSequence, int position) {
-        Map<String, Map<Long, Set<Integer>>> byDomain = storedSeats.get(worldId);
+    /** Whether any seat is currently recorded as stored for this exact plan of the pair. */
+    public boolean hasStoredSeatsForPlan(String worldId, String domainId, long planSequence) {
+        Map<String, Map<Long, BitSet>> byDomain = storedSeats.get(worldId);
         if (byDomain == null) {
             return false;
         }
-        Map<Long, Set<Integer>> byPlan = byDomain.get(domainId);
+        Map<Long, BitSet> byPlan = byDomain.get(domainId);
         if (byPlan == null) {
             return false;
         }
-        Set<Integer> seats = byPlan.get(planSequence);
-        return seats != null && seats.contains(position);
+        BitSet seats = byPlan.get(planSequence);
+        return seats != null && !seats.isEmpty();
+    }
+
+    /** Whether one exact seat already carries a stored line. Unlike the pair's watermark this is not
+     * raised by a line at a later place, so a declared prefix is not read as done by a gap. */
+    public boolean seatStored(String worldId, String domainId, long planSequence, int position) {
+        if (position < 0) {
+            return false;
+        }
+        Map<String, Map<Long, BitSet>> byDomain = storedSeats.get(worldId);
+        if (byDomain == null) {
+            return false;
+        }
+        Map<Long, BitSet> byPlan = byDomain.get(domainId);
+        if (byPlan == null) {
+            return false;
+        }
+        BitSet seats = byPlan.get(planSequence);
+        return seats != null && seats.get(position);
     }
 
     /** Records one stored seat and drops the plan history this pair no longer reports into. */
     private void noteStoredSeat(String worldId, String domainId, long planSequence, int position) {
-        Map<Long, Set<Integer>> byPlan = storedSeats
-            .computeIfAbsent(worldId, world -> new LinkedHashMap<>())
-            .computeIfAbsent(domainId, domain -> new LinkedHashMap<>());
-        byPlan.keySet().removeIf(plan -> plan < planSequence);
-        byPlan.computeIfAbsent(planSequence, plan -> new LinkedHashSet<>()).add(position);
+        if (position < 0) {
+            return;
+        }
+        Map<String, Map<Long, BitSet>> byDomain = storedSeats.get(worldId);
+        if (byDomain == null) {
+            byDomain = new LinkedHashMap<>();
+            storedSeats.put(worldId, byDomain);
+        }
+        Map<Long, BitSet> byPlan = byDomain.get(domainId);
+        if (byPlan == null) {
+            byPlan = new LinkedHashMap<>();
+            byDomain.put(domainId, byPlan);
+        }
+        BitSet seats = byPlan.get(planSequence);
+        if (seats == null) {
+            if (!byPlan.isEmpty()) {
+                byPlan.keySet().removeIf(plan -> plan < planSequence);
+            }
+            seats = new BitSet(Math.max(64, position + 1));
+            byPlan.put(planSequence, seats);
+        }
+        seats.set(position);
+    }
+
+    /** Read-only snapshot of one pair's lookup tables during a single inspect batch. */
+    final class BatchPairState {
+        private final InstanceRing instanceRing;
+        private final long maxRecordedInstanceId;
+        private final boolean hasLast;
+        private final long lastPlan;
+        private final int lastPosition;
+        private final HeldPlaceQueue held;
+        private final boolean hasHeld;
+        private final long lastHeldPlace;
+
+        private BatchPairState(InstanceRing instanceRing, Long plan, Integer pos,
+                               HeldPlaceQueue held) {
+            this.instanceRing = instanceRing;
+            this.maxRecordedInstanceId = instanceRing == null
+                ? Long.MIN_VALUE : instanceRing.maxRecordedInstanceId;
+            this.hasLast = plan != null && pos != null;
+            this.lastPlan = this.hasLast ? plan : Long.MIN_VALUE;
+            this.lastPosition = this.hasLast ? pos : Integer.MIN_VALUE;
+            this.held = held;
+            this.hasHeld = held != null && !held.isEmpty();
+            this.lastHeldPlace = this.hasHeld ? held.lastLongKey() : Long.MIN_VALUE;
+        }
+
+        boolean instanceCollides(Identity identity) {
+            if (instanceRing == null) {
+                return false;
+            }
+            long id = identity.instanceId();
+            if (id > maxRecordedInstanceId) {
+                return false;
+            }
+            InstanceBinding existing = instanceRing.get(id);
+            return existing != null && !existing.matchesUnranged(identity);
+        }
+
+        boolean placeAscending(long planSequence, int position) {
+            if (!hasLast || planSequence > lastPlan) {
+                return true;
+            }
+            return planSequence == lastPlan && position >= lastPosition;
+        }
+
+        boolean placeSpent(long planSequence, int position) {
+            if (!hasLast) {
+                return false;
+            }
+            return planSequence < lastPlan || (planSequence == lastPlan && position <= lastPosition);
+        }
+
+        long maxRecordedInstanceId() {
+            return maxRecordedInstanceId;
+        }
+
+        boolean hasHeldAtOrAfter(long planSequence, int firstPosition) {
+            return hasHeld && (firstPosition < 0
+                || packedPlace(planSequence, firstPosition) <= lastHeldPlace);
+        }
+
+        boolean placeHeld(long planSequence, int position) {
+            if (!hasHeld) {
+                return false;
+            }
+            long place = packedPlace(planSequence, position);
+            return place <= lastHeldPlace && held.containsKey(place);
+        }
+    }
+
+    BatchPairState batchPairState(String worldId, String domainId) {
+        String pairKey = key(worldId, domainId);
+        return new BatchPairState(instanceNamespaces.get(pairKey), lastPlanOfRing.get(pairKey),
+            lastPositionOfRing.get(pairKey), heldPlaces.get(pairKey));
+    }
+
+    boolean placesRunnableBatch(String worldId, String domainId, long planSequence,
+                                List<CommitTicket> batch) {
+        long[] floor = reservedFloors.get(key(worldId, domainId));
+        if (floor == null) {
+            return true;
+        }
+        if (floor[0] != planSequence) {
+            return false;
+        }
+        long floorPos = floor[1];
+        boolean overlap = overlappingBegins;
+        for (int i = 0; i < batch.size(); i++) {
+            int pos = batch.get(i).position();
+            if (pos != floorPos && !(overlap && floorPos < pos)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** O(1) runnability check for a strictly ascending batch starting at {@code firstPos}. */
+    boolean placesRunnableAscending(String worldId, String domainId, long planSequence,
+                                    int firstPos, int count) {
+        long[] floor = reservedFloors.get(key(worldId, domainId));
+        if (floor == null) {
+            return true;
+        }
+        if (floor[0] != planSequence) {
+            return false;
+        }
+        long floorPos = floor[1];
+        if (overlappingBegins) {
+            return firstPos >= floorPos;
+        }
+        return count == 1 && firstPos == floorPos;
     }
 
     /** Whether a reservation of the pair already holds this place. A seat is handed out once, so a
      * second reservation for the same place would run an effect whose line the log cannot take. */
     public boolean placeHeld(String worldId, String domainId, long planSequence, int position) {
-        Long2IntAVLTreeMap places = heldPlaces.get(key(worldId, domainId));
+        HeldPlaceQueue places = heldPlaces.get(key(worldId, domainId));
         return places != null && places.containsKey(packedPlace(planSequence, position));
     }
 
@@ -1265,19 +2466,28 @@ public final class CommitLog {
 
     private void raiseFloor(String key, long planSequence, int position) {
         long[] floor = reservedFloors.get(key);
-        if (floor == null || planSequence < floor[0]
-            || (planSequence == floor[0] && position < floor[1])) {
+        if (floor == null) {
             reservedFloors.put(key, new long[] {planSequence, position});
+        } else if (planSequence < floor[0]
+            || (planSequence == floor[0] && position < floor[1])) {
+            floor[0] = planSequence;
+            floor[1] = position;
         }
     }
 
     private void lowerFloor(String key) {
-        Long2IntAVLTreeMap places = heldPlaces.get(key);
+        HeldPlaceQueue places = heldPlaces.get(key);
         if (places == null || places.isEmpty()) {
             reservedFloors.remove(key);
         } else {
             long first = places.firstLongKey();
-            reservedFloors.put(key, new long[] {first >> 32, (int) first});
+            long[] floor = reservedFloors.get(key);
+            if (floor == null) {
+                reservedFloors.put(key, new long[] {first >> 32, (int) first});
+            } else {
+                floor[0] = first >> 32;
+                floor[1] = (int) first;
+            }
         }
     }
 
@@ -1318,16 +2528,11 @@ public final class CommitLog {
         } else {
             slotsByKey.put(key, count - 1);
         }
-        long[] plan = heldPlans.remove(held.ticket());
-        if (plan != null) {
-            Long2IntAVLTreeMap places = heldPlaces.get(key);
+        long place = heldPlans.remove(held.ticket());
+        if (place != Long.MIN_VALUE) {
+            HeldPlaceQueue places = heldPlaces.get(key);
             if (places != null) {
-                long place = packedPlace(plan[0], (int) plan[1]);
-                // addTo answers the value before the change, so a place that was held once is
-                // dropped when the old count is one and left in place while another slot holds it.
-                if (places.addTo(place, -1) <= 1) {
-                    places.remove(place);
-                }
+                places.removeOne(place);
                 if (places.isEmpty()) {
                     heldPlaces.remove(key);
                 }
@@ -1394,25 +2599,19 @@ public final class CommitLog {
             RangeDigests.statusMapDigest(range.statuses()));
     }
 
-    /** The lifecycle of a versioned line: the owner, the lifetime and the reset generation of both
-     * namespaces. The thread column is a diagnostic and is not part of it. */
-    private static String lifecycleKeyOf(Identity identity) {
-        return identity.producer().lifecycleKey() + "|" + identity.controller().lifecycleKey();
-    }
-
     /** One instance number names one instance in one log: its lifecycle, the chunk it publishes and
-     * the state it publishes there. The same instance met on another thread is the same instance. */
-    private static String instanceOf(Identity identity) {
-        return lifecycleKeyOf(identity) + "|" + identity.chunkPos() + "|" + identity.targetStatus();
-    }
-
-    /** The same mapping for a range line: lifecycle plus both range folds. */
-    private static String instanceOf(Identity identity, FrozenDeclarations.RangeSeal range) {
+     * the state it publishes there (or the range folds for a range line). */
+    private static InstanceBinding instanceOf(Identity identity, FrozenDeclarations.RangeSeal range) {
+        CommitNamespaces.Namespace prod = identity.producer();
+        CommitNamespaces.Namespace ctrl = identity.controller();
         if (range == null) {
-            return instanceOf(identity);
+            return new InstanceBinding(prod.ownerId(), prod.lifetime(), prod.resetEpoch(),
+                ctrl.ownerId(), ctrl.lifetime(), ctrl.resetEpoch(),
+                identity.chunkPos(), identity.targetStatus(), null, null);
         }
-        return lifecycleKeyOf(identity) + "|" + range.spaceDigest() + "|"
-            + range.statusMapDigest();
+        return new InstanceBinding(prod.ownerId(), prod.lifetime(), prod.resetEpoch(),
+            ctrl.ownerId(), ctrl.lifetime(), ctrl.resetEpoch(),
+            0L, null, range.spaceDigest(), range.statusMapDigest());
     }
 
     private static Entry.Disposition dispositionOf(Batch.Kind kind) {

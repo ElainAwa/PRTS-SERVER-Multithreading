@@ -16,7 +16,7 @@ public final class OwnerScale {
     public static final int ROW_MAX = 16384;
 
     /** Bound of the worker pool on this path. */
-    public static final int WORKER_MAX = 24;
+    public static final int WORKER_MAX = 32;
 
     /** Bound of the worker queue depth while the scale path is on. */
     public static final int QUEUE_CAP_MAX = 4096;

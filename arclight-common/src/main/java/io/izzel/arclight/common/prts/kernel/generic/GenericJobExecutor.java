@@ -61,6 +61,11 @@ public final class GenericJobExecutor {
         this.account = account;
     }
 
+    /** The declared queue bound of the backing worker pool, or zero when no pool is attached. */
+    public int poolQueueCap() {
+        return pool == null ? 0 : pool.spec().queueCap();
+    }
+
     /** One accepted graph execution: all node handles, including nodes not submitted yet. */
     public record Execution(ExecutionCohort cohort, List<WorkerPool.GenericHandle> handles) {
         public Execution {
@@ -619,11 +624,9 @@ public final class GenericJobExecutor {
             throw new IllegalArgumentException("a connected node needs a cohort execution");
         }
         String unitId = WorkAccount.unitId(node.key(), node.logicalUpdateOrdinal());
-        if (account != null) {
-            account.offerSeated(new WorkAccount.Unit(unitId, node.key(), node.worldId(),
+        WorkAccount.Handle accountHandle = account == null ? null
+            : account.offerSeatedReady(new WorkAccount.Unit(unitId, node.key(), node.worldId(),
                 node.domainId()), planSequence, tickIndex, node.position());
-            account.markReady(unitId);
-        }
         AtomicBoolean effectPossible = new AtomicBoolean();
         AtomicBoolean cancelled = new AtomicBoolean();
         GenericCancel token = new GenericCancel() {
@@ -648,9 +651,13 @@ public final class GenericJobExecutor {
             }
         };
         WorkerPool.GenericHandle handle = pool.submitGeneric(
-            ignored -> runSingle(node, unitId, body, effectPossible), token);
+            ignored -> runSingle(node, unitId, accountHandle, body, effectPossible), token);
         if (handle == null && account != null) {
-            if (account.close(unitId, WorkAccount.Outcome.REJECTED_BEFORE_EFFECT,
+            if (accountHandle != null) {
+                account.finishSingle(accountHandle, 0.0, 0.0, true,
+                    WorkAccount.Outcome.REJECTED_BEFORE_EFFECT,
+                    RejectCode.QUEUE_CAP_EXCEEDED.text());
+            } else if (account.close(unitId, WorkAccount.Outcome.REJECTED_BEFORE_EFFECT,
                 RejectCode.QUEUE_CAP_EXCEEDED.text())) {
                 account.settle();
             }
@@ -658,10 +665,14 @@ public final class GenericJobExecutor {
         return handle;
     }
 
-    private void runSingle(JobGraph.Node node, String unitId, Runnable body,
-                           AtomicBoolean effectPossible) {
+    private void runSingle(JobGraph.Node node, String unitId, WorkAccount.Handle accountHandle,
+                           Runnable body, AtomicBoolean effectPossible) {
         if (account != null) {
-            account.markRunning(unitId);
+            if (accountHandle != null) {
+                account.markRunning(accountHandle);
+            } else {
+                account.markRunning(unitId);
+            }
         }
         boolean meterCpu = metering != null || account != null;
         long wallStarted = System.nanoTime();
@@ -688,10 +699,6 @@ public final class GenericJobExecutor {
             }
             return;
         }
-        account.meter(unitId, wallMs, cpuMs);
-        if (failure == null && account.bucket(unitId) == WorkAccount.Bucket.WAIT_RESULT) {
-            return;
-        }
         WorkAccount.Outcome outcome;
         String code;
         if (failure != null) {
@@ -705,8 +712,16 @@ public final class GenericJobExecutor {
             outcome = WorkAccount.Outcome.DONE;
             code = "";
         }
-        if (account.close(unitId, outcome, code)) {
-            account.settle();
+        if (accountHandle != null) {
+            account.finishSingle(accountHandle, wallMs, cpuMs, failure != null, outcome, code);
+        } else {
+            account.meter(unitId, wallMs, cpuMs);
+            if (failure == null && account.bucket(unitId) == WorkAccount.Bucket.WAIT_RESULT) {
+                return;
+            }
+            if (account.close(unitId, outcome, code)) {
+                account.settle();
+            }
         }
         if (failure != null) {
             throw singleFailure(failure);

@@ -22,10 +22,12 @@ public final class OwnerRegistry {
 
     private static final WriteLevel[] WRITE_LEVELS = WriteLevel.values();
 
-    private final Map<OwnershipDomain, OwnerToken> tokens = new ConcurrentHashMap<>();
-    private final Map<OwnershipDomain, Set<ReadLease>> readers = new java.util.HashMap<>();
+    private final Map<OwnershipDomain, OwnerToken> tokens = new ConcurrentHashMap<>(64);
+    private final Map<OwnershipDomain, Object> readers = new java.util.HashMap<>(64);
+    private ReadLease activeSingleReadLease;
     private final Map<String, Integer> worldReaderCounts = new java.util.HashMap<>();
     private final Map<String, Long> readerEpochs = new java.util.HashMap<>();
+    private int nonObjectReaderCount;
     private volatile boolean readersPresent;
 
     /** A scoped shared read. A write-wave handoff removes only its declared write domains from
@@ -37,10 +39,18 @@ public final class OwnerRegistry {
         private final Set<OwnershipDomain> held;
         private boolean closed;
 
+        private ReadLease(List<OwnershipDomain> domains, Set<OwnershipDomain> held, long worldEpoch) {
+            this.domains = domains;
+            this.worldEpoch = worldEpoch;
+            this.held = held;
+        }
+
         private ReadLease(List<OwnershipDomain> domains, long worldEpoch) {
             this.domains = domains;
             this.worldEpoch = worldEpoch;
-            this.held = new java.util.LinkedHashSet<>(domains);
+            Set<OwnershipDomain> copy = new java.util.HashSet<>(Math.max(16, domains.size() * 2));
+            copy.addAll(domains);
+            this.held = copy;
         }
 
         OwnerRegistry owner() {
@@ -60,17 +70,69 @@ public final class OwnerRegistry {
             synchronized (OwnerRegistry.this) {
                 if (closed) return;
                 closed = true;
-                for (OwnershipDomain domain : new java.util.ArrayList<>(held)) {
-                    removeRead(this, domain);
+                if (activeSingleReadLease == this) {
+                    activeSingleReadLease = null;
+                    held.clear();
+                    worldReaderCounts.clear();
+                    readerEpochs.clear();
+                    nonObjectReaderCount = 0;
+                    readersPresent = !readers.isEmpty();
+                    return;
                 }
-                held.clear();
+                if (activeSingleReadLease != null) {
+                    materializeSingleReadLease();
+                }
+                if (!held.isEmpty()) {
+                    for (OwnershipDomain domain : new java.util.ArrayList<>(held)) {
+                        removeRead(this, domain);
+                    }
+                    held.clear();
+                }
             }
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private void materializeSingleReadLease() {
+        ReadLease lease = activeSingleReadLease;
+        if (lease == null) {
+            return;
+        }
+        activeSingleReadLease = null;
+        for (OwnershipDomain domain : lease.held) {
+            Object existing = readers.get(domain);
+            if (existing == null) {
+                readers.put(domain, lease);
+            } else if (existing instanceof ReadLease prior) {
+                Set<ReadLease> set = new HashSet<>(4);
+                set.add(prior);
+                set.add(lease);
+                readers.put(domain, set);
+            } else {
+                ((Set<ReadLease>) existing).add(lease);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     private void removeRead(ReadLease lease, OwnershipDomain domain) {
-        Set<ReadLease> held = readers.get(domain);
-        if (held != null && held.remove(lease)) {
+        Object held = readers.get(domain);
+        boolean removed = false;
+        if (held == lease) {
+            readers.remove(domain);
+            removed = true;
+        } else if (held instanceof Set<?> set) {
+            if (((Set<ReadLease>) set).remove(lease)) {
+                removed = true;
+                if (set.isEmpty()) {
+                    readers.remove(domain);
+                }
+            }
+        }
+        if (removed) {
+            if (domain.level() != WriteLevel.OBJECT && nonObjectReaderCount > 0) {
+                nonObjectReaderCount--;
+            }
             int remaining = worldReaderCounts.getOrDefault(domain.worldId(), 0) - 1;
             if (remaining <= 0) {
                 worldReaderCounts.remove(domain.worldId());
@@ -79,7 +141,6 @@ public final class OwnerRegistry {
                 worldReaderCounts.put(domain.worldId(), remaining);
             }
         }
-        if (held != null && held.isEmpty()) readers.remove(domain);
         if (readers.isEmpty()) readersPresent = false;
     }
 
@@ -96,84 +157,273 @@ public final class OwnerRegistry {
         if (leases == null || leases.isEmpty() || candidates == null || candidates.isEmpty()) {
             return null;
         }
-        Map<OwnershipDomain, OwnerToken> byDomain = new java.util.LinkedHashMap<>();
-        for (OwnerToken candidate : candidates) {
+        ReadLease singleLease = leases.size() == 1 ? leases.get(0) : null;
+        Set<ReadLease> leaseSet = singleLease == null ? new HashSet<>(leases) : null;
+        int cLen = candidates.size();
+        List<OwnershipDomain> leaseDomains = singleLease != null
+            && singleLease.domains.size() == cLen ? singleLease.domains : null;
+        boolean fastSingleRead = singleLease != null && activeSingleReadLease == singleLease
+            && readers.isEmpty() && !singleLease.closed && singleLease.owner() == this
+            && nonObjectReaderCount == 0 && leaseDomains != null
+            && singleLease.held.size() == cLen && singleLease.worldEpoch > 0L;
+        it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<OwnershipDomain, OwnerToken> byDomain =
+            new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(Math.max(16, cLen), 0.5f);
+        OwnershipDomain[] domainOrder = new OwnershipDomain[cLen];
+        OwnerToken[] tokenOrder = new OwnerToken[cLen];
+        for (int ci = 0; ci < cLen; ci++) {
+            OwnerToken candidate = candidates.get(ci);
             if (candidate == null || candidate.holderKind() == null
                 || candidate.holderKind() == HolderKind.UNREGISTERED
-                || candidate.worldId() == null || candidate.domainId() == null
-                || candidate.domainId().isBlank()
-                || candidate.holderSiteId() == null || candidate.holderSiteId().isBlank()
+                || candidate.worldId() == null || isBlankFast(candidate.domainId())
+                || isBlankFast(candidate.holderSiteId())
                 || candidate.expectedVersion() <= 0L || candidate.worldEpoch() <= 0L
                 || candidate.epoch() <= 0L || candidate.planSequence() <= 0L
-                || (candidate.expireTick() > 0L && candidate.expireTick() <= candidate.holdStartTick())
-                || byDomain.putIfAbsent(candidate.domain(), candidate) != null) {
+                || (candidate.expireTick() > 0L && candidate.expireTick() <= candidate.holdStartTick())) {
                 return null;
             }
+            OwnershipDomain cachedDomain = null;
+            if (leaseDomains != null) {
+                OwnershipDomain probe = leaseDomains.get(ci);
+                if (probe.level() == candidate.level()
+                    && (probe.domainId() == candidate.domainId()
+                        || probe.domainId().equals(candidate.domainId()))
+                    && (probe.worldId() == candidate.worldId()
+                        || probe.worldId().equals(candidate.worldId()))) {
+                    cachedDomain = probe;
+                }
+            }
+            if (fastSingleRead && (cachedDomain == null || cachedDomain.level() != WriteLevel.OBJECT
+                || singleLease.worldEpoch != candidate.worldEpoch())) {
+                fastSingleRead = false;
+            }
+            OwnershipDomain key = cachedDomain != null ? cachedDomain : candidate.domain();
+            if (byDomain.putIfAbsent(key, candidate) != null) {
+                return null;
+            }
+            domainOrder[ci] = key;
+            tokenOrder[ci] = candidate;
         }
-        for (var entry : byDomain.entrySet()) {
-            OwnershipDomain domain = entry.getKey();
-            OwnerToken candidate = entry.getValue();
-            boolean covered = false;
-            for (WriteLevel level : WRITE_LEVELS) {
-                Set<ReadLease> levelReaders = readers.get(
-                    new OwnershipDomain(domain.worldId(), level, domain.domainId()));
-                if (levelReaders == null || levelReaders.isEmpty()) {
-                    continue;
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
+        if (!fastSingleRead && activeSingleReadLease != null) {
+            materializeSingleReadLease();
+        }
+        boolean tokensEmpty = tokens.isEmpty();
+        boolean isolatedEmpty = isolated.isEmpty();
+        boolean objectOnlyReaders = nonObjectReaderCount == 0;
+        String cachedWorld = null;
+        long cachedLiveEpoch = 0L;
+        for (int ci = 0; ci < cLen; ci++) {
+            OwnershipDomain domain = domainOrder[ci];
+            OwnerToken candidate = tokenOrder[ci];
+            if (!fastSingleRead) {
+                boolean covered = false;
+                if (objectOnlyReaders && domain.level() == WriteLevel.OBJECT) {
+                    Object levelReaders = readers.get(domain);
+                    if (levelReaders instanceof ReadLease lease) {
+                        boolean inLeases = singleLease != null
+                            ? lease == singleLease : leaseSet.contains(lease);
+                        if (lease.owner() != this || lease.closed || !inLeases
+                            || !lease.held.contains(domain)
+                            || lease.worldEpoch <= 0L || lease.worldEpoch != candidate.worldEpoch()) {
+                            return null;
+                        }
+                        covered = true;
+                    } else if (levelReaders instanceof Set<?> set && !set.isEmpty()) {
+                        long epoch = 0L;
+                        for (Object item : set) {
+                            ReadLease lease = (ReadLease) item;
+                            boolean inLeases = singleLease != null
+                                ? lease == singleLease : leaseSet.contains(lease);
+                            if (lease.owner() != this || lease.closed || !inLeases
+                                || !lease.held.contains(domain)) {
+                                return null;
+                            }
+                            if (epoch != 0L && epoch != lease.worldEpoch) {
+                                return null;
+                            }
+                            epoch = lease.worldEpoch;
+                        }
+                        if (epoch <= 0L || epoch != candidate.worldEpoch()) {
+                            return null;
+                        }
+                        covered = true;
+                    }
+                } else {
+                    for (WriteLevel level : WRITE_LEVELS) {
+                        OwnershipDomain probe = level == domain.level()
+                            ? domain : new OwnershipDomain(domain.worldId(), level, domain.domainId());
+                        Object levelReaders = readers.get(probe);
+                        if (levelReaders == null
+                            || (levelReaders instanceof Set<?> s && s.isEmpty())) {
+                            continue;
+                        }
+                        if (level != domain.level()) {
+                            return null;
+                        }
+                        if (levelReaders instanceof ReadLease lease) {
+                            boolean inLeases = singleLease != null
+                                ? lease == singleLease : leaseSet.contains(lease);
+                            if (lease.owner() != this || lease.closed || !inLeases
+                                || !lease.held.contains(domain)
+                                || lease.worldEpoch <= 0L || lease.worldEpoch != candidate.worldEpoch()) {
+                                return null;
+                            }
+                            covered = true;
+                        } else if (levelReaders instanceof Set<?> set) {
+                            long epoch = 0L;
+                            for (Object item : set) {
+                                ReadLease lease = (ReadLease) item;
+                                boolean inLeases = singleLease != null
+                                    ? lease == singleLease : leaseSet.contains(lease);
+                                if (lease.owner() != this || lease.closed || !inLeases
+                                    || !lease.held.contains(domain)) {
+                                    return null;
+                                }
+                                if (epoch != 0L && epoch != lease.worldEpoch) {
+                                    return null;
+                                }
+                                epoch = lease.worldEpoch;
+                            }
+                            if (epoch <= 0L || epoch != candidate.worldEpoch()) {
+                                return null;
+                            }
+                            covered = true;
+                        }
+                    }
                 }
-                if (level != domain.level()) {
+                if (!covered) {
                     return null;
                 }
-                long epoch = 0L;
-                for (ReadLease lease : levelReaders) {
-                    if (lease.owner() != this || lease.closed || !leases.contains(lease)
-                        || !lease.held.contains(domain)) {
-                        return null;
-                    }
-                    if (epoch != 0L && epoch != lease.worldEpoch) {
-                        return null;
-                    }
-                    epoch = lease.worldEpoch;
-                }
-                if (epoch <= 0L || epoch != candidate.worldEpoch()) {
-                    return null;
-                }
-                covered = true;
             }
-            if (!covered) {
-                return null;
+            long live;
+            if (domain.worldId() == cachedWorld || domain.worldId().equals(cachedWorld)) {
+                live = cachedLiveEpoch;
+            } else {
+                cachedWorld = domain.worldId();
+                live = worldEpochOf(cachedWorld);
+                cachedLiveEpoch = live;
             }
-            long live = worldEpochOf(domain.worldId());
             if (live <= 0L || live != candidate.worldEpoch()) {
                 return null;
             }
-            Long retiredEpoch = retired.get(domain);
-            if (retiredEpoch != null && candidate.epoch() <= retiredEpoch) {
-                return null;
-            }
-            if (isIsolated(domain.worldId(), domain.domainId()) || tokens.containsKey(domain)) {
-                return null;
-            }
-            for (WriteLevel level : WRITE_LEVELS) {
-                if (level != domain.level() && tokens.containsKey(
-                    new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
+            if (candidate.epoch() <= maxRetiredEpoch) {
+                long retiredEpoch = retired.getLong(domain);
+                if (retiredEpoch != Long.MIN_VALUE && candidate.epoch() <= retiredEpoch) {
                     return null;
                 }
             }
-        }
-        for (OwnershipDomain domain : byDomain.keySet()) {
-            for (ReadLease lease : new java.util.ArrayList<>(readers.getOrDefault(domain, Set.of()))) {
-                if (leases.contains(lease) && lease.held.remove(domain)) {
-                    removeRead(lease, domain);
+            if ((!isolatedEmpty && isIsolated(domain.worldId(), domain.domainId()))
+                || (!tokensEmpty && tokens.containsKey(domain))) {
+                return null;
+            }
+            if (!tokensEmpty) {
+                for (WriteLevel level : WRITE_LEVELS) {
+                    if (level != domain.level() && tokens.containsKey(
+                        new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
+                        return null;
+                    }
                 }
             }
         }
-        List<OwnerToken> installed = new java.util.ArrayList<>(byDomain.values());
-        for (OwnerToken token : installed) {
-            tokens.put(token.domain(), token);
-            pinned.put(token.domain(), token.epoch());
-            acquired.incrementAndGet();
+        if (fastSingleRead) {
+            activeSingleReadLease = null;
+            singleLease.held.clear();
+            worldReaderCounts.clear();
+            readerEpochs.clear();
+            nonObjectReaderCount = 0;
+            readersPresent = false;
+        } else if (singleLease != null) {
+            if (singleLease.held.size() == cLen && readers.size() == cLen) {
+                readers.clear();
+                singleLease.held.clear();
+                worldReaderCounts.clear();
+                readerEpochs.clear();
+                nonObjectReaderCount = 0;
+                readersPresent = false;
+            } else {
+                int removedFromWorld = 0;
+                String batchWorld = null;
+                boolean singleWorld = true;
+                for (int ci = 0; ci < cLen; ci++) {
+                    OwnershipDomain domain = domainOrder[ci];
+                    Object domainReaders = readers.get(domain);
+                    boolean removed = false;
+                    if (domainReaders == singleLease) {
+                        if (singleLease.held.remove(domain)) {
+                            readers.remove(domain);
+                            removed = true;
+                        }
+                    } else if (domainReaders instanceof Set<?> set && !set.isEmpty()) {
+                        @SuppressWarnings("unchecked")
+                        Set<ReadLease> typed = (Set<ReadLease>) set;
+                        if (typed.remove(singleLease) && singleLease.held.remove(domain)) {
+                            if (typed.isEmpty()) {
+                                readers.remove(domain);
+                            }
+                            removed = true;
+                        }
+                    }
+                    if (removed) {
+                        if (domain.level() != WriteLevel.OBJECT && nonObjectReaderCount > 0) {
+                            nonObjectReaderCount--;
+                        }
+                        if (batchWorld == null) {
+                            batchWorld = domain.worldId();
+                            removedFromWorld = 1;
+                        } else if (singleWorld && batchWorld.equals(domain.worldId())) {
+                            removedFromWorld++;
+                        } else {
+                            if (singleWorld) {
+                                decrementWorldReaderCount(batchWorld, removedFromWorld);
+                                singleWorld = false;
+                            }
+                            decrementWorldReaderCount(domain.worldId(), 1);
+                        }
+                    }
+                }
+                if (singleWorld && batchWorld != null && removedFromWorld > 0) {
+                    decrementWorldReaderCount(batchWorld, removedFromWorld);
+                }
+                if (readers.isEmpty()) {
+                    readersPresent = false;
+                }
+            }
+        } else {
+            for (int ci = 0; ci < cLen; ci++) {
+                OwnershipDomain domain = domainOrder[ci];
+                Object domainReaders = readers.get(domain);
+                if (domainReaders instanceof ReadLease lease) {
+                    if (leaseSet.contains(lease) && lease.held.remove(domain)) {
+                        removeRead(lease, domain);
+                    }
+                } else if (domainReaders instanceof Set<?> set && !set.isEmpty()) {
+                    for (Object item : new java.util.ArrayList<>(set)) {
+                        ReadLease lease = (ReadLease) item;
+                        if (leaseSet.contains(lease) && lease.held.remove(domain)) {
+                            removeRead(lease, domain);
+                        }
+                    }
+                }
+            }
         }
-        return new WriteWaveRetention(this, installed);
+        Map<OwnershipDomain, OwnerToken> immutableByDomain =
+            java.util.Collections.unmodifiableMap(byDomain);
+        boolean useWaveMap = tokens.isEmpty() && activeWaveTokens == null
+            && activeWavePin == null && pinned.isEmpty();
+        if (useWaveMap) {
+            activeWaveTokens = immutableByDomain;
+            activeWavePin = immutableByDomain;
+        } else {
+            for (int ci = 0; ci < cLen; ci++) {
+                tokens.put(domainOrder[ci], tokenOrder[ci]);
+                pinned.put(domainOrder[ci], tokenOrder[ci].epoch());
+            }
+        }
+        acquired.addAndGet(cLen);
+        return new WriteWaveRetention(this, java.util.Arrays.asList(tokenOrder),
+            immutableByDomain, domainOrder, tokenOrder);
     }
 
     /** The exclusive right over one wave's declared write domains, holding the real candidate
@@ -186,16 +436,21 @@ public final class OwnerRegistry {
         private final OwnerRegistry registry;
         private final List<OwnerToken> tokens;
         private final Map<OwnershipDomain, OwnerToken> byDomain;
-        private State state = State.ACTIVE;
-        private boolean faultMarked;
+        private final OwnershipDomain[] domainOrder;
+        private final OwnerToken[] tokenOrder;
+        private final Set<OwnershipDomain> isolatedDomains = ConcurrentHashMap.newKeySet();
+        private final Set<OwnershipDomain> releasedDomains = ConcurrentHashMap.newKeySet();
+        private volatile State state = State.ACTIVE;
+        private volatile boolean faultMarked;
 
-        private WriteWaveRetention(OwnerRegistry registry, List<OwnerToken> tokens) {
+        private WriteWaveRetention(OwnerRegistry registry, List<OwnerToken> tokens,
+                                   Map<OwnershipDomain, OwnerToken> byDomain,
+                                   OwnershipDomain[] domainOrder, OwnerToken[] tokenOrder) {
             this.registry = registry;
-            this.tokens = List.copyOf(tokens);
-            this.byDomain = new java.util.LinkedHashMap<>();
-            for (OwnerToken token : tokens) {
-                byDomain.put(token.domain(), token);
-            }
+            this.tokens = java.util.Collections.unmodifiableList(tokens);
+            this.byDomain = byDomain;
+            this.domainOrder = domainOrder;
+            this.tokenOrder = tokenOrder;
         }
 
         /** The exact candidate tokens this wave installed, in declaration order. */
@@ -215,39 +470,110 @@ public final class OwnerRegistry {
             faultMarked = true;
             if (state == State.ACTIVE) {
                 for (OwnerToken token : tokens) {
+                    if (releasedDomains.contains(token.domain())
+                        || isolatedDomains.contains(token.domain())) {
+                        continue;
+                    }
                     if (!registry.isolate(token)) {
                         state = State.FAILED;
+                    } else {
+                        isolatedDomains.add(token.domain());
                     }
                 }
             }
         }
 
+        /** Isolates only the specified declared domain after a single-actor partial fault without
+         * poisoning unrelated healthy sibling actors in the same parallel write wave. */
+        public synchronized boolean isolateDomain(OwnershipDomain domain) {
+            if (domain == null) {
+                return false;
+            }
+            OwnerToken token = byDomain.get(domain);
+            if (token == null || releasedDomains.contains(domain)) {
+                return false;
+            }
+            if (isolatedDomains.contains(domain)) {
+                return true;
+            }
+            if (!registry.isolate(token)) {
+                state = State.FAILED;
+                return false;
+            }
+            isolatedDomains.add(domain);
+            return true;
+        }
+
+        /** Releases only the specified declared domain once its terminal has been archived. */
+        public synchronized boolean releaseDomain(OwnershipDomain domain) {
+            if (domain == null) {
+                return false;
+            }
+            if (releasedDomains.contains(domain)) {
+                return true;
+            }
+            if (state != State.ACTIVE || faultMarked || isolatedDomains.contains(domain)) {
+                return false;
+            }
+            OwnerToken token = byDomain.get(domain);
+            if (token == null) {
+                return false;
+            }
+            if (!registry.release(token)) {
+                registry.isolate(token);
+                isolatedDomains.add(domain);
+                state = State.FAILED;
+                return false;
+            }
+            releasedDomains.add(domain);
+            return true;
+        }
+
+        /** Whether this specific domain has been isolated by a partial fault. */
+        public boolean isDomainIsolated(OwnershipDomain domain) {
+            return faultMarked || (domain != null && isolatedDomains.contains(domain));
+        }
+
+        /** Whether any individual domain in this wave was isolated. */
+        public boolean hasIsolatedDomains() {
+            return faultMarked || !isolatedDomains.isEmpty();
+        }
+
         /** Whether a partial effect was observed for this wave component. */
-        public synchronized boolean faultMarked() {
+        public boolean faultMarked() {
             return faultMarked;
         }
 
         /** Whether this wave may still lend the domain for a write; a faulted wave never does. */
-        public synchronized boolean coversWrite(OwnershipDomain domain) {
-            return state == State.ACTIVE && !faultMarked && byDomain.containsKey(domain);
+        public boolean coversWrite(OwnershipDomain domain) {
+            return state == State.ACTIVE && !faultMarked && domain != null
+                && !isolatedDomains.contains(domain) && !releasedDomains.contains(domain)
+                && byDomain.containsKey(domain);
         }
 
         /** The exact candidate token for one declared write domain, only while the wave is active,
          * unfaulted, and the token is still installed, pinned and not isolated. */
-        public synchronized OwnerToken tokenFor(OwnershipDomain domain) {
-            if (state != State.ACTIVE || faultMarked) {
+        public OwnerToken tokenFor(OwnershipDomain domain) {
+            if (state != State.ACTIVE || faultMarked || domain == null
+                || isolatedDomains.contains(domain) || releasedDomains.contains(domain)) {
                 return null;
             }
             OwnerToken token = byDomain.get(domain);
-            if (token == null || registry.isIsolated(domain.worldId(), domain.domainId())
-                || !registry.isPinned(domain, token.epoch())) {
+            if (token == null || registry.isIsolated(domain.worldId(), domain.domainId())) {
                 return null;
             }
-            return registry.lookup(domain.worldId(), domain.level(), domain.domainId())
-                .filter(live -> live.equals(token)).orElse(null);
+            if (registry.activeWaveTokens == byDomain && registry.activeWavePin == byDomain) {
+                return token;
+            }
+            if (!registry.isPinnedFast(domain, token.epoch())) {
+                return null;
+            }
+            OwnerToken live = registry.lookupTokenFast(domain);
+            return token.equals(live) ? live : null;
         }
 
-        /** Clean finish: settles every token; a refused release is isolated and stays a failure. */
+        /** Clean finish: settles every remaining healthy token in one registry batch; individually
+         * isolated domains remain isolated, and a refused release is isolated and stays a failure. */
         public synchronized boolean release() {
             if (state == State.RELEASED) {
                 return true;
@@ -255,18 +581,17 @@ public final class OwnerRegistry {
             if (state != State.ACTIVE) {
                 return false;
             }
-            boolean clean = true;
-            for (OwnerToken token : tokens) {
-                if (!registry.release(token)) {
-                    registry.isolate(token);
-                    clean = false;
-                }
+            boolean clean = registry.releaseWriteWaveBatch(byDomain, domainOrder, tokenOrder,
+                releasedDomains, isolatedDomains);
+            if (!clean) {
+                state = State.FAILED;
+                return false;
             }
-            state = clean ? State.RELEASED : State.FAILED;
-            return clean;
+            state = isolatedDomains.isEmpty() ? State.RELEASED : State.RETAINED;
+            return true;
         }
 
-        /** Partial finish: isolates every token so an unknown prefix keeps its right. */
+        /** Partial finish: isolates every remaining non-released token so an unknown prefix keeps its right. */
         public synchronized boolean retain() {
             if (state == State.RETAINED) {
                 return true;
@@ -276,8 +601,14 @@ public final class OwnerRegistry {
             }
             boolean clean = true;
             for (OwnerToken token : tokens) {
+                if (releasedDomains.contains(token.domain())
+                    || isolatedDomains.contains(token.domain())) {
+                    continue;
+                }
                 if (!registry.isolate(token)) {
                     clean = false;
+                } else {
+                    isolatedDomains.add(token.domain());
                 }
             }
             state = clean ? State.RETAINED : State.FAILED;
@@ -295,34 +626,120 @@ public final class OwnerRegistry {
         }
 
         /** Whether this retention already reached its terminal released or retained state. */
-        public synchronized boolean finished() {
+        public boolean finished() {
             return state != State.ACTIVE;
         }
     }
 
     /** Takes shared rights all or none. An existing writer or isolated resource refuses the read. */
+    @SuppressWarnings("unchecked")
     public synchronized ReadLease acquireRead(List<OwnershipDomain> domains, long worldEpoch) {
-        List<OwnershipDomain> keys = List.copyOf(new java.util.LinkedHashSet<>(domains));
-        for (OwnershipDomain domain : keys) {
-            long live = worldEpochOf(domain.worldId());
-            if ((live > 0L && live != worldEpoch) || isIsolated(domain.worldId(), domain.domainId())) {
+        List<OwnershipDomain> keys;
+        Set<OwnershipDomain> ownedHeld = null;
+        if (domains.size() <= 1) {
+            keys = List.copyOf(domains);
+        } else {
+            int dLen = domains.size();
+            it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<OwnershipDomain> dedup =
+                new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>(Math.max(16, dLen), 0.5f);
+            ArrayList<OwnershipDomain> ordered = new ArrayList<>(dLen);
+            for (int i = 0; i < dLen; i++) {
+                OwnershipDomain d = domains.get(i);
+                if (dedup.add(d)) {
+                    ordered.add(d);
+                }
+            }
+            keys = java.util.Collections.unmodifiableList(ordered);
+            ownedHeld = dedup;
+        }
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
+        boolean tokensEmpty = tokens.isEmpty();
+        boolean isolatedEmpty = isolated.isEmpty();
+        String cachedWorld = null;
+        long cachedLive = 0L;
+        Long cachedHeldEpoch = null;
+        for (int ki = 0, kLen = keys.size(); ki < kLen; ki++) {
+            OwnershipDomain domain = keys.get(ki);
+            long live;
+            Long heldEpoch;
+            if (domain.worldId().equals(cachedWorld)) {
+                live = cachedLive;
+                heldEpoch = cachedHeldEpoch;
+            } else {
+                cachedWorld = domain.worldId();
+                live = worldEpochOf(cachedWorld);
+                cachedLive = live;
+                heldEpoch = readerEpochs.get(cachedWorld);
+                cachedHeldEpoch = heldEpoch;
+            }
+            if ((live > 0L && live != worldEpoch)
+                || (!isolatedEmpty && isIsolated(domain.worldId(), domain.domainId()))) {
                 return null;
             }
-            Long heldEpoch = readerEpochs.get(domain.worldId());
             if (heldEpoch != null && heldEpoch != worldEpoch) return null;
-            for (WriteLevel level : WRITE_LEVELS) {
-                if (tokens.containsKey(new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
-                    return null;
+            if (!tokensEmpty) {
+                for (WriteLevel level : WRITE_LEVELS) {
+                    OwnershipDomain probe = level == domain.level()
+                        ? domain : new OwnershipDomain(domain.worldId(), level, domain.domainId());
+                    if (tokens.containsKey(probe)) {
+                        return null;
+                    }
                 }
             }
         }
-        ReadLease lease = new ReadLease(keys, worldEpoch);
-        for (OwnershipDomain domain : keys) {
-            readers.computeIfAbsent(domain, key -> new HashSet<>()).add(lease);
-            worldReaderCounts.merge(domain.worldId(), 1, Integer::sum);
-            readerEpochs.put(domain.worldId(), worldEpoch);
+        ReadLease lease = ownedHeld != null
+            ? new ReadLease(keys, ownedHeld, worldEpoch)
+            : new ReadLease(keys, worldEpoch);
+        boolean useSingleFast = activeSingleReadLease == null && readers.isEmpty() && !keys.isEmpty();
+        if (!useSingleFast && activeSingleReadLease != null) {
+            materializeSingleReadLease();
         }
-        if (!readers.isEmpty()) {
+        String batchWorld = null;
+        int batchWorldCount = 0;
+        boolean singleWorld = true;
+        for (int ki = 0, kLen = keys.size(); ki < kLen; ki++) {
+            OwnershipDomain domain = keys.get(ki);
+            if (!useSingleFast) {
+                Object existing = readers.get(domain);
+                if (existing == null) {
+                    readers.put(domain, lease);
+                } else if (existing instanceof ReadLease prior) {
+                    Set<ReadLease> set = new HashSet<>(4);
+                    set.add(prior);
+                    set.add(lease);
+                    readers.put(domain, set);
+                } else {
+                    ((Set<ReadLease>) existing).add(lease);
+                }
+            }
+            if (domain.level() != WriteLevel.OBJECT) {
+                nonObjectReaderCount++;
+            }
+            if (batchWorld == null) {
+                batchWorld = domain.worldId();
+                batchWorldCount = 1;
+            } else if (singleWorld && batchWorld.equals(domain.worldId())) {
+                batchWorldCount++;
+            } else {
+                if (singleWorld) {
+                    worldReaderCounts.merge(batchWorld, batchWorldCount, Integer::sum);
+                    readerEpochs.put(batchWorld, worldEpoch);
+                    singleWorld = false;
+                }
+                worldReaderCounts.merge(domain.worldId(), 1, Integer::sum);
+                readerEpochs.put(domain.worldId(), worldEpoch);
+            }
+        }
+        if (singleWorld && batchWorld != null && batchWorldCount > 0) {
+            worldReaderCounts.merge(batchWorld, batchWorldCount, Integer::sum);
+            readerEpochs.put(batchWorld, worldEpoch);
+        }
+        if (useSingleFast) {
+            activeSingleReadLease = lease;
+            readersPresent = true;
+        } else if (!readers.isEmpty()) {
             readersPresent = true;
         }
         return lease;
@@ -333,6 +750,20 @@ public final class OwnerRegistry {
             return false;
         }
         synchronized (this) {
+            ReadLease single = activeSingleReadLease;
+            if (single != null) {
+                if (nonObjectReaderCount == 0 && domain.level() == WriteLevel.OBJECT) {
+                    return single.held.contains(domain);
+                }
+                for (WriteLevel level : WRITE_LEVELS) {
+                    OwnershipDomain probe = level == domain.level()
+                        ? domain : new OwnershipDomain(domain.worldId(), level, domain.domainId());
+                    if (single.held.contains(probe)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             for (WriteLevel level : WRITE_LEVELS) {
                 if (readers.containsKey(new OwnershipDomain(domain.worldId(), level, domain.domainId()))) {
                     return true;
@@ -342,7 +773,15 @@ public final class OwnerRegistry {
         }
     }
     /** The newest retired generation of one domain: no token at or below it is installed again. */
-    private final Map<OwnershipDomain, Long> retired = new ConcurrentHashMap<>();
+    private final it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<OwnershipDomain> retired =
+        createRetiredMap();
+
+    private static it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<OwnershipDomain> createRetiredMap() {
+        var map = new it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap<OwnershipDomain>(64, 0.5f);
+        map.defaultReturnValue(Long.MIN_VALUE);
+        return map;
+    }
+
     /** The generation of each domain whose actual state is unknown after a partial effect. The right
      * stays installed and readers are isolated; expiry, release and a lifecycle reset leave it alone
      * until the owning holder resolves it explicitly. */
@@ -350,7 +789,29 @@ public final class OwnerRegistry {
     /** The installed generation of each domain an in-flight or publishing body still owns. Set in
      * the acquisition's critical section; expiry, reset and world change do not retire it, and only
      * the release of that generation clears it. A pin names one generation. */
-    private final Map<OwnershipDomain, Long> pinned = new ConcurrentHashMap<>();
+    private final Map<OwnershipDomain, Long> pinned = new ConcurrentHashMap<>(64);
+    private volatile Map<OwnershipDomain, OwnerToken> activeWaveTokens;
+    private volatile Map<OwnershipDomain, OwnerToken> activeWavePin;
+    private long maxRetiredEpoch = Long.MIN_VALUE;
+
+    private OwnerToken lookupTokenFast(OwnershipDomain domain) {
+        Map<OwnershipDomain, OwnerToken> waveToks = activeWaveTokens;
+        if (waveToks != null) {
+            OwnerToken t = waveToks.get(domain);
+            if (t != null) {
+                return t;
+            }
+        }
+        return tokens.get(domain);
+    }
+
+    private void materializeWaveTokens() {
+        Map<OwnershipDomain, OwnerToken> waveToks = activeWaveTokens;
+        if (waveToks != null) {
+            tokens.putAll(waveToks);
+            activeWaveTokens = null;
+        }
+    }
     /** The world incarnation the registry was last told about, one value per world. */
     private final Map<String, Long> worldEpochs = new ConcurrentHashMap<>();
     private final AtomicLong lifecycleGeneration = new AtomicLong(1L);
@@ -384,6 +845,9 @@ public final class OwnerRegistry {
     }
 
     private boolean acquire(OwnerToken token, boolean pin) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         acquireCalls.incrementAndGet();
         if (token == null) {
             doubleHolder.incrementAndGet();
@@ -398,8 +862,8 @@ public final class OwnerRegistry {
         if (installed != null) {
             ok = renew(installed, token);
         } else {
-            Long retiredEpoch = retired.get(token.domain());
-            if (retiredEpoch != null && token.epoch() <= retiredEpoch) {
+            long retiredEpoch = retired.getLong(token.domain());
+            if (retiredEpoch != Long.MIN_VALUE && token.epoch() <= retiredEpoch) {
                 staleAcquisitions.incrementAndGet();
                 return false;
             }
@@ -454,11 +918,21 @@ public final class OwnerRegistry {
             return true;
         }
         acquireCalls.addAndGet(candidates.size());
-        Set<OwnershipDomain> seen = new HashSet<>();
+        Set<OwnershipDomain> seen = new HashSet<>(Math.max(16, candidates.size() * 2));
+        boolean multiLevel = false;
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
+        WriteLevel firstLevel = null;
         for (OwnerToken candidate : candidates) {
             if (candidate == null) {
                 doubleHolder.addAndGet(candidates.size());
                 return false;
+            }
+            if (firstLevel == null) {
+                firstLevel = candidate.level();
+            } else if (firstLevel != candidate.level()) {
+                multiLevel = true;
             }
             if (!seen.add(candidate.domain()) || hasReaders(candidate.domain())) {
                 overlapRefusals.addAndGet(candidates.size());
@@ -472,14 +946,22 @@ public final class OwnerRegistry {
                 }
                 continue;
             }
-            Long retiredEpoch = retired.get(candidate.domain());
-            if (retiredEpoch != null && candidate.epoch() <= retiredEpoch) {
+            long retiredEpoch = retired.getLong(candidate.domain());
+            if (retiredEpoch != Long.MIN_VALUE && candidate.epoch() <= retiredEpoch) {
                 staleAcquisitions.addAndGet(candidates.size());
                 return false;
             }
-            if (overlapsAnotherLevel(candidate) || overlapsCandidate(candidate, candidates)) {
+            if (overlapsAnotherLevel(candidate)) {
                 overlapRefusals.addAndGet(candidates.size());
                 return false;
+            }
+        }
+        if (multiLevel) {
+            for (OwnerToken candidate : candidates) {
+                if (tokens.get(candidate.domain()) == null && overlapsCandidate(candidate, candidates)) {
+                    overlapRefusals.addAndGet(candidates.size());
+                    return false;
+                }
             }
         }
         for (OwnerToken candidate : candidates) {
@@ -516,6 +998,9 @@ public final class OwnerRegistry {
             releaseRefused.incrementAndGet();
             return false;
         }
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         if (!expected.equals(tokens.get(expected.domain()))) {
             // The named binding is gone or was replaced: its pin names a dead generation and must
             // not linger. An installed token at another generation never inherits it.
@@ -530,6 +1015,9 @@ public final class OwnerRegistry {
     /** Releases a domain, but only for the holder that owns it. An isolated right is kept: its
      * effect is unknown, so the holder cannot hand it back until the isolation is resolved. */
     public synchronized boolean release(OwnershipDomain domain, String siteId) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         releaseCalls.incrementAndGet();
         OwnerToken current = tokens.get(domain);
         if (current == null || !current.holderSiteId().equals(siteId)) {
@@ -553,13 +1041,16 @@ public final class OwnerRegistry {
 
     /** Looks up the token of a domain. */
     public synchronized Optional<OwnerToken> lookup(String worldId, WriteLevel level, String domainId) {
-        return Optional.ofNullable(tokens.get(new OwnershipDomain(worldId, level, domainId)));
+        return Optional.ofNullable(lookupTokenFast(new OwnershipDomain(worldId, level, domainId)));
     }
 
     /** Reclaims every token whose expiry tick has passed, except the isolated and pinned ones: an
      * unknown effect and an in-flight publication both keep their right across the end of the hold
      * window. The hold window itself is unchanged; only the explicit obligation keeps it. */
     public synchronized int reclaimExpired(long tickIndex) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         reclaimPasses.incrementAndGet();
         int reclaimed = 0;
         for (Map.Entry<OwnershipDomain, OwnerToken> entry : tokens.entrySet()) {
@@ -610,7 +1101,10 @@ public final class OwnerRegistry {
      * holder still owes a publication; dropping it would let a later body run against a state the
      * in-flight publication has not closed yet. */
     public synchronized void resetLifecycle() {
-        if (!readers.isEmpty()) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
+        if (!readers.isEmpty() || activeSingleReadLease != null) {
             throw new IllegalStateException("active resource readers prevent a lifecycle reset");
         }
         int removed = 0;
@@ -635,13 +1129,17 @@ public final class OwnerRegistry {
     }
 
     public synchronized int activeTokens() {
-        return tokens.size();
+        Map<OwnershipDomain, OwnerToken> waveToks = activeWaveTokens;
+        return tokens.size() + (waveToks == null ? 0 : waveToks.size());
     }
 
     /** Records that the actual state of a domain is unknown after a partial effect. The right stays
      * installed and no sweep, release or reset can clear it. Only the holder that owns the domain
      * may raise the isolation, and the generation it names is the one installed at that moment. */
     public synchronized boolean isolate(OwnerToken expected) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         if (expected == null || !expected.equals(tokens.get(expected.domain()))) {
             return false;
         }
@@ -650,6 +1148,9 @@ public final class OwnerRegistry {
     }
 
     synchronized boolean isolate(OwnershipDomain domain, String holderSiteId) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         OwnerToken current = tokens.get(domain);
         if (current == null || holderSiteId == null
             || !current.holderSiteId().equals(holderSiteId)) {
@@ -662,6 +1163,9 @@ public final class OwnerRegistry {
     /** Clears an isolation only for the owning holder and only for the generation it was raised
      * for, so a renewed, replaced or reincarnated right never inherits an old fault. */
     synchronized boolean resolveIsolation(OwnershipDomain domain, String holderSiteId) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         OwnerToken current = tokens.get(domain);
         Long generation = isolated.get(domain);
         if (current == null || generation == null || holderSiteId == null
@@ -688,7 +1192,7 @@ public final class OwnerRegistry {
             for (WriteLevel level : WRITE_LEVELS) {
                 OwnershipDomain key = new OwnershipDomain(worldId, level, domainId);
                 Long epoch = isolated.get(key);
-                OwnerToken live = tokens.get(key);
+                OwnerToken live = lookupTokenFast(key);
                 if (epoch != null && live != null && epoch.longValue() == live.epoch()) {
                     return true;
                 }
@@ -703,27 +1207,192 @@ public final class OwnerRegistry {
     }
 
     private boolean pinHolds(OwnershipDomain domain, OwnerToken live) {
+        if (live == null) {
+            return false;
+        }
+        Map<OwnershipDomain, OwnerToken> wavePin = activeWavePin;
+        if (wavePin != null) {
+            OwnerToken pinnedToken = wavePin.get(domain);
+            if (pinnedToken != null && pinnedToken.epoch() == live.epoch()) {
+                return true;
+            }
+        }
         Long generation = pinned.get(domain);
-        return generation != null && live != null && generation.longValue() == live.epoch();
+        return generation != null && generation.longValue() == live.epoch();
+    }
+
+    private void materializeWavePin() {
+        Map<OwnershipDomain, OwnerToken> wavePin = activeWavePin;
+        if (wavePin != null) {
+            for (var entry : wavePin.entrySet()) {
+                pinned.put(entry.getKey(), entry.getValue().epoch());
+            }
+            activeWavePin = null;
+        }
     }
 
     private void clearPin(OwnershipDomain domain, long epoch) {
+        if (activeWavePin != null && activeWavePin.containsKey(domain)) {
+            materializeWavePin();
+        }
         Long generation = pinned.get(domain);
         if (generation != null && generation.longValue() == epoch) {
             pinned.remove(domain, generation);
         }
     }
 
-    /** Whether the exact generation of a domain still carries an in-flight publication pin. */
-    public synchronized boolean isPinned(OwnershipDomain domain, long epoch) {
+        private void decrementWorldReaderCount(String worldId, int delta) {
+            int remaining = worldReaderCounts.getOrDefault(worldId, 0) - delta;
+            if (remaining <= 0) {
+                worldReaderCounts.remove(worldId);
+                readerEpochs.remove(worldId);
+            } else {
+                worldReaderCounts.put(worldId, remaining);
+            }
+        }
+
+        private synchronized boolean releaseWriteWaveBatch(Map<OwnershipDomain, OwnerToken> waveByDomain,
+                                                           OwnershipDomain[] domainOrder,
+                                                           OwnerToken[] tokenOrder,
+                                                           Set<OwnershipDomain> releasedDomains,
+                                                           Set<OwnershipDomain> isolatedDomains) {
+            boolean clean = true;
+            boolean hasReleased = !releasedDomains.isEmpty();
+            boolean hasIsolated = !isolatedDomains.isEmpty();
+            boolean registryIsolatedEmpty = isolated.isEmpty();
+            int len = domainOrder.length;
+            if (!hasReleased && !hasIsolated && registryIsolatedEmpty
+                && activeWaveTokens == waveByDomain && tokens.isEmpty()) {
+                activeWaveTokens = null;
+                if (activeWavePin == waveByDomain) {
+                    activeWavePin = null;
+                } else if (!pinned.isEmpty()) {
+                    for (int i = 0; i < len; i++) {
+                        pinned.remove(domainOrder[i], tokenOrder[i].epoch());
+                    }
+                }
+                for (int i = 0; i < len; i++) {
+                    retire(domainOrder[i], tokenOrder[i].epoch());
+                }
+                if (len > 0) {
+                    releaseCalls.addAndGet(len);
+                    released.addAndGet(len);
+                }
+                return true;
+            }
+            if (activeWaveTokens != null) {
+                materializeWaveTokens();
+            }
+            if (!hasReleased && !hasIsolated && registryIsolatedEmpty
+                && tokens.size() == len) {
+                boolean allExact = true;
+                for (int i = 0; i < len; i++) {
+                    OwnerToken current = tokens.get(domainOrder[i]);
+                    if (current == null || (current != tokenOrder[i] && !tokenOrder[i].equals(current))) {
+                        allExact = false;
+                        break;
+                    }
+                }
+                if (allExact) {
+                    tokens.clear();
+                    if (activeWavePin == waveByDomain) {
+                        activeWavePin = null;
+                    } else if (!pinned.isEmpty()) {
+                        for (int i = 0; i < len; i++) {
+                            pinned.remove(domainOrder[i], tokenOrder[i].epoch());
+                        }
+                    }
+                    for (int i = 0; i < len; i++) {
+                        retire(domainOrder[i], tokenOrder[i].epoch());
+                    }
+                    if (len > 0) {
+                        releaseCalls.addAndGet(len);
+                        released.addAndGet(len);
+                    }
+                    return true;
+                }
+            }
+            if (activeWavePin == waveByDomain) {
+                materializeWavePin();
+            }
+            long callsCount = 0L;
+            long releasedCount = 0L;
+            long refusedCount = 0L;
+            for (int i = 0; i < len; i++) {
+                OwnershipDomain domain = domainOrder[i];
+                OwnerToken token = tokenOrder[i];
+                if ((hasReleased && releasedDomains.contains(domain))
+                    || (hasIsolated && isolatedDomains.contains(domain))) {
+                    continue;
+                }
+                callsCount++;
+                OwnerToken current = tokens.get(domain);
+                if (current == null || !token.equals(current)) {
+                    refusedCount++;
+                    clearPin(domain, token.epoch());
+                    isolate(token);
+                    isolatedDomains.add(domain);
+                    hasIsolated = true;
+                    clean = false;
+                    continue;
+                }
+                if (!registryIsolatedEmpty && isolationHolds(domain, current)) {
+                    refusedCount++;
+                    isolate(token);
+                    isolatedDomains.add(domain);
+                    hasIsolated = true;
+                    clean = false;
+                    continue;
+                }
+                if (tokens.remove(domain, current)) {
+                    if (!registryIsolatedEmpty) {
+                        isolated.remove(domain);
+                    }
+                    pinned.remove(domain, current.epoch());
+                    retire(domain, current.epoch());
+                    releasedCount++;
+                } else {
+                    refusedCount++;
+                    isolate(token);
+                    isolatedDomains.add(domain);
+                    hasIsolated = true;
+                    clean = false;
+                }
+            }
+            if (callsCount > 0L) {
+                releaseCalls.addAndGet(callsCount);
+            }
+            if (releasedCount > 0L) {
+                released.addAndGet(releasedCount);
+            }
+            if (refusedCount > 0L) {
+                releaseRefused.addAndGet(refusedCount);
+            }
+            return clean;
+        }
+
+    private boolean isPinnedFast(OwnershipDomain domain, long epoch) {
+        Map<OwnershipDomain, OwnerToken> wavePin = activeWavePin;
+        if (wavePin != null) {
+            OwnerToken pinnedToken = wavePin.get(domain);
+            if (pinnedToken != null && pinnedToken.epoch() == epoch) {
+                return true;
+            }
+        }
         Long generation = pinned.get(domain);
         return generation != null && generation.longValue() == epoch;
+    }
+
+    /** Whether the exact generation of a domain still carries an in-flight publication pin. */
+    public synchronized boolean isPinned(OwnershipDomain domain, long epoch) {
+        return isPinnedFast(domain, epoch);
     }
 
     /** Ends a registry lifecycle only while no right is active; a busy registry keeps every token
      * and generation, so a reset cannot retire a right a writer is still holding. */
     public synchronized boolean resetLifecycleIfIdle() {
-        if (!tokens.isEmpty() || !readers.isEmpty()) {
+        if (!tokens.isEmpty() || activeWaveTokens != null || !readers.isEmpty()
+            || activeSingleReadLease != null) {
             return false;
         }
         resetLifecycle();
@@ -829,6 +1498,9 @@ public final class OwnerRegistry {
     }
 
     private void retireWorld(String worldId) {
+        if (activeWaveTokens != null) {
+            materializeWaveTokens();
+        }
         int removed = 0;
         for (Map.Entry<OwnershipDomain, OwnerToken> entry : tokens.entrySet()) {
             if (!entry.getKey().worldId().equals(worldId)) {
@@ -854,7 +1526,18 @@ public final class OwnerRegistry {
     }
 
     private void retire(OwnershipDomain domain, long epoch) {
-        retired.merge(domain, epoch, Math::max);
+        long prev = retired.put(domain, epoch);
+        if (prev != Long.MIN_VALUE && prev > epoch) {
+            retired.put(domain, prev);
+            return;
+        }
+        if (epoch > maxRetiredEpoch) {
+            maxRetiredEpoch = epoch;
+        }
+    }
+
+    private static boolean isBlankFast(String s) {
+        return s == null || s.isEmpty() || (s.charAt(0) <= ' ' && s.isBlank());
     }
 
     private static boolean sameHolder(OwnerToken installed, OwnerToken candidate) {
@@ -868,7 +1551,58 @@ public final class OwnerRegistry {
 
     /** The key of one write right domain. A right is always held for one world and one level of that
      * world, so the pair plus the identity inside the level is the key the owner registry stores a
-     * token under. */
-    public record OwnershipDomain(String worldId, WriteLevel level, String domainId) {
+     * token under. Precomputes its hash code so high-frequency map operations avoid rehashing. */
+    public static final class OwnershipDomain {
+
+        private final String worldId;
+        private final WriteLevel level;
+        private final String domainId;
+        private final int hash;
+
+        public OwnershipDomain(String worldId, WriteLevel level, String domainId) {
+            this.worldId = worldId;
+            this.level = level;
+            this.domainId = domainId;
+            int h = worldId == null ? 0 : worldId.hashCode();
+            h = 31 * h + (level == null ? 0 : level.hashCode());
+            h = 31 * h + (domainId == null ? 0 : domainId.hashCode());
+            this.hash = h;
+        }
+
+        public String worldId() {
+            return worldId;
+        }
+
+        public WriteLevel level() {
+            return level;
+        }
+
+        public String domainId() {
+            return domainId;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof OwnershipDomain that) || this.hash != that.hash
+                || this.level != that.level) {
+                return false;
+            }
+            return java.util.Objects.equals(this.domainId, that.domainId)
+                && java.util.Objects.equals(this.worldId, that.worldId);
+        }
+
+        @Override
+        public String toString() {
+            return "OwnershipDomain[worldId=" + worldId + ", level=" + level
+                + ", domainId=" + domainId + "]";
+        }
     }
 }

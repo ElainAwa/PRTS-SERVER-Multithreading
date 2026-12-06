@@ -47,9 +47,7 @@ final class AiPlanFreezeHook {
             return Capture.empty();
         }
         AiDiagnostics.aiNodes(capture.declarations().size());
-        for (JobDeclaration declaration : capture.declarations()) {
-            intake.submit(declaration);
-        }
+        intake.submitAll(capture.declarations());
         return capture;
     }
 }

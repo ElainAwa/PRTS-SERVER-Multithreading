@@ -377,6 +377,12 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
      * failed freeze is dropped and the kernel keeps its legacy work source for the tick instead of
      * planning a partial window.
      */
+    private final long[] prts$chunkRangeKeys = new long[2048];
+    private final int[] prts$chunkRangeGen = new int[2048];
+    private final boolean[] prts$chunkRangeVal = new boolean[2048];
+    private int prts$chunkRangeTickGen;
+    private final java.util.ArrayList<Entity> prts$dueEntities = new java.util.ArrayList<>(64);
+
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.BEFORE,
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$freezeEntityDueWindow(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
@@ -394,25 +400,58 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             ServerLevel level = (ServerLevel) (Object) this;
             EntityDueCapture.begin(level.getServer().getTickCount(),
                 level.dimension().location().toString(), this.entityManager.count());
+            var distanceManager = this.getChunkSource().chunkMap.getDistanceManager();
+            int gen = ++this.prts$chunkRangeTickGen;
+            if (gen == 0) {
+                java.util.Arrays.fill(this.prts$chunkRangeGen, 0);
+                gen = ++this.prts$chunkRangeTickGen;
+            }
+            long[] cacheKeys = this.prts$chunkRangeKeys;
+            int[] cacheGen = this.prts$chunkRangeGen;
+            boolean[] cacheVal = this.prts$chunkRangeVal;
+            int activeGen = gen;
+            java.util.ArrayList<Entity> dueList = this.prts$dueEntities;
+            dueList.clear();
             this.entityTickList.forEach(entity -> {
                 if (entity.isRemoved() || this.shouldDiscardEntity(entity)
                     || this.tickRateManager().isEntityFrozen(entity)) {
                     return;
                 }
-                if (this.getChunkSource().chunkMap.getDistanceManager()
-                    .inEntityTickingRange(entity.chunkPosition().toLong())) {
-                    EntityDueCapture.row(entity);
+                long chunkLong = entity.chunkPosition().toLong();
+                int cx = (int) chunkLong;
+                int cz = (int) (chunkLong >>> 32);
+                int slot = (cx & 63) | ((cz & 31) << 6);
+                boolean inRange;
+                if (cacheGen[slot] == activeGen && cacheKeys[slot] == chunkLong) {
+                    inRange = cacheVal[slot];
+                } else {
+                    inRange = distanceManager.inEntityTickingRange(chunkLong);
+                    cacheKeys[slot] = chunkLong;
+                    cacheGen[slot] = activeGen;
+                    cacheVal[slot] = inRange;
+                }
+                if (inRange) {
+                    dueList.add(entity);
                 }
             });
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .captureDueEntities(dueList);
             EntityDueCapture.end();
         } catch (Throwable failure) {
+            this.prts$dueEntities.clear();
             EntityDueCapture.fail(failure);
         }
         // The owner phase runs outside the freeze catch: its TERMINAL must propagate unchanged so
         // the server keeps the vanilla crash semantics instead of being recorded as a failed freeze.
         ServerLevel ownerLevel = (ServerLevel) (Object) this;
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .enter(ownerLevel, EntityDueCapture.current(ownerLevel.getServer().getTickCount()));
+        try {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .enter(ownerLevel, EntityDueCapture.current(ownerLevel.getServer().getTickCount()));
+        } finally {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .clearCapturedDueEntities();
+            this.prts$dueEntities.clear();
+        }
     }
 
     /** Observes the level's own discard decision for a pending owner row: the row will not reach

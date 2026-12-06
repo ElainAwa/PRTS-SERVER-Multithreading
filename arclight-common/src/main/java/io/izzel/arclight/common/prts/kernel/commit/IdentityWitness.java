@@ -93,6 +93,11 @@ public final class IdentityWitness {
             return null;
         }
 
+        /** Fast check for whether this holder currently carries any range seal at all. */
+        default boolean hasAnyRange() {
+            return true;
+        }
+
         /** Whether one seat carries any range seal; a line of a cell without one is refused, never
          * read against the entry path. */
         default boolean hasRange(FrozenDeclarations.Seat seat) {

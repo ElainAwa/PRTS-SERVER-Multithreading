@@ -34,6 +34,7 @@ final class NativePumpRow implements NativeWritePump.Row {
 
     private final ServerThreadOwnerPhase.DeferredRow row;
     private final OwnerControlledWrite.Admission admission;
+    private final CommitTicket.ReserveRequest reserveRequest;
     private final String stageKey;
     private final NativePathRequest request;
     private final Path stagedPath;
@@ -69,6 +70,7 @@ final class NativePumpRow implements NativeWritePump.Row {
                   NativePathTerrain.Coverage terrain) {
         this.row = row;
         this.admission = admission;
+        this.reserveRequest = admission == null ? null : admission.request();
         this.stageKey = stageKey;
         this.request = request;
         this.stagedPath = stagedPath;
@@ -89,6 +91,10 @@ final class NativePumpRow implements NativeWritePump.Row {
     @Override
     public int seat() {
         return admission.entry().seat().position();
+    }
+
+    CommitTicket.ReserveRequest reserveRequest() {
+        return reserveRequest;
     }
 
     @Override
@@ -251,7 +257,7 @@ final class NativePumpRow implements NativeWritePump.Row {
             held.bodyFailure = failure;
             if (held.effectRow == null) {
                 held.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
-                    "unverified", held.poiCapacity.tokens());
+                    "unverified", held.poiTokens());
             }
             return false;
         } finally {
@@ -320,6 +326,30 @@ final class NativePumpRow implements NativeWritePump.Row {
 
     OwnerControlledWrite.Admission admission() {
         return admission;
+    }
+
+    NativePathRequest pathRequest() {
+        return request;
+    }
+
+    Path stagedPath() {
+        return stagedPath;
+    }
+
+    boolean staged() {
+        return staged;
+    }
+
+    boolean ordinary() {
+        return ordinary;
+    }
+
+    NativePathTerrain.Coverage terrain() {
+        return terrain;
+    }
+
+    boolean hasDelayedRecomputation() {
+        return delayedRecomputation();
     }
 
     boolean recordedPartial() {
@@ -517,7 +547,7 @@ final class NativePumpRow implements NativeWritePump.Row {
     }
 
     private String effectRow(String terminal, String changed) {
-        String effect = EntityEffectPayload.row(row.entity().getUUID(), terminal, changed, record.poiCapacity.tokens());
+        String effect = EntityEffectPayload.row(row.entity().getUUID(), terminal, changed, record.poiTokens());
         return gossip == null ? effect : gossip.appendEffect(effect);
     }
 

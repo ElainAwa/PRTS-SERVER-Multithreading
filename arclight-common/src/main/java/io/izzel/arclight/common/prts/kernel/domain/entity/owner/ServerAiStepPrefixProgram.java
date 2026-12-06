@@ -250,7 +250,7 @@ public final class ServerAiStepPrefixProgram {
 
     static ProfilerFiller run(EntityUpdateProgramContext context, boolean identityMatches,
                               NavigationSectionStages stages) {
-        if (context == null || !identityMatches || !EntityUpdateSegmentPolicy.admitsWorker(DECLARED)) {
+        if (context == null || !identityMatches || !EntityUpdateSegmentPolicy.admitsWorker(SEGMENT)) {
             return stages.prts$serverAiStepPrefix();
         }
         if (!context.enterSegment(SEGMENT)) {
@@ -278,7 +278,7 @@ public final class ServerAiStepPrefixProgram {
         if (!OwnerTypeAdmission.admits(mob)) {
             return false;
         }
-        return EntityUpdateSegmentPolicy.admitsWorker(DECLARED);
+        return EntityUpdateSegmentPolicy.admitsWorker(SEGMENT);
     }
 
     /** The villager selector condition the declaration pass and the body pass both re-read: a goal

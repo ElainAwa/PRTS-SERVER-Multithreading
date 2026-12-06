@@ -264,28 +264,59 @@ public final class KernelSettings {
         }
     }
 
+    private record HotFlags(int revision, boolean enforceUnregisteredWrites, boolean selfTimers,
+                            boolean shareTable, boolean waitRegistry,
+                            boolean refuseUnregisteredWaits, boolean degradeActions,
+                            boolean waitActions, boolean writePathGuard, boolean commitIntents,
+                            boolean routeUnregisteredWrites) {
+    }
+
+    private static volatile HotFlags hotFlagsCache;
+
+    private static HotFlags hotFlags() {
+        int rev = PrtsConfigManager.revision();
+        HotFlags current = hotFlagsCache;
+        if (current != null && current.revision == rev) {
+            return current;
+        }
+        HotFlags fresh = new HotFlags(
+            rev,
+            feature(ENFORCE_UNREGISTERED_WRITES),
+            feature(SELF_TIMERS),
+            feature(SHARE_TABLE),
+            feature(WAIT_REGISTRY),
+            feature(REFUSE_UNREGISTERED_WAITS),
+            feature(DEGRADE_ACTIONS),
+            feature(WAIT_ACTIONS),
+            feature(WRITE_PATH_GUARD),
+            feature(COMMIT_INTENTS),
+            feature(ROUTE_UNREGISTERED_WRITES));
+        hotFlagsCache = fresh;
+        return fresh;
+    }
+
     public static boolean enforceUnregisteredWrites() {
-        return feature(ENFORCE_UNREGISTERED_WRITES);
+        return hotFlags().enforceUnregisteredWrites;
     }
 
     public static boolean selfTimers() {
-        return feature(SELF_TIMERS);
+        return hotFlags().selfTimers;
     }
 
     public static boolean shareTable() {
-        return feature(SHARE_TABLE);
+        return hotFlags().shareTable;
     }
 
     public static boolean waitRegistry() {
-        return feature(WAIT_REGISTRY);
+        return hotFlags().waitRegistry;
     }
 
     public static boolean refuseUnregisteredWaits() {
-        return feature(REFUSE_UNREGISTERED_WAITS);
+        return hotFlags().refuseUnregisteredWaits;
     }
 
     public static boolean degradeActions() {
-        return feature(DEGRADE_ACTIONS);
+        return hotFlags().degradeActions;
     }
 
     public static int degradeRollbackTicks() {
@@ -308,7 +339,7 @@ public final class KernelSettings {
     }
 
     public static boolean waitActions() {
-        return feature(WAIT_ACTIONS);
+        return hotFlags().waitActions;
     }
 
     public static int waitRollbackTicks() {
@@ -316,15 +347,15 @@ public final class KernelSettings {
     }
 
     public static boolean writePathGuard() {
-        return feature(WRITE_PATH_GUARD);
+        return hotFlags().writePathGuard;
     }
 
     public static boolean commitIntents() {
-        return feature(COMMIT_INTENTS);
+        return hotFlags().commitIntents;
     }
 
     public static boolean routeUnregisteredWrites() {
-        return feature(ROUTE_UNREGISTERED_WRITES);
+        return hotFlags().routeUnregisteredWrites;
     }
 
     public static long selfWindowTicks() {
