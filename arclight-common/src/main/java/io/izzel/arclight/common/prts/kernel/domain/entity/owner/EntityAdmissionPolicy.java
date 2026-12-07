@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
+import io.izzel.arclight.common.prts.kernel.KernelModule;
 import net.minecraft.world.entity.AreaEffectCloud;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
@@ -26,24 +27,38 @@ import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.raid.Raider;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import net.minecraft.world.entity.vehicle.Boat;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
-/** Capability-tiered runtime entity admission policy. Classifies every entity class once via
- * ClassValue into a production execution tier or an explicit COMPAT host category so modded
- * entities, players, and complex multi-part bosses are accounted explicitly rather than silently
- * dropped or speculatively run on workers. */
+/** Capability-tiered entity admission policy with O(1) ClassValue classification, third-party AI
+ * detection, operator whitelist/blacklist, and per-class runtime failure quarantine. */
 public final class EntityAdmissionPolicy {
 
-    /** Diagnostic tier switches; production defaults remain gated by the owner-phase master flags. */
+    private static final Logger LOGGER = LoggerFactory.getLogger(EntityAdmissionPolicy.class);
+
     public static final String TIER1_PROPERTY = "arclight.prts.entityTier1";
     public static final String TIER2_PROPERTY = "arclight.prts.entityTier2";
     public static final String TIER3_PROPERTY = "arclight.prts.entityTier3";
-    /** Comma-separated class-name prefixes or exact class names of explicitly trusted mod entities. */
     public static final String MOD_WHITELIST_PROPERTY = "arclight.prts.entityModWhitelist";
+    public static final String MOD_BLACKLIST_PROPERTY = "arclight.prts.entityModBlacklist";
+    public static final String MOD_GOAL_COMPAT_PROPERTY = "arclight.prts.entityModGoalCompat";
+    public static final Path DEFAULT_KERNEL_YAML = Paths.get("prts-config", "kernel.yml");
+
+    /** Duck-typed GoalSelector hook for O(1) detection of third-party Goal registrations. */
+    public interface ForeignGoalAccess {
+        boolean prts$hasUntrustedForeignGoal();
+    }
 
     /** Execution tier or explicit COMPAT host bucket for one entity class. */
     public enum Tier {
@@ -74,12 +89,20 @@ public final class EntityAdmissionPolicy {
     private static final LongAdder COMPAT_OTHER = new LongAdder();
 
     private static final Set<String> MOD_WHITELIST = ConcurrentHashMap.newKeySet();
+    private static final Set<String> MOD_BLACKLIST = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<Class<?>, String> QUARANTINED_MOD_CLASSES =
+        new ConcurrentHashMap<>();
     private static volatile Boolean tier1Override;
     private static volatile Boolean tier2Override;
     private static volatile Boolean tier3Override;
+    private static volatile Boolean modGoalCompatOverride;
+    private static volatile Boolean yamlModGoalCompat;
 
     static {
-        loadWhitelistFromProperty(System.getProperty(MOD_WHITELIST_PROPERTY, ""));
+        loadPatternSet(MOD_WHITELIST, System.getProperty(MOD_WHITELIST_PROPERTY, ""));
+        loadPatternSet(MOD_BLACKLIST, System.getProperty(MOD_BLACKLIST_PROPERTY, ""));
+        reloadFromKernelYaml(DEFAULT_KERNEL_YAML);
+        KernelModule.registerPolicyRefreshHook(() -> reloadFromKernelYaml(DEFAULT_KERNEL_YAML));
     }
 
     private static final ClassValue<Tier> TIER_CACHE = new ClassValue<>() {
@@ -97,21 +120,82 @@ public final class EntityAdmissionPolicy {
         if (entity == null) {
             return Tier.COMPAT_OTHER;
         }
-        return classifyClass(entity.getClass());
+        Tier tier = classifyClass(entity.getClass());
+        if (!tier.isCompat() && modGoalCompatEnabled() && hasUntrustedForeignAi(entity)) {
+            return Tier.COMPAT_MODDED;
+        }
+        return tier;
     }
 
-    /** Classifies an entity class using the lock-free ClassValue cache. */
+    /** Classifies an entity class using the lock-free ClassValue cache plus dynamic lists. */
     public static Tier classifyClass(Class<?> type) {
         if (type == null || !Entity.class.isAssignableFrom(type)) {
             return Tier.COMPAT_OTHER;
         }
         Tier cached = TIER_CACHE.get(type);
-        if (cached == Tier.COMPAT_MODDED && isWhitelistedModClass(type.getName())) {
+        if (cached == Tier.COMPAT_PLAYER) {
+            return cached;
+        }
+        if (QUARANTINED_MOD_CLASSES.containsKey(type) || matchesPattern(MOD_BLACKLIST, type.getName())) {
+            return Tier.COMPAT_MODDED;
+        }
+        if (cached == Tier.COMPAT_MODDED && matchesPattern(MOD_WHITELIST, type.getName())) {
             return Mob.class.isAssignableFrom(type)
                 ? (isCombatMobClass(type) ? Tier.TIER2_COMBAT_MOB : Tier.TIER1_PASSIVE_BRAIN)
                 : Tier.TIER3_NON_MOB_ENTITY;
         }
         return cached;
+    }
+
+    /** Whether an AI Goal, Behavior, or Sensor class belongs to core vanilla or Arclight. */
+    public static boolean isCoreVanillaAiClass(Class<?> aiClass) {
+        if (aiClass == null) {
+            return true;
+        }
+        String name = aiClass.getName();
+        return name.startsWith("net.minecraft.") || name.startsWith("io.izzel.arclight.");
+    }
+
+    /** Whether an AI class is core vanilla or explicitly whitelisted (and not blacklisted). */
+    public static boolean isTrustedAiClass(Class<?> aiClass) {
+        if (aiClass == null) {
+            return true;
+        }
+        String name = aiClass.getName();
+        if (matchesPattern(MOD_BLACKLIST, name)) {
+            return false;
+        }
+        if (name.startsWith("net.minecraft.") || name.startsWith("io.izzel.arclight.")) {
+            return true;
+        }
+        return matchesPattern(MOD_WHITELIST, name);
+    }
+
+    /** Whether vanilla mobs carrying third-party Goals/Behaviors stay on the host COMPAT path. */
+    public static boolean modGoalCompatEnabled() {
+        Boolean override = modGoalCompatOverride;
+        if (override != null) {
+            return override;
+        }
+        String prop = System.getProperty(MOD_GOAL_COMPAT_PROPERTY);
+        if (prop != null && !prop.isBlank()) {
+            return Boolean.parseBoolean(prop);
+        }
+        Boolean yaml = yamlModGoalCompat;
+        return yaml == null || yaml;
+    }
+
+    private static boolean hasUntrustedForeignAi(Entity entity) {
+        if (!(entity instanceof Mob mob)) {
+            return false;
+        }
+        if (mob.goalSelector instanceof ForeignGoalAccess goals && goals.prts$hasUntrustedForeignGoal()) {
+            return true;
+        }
+        if (mob.targetSelector instanceof ForeignGoalAccess targets && targets.prts$hasUntrustedForeignGoal()) {
+            return true;
+        }
+        return mob.getBrain() instanceof PrtsBrainConflictAccess brain && brain.prts$hasUntrustedForeignAi();
     }
 
     /** Whether Tier 1 (passive and brain mobs) is enabled when the owner phase is active. */
@@ -155,9 +239,6 @@ public final class EntityAdmissionPolicy {
     public static boolean admits(Entity entity) {
         if (entity == null) {
             return false;
-        }
-        if (entity instanceof Villager) {
-            return true;
         }
         return tierAdmitted(classify(entity));
     }
@@ -211,38 +292,137 @@ public final class EntityAdmissionPolicy {
         return Collections.unmodifiableSet(MOD_WHITELIST);
     }
 
+    /** Registers a blacklisted entity/AI class name or package prefix kept on the host path. */
+    public static void blockModEntity(String classOrPrefix) {
+        if (classOrPrefix != null) {
+            String trimmed = classOrPrefix.trim();
+            if (!trimmed.isEmpty()) {
+                MOD_BLACKLIST.add(trimmed);
+            }
+        }
+    }
+
+    /** Replaces the blacklisted entity/AI pattern set. */
+    public static void setModBlacklist(Set<String> entries) {
+        MOD_BLACKLIST.clear();
+        if (entries != null) {
+            for (String entry : entries) {
+                blockModEntity(entry);
+            }
+        }
+    }
+
+    /** Returns an unmodifiable view of currently blacklisted entity/AI patterns. */
+    public static Set<String> modBlacklist() {
+        return Collections.unmodifiableSet(MOD_BLACKLIST);
+    }
+
+    /** Quarantines a non-vanilla entity class after a worker failure so future ticks run on host. */
+    public static boolean quarantineOnWorkerFailure(Entity entity, Throwable failure) {
+        if (entity == null) {
+            return false;
+        }
+        Class<?> type = entity.getClass();
+        boolean nonVanillaClass = !type.getName().startsWith("net.minecraft.");
+        boolean foreignAi = hasUntrustedForeignAi(entity);
+        if (!nonVanillaClass && !foreignAi) {
+            return false;
+        }
+        String reason = failure == null ? "worker-failure"
+            : failure.getClass().getSimpleName() + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+        if (QUARANTINED_MOD_CLASSES.putIfAbsent(type, reason) == null) {
+            LOGGER.warn("[PRTS] Quarantined modded entity class {} to host COMPAT after worker failure: {}",
+                type.getName(), reason);
+            return true;
+        }
+        return false;
+    }
+
+    /** Whether an entity class has been dynamically quarantined by the worker circuit breaker. */
+    public static boolean isQuarantined(Class<?> type) {
+        return type != null && QUARANTINED_MOD_CLASSES.containsKey(type);
+    }
+
+    /** Snapshot of dynamically quarantined entity classes and their first failure reason. */
+    public static Map<Class<?>, String> quarantinedClasses() {
+        return Collections.unmodifiableMap(QUARANTINED_MOD_CLASSES);
+    }
+
+    /** Clears dynamic quarantine entries (used by tests or explicit operator reset). */
+    public static void clearQuarantine() {
+        QUARANTINED_MOD_CLASSES.clear();
+    }
+
+    /** Loads optional mod admission lists from kernel.yml without altering its default layout. */
+    public static void reloadFromKernelYaml(Path kernelYaml) {
+        if (kernelYaml == null || !Files.isRegularFile(kernelYaml)) {
+            return;
+        }
+        try {
+            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(kernelYaml.toFile());
+            MOD_WHITELIST.clear();
+            MOD_BLACKLIST.clear();
+            loadPatternSet(MOD_WHITELIST, System.getProperty(MOD_WHITELIST_PROPERTY, ""));
+            loadPatternSet(MOD_BLACKLIST, System.getProperty(MOD_BLACKLIST_PROPERTY, ""));
+            List<String> wl = yaml.getStringList("entity-mod-whitelist");
+            for (String entry : wl) {
+                allowModEntity(entry);
+            }
+            List<String> bl = yaml.getStringList("entity-mod-blacklist");
+            for (String entry : bl) {
+                blockModEntity(entry);
+            }
+            yamlModGoalCompat = yaml.contains("entity-mod-goal-compat")
+                ? yaml.getBoolean("entity-mod-goal-compat", true) : null;
+        } catch (Throwable ignored) {
+            // Unreadable optional keys leave the prior lists intact.
+        }
+    }
+
     static void setTierOverridesForTest(Boolean t1, Boolean t2, Boolean t3) {
         tier1Override = t1;
         tier2Override = t2;
         tier3Override = t3;
     }
 
+    static void setModGoalCompatForTest(Boolean enabled) {
+        modGoalCompatOverride = enabled;
+    }
+
     static void resetTestState() {
         tier1Override = null;
         tier2Override = null;
         tier3Override = null;
+        modGoalCompatOverride = null;
+        yamlModGoalCompat = null;
         MOD_WHITELIST.clear();
-        loadWhitelistFromProperty(System.getProperty(MOD_WHITELIST_PROPERTY, ""));
+        MOD_BLACKLIST.clear();
+        QUARANTINED_MOD_CLASSES.clear();
+        loadPatternSet(MOD_WHITELIST, System.getProperty(MOD_WHITELIST_PROPERTY, ""));
+        loadPatternSet(MOD_BLACKLIST, System.getProperty(MOD_BLACKLIST_PROPERTY, ""));
         resetCompatCounts();
     }
 
-    private static void loadWhitelistFromProperty(String raw) {
+    private static void loadPatternSet(Set<String> target, String raw) {
         if (raw == null || raw.isBlank()) {
             return;
         }
         for (String part : raw.split(",")) {
-            allowModEntity(part);
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                target.add(trimmed);
+            }
         }
     }
 
-    private static boolean isWhitelistedModClass(String className) {
-        if (MOD_WHITELIST.isEmpty() || className == null) {
+    private static boolean matchesPattern(Set<String> patterns, String className) {
+        if (patterns.isEmpty() || className == null) {
             return false;
         }
-        if (MOD_WHITELIST.contains(className)) {
+        if (patterns.contains(className)) {
             return true;
         }
-        for (String pattern : MOD_WHITELIST) {
+        for (String pattern : patterns) {
             if (pattern.endsWith(".") && className.startsWith(pattern)) {
                 return true;
             }

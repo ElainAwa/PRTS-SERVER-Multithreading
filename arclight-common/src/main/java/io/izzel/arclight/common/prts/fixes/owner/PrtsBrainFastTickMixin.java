@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.fixes.owner;
 import com.google.common.collect.ImmutableList;
 import com.mojang.datafixers.util.Pair;
 import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.VillagerGossipProgram;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityAdmissionPolicy;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.PrtsBrainConflictAccess;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.PrtsMemoryModuleIndex;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
@@ -114,6 +115,12 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
     private Optional<? extends ExpirableValue<?>>[] prts$memArr;
 
     @Unique
+    private volatile boolean prts$hasNonVanillaAi;
+
+    @Unique
+    private boolean prts$hasNonVanillaSensors;
+
+    @Unique
     @SuppressWarnings("unchecked")
     private void prts$syncMemorySlot(MemoryModuleType<?> type, Optional<? extends ExpirableValue<?>> val) {
         if (!(type instanceof PrtsMemoryModuleIndex indexed)) {
@@ -157,6 +164,32 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
     @Override
     public int prts$conflictMemoryMask() {
         return this.prts$conflictMask;
+    }
+
+    @Override
+    public boolean prts$hasUntrustedForeignAi() {
+        if (!this.prts$hasNonVanillaAi) {
+            return false;
+        }
+        if (this.sensors != null) {
+            for (Sensor<? super E> sensor : this.sensors.values()) {
+                if (sensor != null && !EntityAdmissionPolicy.isTrustedAiClass(sensor.getClass())) {
+                    return true;
+                }
+            }
+        }
+        if (this.availableBehaviorsByPriority != null) {
+            for (Map<Activity, Set<BehaviorControl<? super E>>> byAct : this.availableBehaviorsByPriority.values()) {
+                for (Set<BehaviorControl<? super E>> controls : byAct.values()) {
+                    for (BehaviorControl<? super E> control : controls) {
+                        if (control != null && !EntityAdmissionPolicy.isTrustedAiClass(control.getClass())) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     @Override
@@ -213,6 +246,19 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
             }
         }
         this.prts$conflictMask = mask;
+        boolean foreignSensors = false;
+        if (this.sensors != null) {
+            for (Sensor<? super E> sensor : this.sensors.values()) {
+                if (sensor != null && !EntityAdmissionPolicy.isCoreVanillaAiClass(sensor.getClass())) {
+                    foreignSensors = true;
+                    break;
+                }
+            }
+        }
+        this.prts$hasNonVanillaSensors = foreignSensors;
+        if (foreignSensors) {
+            this.prts$hasNonVanillaAi = true;
+        }
     }
 
     /** @author PRTS @reason Direct dense memory-array lookup avoiding CallbackInfoReturnable allocation. */
@@ -316,12 +362,22 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
                                               CallbackInfo ci) {
         this.prts$allDirty = true;
         this.prts$activeDirty = true;
+        if (!this.prts$hasNonVanillaAi && tasks != null) {
+            for (int i = 0; i < tasks.size(); i++) {
+                BehaviorControl<? super E> control = tasks.get(i).getSecond();
+                if (control != null && !EntityAdmissionPolicy.isCoreVanillaAiClass(control.getClass())) {
+                    this.prts$hasNonVanillaAi = true;
+                    break;
+                }
+            }
+        }
     }
 
     @Inject(method = "removeAllBehaviors", at = @At("TAIL"))
     private void prts$invalidateOnRemoveAll(CallbackInfo ci) {
         this.prts$allDirty = true;
         this.prts$activeDirty = true;
+        this.prts$hasNonVanillaAi = this.prts$hasNonVanillaSensors;
     }
 
     @Inject(method = "setActiveActivity", at = @At("TAIL"))

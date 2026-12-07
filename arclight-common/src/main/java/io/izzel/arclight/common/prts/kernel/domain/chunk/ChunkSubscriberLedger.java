@@ -156,6 +156,31 @@ public final class ChunkSubscriberLedger {
         return new Completion(delivered, 0);
     }
 
+    /** Zero-allocation fast path for same-thread synchronous chunk reads. */
+    synchronized void recordSyncDelivered(long worldIncarnation, long chunkPos, long holderGen,
+                                          String achievedStatus) {
+        long current = holders.get(chunkPos);
+        if (holderGen < current) {
+            staleResults++;
+            return;
+        }
+        touchHolder(chunkPos, holderGen);
+        deliveredCount++;
+        if (!entries.isEmpty()) {
+            Iterator<Map.Entry<Key, Entry>> walk = entries.entrySet().iterator();
+            while (walk.hasNext()) {
+                ChunkRequestIdentity identity = walk.next().getValue().identity();
+                if (identity.worldIncarnation() == worldIncarnation
+                    && identity.chunkPos() == chunkPos
+                    && identity.holderGen() == holderGen
+                    && satisfies(achievedStatus, identity.targetStatus())) {
+                    walk.remove();
+                    deliveredCount++;
+                }
+            }
+        }
+    }
+
     /** Cancels only the named subscriber's pending requests; every other subscriber is untouched. */
     public synchronized int cancel(String subscriberId) {
         Objects.requireNonNull(subscriberId, "subscriberId");

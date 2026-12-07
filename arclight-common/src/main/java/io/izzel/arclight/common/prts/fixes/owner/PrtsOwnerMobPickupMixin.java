@@ -27,12 +27,13 @@ public abstract class PrtsOwnerMobPickupMixin {
         if (OwnerWorkerSideEffects.inSameComponent(itemEntity)) {
             return;
         }
-        OwnerWorkerSideEffects.runOnHost(() -> {
-            if (!itemEntity.isRemoved()) {
+        Mob self = (Mob) (Object) this;
+        if (OwnerWorkerSideEffects.deferBroadcast(() -> {
+            if (!self.isRemoved() && self.isAlive() && !itemEntity.isRemoved()) {
                 this.pickUpItem(itemEntity);
             }
-            return null;
-        });
-        ci.cancel();
+        })) {
+            ci.cancel();
+        }
     }
 }

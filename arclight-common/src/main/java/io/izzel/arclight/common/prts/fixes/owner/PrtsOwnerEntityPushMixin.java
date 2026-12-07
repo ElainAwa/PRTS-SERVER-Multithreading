@@ -3,19 +3,46 @@ package io.izzel.arclight.common.prts.fixes.owner;
 
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Defers velocity pushes directed at foreign entities while running inside an owner worker body,
- * so neighbouring entities never race on deltaMovement and all pushes apply in frozen seat order. */
+/** Defers velocity pushes and removals directed at foreign-component entities during a worker wave
+ * so concurrent section/tracker updates never race and apply in frozen seat order at settlement. */
 @Mixin(Entity.class)
 public abstract class PrtsOwnerEntityPushMixin {
+
+    @Shadow
+    private EntityInLevelCallback levelCallback;
+
+    @Shadow
+    public abstract void setRemoved(Entity.RemovalReason reason);
 
     @Inject(method = "push(DDD)V", at = @At("HEAD"), cancellable = true)
     private void prts$deferForeignPush(double dx, double dy, double dz, CallbackInfo ci) {
         if (OwnerWorkerSideEffects.deferPushIfForeign((Entity) (Object) this, dx, dy, dz)) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "setRemoved(Lnet/minecraft/world/entity/Entity$RemovalReason;)V",
+        at = @At("HEAD"), cancellable = true)
+    private void prts$deferForeignRemoval(Entity.RemovalReason reason, CallbackInfo ci) {
+        if (!OwnerWorkerSideEffects.active() || this.levelCallback == EntityInLevelCallback.NULL) {
+            return;
+        }
+        Entity self = (Entity) (Object) this;
+        if (OwnerWorkerSideEffects.inSameComponent(self)) {
+            return;
+        }
+        if (OwnerWorkerSideEffects.deferBroadcast(() -> {
+            if (!self.isRemoved()) {
+                this.setRemoved(reason);
+            }
+        })) {
             ci.cancel();
         }
     }

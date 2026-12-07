@@ -125,6 +125,7 @@
     "owner.PrtsOwnerServerLevelWorldGateMixin",
     "owner.PrtsOwnerLevelTicksMixin",
     "owner.PrtsPersistentEntitySectionManagerMixin",
-    "owner.PrtsOwnerMobPickupMixin"
+    "owner.PrtsOwnerMobPickupMixin",
+    "owner.PrtsOwnerItemMergeMixin"
   ]
 }

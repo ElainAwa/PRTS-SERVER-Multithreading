@@ -25,6 +25,10 @@ public interface PrtsBrainConflictAccess {
 
     int prts$conflictMemoryMask();
 
+    default boolean prts$hasUntrustedForeignAi() {
+        return false;
+    }
+
     Optional<? extends ExpirableValue<?>>[] prts$memoryArray();
 
     void prts$onMemoryChanged(MemoryModuleType<?> key, Optional<? extends ExpirableValue<?>> value);

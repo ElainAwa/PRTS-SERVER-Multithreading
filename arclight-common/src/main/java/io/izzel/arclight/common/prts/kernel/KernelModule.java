@@ -4372,10 +4372,23 @@ public final class KernelModule {
         return ownerSyncListeners;
     }
 
+    private static final java.util.concurrent.CopyOnWriteArrayList<Runnable> POLICY_REFRESH_HOOKS =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Registers a lightweight callback invoked when operator policy tables are refreshed. */
+    public static void registerPolicyRefreshHook(Runnable hook) {
+        if (hook != null) {
+            POLICY_REFRESH_HOOKS.addIfAbsent(hook);
+        }
+    }
+
     /** Re-reads the declaration file after a registration/disable boundary; a failed read keeps the
      * empty/previous whole-file result and never leaves a half declaration. */
     public void refreshOwnerSyncListeners() {
         ownerSyncListeners.reload(OwnerSyncListenerTable.defaultPath());
+        for (Runnable hook : POLICY_REFRESH_HOOKS) {
+            hook.run();
+        }
     }
 
     /** The one plan authority of this module: a caller that builds a chain to be adopted binds this

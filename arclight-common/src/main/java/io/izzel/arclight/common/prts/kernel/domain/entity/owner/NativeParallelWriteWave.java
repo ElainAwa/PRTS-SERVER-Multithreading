@@ -1170,6 +1170,7 @@ final class NativeParallelWriteWave {
                         List.of(record.effectRow), 0, "");
                 record.outcome.precomputeCharge();
             } catch (Throwable failure) {
+                EntityAdmissionPolicy.quarantineOnWorkerFailure(row.entity(), failure);
                 record.bodyFailure = failure;
                 if (record.effectRow == null) {
                     record.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",

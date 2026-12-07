@@ -63,24 +63,26 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
     private volatile WriteVersionSlots versions = WriteVersionSlots.NOTHING;
     private volatile WriteControlledSlots controlled = WriteControlledSlots.NOTHING;
     private volatile ClaimLandedTap claimLanded;
-    /** The claim of the write the short path just handed over, held on the thread that made it. */
-    private final ThreadLocal<WriteControlledSlots.Slot> pendingClaim = new ThreadLocal<>();
-    /** The block position the caller named for the write it is about to hand to the judged path,
-     * held on the thread that made it. A caller that names no position leaves it empty. */
-    private final ThreadLocal<WriteControlledSlots.WritePosition> pendingPosition = new ThreadLocal<>();
-    /** The refusal the claim face took for the write this thread is about to hand to the judged path:
-     * a refused claim cannot fall back to the write it would have covered. */
-    private final ThreadLocal<RejectCode> pendingClaimRefusal = new ThreadLocal<>();
-    /** The key whose captured use the short path opened; the judged path closes it. */
-    private final ThreadLocal<WriteControlledSlots.SlotKey> pendingClaimUse = new ThreadLocal<>();
+    /** Reusable per-thread holder avoiding ThreadLocalMap entry churn across block writes. */
+    private static final class PendingWrite {
+        WriteControlledSlots.Slot claim;
+        WriteControlledSlots.WritePosition position;
+        RejectCode claimRefusal;
+        WriteControlledSlots.SlotKey claimUse;
+        ResourceAdmission resource;
+    }
+
+    private final ThreadLocal<PendingWrite> pending = ThreadLocal.withInitial(PendingWrite::new);
     /** Admissions whose actual write result is not reported yet: a landing is counted by
      * {@link #completeBlockWrite}, not by the admission that preceded it. */
     private final ThreadLocal<java.util.Deque<PendingLanding>> pendingLandings =
         ThreadLocal.withInitial(java.util.ArrayDeque::new);
-    /** The block-section resource the short path acquired for the write this thread is about to
-     * hand to the judged path, or the refusal that stopped it. It is consumed by the admission that
-     * immediately follows it on the same thread. */
-    private final ThreadLocal<ResourceAdmission> pendingResource = new ThreadLocal<>();
+    /** Server-thread direct-mapped cache for block-section ownership domains. */
+    private static final int SECTION_CACHE_MASK = 1023;
+    private final long[] cachedSectionKeys = new long[SECTION_CACHE_MASK + 1];
+    private final String[] cachedSectionWorlds = new String[SECTION_CACHE_MASK + 1];
+    private final OwnerRegistry.OwnershipDomain[] cachedSectionDomains =
+        new OwnerRegistry.OwnershipDomain[SECTION_CACHE_MASK + 1];
     /** The block-section rights this thread holds, refcounted by the live admitted frames on that
      * section. A nested write inside the same section renews the depth instead of installing a
      * second token, so the outer write keeps its right when the inner one completes. */
@@ -394,10 +396,11 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         // A write that reached the judged path and never returned leaves its captured use behind;
         // the tick boundary is the point after which such a use can no longer belong to a live write.
         closePendingUse();
-        pendingClaim.remove();
-        pendingPosition.remove();
-        pendingClaimRefusal.remove();
-        pendingResource.remove();
+        PendingWrite pw = pending.get();
+        pw.claim = null;
+        pw.position = null;
+        pw.claimRefusal = null;
+        pw.resource = null;
         drainLeakedSections();
         this.active = active;
         this.enforce = enforce;
@@ -488,7 +491,7 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         if (admission == null) {
             return PASS;
         }
-        pendingResource.set(admission);
+        pending.get().resource = admission;
         return JUDGE;
     }
 
@@ -511,21 +514,22 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
                 // follows is built from the claim and not from the write path it arrived on. A claim
                 // that was refused is handed over as a refusal: the write it covered may not fall
                 // back to the default path.
-                pendingClaim.remove();
-                pendingPosition.remove();
-                pendingClaimRefusal.remove();
+                PendingWrite pw = pending.get();
+                pw.claim = null;
+                pw.position = null;
+                pw.claimRefusal = null;
                 closePendingUse();
                 if (decision.verdict() == WriteControlledSlots.Verdict.CAPTURED) {
                     WriteControlledSlots.Slot claim = controlled.lastCoveredSlot();
-                    pendingClaim.set(claim);
-                    pendingPosition.set(position);
+                    pw.claim = claim;
+                    pw.position = position;
                     claimedWrites.increment();
                     if (claim != null) {
                         controlled.beginUse(claim.key());
-                        pendingClaimUse.set(claim.key());
+                        pw.claimUse = claim.key();
                     }
                 } else {
-                    pendingClaimRefusal.set(refusalCode(controlled.lastRefusal()));
+                    pw.claimRefusal = refusalCode(controlled.lastRefusal());
                 }
                 return JUDGE;
             }
@@ -536,7 +540,7 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
                 // acquisition, never one world-wide block lock.
                 ResourceAdmission admission = acquireBlockSection(levelRef, position, false, false);
                 if (admission != null) {
-                    pendingResource.set(admission);
+                    pending.get().resource = admission;
                     return JUDGE;
                 }
             }
@@ -564,10 +568,11 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         if (!active && !rightsActive()) {
             return true;
         }
-        WriteControlledSlots.SlotKey useKey = pendingClaimUse.get();
-        pendingClaimUse.remove();
-        RejectCode claimRefusal = pendingClaimRefusal.get();
-        pendingClaimRefusal.remove();
+        PendingWrite pw = pending.get();
+        WriteControlledSlots.SlotKey useKey = pw.claimUse;
+        pw.claimUse = null;
+        RejectCode claimRefusal = pw.claimRefusal;
+        pw.claimRefusal = null;
         try {
             return admitJudged(levelRef, worldId, deferredSupplier, claimRefusal);
         } finally {
@@ -584,18 +589,19 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         ThreadOrigin origin = thread == serverThread ? ThreadOrigin.MAIN : ThreadOrigin.WORKER;
         HolderIdentity holder = holderOf(thread);
         WritePath path = WritePath.BLOCK_WRITE;
-        ResourceAdmission resource = pendingResource.get();
+        PendingWrite pw = pending.get();
+        ResourceAdmission resource = pw.resource;
         if (resource != null) {
-            pendingResource.remove();
+            pw.resource = null;
             return admitBlockSection(resource, origin, holder);
         }
-        WriteControlledSlots.Slot claim = pendingClaim.get();
+        WriteControlledSlots.Slot claim = pw.claim;
         if (claim != null && claim.levelRef() != levelRef) {
             claim = null;
         }
-        pendingClaim.remove();
-        WriteControlledSlots.WritePosition position = pendingPosition.get();
-        pendingPosition.remove();
+        pw.claim = null;
+        WriteControlledSlots.WritePosition position = pw.position;
+        pw.position = null;
         counters.noteAttempt(path, origin, holder.kind());
         ArrivalWriteTap arrival = arrivalTap;
         if (arrival != null) {
@@ -871,10 +877,11 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         counters.reset();
         nextAttemptId.set(1L);
         lastDecision = null;
-        pendingClaim.remove();
-        pendingPosition.remove();
-        pendingClaimRefusal.remove();
-        pendingResource.remove();
+        PendingWrite pw = pending.get();
+        pw.claim = null;
+        pw.position = null;
+        pw.claimRefusal = null;
+        pw.resource = null;
         drainLeakedSections();
         closePendingUse();
         claimedWrites.reset();
@@ -894,8 +901,9 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
     }
 
     private void closePendingUse() {
-        WriteControlledSlots.SlotKey key = pendingClaimUse.get();
-        pendingClaimUse.remove();
+        PendingWrite pw = pending.get();
+        WriteControlledSlots.SlotKey key = pw.claimUse;
+        pw.claimUse = null;
         if (key != null) {
             controlled.endUse(key);
         }
@@ -1242,11 +1250,27 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
     /** The block-section resource one block coordinate belongs to, named by the game's own section
      * packing. The block coordinate is folded to its section first, the same way the claim table
      * folds a write position at SECTION granularity. */
-    private static OwnerRegistry.OwnershipDomain blockSection(
+    private OwnerRegistry.OwnershipDomain blockSection(
         String worldId, WriteControlledSlots.WritePosition position) {
         long section = SectionPos.asLong(SectionPos.blockToSectionCoord(position.x()),
             SectionPos.blockToSectionCoord(position.y()),
             SectionPos.blockToSectionCoord(position.z()));
+        if (Thread.currentThread() == serverThread) {
+            int slot = (int) ((section ^ (section >>> 32) ^ (section >>> 16)) * 0x9E3779B9L)
+                & SECTION_CACHE_MASK;
+            OwnerRegistry.OwnershipDomain cached = cachedSectionDomains[slot];
+            if (cached != null && cachedSectionKeys[slot] == section
+                && worldId.equals(cachedSectionWorlds[slot])) {
+                return cached;
+            }
+            OwnerRegistry.OwnershipDomain created = new OwnerRegistry.OwnershipDomain(
+                worldId, WriteLevel.SECTION,
+                BLOCK_SECTION_PREFIX + Long.toUnsignedString(section, 16));
+            cachedSectionKeys[slot] = section;
+            cachedSectionWorlds[slot] = worldId;
+            cachedSectionDomains[slot] = created;
+            return created;
+        }
         return new OwnerRegistry.OwnershipDomain(worldId, WriteLevel.SECTION,
             BLOCK_SECTION_PREFIX + Long.toUnsignedString(section, 16));
     }

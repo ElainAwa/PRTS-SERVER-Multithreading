@@ -1142,8 +1142,16 @@ public final class OwnerRegistry {
         acquireCalls.addAndGet(candidates.size());
         Set<OwnershipDomain> seen = new HashSet<>(Math.max(16, candidates.size() * 2));
         boolean multiLevel = false;
-        if (activeWaveTokens != null) {
-            materializeWaveTokens();
+        Map<OwnershipDomain, OwnerToken> wave = activeWaveTokens;
+        if (wave != null) {
+            for (int i = 0, n = candidates.size(); i < n; i++) {
+                OwnerToken c = candidates.get(i);
+                if (c != null && wave.get(c.domain()) != null) {
+                    materializeWaveTokens();
+                    wave = null;
+                    break;
+                }
+            }
         }
         WriteLevel firstLevel = null;
         for (OwnerToken candidate : candidates) {
@@ -1721,6 +1729,47 @@ public final class OwnerRegistry {
     }
 
     private boolean overlapsAnotherLevel(OwnerToken candidate) {
+        Map<OwnershipDomain, OwnerToken> wave = activeWaveTokens;
+        boolean tokensEmpty = tokens.isEmpty();
+        if (tokensEmpty && wave == null) {
+            return false;
+        }
+        if (wave != null) {
+            if (wave instanceof SortedWaveMap swm) {
+                if (swm.singleLevel != null && swm.singleLevel != candidate.level()) {
+                    OwnerToken installed = swm.getByParts(
+                        candidate.worldId(), swm.singleLevel, candidate.domainId());
+                    if (installed != null && !sameHolderSite(installed, candidate)) {
+                        return true;
+                    }
+                } else if (swm.singleLevel == null) {
+                    for (WriteLevel level : WRITE_LEVELS) {
+                        if (level == candidate.level()) {
+                            continue;
+                        }
+                        OwnerToken installed = wave.get(
+                            new OwnershipDomain(candidate.worldId(), level, candidate.domainId()));
+                        if (installed != null && !sameHolderSite(installed, candidate)) {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                for (WriteLevel level : WRITE_LEVELS) {
+                    if (level == candidate.level()) {
+                        continue;
+                    }
+                    OwnerToken installed = wave.get(
+                        new OwnershipDomain(candidate.worldId(), level, candidate.domainId()));
+                    if (installed != null && !sameHolderSite(installed, candidate)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (tokensEmpty) {
+            return false;
+        }
         for (WriteLevel level : WRITE_LEVELS) {
             if (level == candidate.level()) {
                 continue;
@@ -1864,6 +1913,30 @@ public final class OwnerRegistry {
             this.singleLevel = singleLevel;
             this.domains = domains;
             this.tokens = tokens;
+        }
+
+        OwnerToken getByParts(String worldId, WriteLevel level, String domainId) {
+            if (singleWorld != null) {
+                if (level != singleLevel
+                    || (worldId != singleWorld && !singleWorld.equals(worldId))) {
+                    return null;
+                }
+                int lo = 0;
+                int hi = domains.length - 1;
+                while (lo <= hi) {
+                    int mid = (lo + hi) >>> 1;
+                    int cmp = domains[mid].domainId.compareTo(domainId);
+                    if (cmp < 0) {
+                        lo = mid + 1;
+                    } else if (cmp > 0) {
+                        hi = mid - 1;
+                    } else {
+                        return tokens[mid];
+                    }
+                }
+                return null;
+            }
+            return get(new OwnershipDomain(worldId, level, domainId));
         }
 
         @Override
