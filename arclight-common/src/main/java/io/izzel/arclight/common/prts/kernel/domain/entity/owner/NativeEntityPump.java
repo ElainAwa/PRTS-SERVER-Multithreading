@@ -214,7 +214,7 @@ final class NativeEntityPump {
                 prebuiltPumpArr[i] = new NativePumpRow(row, admission, "", null, null, false,
                     false, null);
             }
-            if (delayedRecompArr != null
+            if (delayedRecompArr != null && row.mob() != null
                 && row.mob().getNavigation() instanceof
                     io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativePathState nav
                 && nav.prts$hasDelayedRecomputation()) {
@@ -402,25 +402,27 @@ final class NativeEntityPump {
                     ServerThreadOwnerPhase.DeferredRow row = rows.get(rowIndex);
                     NativePathNode.Plan attempt = null;
                     boolean ordinary = false;
-                    if (mode == NativeEntityPhase.Mode.PARALLEL) {
-                        try {
-                            attempt = NativePathNode.plan(row.level(), row.mob());
-                        } catch (RuntimeException absent) {
-                            attempt = null;
-                        }
-                    } else {
-                        try {
-                            attempt = NativePathNode.plan(row.level(), row.mob());
-                        } catch (RuntimeException absent) {
-                            attempt = null;
-                        }
-                        if (attempt == null && mode != NativeEntityPhase.Mode.OFF) {
+                    if (row.mob() != null) {
+                        if (mode == NativeEntityPhase.Mode.PARALLEL) {
                             try {
-                                attempt = NativePathNode.planStartSearch(row.level(), row.mob());
+                                attempt = NativePathNode.plan(row.level(), row.mob());
                             } catch (RuntimeException absent) {
                                 attempt = null;
                             }
-                            ordinary = attempt != null;
+                        } else {
+                            try {
+                                attempt = NativePathNode.plan(row.level(), row.mob());
+                            } catch (RuntimeException absent) {
+                                attempt = null;
+                            }
+                            if (attempt == null && mode != NativeEntityPhase.Mode.OFF) {
+                                try {
+                                    attempt = NativePathNode.planStartSearch(row.level(), row.mob());
+                                } catch (RuntimeException absent) {
+                                    attempt = null;
+                                }
+                                ordinary = attempt != null;
+                            }
                         }
                     }
                     if (attempt != null) {
@@ -2199,6 +2201,9 @@ final class NativeEntityPump {
     /** Whether the villager's nearest-living sensor will actually tick this turn; staging an idle
      * sensor pays the scan with no consumer. Reads the frozen brain's sensor table on this thread. */
     private static boolean neighbourSensorDue(ServerThreadOwnerPhase.DeferredRow row) {
+        if (row.mob() == null) {
+            return false;
+        }
         net.minecraft.world.entity.ai.Brain<?> brain = row.mob().getBrain();
         if (!(brain instanceof PrtsBrainSensorsAccessor access)) {
             return false;
@@ -2227,7 +2232,7 @@ final class NativeEntityPump {
         String worldId = row.level().dimension().location().toString();
         if (known == null) {
             return new EntityRowIdentity(worldId, 0L, 0L, 0L, row.entity().getId(),
-                row.mob().tickCount);
+                row.entity().tickCount);
         }
         return new EntityRowIdentity(known.worldId(), known.worldEpoch(), known.uuidHigh(),
             known.uuidLow(), row.entity().getId(), known.updateTick());
@@ -2240,10 +2245,10 @@ final class NativeEntityPump {
 
     private static LiveRowSnapshot snapshot(ServerThreadOwnerPhase.DeferredRow row,
                                             EntityRowIdentity identity, long generation) {
-        var mob = row.mob();
-        var motion = mob.getDeltaMovement();
-        return new LiveRowSnapshot(identity, generation, 0L, mob.getX(), mob.getY(), mob.getZ(),
-            mob.getYRot(), mob.getXRot(), motion.x, motion.y, motion.z, READ_GROUPS);
+        var entity = row.entity();
+        var motion = entity.getDeltaMovement();
+        return new LiveRowSnapshot(identity, generation, 0L, entity.getX(), entity.getY(), entity.getZ(),
+            entity.getYRot(), entity.getXRot(), motion.x, motion.y, motion.z, READ_GROUPS);
     }
 
     static void record(NativeEntityEvidence totals, NativeReadWave.Witness witness,

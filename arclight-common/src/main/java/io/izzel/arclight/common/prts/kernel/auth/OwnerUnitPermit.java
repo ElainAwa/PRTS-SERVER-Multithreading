@@ -127,9 +127,22 @@ public final class OwnerUnitPermit {
             }
             return false;
         }
+        if ("net/minecraft/server/level/ServerLevel$EntityCallbacks".equals(ownerClass)) {
+            if ("onTrackingStart".equals(method) || "onTrackingEnd".equals(method)) {
+                return arguments.length > 1 && sameEntity(arguments[1], unit);
+            }
+            return false;
+        }
+        if ("net/minecraft/world/level/storage/loot/LootTable".equals(ownerClass)
+            && "fill".equals(method)) {
+            return true;
+        }
         if ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)
             && "addEffect".equals(method)) {
-            return arguments.length > 0 && sameEntity(arguments[0], unit);
+            return arguments.length > 0 && (sameEntity(arguments[0], unit)
+                || (arguments[0] instanceof Entity target
+                    && io.izzel.arclight.common.prts.kernel.domain.entity.owner
+                        .OwnerWorkerSideEffects.inSameComponent(target)));
         }
         return false;
     }
@@ -137,6 +150,13 @@ public final class OwnerUnitPermit {
     private static boolean sameEntity(Object candidate, Unit unit) {
         if (!(candidate instanceof Entity entity)) {
             return false;
+        }
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .inSameComponent(entity)
+            || (entity.isPassenger()
+                && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                    .inSameComponent(entity.getRootVehicle()))) {
+            return true;
         }
         String expected = "entity-state:" + entity.getUUID().getMostSignificantBits() + ":"
             + entity.getUUID().getLeastSignificantBits();

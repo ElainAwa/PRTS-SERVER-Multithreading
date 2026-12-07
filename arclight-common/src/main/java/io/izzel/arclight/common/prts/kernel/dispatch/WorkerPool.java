@@ -47,6 +47,7 @@ public final class WorkerPool {
         public Object ownerRandomContext;
         public Object ownerUnitPermit;
         public Object ownerLeaseState;
+        public Object ownerSideEffects;
         public Object gossipFrame;
         public Object lastChunkCache;
         public long lastChunkPos0 = Long.MIN_VALUE;
@@ -589,15 +590,23 @@ public final class WorkerPool {
     }
 
     private static final long ADAPTIVE_SPIN_NANOS = 300_000L;
+    private static final long OVERSUBSCRIBED_SPIN_NANOS = 60_000L;
+
+    /** Computes worker spin budget in nanoseconds, backing off when workers approach host core count. */
+    public static long spinBudgetNanos(int workerCount, int availableProcessors) {
+        int headroomThreshold = Math.max(2, availableProcessors - 2);
+        return workerCount >= headroomThreshold ? OVERSUBSCRIBED_SPIN_NANOS : ADAPTIVE_SPIN_NANOS;
+    }
 
     private void work() {
         Thread self = Thread.currentThread();
         PrtsWorkerThread prtsSelf = self instanceof PrtsWorkerThread wt ? wt : null;
+        long spinBudget = spinBudgetNanos(spec.count(), Runtime.getRuntime().availableProcessors());
         boolean recentlyActive = false;
         while (!shuttingDown.get()) {
             boolean acquired = signals.tryAcquire();
             if (!acquired && recentlyActive) {
-                long spinDeadline = System.nanoTime() + ADAPTIVE_SPIN_NANOS;
+                long spinDeadline = System.nanoTime() + spinBudget;
                 while (!shuttingDown.get()) {
                     Thread.onSpinWait();
                     if (signals.tryAcquire()) {

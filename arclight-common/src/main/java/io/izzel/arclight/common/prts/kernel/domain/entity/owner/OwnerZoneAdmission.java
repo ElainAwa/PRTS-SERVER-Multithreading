@@ -25,6 +25,21 @@ public final class OwnerZoneAdmission {
         return carriesRow(row) && isAi(row);
     }
 
+    static boolean admitsEntityRow(EntityDueWindow.Row row, boolean tier3Enabled) {
+        if (!carriesRow(row)) {
+            return false;
+        }
+        EntityEligibility.Reason reason = row.reason();
+        if (reason == EntityEligibility.Reason.AI) {
+            return true;
+        }
+        if (!tier3Enabled) {
+            return false;
+        }
+        return reason != EntityEligibility.Reason.PLAYER
+            && reason != EntityEligibility.Reason.LIFECYCLE;
+    }
+
     /** Whether the optional walking slice is declared for this owner process. */
     public static boolean walkSlice() {
         return Boolean.getBoolean(WALK_SLICE_PROPERTY);

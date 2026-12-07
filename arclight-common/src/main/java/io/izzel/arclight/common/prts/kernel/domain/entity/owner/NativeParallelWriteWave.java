@@ -93,7 +93,7 @@ final class NativeParallelWriteWave {
             if (!parallelPartition) {
                 ServerThreadOwnerPhase.DeferredRow deferred = row.deferredRow();
                 if (deferred.level().getRandom() instanceof OwnerSharedRandomSource shared) {
-                    shared.prepareOwnerRow(deferred.level(), deferred.mob(), "entity");
+                    shared.prepareOwnerRow(deferred.level(), deferred.entity(), "entity");
                 }
             }
         }
@@ -198,7 +198,7 @@ final class NativeParallelWriteWave {
                     }
                     OwnerReadDemand.service();
                     OwnerHostEventDispatch.service();
-                    ServerThreadOwnerPhase.drainHostQueue(server);
+                    ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
                     if (System.nanoTime() > head.deadlineNanos()) {
                         head.record().witness.cancel();
                         head.pump().deferredRow().phase().terminal++;
@@ -250,6 +250,7 @@ final class NativeParallelWriteWave {
         final OwnerControlledExecution[] records;
         final WriteWaveRetention retention;
         final AtomicBoolean[] componentFaulted;
+        final NativeWritePartitioner.Partition partition;
         final int[] compIds;
         final int[] succHead;
         final int[] succNext;
@@ -267,13 +268,15 @@ final class NativeParallelWriteWave {
 
         DagWaveRunner(List<NativePumpRow> seats,
                       OwnerControlledExecution[] records, WriteWaveRetention retention,
-                      AtomicBoolean[] componentFaulted, int[] compIds, int[] succHead,
+                      AtomicBoolean[] componentFaulted, NativeWritePartitioner.Partition partition,
+                      int[] compIds, int[] succHead,
                       int[] succNext, int[] succTarget, AtomicInteger[] pendingDeps,
                       AtomicIntegerArray doneFlags, AtomicInteger remainingActors, int claimSize) {
             this.seats = seats;
             this.records = records;
             this.retention = retention;
             this.componentFaulted = componentFaulted;
+            this.partition = partition;
             this.compIds = compIds;
             this.succHead = succHead;
             this.succNext = succNext;
@@ -377,7 +380,7 @@ final class NativeParallelWriteWave {
             try {
                 if (rec != null) {
                     runWorkerBodyInBorrow(seats.get(idx), rec, retention,
-                        componentFaulted[compIds[idx]]);
+                        componentFaulted[compIds[idx]], partition.memberIdsFor(idx));
                 }
             } catch (Throwable failure) {
                 if (rec != null && rec.stage != OwnerControlledExecution.Stage.BODY_RETURNED) {
@@ -425,8 +428,8 @@ final class NativeParallelWriteWave {
         int workersToSpawn = Math.min(workerCount, count);
         int claimSize = Math.min(4, Math.max(1, count / Math.max(1, workersToSpawn * 4)));
         DagWaveRunner runner = new DagWaveRunner(seats, records, retention, componentFaulted,
-            compIds, succHead, succNext, succTarget, pendingDeps, doneFlags, remainingActors,
-            claimSize);
+            partition, compIds, succHead, succNext, succTarget, pendingDeps, doneFlags,
+            remainingActors, claimSize);
         int refused = 0;
         boolean faulted = false;
         WorkerPool.GenericHandle primaryHandle = null;
@@ -458,6 +461,7 @@ final class NativeParallelWriteWave {
                 List<CommitController.BeginResult> begins =
                     fastAdmitted ? null : controller.beginControlBatch(requests);
                 OwnerControlledExecution firstInBatch = null;
+                int batchReadyStart = readyWrite;
                 for (int i = batchStart; i < batchEnd; i++) {
                     NativePumpRow pump = seats.get(i);
                     CommitTicket ticket;
@@ -503,6 +507,21 @@ final class NativeParallelWriteWave {
                     boolean readyNow = inDegree[i] == 0 || pendingDeps[i].decrementAndGet() == 0;
                     if (readyNow) {
                         runner.readyBuf[readyWrite++] = i;
+                    }
+                }
+                // LPT priority within this batch: move multi-actor conflict chain roots ahead of
+                // singletons so hot-entity components start immediately instead of stalling the tail.
+                if (partition.conflictComponentCount() > 0 && readyWrite > batchReadyStart + 1) {
+                    int insert = batchReadyStart;
+                    for (int r = batchReadyStart; r < readyWrite; r++) {
+                        int seatIdx = runner.readyBuf[r];
+                        if (partition.componentSize(seatIdx) > 1) {
+                            if (r != insert) {
+                                runner.readyBuf[r] = runner.readyBuf[insert];
+                                runner.readyBuf[insert] = seatIdx;
+                            }
+                            insert++;
+                        }
                     }
                 }
                 OwnerControlledExecution.registerBatch(records, batchStart, batchEnd);
@@ -595,7 +614,7 @@ final class NativeParallelWriteWave {
                 }
                 OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
-                ServerThreadOwnerPhase.drainHostQueue(server);
+                ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
                 // Interleave settling already-completed prefix rows with subsequent begins so live
                 // ticket/slot maps stay L2-resident and the post-wave serial tail shrinks.
                 if (cursor < batchEnd && doneFlags.get(cursor) != 0) {
@@ -644,7 +663,7 @@ final class NativeParallelWriteWave {
             }
             OwnerReadDemand.service();
             OwnerHostEventDispatch.service();
-            ServerThreadOwnerPhase.drainHostQueue(server);
+            ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
             if (remainingActors.get() == 0) {
                 continue;
             }
@@ -889,7 +908,8 @@ final class NativeParallelWriteWave {
         try {
             borrowScope = WriteWaveBorrow.begin(retention);
             for (; index < pumps.length; index++) {
-                runWorkerBodyInBorrow(pumps[index], records[index], retention, faultFlags[index]);
+                runWorkerBodyInBorrow(pumps[index], records[index], retention, faultFlags[index],
+                    null);
             }
         } catch (Throwable failure) {
             for (int k = index; k < records.length; k++) {
@@ -949,8 +969,9 @@ final class NativeParallelWriteWave {
                 ServerThreadOwnerPhase.notePreEffectRefusal(row);
                 return null;
             }
+            int[] compMembers = partition.memberIdsFor(index);
             WorkerPool.GenericHandle handle = submitToExecutor(executor, node, row, ticket, pump,
-                record, retention, compFaultFlag, controller);
+                record, retention, compFaultFlag, compMembers, controller);
             if (handle == null) {
                 return null;
             }
@@ -971,7 +992,8 @@ final class NativeParallelWriteWave {
                 try {
                     WorkerPool.GenericHandle handle = executor.executeSingle(node,
                         row.phase().tick, ticket.planSequence(),
-                        () -> runWorkerBody(pump, record, retention, compFaultFlag));
+                        () -> runWorkerBody(pump, record, retention, compFaultFlag,
+                            partition.memberIdsFor(index)));
                     if (handle == null) {
                         record.stage = OwnerControlledExecution.Stage.BODY_RETURNED;
                         chained.complete(null);
@@ -998,10 +1020,11 @@ final class NativeParallelWriteWave {
             io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor executor,
             JobGraph.Node node, ServerThreadOwnerPhase.DeferredRow row, CommitTicket ticket,
             NativePumpRow pump, OwnerControlledExecution record, WriteWaveRetention retention,
-            AtomicBoolean compFaultFlag, CommitController controller) {
+            AtomicBoolean compFaultFlag, int[] compMembers, CommitController controller) {
         try {
             WorkerPool.GenericHandle handle = executor.executeSingle(node, row.phase().tick,
-                ticket.planSequence(), () -> runWorkerBody(pump, record, retention, compFaultFlag));
+                ticket.planSequence(),
+                () -> runWorkerBody(pump, record, retention, compFaultFlag, compMembers));
             if (handle == null) {
                 OwnerControlledExecution.doneWaiting();
                 record.endOwnerWait();
@@ -1026,12 +1049,13 @@ final class NativeParallelWriteWave {
     }
 
     private static void runWorkerBody(NativePumpRow pump, OwnerControlledExecution record,
-                                      WriteWaveRetention retention, AtomicBoolean compFaultFlag) {
+                                      WriteWaveRetention retention, AtomicBoolean compFaultFlag,
+                                      int[] compMembers) {
         OwnerBodyMarker.enter();
         WriteWaveBorrow borrowScope = null;
         try {
             borrowScope = WriteWaveBorrow.begin(retention);
-            runWorkerBodyInBorrow(pump, record, retention, compFaultFlag);
+            runWorkerBodyInBorrow(pump, record, retention, compFaultFlag, compMembers);
         } catch (Throwable failure) {
             if (record.stage != OwnerControlledExecution.Stage.BODY_RETURNED) {
                 record.bodyFailure = failure;
@@ -1050,7 +1074,8 @@ final class NativeParallelWriteWave {
 
     private static void runWorkerBodyInBorrow(NativePumpRow pump, OwnerControlledExecution record,
                                               WriteWaveRetention retention,
-                                              AtomicBoolean compFaultFlag) {
+                                              AtomicBoolean compFaultFlag,
+                                              int[] componentMembers) {
         record.stage = OwnerControlledExecution.Stage.BODY_RUNNING;
         ServerThreadOwnerPhase.DeferredRow row = record.row;
         String worldId = record.admission.entry().seat().worldId();
@@ -1101,7 +1126,9 @@ final class NativeParallelWriteWave {
                 scopeStarted = true;
                 record.stage = OwnerControlledExecution.Stage.EFFECT_ENTERED;
                 record.witness.markEffectPossible();
-                OwnerRandomContext.enter(row.level(), row.mob(), "entity");
+                OwnerRandomContext.enter(row.level(), row.entity(), "entity");
+                OwnerWorkerSideEffects priorFx = OwnerWorkerSideEffects.bind(row.entity(),
+                    componentMembers);
                 EntityEffectPayload.Snapshot before = ServerThreadOwnerPhase.captureRow(row);
                 boundPath = pump.terrain() != null && NativePumpRow.stages(pump.staged(),
                     pump.ordinary(), pump.staged() && pump.ordinary() && pump.hasDelayedRecomputation());
@@ -1124,6 +1151,7 @@ final class NativeParallelWriteWave {
                 try {
                     executed = ServerThreadOwnerPhase.runWalkBody(row);
                 } finally {
+                    record.sideEffects = OwnerWorkerSideEffects.unbind(priorFx);
                     OwnerRandomContext.exit();
                 }
                 String result = executed ? "PUBLISHED" : "FAILED";

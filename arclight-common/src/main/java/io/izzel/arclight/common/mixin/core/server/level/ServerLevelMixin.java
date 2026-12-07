@@ -666,11 +666,20 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     @Override
     public void bridge$pushAddEntityReason(CreatureSpawnEvent.SpawnReason reason) {
+        // Keep worker-initiated spawn reasons thread-local so parallel entity ticks do not race on arclight$reason.
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .pushSpawnReasonIfWorker(reason)) {
+            return;
+        }
         this.arclight$reason = reason;
     }
 
     @Override
     public CreatureSpawnEvent.SpawnReason bridge$getAddEntityReason() {
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.active()) {
+            return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .peekSpawnReasonIfWorker();
+        }
         return this.arclight$reason;
     }
 

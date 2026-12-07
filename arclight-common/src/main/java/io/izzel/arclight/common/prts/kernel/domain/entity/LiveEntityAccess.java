@@ -92,6 +92,14 @@ public final class LiveEntityAccess {
         // without triggering chunk loading or blocking on a chunk task.
         if (!sameSection && !hasFullChunk(level, SectionPos.x(targetSection),
             SectionPos.z(targetSection))) {
+            if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.active()) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                    .runOnHost(() -> {
+                        write.run();
+                        return null;
+                    });
+                return true;
+            }
             return false;
         }
         String worldId = level.dimension().location().toString();
@@ -106,22 +114,52 @@ public final class LiveEntityAccess {
         if (!actor.worldId().equals(worldId) || !actor.domainId().equals(expectedDomain)) {
             return false;
         }
-        boolean targetExists = sameSection
-            || EntityMoveGate.LIVE_FACTS.exists(level, targetSection);
-        boolean sourceEmptiesAfter = EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection);
         EntityRowIdentity identity = new EntityRowIdentity(worldId, actor.worldEpoch(), uuidHigh,
             uuidLow, entity.getId(), entity.tickCount);
-        EntityMoveResources.Move move = new EntityMoveResources.Move(identity, generation,
-            sourceSection, targetSection, targetExists, sourceEmptiesAfter);
-        return NativePositionAdmission.admit(registry, versions, actor, move,
-            level.getServer().getTickCount(), actor.expireTick(),
-            () -> (move.sameSection()
-                    || hasFullChunk(level, SectionPos.x(targetSection),
-                        SectionPos.z(targetSection)))
-                && (move.sameSection() || ((!move.targetSectionExists()
-                    || EntityMoveGate.LIVE_FACTS.exists(level, targetSection))
-                    && (move.sourceEmptiesAfter()
-                        || !EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection)))), write);
+        int maxAttempts = sameSection ? 1 : 128;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            boolean targetExists = sameSection
+                || EntityMoveGate.LIVE_FACTS.exists(level, targetSection);
+            boolean sourceEmptiesAfter = !sameSection
+                && EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection);
+            EntityMoveResources.Move move = new EntityMoveResources.Move(identity, generation,
+                sourceSection, targetSection, targetExists, sourceEmptiesAfter);
+            if (NativePositionAdmission.admit(registry, versions, actor, move,
+                level.getServer().getTickCount(), actor.expireTick(),
+                () -> (move.sameSection()
+                        || hasFullChunk(level, SectionPos.x(targetSection),
+                            SectionPos.z(targetSection)))
+                    && (move.sameSection() || ((!move.targetSectionExists()
+                        || EntityMoveGate.LIVE_FACTS.exists(level, targetSection))
+                        && (move.sourceEmptiesAfter()
+                            || !EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection)))),
+                write)) {
+                return true;
+            }
+            if (sameSection) {
+                return false;
+            }
+            // Retry only while our actor credential is still validly installed; transient section
+            // or world-directory contention clears in microseconds once the rival move finishes.
+            var installed = registry.lookup(actor.worldId(), actor.level(), actor.domainId());
+            if (installed.isEmpty() || !installed.get().equals(actor)) {
+                return false;
+            }
+            if (attempt < 16) {
+                Thread.onSpinWait();
+            } else {
+                java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+            }
+        }
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.active()) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .runOnHost(() -> {
+                    write.run();
+                    return null;
+                });
+            return true;
+        }
+        return false;
     }
 
     private static boolean hasFullChunk(ServerLevel level, int chunkX, int chunkZ) {

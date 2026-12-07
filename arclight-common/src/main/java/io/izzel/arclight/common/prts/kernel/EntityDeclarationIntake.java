@@ -11,7 +11,7 @@ import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration;
 import io.izzel.arclight.common.prts.kernel.shares.ShareClass;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.Entity;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,7 +32,7 @@ public final class EntityDeclarationIntake {
         @Override public boolean effectPossible() { return false; }
     };
 
-    private record Armed(String levelId, List<Mob> selected) {
+    private record Armed(String levelId, List<Entity> selected) {
     }
 
     private static Armed armed;
@@ -43,7 +43,7 @@ public final class EntityDeclarationIntake {
     /** Arms the next freeze with this level's selected rows; called after the due window froze and
      * before any owner body of the tick ran. */
     public static synchronized void arm(ServerLevel level, EntityDueCapture.Window window,
-                                        List<Mob> selected) {
+                                        List<? extends Entity> selected) {
         if (level == null || window == null || selected == null) {
             armed = null;
             return;
@@ -59,7 +59,7 @@ public final class EntityDeclarationIntake {
         if (current == null || current.selected().isEmpty()) {
             return AiPlanFreezeHook.Capture.empty();
         }
-        List<Mob> selected = current.selected();
+        List<Entity> selected = current.selected();
         int count = selected.size();
         String worldId = current.levelId();
         KernelModule module = KernelModule.instance();
@@ -213,7 +213,7 @@ public final class EntityDeclarationIntake {
         return out;
     }
 
-    private static void buildPermutedRange(List<Mob> selected, int[] perm, String worldId,
+    private static void buildPermutedRange(List<Entity> selected, int[] perm, String worldId,
                                            String siteId, long worldEpoch, String worldScope,
                                            List<JobDeclaration.DomainRef> entityRef,
                                            EntityObjectGenerations generations,
@@ -229,10 +229,10 @@ public final class EntityDeclarationIntake {
                 ordered.set(false);
                 return;
             }
-            Mob villager = selected.get(idx);
-            java.util.UUID uuid = villager.getUUID();
+            Entity entity = selected.get(idx);
+            java.util.UUID uuid = entity.getUUID();
             EntityObjectGenerations.Entry entry = generations.entryForEntity(worldId,
-                villager.getId(), uuid);
+                entity.getId(), uuid);
             String domain = entry != null ? entry.entityStateKey()
                 : FrozenDeclarations.ENTITY_STATE_PREFIX + uuid.getMostSignificantBits() + ":"
                     + uuid.getLeastSignificantBits() + ":0";
@@ -241,46 +241,46 @@ public final class EntityDeclarationIntake {
             }
             prevKey = domain;
             domain.hashCode();
-            int chunkX = ((int) Math.floor(villager.getX())) >> 4;
-            int chunkZ = ((int) Math.floor(villager.getZ())) >> 4;
+            int chunkX = ((int) Math.floor(entity.getX())) >> 4;
+            int chunkZ = ((int) Math.floor(entity.getZ())) >> 4;
             long packedChunk = net.minecraft.world.level.ChunkPos.asLong(chunkX, chunkZ);
             declarations[i] = new JobDeclaration(domain, 0L, worldId, "entity", 0, List.of(), 0,
                 worldScope, worldScope, entityRef, entityRef,
                 ShareClass.ENTITY, JobDeclaration.SiteClass.PARALLEL, 0, 1,
                 List.of(new JobDeclaration.OwnerDemand(worldId, WriteLevel.OBJECT, domain,
                     HolderKind.REGISTERED, siteId, 2)),
-                villager.tickCount);
+                entity.tickCount);
             candidates[i] = new FrozenDeclarations.Candidate(worldId, "entity", domain,
                 new FrozenDeclarations.DeclaredChunk(packedChunk), domain, 0L, worldEpoch,
                 FrozenDeclarations.TargetKind.ENTITY);
         }
     }
 
-    private static void buildRange(List<Mob> selected, String worldId, String siteId,
+    private static void buildRange(List<Entity> selected, String worldId, String siteId,
                                    long worldEpoch, String worldScope,
                                    List<JobDeclaration.DomainRef> entityRef,
                                    EntityObjectGenerations generations,
                                    JobDeclaration[] declarations,
                                    FrozenDeclarations.Candidate[] candidates, int start, int end) {
         for (int i = start; i < end; i++) {
-            Mob villager = selected.get(i);
-            java.util.UUID uuid = villager.getUUID();
+            Entity entity = selected.get(i);
+            java.util.UUID uuid = entity.getUUID();
             EntityObjectGenerations.Entry entry = generations.entryForEntity(worldId,
-                villager.getId(), uuid);
+                entity.getId(), uuid);
             String domain = entry != null ? entry.entityStateKey()
                 : FrozenDeclarations.ENTITY_STATE_PREFIX + uuid.getMostSignificantBits() + ":"
                     + uuid.getLeastSignificantBits() + ":0";
             // Warm String.hash across workers so single-threaded planner/account maps avoid hashing.
             domain.hashCode();
-            int chunkX = ((int) Math.floor(villager.getX())) >> 4;
-            int chunkZ = ((int) Math.floor(villager.getZ())) >> 4;
+            int chunkX = ((int) Math.floor(entity.getX())) >> 4;
+            int chunkZ = ((int) Math.floor(entity.getZ())) >> 4;
             long packedChunk = net.minecraft.world.level.ChunkPos.asLong(chunkX, chunkZ);
             declarations[i] = new JobDeclaration(domain, 0L, worldId, "entity", 0, List.of(), 0,
                 worldScope, worldScope, entityRef, entityRef,
                 ShareClass.ENTITY, JobDeclaration.SiteClass.PARALLEL, 0, 1,
                 List.of(new JobDeclaration.OwnerDemand(worldId, WriteLevel.OBJECT, domain,
                     HolderKind.REGISTERED, siteId, 2)),
-                villager.tickCount);
+                entity.tickCount);
             candidates[i] = new FrozenDeclarations.Candidate(worldId, "entity", domain,
                 new FrozenDeclarations.DeclaredChunk(packedChunk), domain, 0L, worldEpoch,
                 FrozenDeclarations.TargetKind.ENTITY);

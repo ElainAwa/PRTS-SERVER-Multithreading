@@ -84,7 +84,7 @@ final class NativePumpRow implements NativeWritePump.Row {
     }
 
     private boolean delayedRecomputation() {
-        return row.mob().getNavigation() instanceof NativePathState state
+        return row.mob() != null && row.mob().getNavigation() instanceof NativePathState state
             && state.prts$hasDelayedRecomputation();
     }
 
@@ -283,7 +283,8 @@ final class NativePumpRow implements NativeWritePump.Row {
     }
 
     boolean canUseAiWriter() {
-        return row.mob().getClass() == net.minecraft.world.entity.npc.Villager.class
+        return row.mob() != null
+            && row.mob().getClass() == net.minecraft.world.entity.npc.Villager.class
             && row.mob() instanceof ServerAiStepPrefixProgram.WriterStages
             && row.level().getProfiler() == net.minecraft.util.profiling.InactiveProfiler.INSTANCE;
     }

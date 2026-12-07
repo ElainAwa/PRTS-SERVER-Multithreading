@@ -234,7 +234,7 @@ public final class OwnerControlledWrite {
     /** Pre-builds admissions for all declared rows across the worker pool so the host tick pass
      * avoids serial per-row reservation construction on the server thread. */
     static void prepareBatchParallel(PrepareContext context,
-                                     List<net.minecraft.world.entity.Mob> declared,
+                                     List<? extends Entity> declared,
                                      ServerThreadOwnerPhase.FastEntityIdMap<ServerThreadOwnerPhase.RowIdentity> identities,
                                      io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool,
                                      ServerThreadOwnerPhase.FastEntityIdMap<Admission> out) {
@@ -250,15 +250,15 @@ public final class OwnerControlledWrite {
         if (count >= 256 && pool != null && pool.accepting() && pool.count() > 1) {
             pool.parallelFor(count, 256, (from, to) -> {
                 for (int i = from; i < to; i++) {
-                    net.minecraft.world.entity.Mob mob = declared.get(i);
-                    built[i] = prepareWithIdentity(context, mob, identities.get(mob.getId()),
+                    Entity entity = declared.get(i);
+                    built[i] = prepareWithIdentity(context, entity, identities.get(entity.getId()),
                         baseEffectRef, baseProducerLifetime, count);
                 }
             });
         } else {
             for (int i = 0; i < count; i++) {
-                net.minecraft.world.entity.Mob mob = declared.get(i);
-                built[i] = prepareWithIdentity(context, mob, identities.get(mob.getId()),
+                Entity entity = declared.get(i);
+                built[i] = prepareWithIdentity(context, entity, identities.get(entity.getId()),
                     baseEffectRef, baseProducerLifetime, count);
             }
         }

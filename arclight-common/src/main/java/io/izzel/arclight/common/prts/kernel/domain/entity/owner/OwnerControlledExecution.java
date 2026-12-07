@@ -131,6 +131,7 @@ final class OwnerControlledExecution implements GenericCancel {
     volatile String effectRow;
     volatile Throwable bodyFailure;
     volatile Throwable cleanupFailure;
+    volatile OwnerWorkerSideEffects sideEffects;
     volatile OwnerBodyLease retainedLease;
     volatile OwnerBodyLease publishingLease;
     /** Whether this row's owner completion (not the native pump) releases {@link #publishingLease}

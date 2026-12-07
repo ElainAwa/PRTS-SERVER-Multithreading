@@ -116,6 +116,15 @@
     "owner.PrtsResourceLocationMixin",
     "owner.PrtsNearestVisibleFastMixin",
     "owner.PrtsSectionStorageMixin",
-    "owner.PrtsPoiFastQueryMixin"
+    "owner.PrtsPoiFastQueryMixin",
+    "owner.PrtsOwnerEntityPushMixin",
+    "owner.PrtsOwnerServerLevelBroadcastMixin",
+    "owner.PrtsOwnerServerLevelSpawnMixin",
+    "owner.PrtsOwnerLivingCombatMixin",
+    "owner.PrtsOwnerLevelBlockWriteMixin",
+    "owner.PrtsOwnerServerLevelWorldGateMixin",
+    "owner.PrtsOwnerLevelTicksMixin",
+    "owner.PrtsPersistentEntitySectionManagerMixin",
+    "owner.PrtsOwnerMobPickupMixin"
   ]
 }

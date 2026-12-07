@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.schedule.Activity;
@@ -82,11 +83,16 @@ public final class RealEntityOwnerBody {
             throw new IllegalStateException("diagnostic owner body failure");
         }
         if (level == null || villager == null || villager.level() != level
-            || villager.isRemoved() || !villager.isAlive() || villager.isNoAi()
-            || villager.isPassenger()
-            || villager.getPose() == net.minecraft.world.entity.Pose.SLEEPING
-            || villager.getBrain().isActive(Activity.REST)) {
+            || villager.isNoAi() || villager.isPassenger()) {
             return false;
+        }
+        if (!EntityAdmissionPolicy.tier2Enabled()
+            && (villager.getPose() == net.minecraft.world.entity.Pose.SLEEPING
+                || villager.getBrain().isActive(Activity.REST))) {
+            return false;
+        }
+        if (villager.isRemoved()) {
+            return true;
         }
         return runMobTickOnServer(level, villager);
     }
@@ -96,35 +102,78 @@ public final class RealEntityOwnerBody {
      * Villager entry points until a later slice validates them. */
     public static boolean runMobOnServer(ServerLevel level, Mob mob) {
         if (level == null || mob == null || mob.level() != level
-            || mob.isRemoved() || !mob.isAlive() || mob.isNoAi() || mob.isPassenger()
-            || mob.getPose() == net.minecraft.world.entity.Pose.SLEEPING
-            || (mob.getBrain() != null && mob.getBrain().isActive(Activity.REST))) {
+            || mob.isNoAi() || mob.isPassenger()) {
             return false;
         }
-        return runMobTickOnServer(level, mob);
+        if (!EntityAdmissionPolicy.tier2Enabled()
+            && (mob.getPose() == net.minecraft.world.entity.Pose.SLEEPING
+                || (mob.getBrain() != null && mob.getBrain().isActive(Activity.REST)))) {
+            return false;
+        }
+        if (mob.isRemoved()) {
+            return true;
+        }
+        return runEntityTickOnServer(level, mob);
+    }
+
+    /** Runs the original tick on any admitted non-mob entity or vehicle root (with passengers in
+     * vanilla root-then-passenger order) inside the owner execution scope. */
+    public static boolean runEntityOnServer(ServerLevel level, Entity entity) {
+        if (level == null || entity == null || entity.level() != level || entity.isPassenger()) {
+            return false;
+        }
+        if (entity.isRemoved()) {
+            return true;
+        }
+        if (entity instanceof Mob mob && mob.isNoAi()) {
+            return false;
+        }
+        return runEntityTickOnServer(level, entity);
     }
 
     private static boolean runMobTickOnServer(ServerLevel level, Mob mob) {
+        return runEntityTickOnServer(level, mob);
+    }
+
+    private static boolean runEntityTickOnServer(ServerLevel level, Entity entity) {
         try {
-            mob.tick();
+            entity.tick();
+            if (entity.isVehicle()) {
+                tickPassengersRecursive(entity);
+            }
         } catch (Throwable terminal) {
             TERMINALS.increment();
-            RestOwnerWiring.record(mob, Result.TERMINAL);
+            RestOwnerWiring.record(entity, Result.TERMINAL);
             throw terminal;
         }
-        if (NativeAirContinuation.suspended(mob) || NativeMovePhaseContext.aiPending(mob)) {
+        if (entity instanceof Mob mob
+            && (NativeAirContinuation.suspended(mob) || NativeMovePhaseContext.aiPending(mob))) {
             // The owner continuation records execution after the original successors finish.
             return true;
         }
         RUNS.increment();
-        RestOwnerWiring.record(mob, Result.EXECUTED);
+        RestOwnerWiring.record(entity, Result.EXECUTED);
         return true;
     }
 
+    private static void tickPassengersRecursive(Entity vehicle) {
+        for (Entity passenger : vehicle.getPassengers()) {
+            if (passenger.isRemoved() || passenger.getVehicle() != vehicle) {
+                continue;
+            }
+            passenger.setOldPosAndRot();
+            passenger.tickCount++;
+            passenger.rideTick();
+            if (passenger.isVehicle()) {
+                tickPassengersRecursive(passenger);
+            }
+        }
+    }
+
     /** Records a row whose original tick suspended and completed after the owner resume. */
-    static void completedSuspended(Mob mob) {
+    static void completedSuspended(Entity entity) {
         RUNS.increment();
-        RestOwnerWiring.record(mob, Result.EXECUTED);
+        RestOwnerWiring.record(entity, Result.EXECUTED);
     }
 
     /** A test-only reset for the one-shot diagnostic; the property is the only production switch. */

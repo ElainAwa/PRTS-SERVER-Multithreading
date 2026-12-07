@@ -419,6 +419,13 @@ public final class OwnerBodyLease {
             ThreadState state = threadState();
             if (state.current != null || state.replay != null
                 || io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.active()) {
+                // Vehicle root positioning its own passenger, or same-component interaction move:
+                // the worker already holds exclusive serialized ownership of the group.
+                if ((entity.isPassenger() && currentMatching(entity.getRootVehicle()) != null)
+                    || OwnerWorkerSideEffects.inSameComponent(entity)) {
+                    write.run();
+                    return true;
+                }
                 return false;
             }
             if (io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.enabled()

@@ -281,6 +281,15 @@ public final class ServerAiStepPrefixProgram {
         return EntityUpdateSegmentPolicy.admitsWorker(SEGMENT);
     }
 
+    /** Generalised admission check covering both Mob and non-Mob admitted entities. */
+    static boolean admitsEntity(net.minecraft.world.entity.Entity entity) {
+        if (entity instanceof Mob mob) {
+            return admits(mob);
+        }
+        return entity != null && OwnerTypeAdmission.admits(entity)
+            && EntityUpdateSegmentPolicy.admitsWorker(SEGMENT);
+    }
+
     /** The villager selector condition the declaration pass and the body pass both re-read: a goal
      * queued in either selector, even one that would never start, keeps the row on the host. */
     static boolean selectorsClear(GoalSelector goals, GoalSelector targets) {

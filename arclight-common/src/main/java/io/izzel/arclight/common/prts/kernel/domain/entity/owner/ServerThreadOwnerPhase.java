@@ -97,6 +97,10 @@ public final class ServerThreadOwnerPhase {
         boolean passiveRow() {
             return mob instanceof Cow || mob instanceof Sheep;
         }
+
+        boolean mobRow() {
+            return mob != null;
+        }
     }
     private static final List<DeferredRow> DEFERRED = new ArrayList<>();
     private static final FastEntityIdSet DEFERRED_IDS = new FastEntityIdSet(1024);
@@ -382,7 +386,7 @@ public final class ServerThreadOwnerPhase {
         ServerLevel level;
         io.izzel.arclight.common.prts.kernel.plan.TickPlan frozenPlan;
         io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations frozenDeclarations;
-        final FastEntityIdMap<Mob> rows;
+        final FastEntityIdMap<net.minecraft.world.entity.Entity> rows;
         final FastEntityIdLongMap hostSteps;
         final FastEntityIdMap<Slice> slice;
         int walkSelected;
@@ -665,15 +669,16 @@ public final class ServerThreadOwnerPhase {
         io.izzel.arclight.common.prts.kernel.KernelModule module =
             io.izzel.arclight.common.prts.kernel.KernelModule.instance();
         long worldEpoch = module.guard().worldEpochs().epochOf(dimension);
-        List<Mob> selected = select(level, targetWorld, dimension, worldEpoch, phase, dueEntities);
+        List<net.minecraft.world.entity.Entity> selected = select(level, targetWorld, dimension,
+            worldEpoch, phase, dueEntities);
         // Only rows that will be deferred into the controlled batch are declared: a declared seat
         // that never starts would hold the pair's order and block every later controlled row.
-        List<Mob> declared = new ArrayList<>(selected.size());
+        List<net.minecraft.world.entity.Entity> declared = new ArrayList<>(selected.size());
         boolean batchOn = batchEnabled();
         phase.batchEnabled = batchOn;
         if (batchOn) {
             boolean restSlice = OwnerZoneAdmission.restSlice();
-            for (Mob candidate : selected) {
+            for (net.minecraft.world.entity.Entity candidate : selected) {
                 int id = candidate.getId();
                 Slice candidateSlice = phase.slice.get(id);
                 if ((candidateSlice == Slice.WALK || (candidateSlice == Slice.REST && restSlice))
@@ -740,9 +745,17 @@ public final class ServerThreadOwnerPhase {
             && OwnerTypeAdmission.admits(mob) && ServerAiStepPrefixProgram.admits(mob);
     }
 
+    private static boolean admitsControlledBody(net.minecraft.world.entity.Entity entity) {
+        if (entity instanceof Mob mob) {
+            return admitsControlledBody(mob);
+        }
+        return entity != null && EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS)
+            && OwnerTypeAdmission.admits(entity) && ServerAiStepPrefixProgram.admitsEntity(entity);
+    }
+
     /** Refuses host entry while an older obligation owns this exact actor and accounts for any new frozen seat. */
     public static boolean skipRetainedHostEntry(ServerLevel level, net.minecraft.world.entity.Entity entity) {
-        if (!EntityRowOwnershipWindow.enabled() || !(entity instanceof Mob) || entity.level() != level) {
+        if (!EntityRowOwnershipWindow.enabled() || entity == null || entity.level() != level) {
             return false;
         }
         LevelPhase phase = PENDING.get(dimensionKey(level));
@@ -862,7 +875,7 @@ public final class ServerThreadOwnerPhase {
             // An older unsettled component still owns this actor's read right: the host must not run
             // its update again. Close this tick's seat no-effect and skip; no new body runs here
             // (the Pre event already fired before the body call and was observed there).
-            if (phase != null && phase.rows.get(entity.getId()) instanceof Mob) {
+            if (phase != null && phase.rows.get(entity.getId()) != null) {
                 closeCompatSeat(entity, "old-obligation", true);
                 phase.rows.remove(entity.getId());
                 phase.slice.remove(entity.getId());
@@ -870,10 +883,11 @@ public final class ServerThreadOwnerPhase {
             }
             return true;
         }
-        if (phase == null || !(phase.rows.get(entity.getId()) instanceof Mob selected)
-            || !sameLogicalRow((ServerLevel) entity.level(), selected, entity)) {
+        net.minecraft.world.entity.Entity selected = phase == null ? null : phase.rows.get(entity.getId());
+        if (selected == null || !sameLogicalRow((ServerLevel) entity.level(), selected, entity)) {
             return false;
         }
+        Mob selectedMob = selected instanceof Mob m ? m : null;
         if (managedByCurrentComponent(entity, phase)) {
             // This tick's component holds the actor's read right: the host must never tick it. When
             // the real admission is not available (Pre-cancel, inactive, changed chain, refused
@@ -911,13 +925,14 @@ public final class ServerThreadOwnerPhase {
                 phase.compat++;
                 return false;
             }
-            DEFERRED.add(new DeferredRow(phase, (ServerLevel) entity.level(), selected, entity,
+            DEFERRED.add(new DeferredRow(phase, (ServerLevel) entity.level(), selectedMob, entity,
                 phase.hostSteps.getOrDefault(entity.getId(), 0L), managedRest, managedAdmission));
             DEFERRED_IDS.add(entity.getId());
             StageCounters.note("ownerBatchRowDeferred");
             return true;
         }
-        Mob mob = phase.rows.get(entity.getId());
+        net.minecraft.world.entity.Entity rowEntity = phase.rows.get(entity.getId());
+        Mob mob = rowEntity instanceof Mob m ? m : null;
         Slice slice = phase.slice.get(entity.getId());
         if (slice == null) {
             phase.rows.remove(entity.getId());
@@ -944,7 +959,7 @@ public final class ServerThreadOwnerPhase {
             return false;
         }
         boolean villagerRow = mob instanceof Villager;
-        if ((slice != Slice.WALK && !restRow) || !admitsControlledBody(mob)) {
+        if ((slice != Slice.WALK && !restRow) || !admitsControlledBody(rowEntity)) {
             // Every segment this row will declare (mob tick tail and server-ai-step prefix) must be
             // allowed, and the villager selectors must be empty; other rows keep the host tick in the
             // existing compat bucket.
@@ -1000,9 +1015,13 @@ public final class ServerThreadOwnerPhase {
         try {
             boolean executed;
             if (slice == Slice.WALK) {
-                executed = villagerRow
-                    ? RealEntityOwnerBody.runWalkOnServer((ServerLevel) entity.level(), (Villager) mob)
-                    : RealEntityOwnerBody.runMobOnServer((ServerLevel) entity.level(), mob);
+                if (villagerRow) {
+                    executed = RealEntityOwnerBody.runWalkOnServer((ServerLevel) entity.level(), (Villager) mob);
+                } else if (mob != null) {
+                    executed = RealEntityOwnerBody.runMobOnServer((ServerLevel) entity.level(), mob);
+                } else {
+                    executed = RealEntityOwnerBody.runEntityOnServer((ServerLevel) entity.level(), entity);
+                }
             } else {
                 if (!villagerRow) {
                     phase.compat++;
@@ -1052,16 +1071,22 @@ public final class ServerThreadOwnerPhase {
         if (row.rest()) {
             return RealEntityOwnerBody.runRestedOnServer(row.level(), row.villagerView());
         }
-        return row.villagerRow()
-            ? RealEntityOwnerBody.runWalkOnServer(row.level(), row.villagerView())
-            : RealEntityOwnerBody.runMobOnServer(row.level(), row.mob());
+        if (row.villagerRow()) {
+            return RealEntityOwnerBody.runWalkOnServer(row.level(), row.villagerView());
+        }
+        return row.mobRow()
+            ? RealEntityOwnerBody.runMobOnServer(row.level(), row.mob())
+            : RealEntityOwnerBody.runEntityOnServer(row.level(), row.entity());
     }
 
-    /** The pre/post effect snapshot of a deferred row; a non-villager row only reports shared fields. */
+    /** The pre/post effect snapshot of a deferred row; non-villager entities capture shared fields. */
     static EntityEffectPayload.Snapshot captureRow(DeferredRow row) {
-        return row.villagerRow()
-            ? EntityEffectPayload.capture(row.villagerView())
-            : EntityEffectPayload.captureShared(row.mob());
+        if (row.villagerRow()) {
+            return EntityEffectPayload.capture(row.villagerView());
+        }
+        return row.mobRow()
+            ? EntityEffectPayload.captureShared(row.mob())
+            : EntityEffectPayload.captureEntity(row.entity());
     }
 
     private static void dumpOwnerStacks() {
@@ -1161,15 +1186,19 @@ public final class ServerThreadOwnerPhase {
      * oldPos/tickCount advancement, and preSeen accounting. Returns false for any row that must
      * run the vanilla host loop consumer instead. */
     public static boolean tryFastDeferHostTick(Object token, net.minecraft.world.entity.Entity entity) {
-        if (entity == null || entity.isRemoved() || entity.isPassenger() || entity.isVehicle()) {
+        if (entity == null || entity.isRemoved() || entity.isPassenger()) {
+            return false;
+        }
+        if (entity.isVehicle() && (!EntityAdmissionPolicy.tier3Enabled() || hasCompatPassenger(entity))) {
             return false;
         }
         LevelPhase phase = (LevelPhase) token;
         int id = entity.getId();
-        Mob mob = phase.rows.get(id);
-        if (mob != entity || entity.level() != phase.level) {
+        net.minecraft.world.entity.Entity rowEntity = phase.rows.get(id);
+        if (rowEntity != entity || entity.level() != phase.level) {
             return false;
         }
+        Mob mob = entity instanceof Mob m ? m : null;
         Slice slice = phase.slice.get(id);
         boolean restRow = slice == Slice.REST && OwnerZoneAdmission.restSlice()
             && mob instanceof Villager;
@@ -1187,21 +1216,21 @@ public final class ServerThreadOwnerPhase {
         if (identity == null || entity.tickCount != identity.updateTick()) {
             return false;
         }
-        if (phase.activationCheck && !org.spigotmc.ActivationRange.checkIfActive(mob)) {
+        if (phase.activationCheck && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
             return false;
         }
-        mob.checkDespawn();
-        if (mob.isRemoved()) {
+        entity.checkDespawn();
+        if (entity.isRemoved()) {
             return false;
         }
-        mob.setOldPosAndRot();
-        mob.tickCount++;
+        entity.setOldPosAndRot();
+        entity.tickCount++;
         if (phase.preSeenRows.add(id)) {
             phase.preSeen++;
         }
         phase.rows.remove(id);
         phase.slice.remove(id);
-        DEFERRED.add(new DeferredRow(phase, phase.level, mob, mob,
+        DEFERRED.add(new DeferredRow(phase, phase.level, mob, entity,
             phase.hostSteps.getOrDefault(id, 0L), restRow, admission, identity));
         DEFERRED_IDS.add(id);
         return true;
@@ -1757,6 +1786,7 @@ public final class ServerThreadOwnerPhase {
             }
             EntityEffectPayload.dump(record.ticket.effectRef(),
                 record.row == null ? -1L : record.row.phase().tick, record.effectRow);
+            record.sideEffects = null;
             record.settlePublishing();
             OwnerControlledExecution.retire(record);
             return false;
@@ -1779,6 +1809,7 @@ public final class ServerThreadOwnerPhase {
         if (record.retainedLease != null) {
             throw new IllegalStateException("an isolated owner domain cannot publish a clean update");
         }
+        flushSideEffects(record);
         if (replay) {
             // The worker thread already detached its scope; bind the exact retained credential so
             // the host Post's native setters borrow this token instead of minting a new right.
@@ -1798,6 +1829,14 @@ public final class ServerThreadOwnerPhase {
         record.settlePublishing();
         OwnerControlledExecution.retire(record);
         return true;
+    }
+
+    private static void flushSideEffects(OwnerControlledExecution record) {
+        OwnerWorkerSideEffects fx = record.sideEffects;
+        if (fx != null) {
+            record.sideEffects = null;
+            fx.flushOnServerThread();
+        }
     }
 
     private static void logTerminalFault(OwnerControlledExecution record,
@@ -1987,6 +2026,7 @@ public final class ServerThreadOwnerPhase {
                     }
                     if (record.ownerSettlesPublishing) {
                         try {
+                            flushSideEffects(record);
                             record.settlePublishing();
                         } catch (RuntimeException | Error failure) {
                             anySettleFailure = true;
@@ -2072,6 +2112,7 @@ public final class ServerThreadOwnerPhase {
                     }
                 }
                 replayedCount++;
+                flushSideEffects(record);
                 Class<?> entityClass = entity.getClass();
                 if (entityClass == lastSkippedClass) {
                     lastSkippedCount++;
@@ -2173,6 +2214,7 @@ public final class ServerThreadOwnerPhase {
                         }
                         toConsumeRecords.add(record);
                         toConsumeTickets.add(record.ticket);
+                        record.sideEffects = null;
                         answered = false;
                         continue;
                     }
@@ -2182,6 +2224,7 @@ public final class ServerThreadOwnerPhase {
                             + result.code() + " " + result.diagnostic());
                     }
                 }
+                flushSideEffects(record);
                 if (replay) {
                     boolean hasPortal = record.row.entity().portalProcess != null;
                     boolean skipBind = soloPostFast && !hasPortal;
@@ -2368,12 +2411,14 @@ public final class ServerThreadOwnerPhase {
                 scopeStarted = true;
                 record.stage = OwnerControlledExecution.Stage.EFFECT_ENTERED;
                 record.witness.markEffectPossible();
-                OwnerRandomContext.enter(row.level(), row.mob(), "entity");
+                OwnerRandomContext.enter(row.level(), row.entity(), "entity");
+                OwnerWorkerSideEffects priorFx = OwnerWorkerSideEffects.bind(row.entity(), null);
                 EntityEffectPayload.Snapshot before = captureRow(row);
                 boolean executed;
                 try {
                     executed = runWalkBody(row);
                 } finally {
+                    record.sideEffects = OwnerWorkerSideEffects.unbind(priorFx);
                     OwnerRandomContext.exit();
                 }
                 String result = executed ? "PUBLISHED" : "FAILED";
@@ -2549,6 +2594,15 @@ public final class ServerThreadOwnerPhase {
             // The owner thread keeps servicing the host while the worker body runs.
         }
         ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
+    }
+
+    /** Drains only Arclight's synchronous worker Waitable queue while a parallel entity wave is in
+     * flight, leaving server.pollTask() (RCON/console commands such as save-all or stop) until the
+     * wave settles so commands never re-enter against prts$saveFence. */
+    static void drainWorkerSupportQueue(MinecraftServer server) {
+        if (server != null) {
+            ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
+        }
     }
 
     private static boolean awaitInFlight(MinecraftServer server, long deadline) {
@@ -3073,8 +3127,8 @@ public final class ServerThreadOwnerPhase {
     /** Records an activation-range inactive skip of a pending row. */
     public static void noteInactive(net.minecraft.world.entity.Entity entity) {
         LevelPhase phase = phaseOf(entity);
-        if (phase != null && phase.rows.get(entity.getId()) instanceof Mob selected
-            && sameLogicalRow(phase, selected, entity)) {
+        if (phase != null && phase.rows.get(entity.getId()) != null
+            && sameLogicalRow(phase, phase.rows.get(entity.getId()), entity)) {
             phase.inactiveRows.add(entity.getId());
         }
     }
@@ -3141,7 +3195,7 @@ public final class ServerThreadOwnerPhase {
     /** Whether the passed entity is the same logical update this phase selected: world incarnation,
      * UUID, object generation and the tick count read when the due window froze. A reused short id
      * never inherits the row. */
-    static boolean sameLogicalRow(LevelPhase phase, Mob selected,
+    static boolean sameLogicalRow(LevelPhase phase, net.minecraft.world.entity.Entity selected,
                                   net.minecraft.world.entity.Entity entity) {
         if (phase == null || selected == null || entity == null
             || !OwnerTypeAdmission.admits(entity)) {
@@ -3183,7 +3237,7 @@ public final class ServerThreadOwnerPhase {
             || entity.tickCount == identity.updateTick() + 1;
     }
 
-    static boolean sameLogicalRow(ServerLevel level, Mob selected,
+    static boolean sameLogicalRow(ServerLevel level, net.minecraft.world.entity.Entity selected,
                                   net.minecraft.world.entity.Entity entity) {
         LevelPhase phase = level == null ? null
             : PENDING.get(dimensionKey(level));
@@ -3206,7 +3260,7 @@ public final class ServerThreadOwnerPhase {
             }
             return;
         }
-        Mob selected = phase.rows.get(entity.getId());
+        net.minecraft.world.entity.Entity selected = phase.rows.get(entity.getId());
         if (!sameLogicalRow(level, selected, entity)) {
             if (trace()) {
                 System.out.println("[PRTS] native-skip no-row entity=" + entity.getId()
@@ -3497,26 +3551,47 @@ public final class ServerThreadOwnerPhase {
 
     /** The host/body guard shared by the walking slice and the wider due-row selection. The pure
      * form is package-visible so the selection rules stay testable without a live level. */
-    private static Mob admitWalkCandidate(net.minecraft.world.entity.Entity entity) {
+    private static net.minecraft.world.entity.Entity admitWalkCandidate(
+            net.minecraft.world.entity.Entity entity) {
         if (!OwnerTypeAdmission.admits(entity)) {
             return null;
         }
         if (entity instanceof Villager villager) {
             return admitsFullBody(villager) ? villager : null;
         }
-        if (entity instanceof Cow cow) {
-            return admitsPassive(cow) ? cow : null;
+        if (entity instanceof Mob mob) {
+            return admitsPassive(mob) ? mob : null;
         }
-        if (entity instanceof Sheep sheep) {
-            return admitsPassive(sheep) ? sheep : null;
-        }
-        return null;
+        return admitsNonMob(entity) ? entity : null;
     }
 
     private static boolean admitsPassive(Mob mob) {
+        if (EntityAdmissionPolicy.tier2Enabled()) {
+            return mob.isAlive() && !mob.isRemoved() && !mob.isNoAi() && !mob.isPassenger()
+                && !hasCompatPassenger(mob);
+        }
         return mob.isAlive() && !mob.isRemoved() && !mob.isNoAi() && !mob.isPassenger()
+            && !hasCompatPassenger(mob)
             && mob.getPose() != Pose.SLEEPING
             && (mob.getBrain() == null || !mob.getBrain().isActive(Activity.REST));
+    }
+
+    private static boolean admitsNonMob(net.minecraft.world.entity.Entity entity) {
+        return !entity.isRemoved() && !entity.isPassenger() && !hasCompatPassenger(entity);
+    }
+
+    static boolean hasCompatPassenger(net.minecraft.world.entity.Entity root) {
+        if (root == null || !root.isVehicle()) {
+            return false;
+        }
+        for (net.minecraft.world.entity.Entity passenger : root.getPassengers()) {
+            EntityAdmissionPolicy.Tier tier = EntityAdmissionPolicy.classify(passenger);
+            if (tier.isCompat() || !EntityAdmissionPolicy.tierAdmitted(tier)
+                || hasCompatPassenger(passenger)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean admitsFullBody(boolean alive, boolean removed, boolean noAi, boolean passenger,
@@ -3564,9 +3639,10 @@ public final class ServerThreadOwnerPhase {
             @Override public boolean effectPossible() { return false; }
         };
 
-    private static List<Mob> select(ServerLevel level, EntityDueWindow.World targetWorld,
-                                    String levelId, long worldEpoch, LevelPhase phase,
-                                    java.util.List<net.minecraft.world.entity.Entity> dueEntities) {
+    private static List<net.minecraft.world.entity.Entity> select(
+            ServerLevel level, EntityDueWindow.World targetWorld,
+            String levelId, long worldEpoch, LevelPhase phase,
+            java.util.List<net.minecraft.world.entity.Entity> dueEntities) {
         if (targetWorld == null || targetWorld.rows().isEmpty()) {
             return new ArrayList<>(0);
         }
@@ -3577,14 +3653,16 @@ public final class ServerThreadOwnerPhase {
         boolean activationCheck = io.izzel.arclight.i18n.ArclightConfig.spec().getOptimization()
             .useActivationAndTrackingRange();
         phase.activationCheck = activationCheck;
-        boolean cowEnabled = OwnerTypeAdmission.cowEnabled();
-        boolean sheepEnabled = OwnerTypeAdmission.sheepEnabled();
+        boolean tier1 = EntityAdmissionPolicy.tier1Enabled();
+        boolean tier2 = EntityAdmissionPolicy.tier2Enabled();
+        boolean tier3 = EntityAdmissionPolicy.tier3Enabled();
         io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations =
             io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.shared();
         WorkerPool pool = SharedRuntime.shared().pool();
         boolean parallel = rowCount >= PARALLEL_SELECT_MIN && pool != null && pool.accepting()
             && pool.count() > 1;
-        Mob[] matchedMob = new Mob[rowCount];
+        net.minecraft.world.entity.Entity[] matchedEntity =
+            new net.minecraft.world.entity.Entity[rowCount];
         byte[] matchedKind = new byte[rowCount];
         boolean[] matchedControlled = new boolean[rowCount];
         long[] matchedHostStep = new long[rowCount];
@@ -3600,8 +3678,8 @@ public final class ServerThreadOwnerPhase {
                         new java.util.concurrent.atomic.AtomicBoolean(false);
                     pool.parallelFor(rowCount, 256, (start, end) ->
                         classifyLiveDueRange(dueEntities, worldRows, levelId, worldEpoch,
-                            walkEnabled, cowEnabled, sheepEnabled, segmentsAdmitted, generations,
-                            matchedMob, matchedKind, matchedControlled, matchedHostStep,
+                            walkEnabled, tier1, tier2, tier3, segmentsAdmitted, generations,
+                            matchedEntity, matchedKind, matchedControlled, matchedHostStep,
                             matchedIdentity, anyRest, anyMismatch, start, end));
                     if (anyMismatch.get()) {
                         for (int i = 0; i < rowCount; i++) {
@@ -3609,7 +3687,7 @@ public final class ServerThreadOwnerPhase {
                                 continue;
                             }
                             EntityDueWindow.Row row = worldRows.get(i);
-                            if (!OwnerZoneAdmission.admitsUnchecked(row)) {
+                            if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
                                 continue;
                             }
                             net.minecraft.world.entity.Entity candidate = dueEntities.get(i);
@@ -3618,8 +3696,8 @@ public final class ServerThreadOwnerPhase {
                                 continue;
                             }
                             classifySelectRange(level, worldRows, levelId, worldEpoch, walkEnabled,
-                                cowEnabled, sheepEnabled, true, segmentsAdmitted, generations,
-                                matchedMob, matchedKind, matchedControlled, matchedHostStep,
+                                tier1, tier2, tier3, true, segmentsAdmitted, generations,
+                                matchedEntity, matchedKind, matchedControlled, matchedHostStep,
                                 matchedIdentity, anyRest, i, i + 1);
                         }
                     }
@@ -3628,35 +3706,25 @@ public final class ServerThreadOwnerPhase {
                         new net.minecraft.world.entity.Entity[rowCount];
                     for (int i = 0; i < rowCount; i++) {
                         EntityDueWindow.Row row = worldRows.get(i);
-                        if (!OwnerZoneAdmission.admitsUnchecked(row)) {
-                            continue;
-                        }
-                        String tag = row.classTag();
-                        if (tag == null) {
-                            continue;
-                        }
-                        boolean isVillagerTag = tag.endsWith("Villager");
-                        boolean isPassiveTag = !isVillagerTag && walkEnabled
-                            && ((cowEnabled && Cow.class.getName().equals(tag))
-                                || (sheepEnabled && Sheep.class.getName().equals(tag)));
-                        if (!isVillagerTag && !isPassiveTag) {
+                        if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
                             continue;
                         }
                         resolved[i] = resolveDueEntity(level, row);
                     }
                     pool.parallelFor(rowCount, 256, (start, end) ->
                         classifyResolvedRange(resolved, worldRows, levelId, worldEpoch, walkEnabled,
-                            cowEnabled, sheepEnabled, segmentsAdmitted, generations, matchedMob,
+                            tier1, tier2, tier3, segmentsAdmitted, generations, matchedEntity,
                             matchedKind, matchedControlled, matchedHostStep, matchedIdentity,
                             anyRest, start, end));
                 }
             }
         } else {
             classifySelectRange(level, worldRows, levelId, worldEpoch, walkEnabled,
-                cowEnabled, sheepEnabled, ownerEnabled, segmentsAdmitted, generations, matchedMob,
+                tier1, tier2, tier3, ownerEnabled, segmentsAdmitted, generations, matchedEntity,
                 matchedKind, matchedControlled, matchedHostStep, matchedIdentity, anyRest, 0, rowCount);
         }
-        List<Mob> selected = new ArrayList<>(Math.min(rowCap, rowCount));
+        List<net.minecraft.world.entity.Entity> selected =
+            new ArrayList<>(Math.min(rowCap, rowCount));
         boolean scaleOn = OwnerScale.enabled();
         int firstPass = anyRest.get() ? 1 : 2;
         for (int pass = firstPass; pass <= 2; pass++) {
@@ -3665,15 +3733,15 @@ public final class ServerThreadOwnerPhase {
                 if (matchedKind[i] != pass) {
                     continue;
                 }
-                Mob mob = matchedMob[i];
-                if (activationCheck && mob instanceof Villager
-                    && !org.spigotmc.ActivationRange.checkIfActive(mob)) {
+                net.minecraft.world.entity.Entity entity = matchedEntity[i];
+                if (activationCheck && entity instanceof Villager
+                    && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
                     continue;
                 }
                 if (selected.size() < rowCap) {
-                    int id = mob.getId();
-                    selected.add(mob);
-                    phase.rows.put(id, mob);
+                    int id = entity.getId();
+                    selected.add(entity);
+                    phase.rows.put(id, entity);
                     phase.hostSteps.put(id, matchedHostStep[i]);
                     phase.slice.put(id, targetSlice);
                     phase.preAdmittedChecked.add(id);
@@ -3698,21 +3766,70 @@ public final class ServerThreadOwnerPhase {
         return selected;
     }
 
+    private static byte classifyEntityKind(net.minecraft.world.entity.Entity entity,
+                                           boolean walkEnabled, boolean tier1, boolean tier2,
+                                           boolean tier3) {
+        if (entity == null || entity.isRemoved()) {
+            return 0;
+        }
+        EntityAdmissionPolicy.Tier tier = EntityAdmissionPolicy.classify(entity);
+        if (tier.isCompat()) {
+            EntityAdmissionPolicy.noteCompat(tier);
+            return 0;
+        }
+        if (entity instanceof Villager villager) {
+            if (!villager.isAlive() || villager.isNoAi()) {
+                return 0;
+            }
+            if (tier2 && walkEnabled && !villager.isPassenger() && !hasCompatPassenger(villager)) {
+                return 2;
+            }
+            boolean sleeping = villager.getPose() == Pose.SLEEPING;
+            boolean rest = villager.getBrain().isActive(Activity.REST);
+            if (sleeping && rest) {
+                return 1;
+            }
+            if (walkEnabled && !sleeping && !rest && !villager.isPassenger()
+                && villager.hurtTime == 0 && !villager.getBrain().isActive(Activity.PANIC)) {
+                return 2;
+            }
+            return 0;
+        }
+        if (entity instanceof Mob mob) {
+            boolean admitted = (tier == EntityAdmissionPolicy.Tier.TIER1_PASSIVE_BRAIN && tier1)
+                || (tier == EntityAdmissionPolicy.Tier.TIER2_COMBAT_MOB && tier2);
+            if (walkEnabled && admitted && admitsPassive(mob)) {
+                return 2;
+            }
+            return 0;
+        }
+        if (walkEnabled && tier == EntityAdmissionPolicy.Tier.TIER3_NON_MOB_ENTITY && tier3
+            && admitsNonMob(entity)) {
+            return 2;
+        }
+        return 0;
+    }
+
     private static void classifyLiveDueRange(
             java.util.List<net.minecraft.world.entity.Entity> dueEntities,
             List<EntityDueWindow.Row> worldRows, String levelId, long worldEpoch,
-            boolean walkEnabled, boolean cowEnabled, boolean sheepEnabled,
+            boolean walkEnabled, boolean tier1, boolean tier2, boolean tier3,
             boolean segmentsAdmitted,
             io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
-            Mob[] matchedMob, byte[] matchedKind, boolean[] matchedControlled,
-            long[] matchedHostStep, RowIdentity[] matchedIdentity,
+            net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
+            boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
             java.util.concurrent.atomic.AtomicBoolean anyRest,
             java.util.concurrent.atomic.AtomicBoolean anyMismatch, int start, int end) {
         boolean localRest = false;
         boolean localMismatch = false;
         for (int i = start; i < end; i++) {
             EntityDueWindow.Row row = worldRows.get(i);
-            if (!OwnerZoneAdmission.admitsUnchecked(row)) {
+            if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
+                if (row != null && row.reason() == EntityEligibility.Reason.PLAYER) {
+                    EntityAdmissionPolicy.noteCompat(EntityAdmissionPolicy.Tier.COMPAT_PLAYER);
+                } else if (row != null && row.reason() == EntityEligibility.Reason.THIRD_PARTY) {
+                    EntityAdmissionPolicy.noteCompat(EntityAdmissionPolicy.Tier.COMPAT_MODDED);
+                }
                 continue;
             }
             net.minecraft.world.entity.Entity entity = dueEntities.get(i);
@@ -3721,47 +3838,23 @@ public final class ServerThreadOwnerPhase {
                 localMismatch = true;
                 continue;
             }
-            if (!entity.isAlive() || entity.isRemoved()) {
+            byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
+            if (kind == 0) {
                 continue;
             }
-            byte kind = 0;
-            Mob mob = null;
-            if (entity instanceof Villager villager) {
-                if (villager.isNoAi()) {
-                    continue;
-                }
-                boolean sleeping = villager.getPose() == Pose.SLEEPING;
-                boolean rest = villager.getBrain().isActive(Activity.REST);
-                if (sleeping && rest) {
-                    kind = 1;
-                    mob = villager;
-                    localRest = true;
-                } else if (walkEnabled && !sleeping && !rest && !villager.isPassenger()
-                    && villager.hurtTime == 0 && !villager.getBrain().isActive(Activity.PANIC)) {
-                    kind = 2;
-                    mob = villager;
-                }
-            } else if (walkEnabled && ((cowEnabled && entity.getClass() == Cow.class)
-                || (sheepEnabled && entity.getClass() == Sheep.class))) {
-                Mob candidate = (Mob) entity;
-                if (admitsPassive(candidate)) {
-                    kind = 2;
-                    mob = candidate;
-                }
+            if (kind == 1) {
+                localRest = true;
             }
-            if (kind == 0 || mob == null) {
-                continue;
-            }
-            matchedMob[i] = mob;
+            matchedEntity[i] = entity;
             matchedKind[i] = kind;
-            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(mob);
+            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(entity);
             matchedHostStep[i] = row.hostStep();
-            java.util.UUID uuid = mob.getUUID();
-            var genEntry = generations.observeEntry(levelId, worldEpoch, mob.getId(), uuid);
+            java.util.UUID uuid = entity.getUUID();
+            var genEntry = generations.observeEntry(levelId, worldEpoch, entity.getId(), uuid);
             long generation = genEntry == null ? 0L : genEntry.generation();
             matchedIdentity[i] = new RowIdentity(levelId, worldEpoch,
                 uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
-                generation, mob.tickCount, genEntry);
+                generation, entity.tickCount, genEntry);
         }
         if (localRest) {
             anyRest.set(true);
@@ -3773,56 +3866,32 @@ public final class ServerThreadOwnerPhase {
 
     private static void classifyResolvedRange(
             net.minecraft.world.entity.Entity[] resolved, List<EntityDueWindow.Row> worldRows,
-            String levelId, long worldEpoch, boolean walkEnabled, boolean cowEnabled,
-            boolean sheepEnabled, boolean segmentsAdmitted,
+            String levelId, long worldEpoch, boolean walkEnabled, boolean tier1,
+            boolean tier2, boolean tier3, boolean segmentsAdmitted,
             io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
-            Mob[] matchedMob, byte[] matchedKind, boolean[] matchedControlled,
-            long[] matchedHostStep, RowIdentity[] matchedIdentity,
+            net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
+            boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
             java.util.concurrent.atomic.AtomicBoolean anyRest, int start, int end) {
         boolean localRest = false;
         for (int i = start; i < end; i++) {
             net.minecraft.world.entity.Entity entity = resolved[i];
-            if (entity == null || !entity.isAlive() || entity.isRemoved()) {
+            byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
+            if (kind == 0) {
                 continue;
             }
-            byte kind = 0;
-            Mob mob = null;
-            if (entity instanceof Villager villager) {
-                if (villager.isNoAi()) {
-                    continue;
-                }
-                boolean sleeping = villager.getPose() == Pose.SLEEPING;
-                boolean rest = villager.getBrain().isActive(Activity.REST);
-                if (sleeping && rest) {
-                    kind = 1;
-                    mob = villager;
-                    localRest = true;
-                } else if (walkEnabled && !sleeping && !rest && !villager.isPassenger()
-                    && villager.hurtTime == 0 && !villager.getBrain().isActive(Activity.PANIC)) {
-                    kind = 2;
-                    mob = villager;
-                }
-            } else if (walkEnabled && ((cowEnabled && entity.getClass() == Cow.class)
-                || (sheepEnabled && entity.getClass() == Sheep.class))) {
-                Mob candidate = (Mob) entity;
-                if (admitsPassive(candidate)) {
-                    kind = 2;
-                    mob = candidate;
-                }
+            if (kind == 1) {
+                localRest = true;
             }
-            if (kind == 0 || mob == null) {
-                continue;
-            }
-            matchedMob[i] = mob;
+            matchedEntity[i] = entity;
             matchedKind[i] = kind;
-            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(mob);
+            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(entity);
             matchedHostStep[i] = worldRows.get(i).hostStep();
-            java.util.UUID uuid = mob.getUUID();
-            var genEntry = generations.observeEntry(levelId, worldEpoch, mob.getId(), uuid);
+            java.util.UUID uuid = entity.getUUID();
+            var genEntry = generations.observeEntry(levelId, worldEpoch, entity.getId(), uuid);
             long generation = genEntry == null ? 0L : genEntry.generation();
             matchedIdentity[i] = new RowIdentity(levelId, worldEpoch,
                 uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
-                generation, mob.tickCount, genEntry);
+                generation, entity.tickCount, genEntry);
         }
         if (localRest) {
             anyRest.set(true);
@@ -3831,11 +3900,11 @@ public final class ServerThreadOwnerPhase {
 
     private static void classifySelectRange(
             ServerLevel level, List<EntityDueWindow.Row> worldRows, String levelId,
-            long worldEpoch, boolean walkEnabled, boolean cowEnabled, boolean sheepEnabled,
+            long worldEpoch, boolean walkEnabled, boolean tier1, boolean tier2, boolean tier3,
             boolean ownerEnabled, boolean segmentsAdmitted,
             io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
-            Mob[] matchedMob, byte[] matchedKind, boolean[] matchedControlled,
-            long[] matchedHostStep, RowIdentity[] matchedIdentity,
+            net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
+            boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
             java.util.concurrent.atomic.AtomicBoolean anyRest, int start, int end) {
         if (!ownerEnabled) {
             return;
@@ -3843,62 +3912,27 @@ public final class ServerThreadOwnerPhase {
         boolean localRest = false;
         for (int i = start; i < end; i++) {
             EntityDueWindow.Row row = worldRows.get(i);
-            if (!OwnerZoneAdmission.admitsUnchecked(row)) {
-                continue;
-            }
-            String tag = row.classTag();
-            if (tag == null) {
-                continue;
-            }
-            boolean isVillagerTag = tag.endsWith("Villager");
-            boolean isPassiveTag = !isVillagerTag && walkEnabled
-                && ((cowEnabled && Cow.class.getName().equals(tag))
-                    || (sheepEnabled && Sheep.class.getName().equals(tag)));
-            if (!isVillagerTag && !isPassiveTag) {
+            if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
                 continue;
             }
             net.minecraft.world.entity.Entity entity = resolveDueEntity(level, row);
-            if (entity == null || !entity.isAlive() || entity.isRemoved()) {
+            byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
+            if (kind == 0) {
                 continue;
             }
-            byte kind = 0;
-            Mob mob = null;
-            if (entity instanceof Villager villager) {
-                if (villager.isNoAi()) {
-                    continue;
-                }
-                boolean sleeping = villager.getPose() == Pose.SLEEPING;
-                boolean rest = villager.getBrain().isActive(Activity.REST);
-                if (sleeping && rest) {
-                    kind = 1;
-                    mob = villager;
-                    localRest = true;
-                } else if (walkEnabled && !sleeping && !rest && !villager.isPassenger()
-                    && villager.hurtTime == 0 && !villager.getBrain().isActive(Activity.PANIC)) {
-                    kind = 2;
-                    mob = villager;
-                }
-            } else if (walkEnabled && ((cowEnabled && entity.getClass() == Cow.class)
-                || (sheepEnabled && entity.getClass() == Sheep.class))) {
-                Mob candidate = (Mob) entity;
-                if (admitsPassive(candidate)) {
-                    kind = 2;
-                    mob = candidate;
-                }
+            if (kind == 1) {
+                localRest = true;
             }
-            if (kind == 0 || mob == null) {
-                continue;
-            }
-            matchedMob[i] = mob;
+            matchedEntity[i] = entity;
             matchedKind[i] = kind;
-            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(mob);
+            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(entity);
             matchedHostStep[i] = row.hostStep();
-            java.util.UUID uuid = mob.getUUID();
-            var genEntry = generations.observeEntry(levelId, worldEpoch, mob.getId(), uuid);
+            java.util.UUID uuid = entity.getUUID();
+            var genEntry = generations.observeEntry(levelId, worldEpoch, entity.getId(), uuid);
             long generation = genEntry == null ? 0L : genEntry.generation();
             matchedIdentity[i] = new RowIdentity(levelId, worldEpoch,
                 uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
-                generation, mob.tickCount, genEntry);
+                generation, entity.tickCount, genEntry);
         }
         if (localRest) {
             anyRest.set(true);

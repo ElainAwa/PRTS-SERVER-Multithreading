@@ -3,6 +3,8 @@ package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import io.izzel.arclight.common.prts.kernel.commit.EffectStore;
 import net.minecraft.core.GlobalPos;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
@@ -133,6 +135,15 @@ final class EntityEffectPayload {
         var activity = brain == null ? null : brain.getActiveNonCoreActivity().orElse(null);
         return new Snapshot(mob.getX(), mob.getY(), mob.getZ(), motion.x, motion.y, motion.z,
             mob.getHealth(), 0, "", mob.getPose(), activity, null, 0, null, null);
+    }
+
+    /** Captures shared fields for any admitted non-mob entity (items, orbs, projectiles, vehicles). */
+    static Snapshot captureEntity(Entity entity) {
+        var motion = entity.getDeltaMovement();
+        double health = entity instanceof LivingEntity living ? living.getHealth() : 0.0D;
+        return new Snapshot(entity.getX(), entity.getY(), entity.getZ(),
+            motion.x, motion.y, motion.z, health, 0, "", entity.getPose(),
+            null, null, 0, null, null);
     }
 
     static Snapshot capture(Villager villager) {
