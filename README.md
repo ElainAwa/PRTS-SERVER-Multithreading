@@ -2,7 +2,7 @@
 
 > 中文版：[README_zh.md](README_zh.md)
 
-A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit/Spigot plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low (~1.1–1.4 GB post-GC live heap with 8,000 normal-AI villagers across 2,300+ loaded chunks, zero Full GC). Currently at `0.1.0-SNAPSHOT` under active development.
+A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit/Spigot plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low (~1.1–1.4 GB post-GC live heap with 8,000 normal-AI villagers across 2,300+ loaded chunks, zero Full GC; full entity domain holding 20.00 TPS over 10-minute 8,000-entity mixed and villager soaks). Currently at `0.1.0-SNAPSHOT` under active development.
 
 ## Kernel & Base Integration
 
@@ -16,7 +16,7 @@ Each tick, the main thread freezes the due work window and hands it to the kerne
 
 Bolting a thread pool outside the host server introduces shadow queues, extra copies, and double scheduling, while vanilla and Arclight structures built around single-thread assumptions break, contend, or bloat memory under concurrent workers. PRTS treats the host layer as part of the kernel and refactors hot paths in place.
 
-Ownership binds directly at the real tick entry so claimed entities never run twice on the host path. High-frequency runtime structures—entity lookups, entity section storage, worker chunk visibility caches, POI section storage and distance tracking, Brain memory indices, behavior tables, and pathfinding caches—are refactored into lock-free snapshots or concurrent primitive structures. Along the commit and dispatch hot paths, ring-backed ledgers, reused scratch arrays, inlined execution witnesses, and dense integer tables eliminate per-tick boxed maps and short-lived allocations so GC pauses do not eat into tick budgets. External behavior stays intact: NeoForge and Bukkit/Spigot event ordering, cancellation, damage calculation, and exception semantics remain unchanged. Until a domain clears full equivalence and scale validation, its parallel path stays opt-in and default configuration matches upstream.
+Ownership binds directly at the real tick entry so claimed entities never run twice on the host path. High-frequency runtime structures—entity lookups, entity section storage, worker chunk visibility caches, POI section storage and distance tracking, Brain memory indices, behavior tables, and pathfinding caches—are refactored into lock-free snapshots or concurrent primitive structures. Along the commit and dispatch hot paths, ring-backed ledgers, reused scratch arrays, inlined execution witnesses, and dense integer tables eliminate per-tick boxed maps and short-lived allocations so GC pauses do not eat into tick budgets. Modded entities and custom mod AI goals/behaviors are admitted conservatively—unsafe overrides route cleanly to the host path, and a per-type runtime circuit breaker isolates any unexpected concurrent fault automatically. External behavior stays intact: NeoForge and Bukkit/Spigot event ordering, cancellation, damage calculation, and exception semantics remain unchanged. Until a domain clears full equivalence and scale validation, its parallel path stays opt-in and default configuration matches upstream.
 
 ### Optional Long-Term Extensions (C++20 & Multi-Instance Logical Server)
 
@@ -30,16 +30,32 @@ Once the pure-JVM parallel kernel matures across core domains, the roadmap leave
 | Early 2026-11 | **New Kernel Foundation** (`base/new-kernel`) | Done | Rebuilt per-tick planner, job graph, commit log, wait/budget controls, and write guards on a clean Arclight + NeoForge 21.1.250 base |
 | Mid–Late 2026-11 to Early 12 | **Villager Pilot · Native Ownership & Correctness** | Done | Wired native read waves, ownership leases, real POI ticket control, and per-domain fault isolation; passed 96-villager event and 1:1 identity parity checks |
 | 2026-12 | **Villager Pilot · Parallel Write Waves & Base De-taxing** | Done | Added conflict-partitioned parallel write waves, fused batch commits, dynamic chunk stealing, and 15+ concurrent entity/AI/POI host refactors; passed 4,096 / 8,000 dense and dispersed steady-state runs |
-| Next | **Full Entity Domain Takeover** | Up Next | Expand the validated parallel write-wave and commit pipeline from villagers to all mobs and non-living entities (items, projectiles, cross-entity interactions) |
-| Upcoming | **Chunk / Light / Save Domain** | Planned | Parallelize chunk loading/generation pipelines, lighting updates, and world saves to cut main-thread chunk overhead under wide dispersed loads |
+| 2026-12 | **Full Entity Domain Takeover** | Done | Expanded conflict-partitioned parallel write waves and commit gates across all living and non-living entities (villagers, passive/hostile mobs, items, XP orbs, projectiles, vehicles/jockeys, TNT); added conservative mod entity/AI admission & runtime circuit breaker; passed 10-minute 8,000-entity mixed & villager soaks and 2,000+ chain TNT stress tests |
+| Next | **Chunk / Light / Save Domain** | Up Next | Parallelize chunk loading/generation pipelines, lighting updates, and world saves to cut main-thread chunk overhead under wide dispersed loads |
 | Upcoming | **Block Entities / Redstone / Scheduled Ticks / Net & Commands** | Planned | Move block entities and high-frequency block updates onto the kernel and optimize command/network paths |
 | Upcoming | **Multi-World Soak & Default-On Release** | Planned | Multi-dimension long-run stress tests, mod/plugin compatibility hardening, and promoting verified domains to default-on |
 | Optional | **C++20 Native Acceleration** | Optional | Offload suitable compute-heavy vanilla hot paths to optional C++20 native modules where benchmarks show clear net gain |
 | Optional | **Multi-Instance Logical Server (1,000+ Players)** | Optional | Coordinate multiple server instances into a single logical server to scale past single-host limits |
 
-## Pilot Benchmarks (Normal-AI Villagers)
+## Benchmarks
 
-Measured on an **i9-14900KF (32 logical threads)**, **real Overworld (not superflat)**, **normal-AI villagers (no NoAI/Marker shortcuts)**, entity activation range disabled, 60s steady-state window. The 8,000 and dispersed runs used `-Xms8G -Xmx14G` (G1GC), stayed at `8G` committed heap throughout without expanding, and recorded **0 Full GC**.
+Measured on an **i9-14900KF (32 logical threads)**, **real Overworld (not superflat)**, **normal AI (no NoAI/Marker shortcuts)**, entity activation range disabled.
+
+### Full Entity Domain · 10-Minute Soak & Stress Validation (Generational ZGC)
+
+JVM flags: `-Xms8G -Xmx14G -XX:+UseZGC -XX:+ZGenerational`.
+
+| Scenario | Workload & Loaded Chunks | Duration | Steady TPS | Avg Tick (P50 / P95 / P99) | Total CPU | Max GC Pause / Full GC | Faults / Crashes |
+|---|---|---|---|---|---|---|---|
+| PRTS · 4,000 mixed entities | All entity types / 1,296 chunks (24w) | 45s | **20.02** | **17.5 ms** (14.1 / — / —) | 12.4% | **0.03 ms** / 0 | 0 |
+| PRTS · 8,000 mixed entities | All entity types / 1,444 chunks (28w) | **10 min** (102.1M updates) | **20.00** | **29.6 ms** (29.1 / 38.2 / 45.0) | 24.3% | **1.85 ms** / 0 | 0 |
+| PRTS · 8,000 villagers (dispersed) | 8-block / 2,376 chunks (28w) | **10 min** (103.2M updates) | **20.00** | **39.1 ms** (38.3 / 49.0 / —) | 35.6% | **0.06 ms** / 0 | 0 |
+
+- **Massive TNT Chain-Reaction Stress (16w, ZGC)**: 500 simultaneous primed TNT + 40 mobs followed by a 2,016-block (`12×12×14`) TNT cube chain detonation completed with **0 faults, 0 crashes, and 0 concurrent exceptions** (`168K+` entity updates), holding post-blast tick time at **1.8–2.4 ms/tick** (vs vanilla baseline `2.1–3.9 ms/tick`).
+
+### Normal-AI Villager Scaling Baseline (60s Steady-State, G1GC)
+
+The 8,000 and dispersed runs used `-Xms8G -Xmx14G` (G1GC), stayed at `8G` committed heap throughout without expanding, and recorded **0 Full GC**.
 
 | Scenario | Layout & Loaded Chunks | Steady TPS | Avg Tick (P50 / P95) | Total CPU | Steady Live Heap (Post-GC) | Faults / Crashes |
 |---|---|---|---|---|---|---|
@@ -49,8 +65,9 @@ Measured on an **i9-14900KF (32 logical threads)**, **real Overworld (not superf
 | PRTS · 8,000 villagers (dense) | 3-block / 285 chunks (28w) | **20.01** | **34.9 ms** (34.2 / 42.8) | 35.5% | **~1.18 GB** (Young GC 24–27 ms) | 0 |
 | PRTS · 8,000 villagers (dispersed) | 8-block / 2,376 chunks (28w) | **19.99** | **39.7 ms** (39.5 / 49.7) | 35.9% | **~1.59 GB** (Young GC 23–30 ms) | 0 |
 
-> 1. `—` indicates GC logging was not enabled on that run.
-> 2. In the 8,000 dispersed run, the extra ~4.8 ms and ~410 MB live heap over the dense run come primarily from 2,000+ additional force-loaded Overworld chunks and underground vanilla block entities (covered by the upcoming Chunk and Block Entity milestones); the parallel entity kernel time itself stays well under budget and sustains full 20 TPS.
+> 1. `—` indicates that metric was not collected on that run.
+> 2. Mixed-entity workloads combine normal-AI villagers, passive/farm mobs, hostile/combat mobs, dropped items, XP orbs, projectiles, and vehicles.
+> 3. In the 8,000 dispersed villager runs, the extra ~4.8 ms and ~410 MB live heap over the dense run come primarily from 2,000+ additional force-loaded Overworld chunks and underground vanilla block entities (covered by the upcoming Chunk and Block Entity milestones); the parallel entity kernel time itself stays well under budget and sustains full 20 TPS.
 
 ## Platform & Branches
 
