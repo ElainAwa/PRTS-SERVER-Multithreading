@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.behavior.ShufflingList;
 import net.minecraft.world.entity.ai.memory.ExpirableValue;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /** Fast Brain memory-array, conflict-mask, and stream-free behavior accessors for entity workers. */
@@ -23,6 +26,51 @@ public interface PrtsBrainConflictAccess {
     int prts$conflictMemoryMask();
 
     Optional<? extends ExpirableValue<?>>[] prts$memoryArray();
+
+    void prts$onMemoryChanged(MemoryModuleType<?> key, Optional<? extends ExpirableValue<?>> value);
+
+    void prts$onMemoriesCleared();
+
+    /** Reference-identity map that keeps Brain's dense memory array and conflict mask synchronized
+     * even when vanilla methods such as {@code copyWithoutBehaviors} mutate {@code memories} directly. */
+    final class SyncedMemoriesMap
+            extends Reference2ObjectOpenHashMap<MemoryModuleType<?>, Optional<? extends ExpirableValue<?>>> {
+
+        private final PrtsBrainConflictAccess owner;
+
+        public SyncedMemoriesMap(Map<MemoryModuleType<?>, Optional<? extends ExpirableValue<?>>> initial,
+                                 PrtsBrainConflictAccess owner) {
+            super(initial, 0.5f);
+            this.owner = owner;
+        }
+
+        @Override
+        public Optional<? extends ExpirableValue<?>> put(MemoryModuleType<?> key,
+                                                         Optional<? extends ExpirableValue<?>> value) {
+            Optional<? extends ExpirableValue<?>> prev = super.put(key, value);
+            if (owner != null) {
+                owner.prts$onMemoryChanged(key, value);
+            }
+            return prev;
+        }
+
+        @Override
+        public Optional<? extends ExpirableValue<?>> remove(Object key) {
+            Optional<? extends ExpirableValue<?>> prev = super.remove(key);
+            if (owner != null && key instanceof MemoryModuleType<?> type) {
+                owner.prts$onMemoryChanged(type, null);
+            }
+            return prev;
+        }
+
+        @Override
+        public void clear() {
+            super.clear();
+            if (owner != null) {
+                owner.prts$onMemoriesCleared();
+            }
+        }
+    }
 
     /** Direct read-only view of ShufflingList.entries to bypass Stream pipeline allocations. */
     interface ShufflingListAccess<U> {

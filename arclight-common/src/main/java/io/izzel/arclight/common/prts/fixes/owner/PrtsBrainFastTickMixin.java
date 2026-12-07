@@ -7,7 +7,6 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.VillagerGo
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.PrtsBrainConflictAccess;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.PrtsMemoryModuleIndex;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.Brain;
@@ -165,12 +164,41 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         return this.prts$memArr;
     }
 
-    // MemoryModuleType uses identity equality; mirroring Brain.memories into a dense index array
-    // turns hot checkMemory/getMemory/hasMemoryValue reads into single array loads.
+    @Override
+    public void prts$onMemoryChanged(MemoryModuleType<?> key,
+                                     Optional<? extends ExpirableValue<?>> value) {
+        this.prts$syncMemorySlot(key, value);
+        int bit = prts$conflictBit(key);
+        if (bit != 0) {
+            if (value != null && value.isPresent()) {
+                this.prts$conflictMask |= bit;
+            } else {
+                this.prts$conflictMask &= ~bit;
+            }
+        }
+        if (this.prts$expiringInit && value != null && value.isPresent()
+            && value.get().canExpire() && !this.prts$expiringKeys.contains(key)) {
+            this.prts$expiringKeys.add(key);
+        }
+    }
+
+    @Override
+    public void prts$onMemoriesCleared() {
+        this.prts$expiringKeys.clear();
+        this.prts$conflictMask = 0;
+        Optional<? extends ExpirableValue<?>>[] arr = this.prts$memArr;
+        if (arr != null) {
+            java.util.Arrays.fill(arr, null);
+        }
+    }
+
+    // MemoryModuleType uses identity equality; wrapping Brain.memories in SyncedMemoriesMap keeps
+    // the dense index array and conflict mask synchronized across setMemoryInternal, clearMemories,
+    // copyWithoutBehaviors, and direct map writes.
     @Inject(method = "<init>", at = @At("TAIL"))
     private void prts$useReferenceMemoriesMap(CallbackInfo ci) {
-        if (this.memories != null && !(this.memories instanceof Reference2ObjectOpenHashMap)) {
-            this.memories = new Reference2ObjectOpenHashMap<>(this.memories, 0.5f);
+        if (this.memories != null && !(this.memories instanceof PrtsBrainConflictAccess.SyncedMemoriesMap)) {
+            this.memories = new PrtsBrainConflictAccess.SyncedMemoriesMap(this.memories, this);
         }
         int mask = 0;
         if (this.memories != null) {
@@ -343,42 +371,10 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         return this.prts$cachedNonCoreActivity;
     }
 
-    @Inject(method = "setMemoryInternal", at = @At("TAIL"))
-    private <U> void prts$trackExpiringMemory(MemoryModuleType<U> type,
-                                              Optional<? extends ExpirableValue<?>> value,
-                                              CallbackInfo ci) {
-        Optional<? extends ExpirableValue<?>> stored = this.memories.get(type);
-        if (stored != null) {
-            this.prts$syncMemorySlot(type, stored);
-            int bit = prts$conflictBit(type);
-            if (bit != 0) {
-                if (stored.isPresent()) {
-                    this.prts$conflictMask |= bit;
-                } else {
-                    this.prts$conflictMask &= ~bit;
-                }
-            }
-        }
-        if (!this.prts$expiringInit || stored == null || stored.isEmpty()) {
-            return;
-        }
-        if (stored.get().canExpire() && !this.prts$expiringKeys.contains(type)) {
-            this.prts$expiringKeys.add(type);
-        }
-    }
-
     @Inject(method = "clearMemories", at = @At("TAIL"))
     private void prts$clearExpiringMemories(CallbackInfo ci) {
         this.prts$expiringKeys.clear();
         this.prts$conflictMask = 0;
-        Optional<? extends ExpirableValue<?>>[] arr = this.prts$memArr;
-        if (arr != null) {
-            for (int i = 0; i < arr.length; i++) {
-                if (arr[i] != null) {
-                    arr[i] = Optional.empty();
-                }
-            }
-        }
     }
 
     // Replaces TreeMap/HashMap triple traversal with flat array scan in identical priority order;

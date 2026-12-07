@@ -11,7 +11,9 @@ import io.izzel.arclight.common.prts.support.PrtsWaitSites;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -20,14 +22,22 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Entity.class)
 public abstract class PrtsEntityWaitSiteMixin {
 
+    @Shadow
+    private EntityInLevelCallback levelCallback;
+
     /**
      * Wraps the real position write: the wait site times it as before, and a write inside an opt-in
      * owner body first borrows the body's actor credential and admits the membership and directory
-     * rights. A refused admission performs no position write. The wrapper replaces the former
-     * begin/end injects so the site is timed once.
+     * rights. Entities not yet added to a level (null levelCallback, e.g. newly constructed drops,
+     * babies, or golems) only write private coordinates and bypass level-directory admission. A
+     * refused admission performs no position write.
      */
     @WrapMethod(method = "setPosRaw(DDD)V")
     private void prts$admitSetPosRaw(double x, double y, double z, Operation<Void> original) {
+        if (this.levelCallback == null || this.levelCallback == EntityInLevelCallback.NULL) {
+            original.call(x, y, z);
+            return;
+        }
         Entity self = (Entity) (Object) this;
         PrtsWaitSites.begin(PrtsWaitSites.ENTITY_SET_POS_RAW);
         try {

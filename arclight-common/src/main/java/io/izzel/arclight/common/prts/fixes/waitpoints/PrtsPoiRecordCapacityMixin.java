@@ -42,7 +42,9 @@ public abstract class PrtsPoiRecordCapacityMixin implements PoiRecordIdentity {
     @WrapMethod(method = "acquireTicket")
     private boolean prts$acquireTicket(Operation<Boolean> original) {
         if (!PoiSingleWinnerWiring.enabled()) {
-            return original.call();
+            synchronized (this) {
+                return original.call();
+            }
         }
         return PoiSingleWinnerWiring.acquireRecord(PoiSingleWinnerWiring.productionAuthority(),
             (PoiRecord) (Object) this, original::call);
@@ -51,7 +53,9 @@ public abstract class PrtsPoiRecordCapacityMixin implements PoiRecordIdentity {
     @WrapMethod(method = "releaseTicket")
     private boolean prts$releaseTicket(Operation<Boolean> original) {
         if (!PoiSingleWinnerWiring.enabled()) {
-            return original.call();
+            synchronized (this) {
+                return original.call();
+            }
         }
         return PoiSingleWinnerWiring.releaseRecord(PoiSingleWinnerWiring.productionAuthority(),
             (PoiRecord) (Object) this, original::call);
