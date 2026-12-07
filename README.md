@@ -45,12 +45,12 @@ Measured on an **i9-14900KF (32 logical threads)**, **real Overworld (not superf
 |---|---|---|---|---|---|---|
 | Vanilla Baseline · 4,096 villagers | Dense 3-block / 144 chunks | 3.80 | 246.6 ms | 1 core maxed | — | 0 |
 | PRTS · 4,096 villagers (dense) | 3-block / 144 chunks (24w) | **20.00** | **27.8 ms** (27.6 / 36.8) | ~16.6% | — | 0 |
-| PRTS · 4,096 villagers (dispersed) | 12-block / 2,704 chunks (24w) | **19.99** | **29.7 ms** (28.1 / 43.1) | 17.0% | **~1.13 GB** (Young GC 16–21 ms) | 0 |
-| PRTS · 8,000 villagers (dense) | 3-block / 285 chunks (28w) | **20.11** | **47.3 ms** (43.8 / 66.5) | 35.3% | **~1.15 GB** (Young GC 24–30 ms) | 0 |
-| PRTS · 8,000 villagers (dispersed) | 8-block / 2,376 chunks (28w) | **19.63** | **50.1 ms** (51.3 / 61.9) | 35.6% | **~1.36 GB** (Young GC 20–23 ms) | 0 |
+| PRTS · 4,096 villagers (dispersed) | 12-block / 2,704 chunks (24w) | **19.99** | **25.2 ms** (24.8 / 33.1) | 17.1% | **~1.39 GB** (Young GC ~28 ms) | 0 |
+| PRTS · 8,000 villagers (dense) | 3-block / 285 chunks (28w) | **20.01** | **34.9 ms** (34.2 / 42.8) | 35.5% | **~1.18 GB** (Young GC 24–27 ms) | 0 |
+| PRTS · 8,000 villagers (dispersed) | 8-block / 2,376 chunks (28w) | **19.99** | **39.7 ms** (39.5 / 49.7) | 35.9% | **~1.59 GB** (Young GC 23–30 ms) | 0 |
 
 > 1. `—` indicates GC logging was not enabled on that run.
-> 2. In the 8,000 dispersed run, the extra ~2.8 ms and ~210 MB live heap over the dense run come primarily from 2,000+ additional force-loaded Overworld chunks and underground vanilla block entities (covered by the upcoming Chunk and Block Entity milestones); the parallel entity kernel time itself did not regress.
+> 2. In the 8,000 dispersed run, the extra ~4.8 ms and ~410 MB live heap over the dense run come primarily from 2,000+ additional force-loaded Overworld chunks and underground vanilla block entities (covered by the upcoming Chunk and Block Entity milestones); the parallel entity kernel time itself stays well under budget and sustains full 20 TPS.
 
 ## Platform & Branches
 
