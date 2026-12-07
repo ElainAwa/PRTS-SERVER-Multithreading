@@ -1844,7 +1844,7 @@ public final class ServerThreadOwnerPhase {
                                          Throwable failure) {
         StackTraceElement[] frames = failure.getStackTrace();
         StringBuilder top = new StringBuilder();
-        int limit = Math.min(3, frames.length);
+        int limit = Math.min(8, frames.length);
         for (int i = 0; i < limit; i++) {
             if (i > 0) {
                 top.append(" <- ");
@@ -3566,6 +3566,10 @@ public final class ServerThreadOwnerPhase {
     }
 
     private static boolean admitsPassive(Mob mob) {
+        if (mob instanceof net.minecraft.world.entity.monster.Creeper creeper
+            && creeper.getSwellDir() > 0) {
+            return false;
+        }
         if (EntityAdmissionPolicy.tier2Enabled()) {
             return mob.isAlive() && !mob.isRemoved() && !mob.isNoAi() && !mob.isPassenger()
                 && !hasCompatPassenger(mob);
@@ -3577,6 +3581,9 @@ public final class ServerThreadOwnerPhase {
     }
 
     private static boolean admitsNonMob(net.minecraft.world.entity.Entity entity) {
+        if (entity instanceof net.minecraft.world.entity.item.PrimedTnt tnt && tnt.getFuse() <= 1) {
+            return false;
+        }
         return !entity.isRemoved() && !entity.isPassenger() && !hasCompatPassenger(entity);
     }
 
