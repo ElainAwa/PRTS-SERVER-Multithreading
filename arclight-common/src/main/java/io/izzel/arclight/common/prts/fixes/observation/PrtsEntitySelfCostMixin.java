@@ -30,9 +30,12 @@ public abstract class PrtsEntitySelfCostMixin {
 
     @Inject(method = "tickNonPassenger", at = @At("HEAD"))
     private void prts$openEntityTick(Entity entity, CallbackInfo ci) {
-        if (PrtsSelfCosts.installed() || PrtsEntityCosts.installed()) {
+        boolean attribution = PrtsEntityCosts.installed();
+        if (attribution || PrtsSelfCosts.installed()) {
             prts$entityStartedAt = System.nanoTime();
-            prts$entityCpuStartedAt = PrtsCpuClock.now();
+            if (attribution) {
+                prts$entityCpuStartedAt = PrtsCpuClock.now();
+            }
         }
     }
 

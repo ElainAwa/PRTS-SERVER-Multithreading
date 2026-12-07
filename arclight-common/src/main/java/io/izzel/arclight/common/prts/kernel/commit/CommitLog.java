@@ -490,6 +490,9 @@ public final class CommitLog {
     private final List<IdentityWitness.Obligation> unread = new ArrayList<>();
     private final MonotonicLongMaps.ObjMap<RingSlot> heldSlots = new MonotonicLongMaps.ObjMap<>();
     private final MonotonicLongMaps.LongMap heldPlans = new MonotonicLongMaps.LongMap(Long.MIN_VALUE);
+    private long[] scratchReservePlaces = new long[512];
+    private long[] scratchCloseRefs = new long[256];
+    private EffectStore.Recorded[] scratchCloseRecords = new EffectStore.Recorded[256];
     private final Map<String, long[]> reservedFloors = new LinkedHashMap<>();
     /** Per-pair ordered held-place multiset with an O(1) circular ring fast path for strictly
      * ascending FIFO seat reservation/consumption, promoting to an AVL tree on any out-of-order op. */
@@ -614,6 +617,36 @@ public final class CommitLog {
                 }
             }
             return true;
+        }
+
+        void addAscendingBatch(long[] places, int len) {
+            if (len <= 0) {
+                return;
+            }
+            if (tree == null && (size == 0 || places[0] > ring[(head + size - 1) & (ring.length - 1)])) {
+                while (size + len > ring.length) {
+                    grow();
+                }
+                int mask = ring.length - 1;
+                int tail = (head + size) & mask;
+                for (int i = 0; i < len; i++) {
+                    ring[(tail + i) & mask] = places[i];
+                }
+                size += len;
+                return;
+            }
+            for (int i = 0; i < len; i++) {
+                addOne(places[i]);
+            }
+        }
+
+        boolean canDropPrefix() {
+            return tree == null;
+        }
+
+        void dropPrefix(int count) {
+            head = (head + count) & (ring.length - 1);
+            size -= count;
         }
 
         void removeExactHead(long place) {
@@ -1062,9 +1095,10 @@ public final class CommitLog {
         for (int k = 0; k < keyCount; k++) {
             totalDepth += rings.get(keys.get(k)).depth();
         }
-        List<Entry.Step> steps = new ArrayList<>(totalDepth);
-        List<Entry.Step> plain = new ArrayList<>();
-        List<TypedStep> typed = new ArrayList<>(totalDepth);
+        Entry.Step[] stepArr = new Entry.Step[totalDepth];
+        TypedStep[] typedArr = totalDepth > 0 ? new TypedStep[totalDepth] : null;
+        int typedCount = 0;
+        List<Entry.Step> plain = null;
         char[] numBuf = new char[20];
         long cachedPlanSeq = Long.MIN_VALUE;
         char[] cachedPlanChars = null;
@@ -1079,25 +1113,41 @@ public final class CommitLog {
                 continue;
             }
             int n = drained.length;
+            if (read + n > stepArr.length) {
+                stepArr = java.util.Arrays.copyOf(stepArr, read + n);
+            }
+            if (typedArr == null || typedCount + n > typedArr.length) {
+                typedArr = typedArr == null ? new TypedStep[read + n]
+                    : java.util.Arrays.copyOf(typedArr, Math.max(typedCount + n, read + n));
+            }
             EffectStore.Recorded[] resolvedRecords = null;
             int[] typedPositions = null;
+            boolean allTyped = false;
             if (effects != null) {
-                long[] effectRefs = null;
+                if (scratchCloseRefs.length < n) {
+                    scratchCloseRefs = new long[n];
+                    scratchCloseRecords = new EffectStore.Recorded[n];
+                }
+                long[] effectRefs = scratchCloseRefs;
                 int effectCount = 0;
+                allTyped = true;
                 for (int i = 0; i < n; i++) {
                     long ref = drained[i].identity().effectRef();
                     if (ref != NO_EFFECT) {
-                        if (effectRefs == null) {
-                            effectRefs = new long[n];
-                            typedPositions = new int[n];
+                        if (!allTyped) {
+                            typedPositions[effectCount] = i;
                         }
-                        effectRefs[effectCount] = ref;
-                        typedPositions[effectCount] = i;
-                        effectCount++;
+                        effectRefs[effectCount++] = ref;
+                    } else if (allTyped) {
+                        allTyped = false;
+                        typedPositions = new int[n];
+                        for (int j = 0; j < effectCount; j++) {
+                            typedPositions[j] = j;
+                        }
                     }
                 }
                 if (effectCount > 0) {
-                    resolvedRecords = new EffectStore.Recorded[effectCount];
+                    resolvedRecords = scratchCloseRecords;
                     effects.takeAndUnpinBatch(effectRefs, resolvedRecords, effectCount);
                 }
             }
@@ -1105,7 +1155,7 @@ public final class CommitLog {
             for (int i = 0; i < n; i++) {
                 Entry entry = drained[i];
                 Entry.Step step = entry.step();
-                steps.add(step);
+                stepArr[read] = step;
                 long planSeq = entry.planSequence();
                 if (planSeq != cachedPlanSeq) {
                     cachedPlanSeq = planSeq;
@@ -1113,10 +1163,16 @@ public final class CommitLog {
                 }
                 hash = foldStepCached(hash, cachedPlanChars, entry.position(),
                     entry.writeSetDigest(), entry.disposition(), numBuf);
-                if (entry.identity().effectRef() != NO_EFFECT) {
+                if (allTyped || entry.identity().effectRef() != NO_EFFECT) {
                     EffectStore.Recorded record;
-                    if (resolvedRecords != null && typedPositions[typedCursor] == i) {
-                        record = resolvedRecords[typedCursor++];
+                    if (allTyped) {
+                        record = resolvedRecords == null ? null : resolvedRecords[i];
+                        if (resolvedRecords != null) {
+                            resolvedRecords[i] = null;
+                        }
+                    } else if (resolvedRecords != null && typedPositions[typedCursor] == i) {
+                        record = resolvedRecords[typedCursor];
+                        resolvedRecords[typedCursor++] = null;
                     } else {
                         record = null;
                     }
@@ -1130,18 +1186,26 @@ public final class CommitLog {
                     if (!ts.effectResolved()) {
                         unresolved++;
                     }
-                    typed.add(ts);
+                    typedArr[typedCount++] = ts;
                 } else {
+                    if (plain == null) {
+                        plain = new ArrayList<>();
+                    }
                     plain.add(step);
                 }
                 read++;
             }
         }
+        List<Entry.Step> steps = read == 0 ? List.of()
+            : List.of(read == stepArr.length ? stepArr : java.util.Arrays.copyOf(stepArr, read));
+        List<TypedStep> typed = typedCount == 0 ? List.of()
+            : List.of(typedCount == typedArr.length ? typedArr : java.util.Arrays.copyOf(typedArr, typedCount));
+        List<Entry.Step> plainList = plain == null ? List.of() : plain;
         Replay replay = new Replay(tickIndex, read, (int) orderViolations, orderViolations == 0L,
             hash, steps, watermarks);
         last = replay;
-        lastSchema = new SchemaReplay(typed.isEmpty() ? SCHEMA_UNDECLARED : SCHEMA_TYPED, plain, typed,
-            unresolved);
+        lastSchema = new SchemaReplay(typedCount == 0 ? SCHEMA_UNDECLARED : SCHEMA_TYPED, plainList,
+            typed, unresolved);
         settleUnread();
         return replay;
     }
@@ -1149,6 +1213,16 @@ public final class CommitLog {
     private static final char[][] DISPOSITION_CHARS = dispositionChars();
     private static final char[] DIGIT_TENS = digitTens();
     private static final char[] DIGIT_ONES = digitOnes();
+    private static final int SMALL_INT_LIMIT = 16384;
+    private static final char[][] SMALL_INT_CHARS = buildSmallIntChars();
+
+    private static char[][] buildSmallIntChars() {
+        char[][] out = new char[SMALL_INT_LIMIT][];
+        for (int i = 0; i < SMALL_INT_LIMIT; i++) {
+            out[i] = Integer.toString(i).toCharArray();
+        }
+        return out;
+    }
 
     private static char[][] dispositionChars() {
         Entry.Disposition[] vals = Entry.Disposition.values();
@@ -1194,6 +1268,13 @@ public final class CommitLog {
 
     private static long foldInt(long hash, int number, char[] buf) {
         long value = hash;
+        if (number >= 0 && number < SMALL_INT_LIMIT) {
+            char[] digits = SMALL_INT_CHARS[number];
+            for (int i = 0, n = digits.length; i < n; i++) {
+                value = (value ^ digits[i]) * PRIME;
+            }
+            return value;
+        }
         int n = number;
         if (n < 0) {
             if (n == Integer.MIN_VALUE) {
@@ -1740,6 +1821,12 @@ public final class CommitLog {
         long expectedStoreId = effects.storeId();
         String pairKey = key(worldId, domainId);
         int prevPos = Integer.MIN_VALUE;
+        int firstPos = first.position();
+        boolean contiguousPos = true;
+        long firstSlotTicket = first.ringSlot() == null ? Long.MIN_VALUE : first.ringSlot().ticket();
+        boolean contiguousSlotTickets = firstSlotTicket != Long.MIN_VALUE;
+        Batch.Kind firstKind = first.batch().kind();
+        boolean uniformKind = true;
         for (int i = 0; i < count; i++) {
             CommitTicket t = batchTickets.get(i);
             CommitTicket.Outcome o = batchOutcomes.get(i);
@@ -1754,6 +1841,12 @@ public final class CommitLog {
                 return false;
             }
             RingSlot rs = t.ringSlot();
+            if (contiguousSlotTickets && rs.ticket() != firstSlotTicket + i) {
+                contiguousSlotTickets = false;
+            }
+            if (uniformKind && t.batch().kind() != firstKind) {
+                uniformKind = false;
+            }
             RingSlot held = heldSlots.get(rs.ticket());
             if (held == null || (held != rs && !held.equals(rs)) || held.lifetime() != lifetime
                 || held.resetEpoch() != resetEpoch
@@ -1762,13 +1855,15 @@ public final class CommitLog {
                 return false;
             }
             int pos = t.position();
+            if (contiguousPos && pos != firstPos + i) {
+                contiguousPos = false;
+            }
             long packed = packedPlace(planSeq, pos);
             if (heldPlans.get(rs.ticket()) != packed || pos <= prevPos) {
                 return false;
             }
             prevPos = pos;
         }
-        int firstPos = first.position();
         if (!ascending(worldId, domainId, planSeq, firstPos)
             || holdsAnEarlierPlace(pairKey, planSeq, firstPos)) {
             return false;
@@ -1802,42 +1897,77 @@ public final class CommitLog {
             instanceNamespaces.put(pairKey, nsTable);
         }
         boolean clearIfAll = places.size() == count;
+        boolean bulkDropPlaces = !clearIfAll && places.canDropPrefix();
+        if (contiguousSlotTickets) {
+            heldSlots.removeContiguous(firstSlotTicket, count);
+            heldPlans.removeContiguous(firstSlotTicket, count);
+        }
+        if (bulkDropPlaces) {
+            places.dropPrefix(count);
+        }
+        if (contiguousPos) {
+            seats.set(firstPos, firstPos + count);
+        }
+        Entry.Disposition uniformDisp = uniformKind ? dispositionOf(firstKind) : null;
         int lastStoredPos = -1;
+        long seq = sequence;
+        int typedDelta = 0;
         for (int i = 0; i < count; i++) {
             CommitTicket ticket = batchTickets.get(i);
             Batch batch = ticket.batch();
-            Batch.Kind kind = batch.kind();
-            Entry.Disposition disposition = dispositionOf(kind);
+            Batch.Kind kind = uniformKind ? firstKind : batch.kind();
+            Entry.Disposition disposition = uniformKind ? uniformDisp : dispositionOf(kind);
             Identity identity = ticket.identity();
             int pos = ticket.position();
-            Entry entry = new Entry(++sequence, tickIndex, planSeq, pos,
+            Entry entry = new Entry(++seq, tickIndex, planSeq, pos,
                 worldId, domainId, batch.nodeKey(), 0L, kind, batch.expectedVersion(),
                 batch.writeSetDigest(), batch.rows(), disposition, null, false, identity);
             if (!ring.pushFast(entry, lifetime, ringKey)) {
                 throw new IllegalStateException("validated commit ring push failed");
             }
-            long slotTicket = ticket.ringSlot().ticket();
-            heldSlots.remove(slotTicket);
-            long removedPlace = heldPlans.remove(slotTicket);
-            if (!clearIfAll && removedPlace != Long.MIN_VALUE) {
-                places.removeExactHead(removedPlace);
+            if (!contiguousSlotTickets) {
+                long slotTicket = ticket.ringSlot().ticket();
+                heldSlots.remove(slotTicket);
+                long removedPlace = heldPlans.remove(slotTicket);
+                if (!clearIfAll && !bulkDropPlaces && removedPlace != Long.MIN_VALUE) {
+                    places.removeExactHead(removedPlace);
+                }
+            } else if (!clearIfAll && !bulkDropPlaces) {
+                places.removeExactHead(packedPlace(planSeq, pos));
             }
             lastStoredPos = pos;
-            seats.set(pos);
+            if (!contiguousPos) {
+                seats.set(pos);
+            }
             nsTable.putUnranged(identity);
-            switch (disposition) {
-                case ACCEPTED -> accepted++;
-                case MERGED -> merged++;
-                case INTENT -> intents++;
-                case PARTIAL -> partial++;
-                case FAULT -> fault++;
-                case RETRIED -> retried++;
-                case DROPPED -> dropped++;
+            if (!uniformKind) {
+                switch (disposition) {
+                    case ACCEPTED -> accepted++;
+                    case MERGED -> merged++;
+                    case INTENT -> intents++;
+                    case PARTIAL -> partial++;
+                    case FAULT -> fault++;
+                    case RETRIED -> retried++;
+                    case DROPPED -> dropped++;
+                }
             }
             if (identity.schemaVersion() == SCHEMA_TYPED) {
-                typedStored++;
+                typedDelta++;
             }
-            ticketStored++;
+        }
+        sequence = seq;
+        typedStored += typedDelta;
+        ticketStored += count;
+        if (uniformKind) {
+            switch (uniformDisp) {
+                case ACCEPTED -> accepted += count;
+                case MERGED -> merged += count;
+                case INTENT -> intents += count;
+                case PARTIAL -> partial += count;
+                case FAULT -> fault += count;
+                case RETRIED -> retried += count;
+                case DROPPED -> dropped += count;
+            }
         }
         if (clearIfAll) {
             heldPlaces.remove(pairKey);
@@ -2118,16 +2248,29 @@ public final class CommitLog {
         RingSlot[] slots = new RingSlot[len];
         HeldPlaceQueue tree = heldPlaces.computeIfAbsent(pairKey,
             pair -> new HeldPlaceQueue());
+        if (scratchReservePlaces.length < len) {
+            scratchReservePlaces = new long[len];
+        }
+        long[] packedPlaces = scratchReservePlaces;
+        long baseTicket = slotTickets + 1L;
+        slotTickets += len;
         int floorPosition = Integer.MAX_VALUE;
         for (int i = 0; i < len; i++) {
             int position = positions[i];
-            RingSlot slot = new RingSlot(worldId, domainId, ++slotTickets, lifetime, resetEpoch);
-            long place = packedPlace(planSequence, position);
-            heldSlots.put(slot.ticket(), slot);
-            heldPlans.put(slot.ticket(), place);
-            tree.addOne(place);
-            slots[i] = slot;
-            floorPosition = Math.min(floorPosition, position);
+            slots[i] = new RingSlot(worldId, domainId, baseTicket + i, lifetime, resetEpoch);
+            packedPlaces[i] = packedPlace(planSequence, position);
+            if (position < floorPosition) {
+                floorPosition = position;
+            }
+        }
+        heldSlots.putContiguous(baseTicket, slots, len);
+        heldPlans.putContiguous(baseTicket, packedPlaces, len);
+        if (strictlyAscending) {
+            tree.addAscendingBatch(packedPlaces, len);
+        } else {
+            for (int i = 0; i < len; i++) {
+                tree.addOne(packedPlaces[i]);
+            }
         }
         slotsByKey.merge(pairKey, len, Integer::sum);
         raiseFloor(pairKey, planSequence, floorPosition);

@@ -433,7 +433,7 @@ final class NativeParallelWriteWave {
         int readyWrite = 0;
         int beginBatch = 256;
         int firstBatch = 256;
-        int finishBatchCap = 256;
+        int finishBatchCap = 512;
         int pumped = 0;
         int cursor = 0;
         List<OwnerControlledExecution> finishBatch = new ArrayList<>(finishBatchCap);

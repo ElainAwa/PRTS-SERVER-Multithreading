@@ -106,6 +106,67 @@ final class MonotonicLongMaps {
             return overflow == null || overflow.isEmpty() ? null : overflow.remove(key);
         }
 
+        void putContiguous(long baseKey, V[] values, int count) {
+            if (count <= 0) {
+                return;
+            }
+            while (keys.length < MAX_CAP && (ringSize + count) > (keys.length >>> 1)) {
+                grow();
+            }
+            if ((overflow == null || overflow.isEmpty()) && baseKey != EMPTY
+                && baseKey + count - 1L != EMPTY && ringSize + count <= keys.length) {
+                long[] ks = keys;
+                Object[] vs = vals;
+                int m = mask;
+                boolean allFree = true;
+                for (int i = 0; i < count; i++) {
+                    if (ks[(int) (baseKey + i) & m] != EMPTY) {
+                        allFree = false;
+                        break;
+                    }
+                }
+                if (allFree) {
+                    for (int i = 0; i < count; i++) {
+                        long k = baseKey + i;
+                        int slot = (int) k & m;
+                        ks[slot] = k;
+                        vs[slot] = values[i];
+                    }
+                    ringSize += count;
+                    return;
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                put(baseKey + i, values[i]);
+            }
+        }
+
+        void removeContiguous(long baseKey, int count) {
+            if (count <= 0) {
+                return;
+            }
+            if ((overflow == null || overflow.isEmpty()) && baseKey != EMPTY) {
+                long[] ks = keys;
+                Object[] vs = vals;
+                int m = mask;
+                int removed = 0;
+                for (int i = 0; i < count; i++) {
+                    long k = baseKey + i;
+                    int slot = (int) k & m;
+                    if (ks[slot] == k) {
+                        ks[slot] = EMPTY;
+                        vs[slot] = null;
+                        removed++;
+                    }
+                }
+                ringSize -= removed;
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                remove(baseKey + i);
+            }
+        }
+
         int size() {
             return ringSize + (overflow == null ? 0 : overflow.size());
         }
@@ -297,6 +358,65 @@ final class MonotonicLongMaps {
                 }
             }
             return overflow == null ? defaultValue : overflow.remove(key);
+        }
+
+        void putContiguous(long baseKey, long[] values, int count) {
+            if (count <= 0) {
+                return;
+            }
+            while (keys.length < MAX_CAP && (ringSize + count) > (keys.length >>> 1)) {
+                grow();
+            }
+            if ((overflow == null || overflow.isEmpty()) && baseKey != EMPTY
+                && baseKey + count - 1L != EMPTY && ringSize + count <= keys.length) {
+                long[] ks = keys;
+                long[] vs = vals;
+                int m = mask;
+                boolean allFree = true;
+                for (int i = 0; i < count; i++) {
+                    if (ks[(int) (baseKey + i) & m] != EMPTY) {
+                        allFree = false;
+                        break;
+                    }
+                }
+                if (allFree) {
+                    for (int i = 0; i < count; i++) {
+                        long k = baseKey + i;
+                        int slot = (int) k & m;
+                        ks[slot] = k;
+                        vs[slot] = values[i];
+                    }
+                    ringSize += count;
+                    return;
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                put(baseKey + i, values[i]);
+            }
+        }
+
+        void removeContiguous(long baseKey, int count) {
+            if (count <= 0) {
+                return;
+            }
+            if ((overflow == null || overflow.isEmpty()) && baseKey != EMPTY) {
+                long[] ks = keys;
+                int m = mask;
+                int removed = 0;
+                for (int i = 0; i < count; i++) {
+                    long k = baseKey + i;
+                    int slot = (int) k & m;
+                    if (ks[slot] == k) {
+                        ks[slot] = EMPTY;
+                        removed++;
+                    }
+                }
+                ringSize -= removed;
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                remove(baseKey + i);
+            }
         }
 
         int size() {

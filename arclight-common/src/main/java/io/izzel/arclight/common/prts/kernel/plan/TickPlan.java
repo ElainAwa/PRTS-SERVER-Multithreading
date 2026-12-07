@@ -53,13 +53,22 @@ public final class TickPlan {
              List<CommitStep> commitOrder, ShareTable shareTable,
              List<DomainMode> domainModes, int unknownSites, int splitIntents,
              TickPlanStore.Feedback feedback) {
+        this(tickIndex, planSequence, worldSetGeneration, worlds, graph, topologicalOrder,
+            commitOrder, shareTable, domainModes, unknownSites, splitIntents, feedback, false);
+    }
+
+    TickPlan(long tickIndex, long planSequence, long worldSetGeneration,
+             List<String> worlds, JobGraph graph, List<Long> topologicalOrder,
+             List<CommitStep> commitOrder, ShareTable shareTable,
+             List<DomainMode> domainModes, int unknownSites, int splitIntents,
+             TickPlanStore.Feedback feedback, boolean trustedImmutableCommitOrder) {
         this.tickIndex = tickIndex;
         this.planSequence = planSequence;
         this.worldSetGeneration = worldSetGeneration;
         this.worlds = List.copyOf(worlds);
         this.graph = graph;
         this.topologicalOrder = List.copyOf(topologicalOrder);
-        this.commitOrder = List.copyOf(commitOrder);
+        this.commitOrder = trustedImmutableCommitOrder ? commitOrder : List.copyOf(commitOrder);
         this.shareTable = shareTable;
         this.domainModes = List.copyOf(domainModes);
         this.unknownSites = unknownSites;

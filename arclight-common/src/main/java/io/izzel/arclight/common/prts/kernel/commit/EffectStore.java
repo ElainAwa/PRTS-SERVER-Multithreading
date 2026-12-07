@@ -446,20 +446,19 @@ public final class EffectStore {
             return null;
         }
         CapacitySlot[] reserved = new CapacitySlot[count];
+        long baseTicket = tickets + 1L;
         for (int i = 0; i < count; i++) {
             long ref = effectRefs[i];
             if (!reservedEffectRefs.add(ref)) {
                 for (int r = 0; r < i; r++) {
-                    capacitySlots.remove(reserved[r].ticket());
                     reservedEffectRefs.remove(effectRefs[r]);
                 }
-                tickets -= i;
                 return null;
             }
-            CapacitySlot slot = new CapacitySlot(++tickets, ref, maxRecords[i], maxBytes[i], storeId);
-            capacitySlots.put(slot.ticket(), slot);
-            reserved[i] = slot;
+            reserved[i] = new CapacitySlot(baseTicket + i, ref, maxRecords[i], maxBytes[i], storeId);
         }
+        tickets += count;
+        capacitySlots.putContiguous(baseTicket, reserved, count);
         capacityReservedBytes += (int) totalBytes;
         capacityReservedRecords += (int) totalRecords;
         capacityReserved += count;
@@ -659,11 +658,17 @@ public final class EffectStore {
             return false;
         }
         long localStoreId = this.storeId;
+        long firstCapTicket = tickets.get(0).effectSlot() == null ? Long.MIN_VALUE
+            : tickets.get(0).effectSlot().ticket();
+        boolean contiguousCapTickets = firstCapTicket != Long.MIN_VALUE;
         for (int i = 0; i < count; i++) {
             CommitTicket t = tickets.get(i);
             CapacitySlot slot = t.effectSlot();
             if (slot == null || slot.storeId() != localStoreId) {
                 return false;
+            }
+            if (contiguousCapTickets && slot.ticket() != firstCapTicket + i) {
+                contiguousCapTickets = false;
             }
             CapacitySlot held = capacitySlots.get(slot.ticket());
             if (held != slot) {
@@ -677,23 +682,30 @@ public final class EffectStore {
                 return false;
             }
         }
+        if (contiguousCapTickets) {
+            capacitySlots.removeContiguous(firstCapTicket, count);
+        }
         int freedBytes = 0;
         int freedRecords = 0;
         int addedBytes = 0;
+        long seq = sequence;
+        long maxRef = maxRecordedRef;
         for (int i = 0; i < count; i++) {
             CommitTicket t = tickets.get(i);
             CapacitySlot held = t.effectSlot();
             CommitTicket.Outcome o = outcomes.get(i);
             PreparedPayload pre = o.preparedPayload();
-            capacitySlots.remove(held.ticket());
+            if (!contiguousCapTickets) {
+                capacitySlots.remove(held.ticket());
+            }
             reservedEffectRefs.remove(held.effectRef());
             freedBytes += held.maxBytes();
             freedRecords += held.maxRecords();
             long ref = held.effectRef();
             Recorded record = new Recorded(ref, o.operationKind(), o.label(), pre.declared,
-                pre.content, pre.digestHex, (int) pre.charge, ++sequence);
-            if (ref > maxRecordedRef) {
-                maxRecordedRef = ref;
+                pre.content, pre.digestHex, (int) pre.charge, ++seq);
+            if (ref > maxRef) {
+                maxRef = ref;
             }
             if (consumeImmediately) {
                 putConsumed(ref, record);
@@ -703,6 +715,8 @@ public final class EffectStore {
                 addedBytes += record.bytes();
             }
         }
+        sequence = seq;
+        maxRecordedRef = maxRef;
         capacityReservedBytes -= freedBytes;
         capacityReservedRecords -= freedRecords;
         stored += count;
@@ -920,9 +934,11 @@ public final class EffectStore {
      * per-entry {@link #record(long)} followed by {@link #unpin(long)} when found. */
     public synchronized void takeAndUnpinBatch(long[] effectRefs, Recorded[] out, int count) {
         boolean traceOn = UpdateIdentityTrace.on();
+        boolean noLive = records.isEmpty();
+        boolean noPins = pins.isEmpty();
         for (int i = 0; i < count; i++) {
             long effectRef = effectRefs[i];
-            Recorded record = records.get(effectRef);
+            Recorded record = noLive ? null : records.get(effectRef);
             if (record == null) {
                 record = getConsumed(effectRef);
             }
@@ -935,11 +951,13 @@ public final class EffectStore {
                 if (traceOn) {
                     UpdateIdentityTrace.line("effect", "", "effectRef=" + effectRef, "found=1");
                 }
-                long held = pins.get(effectRef);
-                if (held == 1L) {
-                    pins.remove(effectRef);
-                } else if (held > 1L) {
-                    pins.put(effectRef, held - 1L);
+                if (!noPins) {
+                    long held = pins.get(effectRef);
+                    if (held == 1L) {
+                        pins.remove(effectRef);
+                    } else if (held > 1L) {
+                        pins.put(effectRef, held - 1L);
+                    }
                 }
             }
             out[i] = record;

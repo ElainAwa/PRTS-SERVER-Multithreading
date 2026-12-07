@@ -90,8 +90,17 @@ public final class JobIntake {
             }
             accepted = Math.min(remaining, declarations.size());
         }
-        for (int i = 0; i < accepted; i++) {
-            pending.add(declarations.get(i));
+        if (accepted > 0) {
+            if (pending instanceof ArrayList<JobDeclaration> list) {
+                list.ensureCapacity(list.size() + accepted);
+            }
+            if (accepted == declarations.size()) {
+                pending.addAll(declarations);
+            } else {
+                for (int i = 0; i < accepted; i++) {
+                    pending.add(declarations.get(i));
+                }
+            }
         }
         submitted += accepted;
         refused += declarations.size() - accepted;

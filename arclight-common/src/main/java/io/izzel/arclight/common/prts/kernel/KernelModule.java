@@ -1541,11 +1541,32 @@ public final class KernelModule {
             return;
         }
         List<TickPlan.CommitStep> commitOrder = plan.commitOrder();
-        List<FrozenDeclarations.Assignment> places = new ArrayList<>(commitOrder.size());
-        for (TickPlan.CommitStep step : commitOrder) {
-            places.add(new FrozenDeclarations.Assignment(step.worldId(), step.domainId(),
-                step.nodeKey(), step.position()));
-        }
+        DeclarationInstanceAllocator.PlaceView places = new DeclarationInstanceAllocator.PlaceView() {
+            @Override
+            public int size() {
+                return commitOrder.size();
+            }
+
+            @Override
+            public String worldId(int index) {
+                return commitOrder.get(index).worldId();
+            }
+
+            @Override
+            public String domainId(int index) {
+                return commitOrder.get(index).domainId();
+            }
+
+            @Override
+            public String nodeKey(int index) {
+                return commitOrder.get(index).nodeKey();
+            }
+
+            @Override
+            public int position(int index) {
+                return commitOrder.get(index).position();
+            }
+        };
         List<FrozenDeclarations.Candidate> pipelineCandidates = pipelineJobs.candidateDeclarations();
         List<FrozenDeclarations.Candidate> shadowCandidates =
             demandShadows.candidatesOf(demandShadows.lastCandidates());
@@ -1562,12 +1583,13 @@ public final class KernelModule {
                 handed.addAll(aiCandidates);
             }
         }
-        String epochRefusal = declarationEpochRefusal(handed);
+        FrozenDeclarations.Sealed sealed = declarationInstances.mintAndSeal(live.next(),
+            plan.planSequence(), handed, places);
+        String epochRefusal = (sealed.sealed() && sealed.declarations().size() == handed.size())
+            ? "" : declarationEpochRefusal(handed);
         if (!epochRefusal.isEmpty()) {
             declarationRefusals++;
         }
-        FrozenDeclarations.Sealed sealed = declarationInstances.mintAndSeal(live.next(),
-            plan.planSequence(), handed, places);
         if (!sealed.sealed()) {
             declarationRefusal = sealed.refusal();
             declarationRefusals++;

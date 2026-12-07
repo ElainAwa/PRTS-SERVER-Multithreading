@@ -180,14 +180,217 @@ public final class WorkAccount {
         }
     }
 
+    /** Compact array-backed slab for strictly-sorted ordinal intake batches, avoiding per-entry
+     * map hashing and lazy Entry allocation unless individually queried or snapshotted. */
+    private static final class SortedBatch {
+        private final String[] keys;
+        private final long commonOrdinal;
+        private final long[] ordinals;
+        private final long minOrdinal;
+        private final long maxOrdinal;
+        private final String commonWorldId;
+        private final String[] worldIds;
+        private final String commonDomainId;
+        private final String[] domainIds;
+        private final long baseSequence;
+        private final int admittedCount;
+        private final String rejectCode;
+        private final boolean monotoneOverPrior;
+        private Entry[] materialized;
+
+        private SortedBatch(String[] keys, long commonOrdinal, long[] ordinals, long minOrdinal,
+                            long maxOrdinal, String commonWorldId, String[] worldIds,
+                            String commonDomainId, String[] domainIds, long baseSequence,
+                            int admittedCount, String rejectCode, boolean monotoneOverPrior) {
+            this.keys = keys;
+            this.commonOrdinal = commonOrdinal;
+            this.ordinals = ordinals;
+            this.minOrdinal = minOrdinal;
+            this.maxOrdinal = maxOrdinal;
+            this.commonWorldId = commonWorldId;
+            this.worldIds = worldIds;
+            this.commonDomainId = commonDomainId;
+            this.domainIds = domainIds;
+            this.baseSequence = baseSequence;
+            this.admittedCount = admittedCount;
+            this.rejectCode = rejectCode;
+            this.monotoneOverPrior = monotoneOverPrior;
+        }
+
+        private long ordinalAt(int idx) {
+            return ordinals == null ? commonOrdinal : ordinals[idx];
+        }
+
+        private boolean overlapsSorted(String[] otherKeys, long otherCommonOrd, long[] otherOrds,
+                                       long otherMinOrd, long otherMaxOrd) {
+            if (otherMaxOrd < minOrdinal || otherMinOrd > maxOrdinal) {
+                return false;
+            }
+            int i = 0;
+            int j = 0;
+            int n = keys.length;
+            int m = otherKeys.length;
+            while (i < n && j < m) {
+                String k1 = keys[i];
+                String k2 = otherKeys[j];
+                int cmp = k1 == k2 ? 0 : k1.compareTo(k2);
+                if (cmp < 0) {
+                    i++;
+                } else if (cmp > 0) {
+                    j++;
+                } else {
+                    long o1 = ordinals == null ? commonOrdinal : ordinals[i];
+                    long o2 = otherOrds == null ? otherCommonOrd : otherOrds[j];
+                    if (o1 == o2) {
+                        return true;
+                    }
+                    i++;
+                    j++;
+                }
+            }
+            return false;
+        }
+
+        private int size() {
+            return keys.length;
+        }
+
+        private int findIndex(String key, long ordinal) {
+            if (ordinal < minOrdinal || ordinal > maxOrdinal) {
+                return -1;
+            }
+            int lo = 0;
+            int hi = keys.length - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                int cmp = keys[mid].compareTo(key);
+                if (cmp < 0) {
+                    lo = mid + 1;
+                } else if (cmp > 0) {
+                    hi = mid - 1;
+                } else {
+                    long ord = ordinals == null ? commonOrdinal : ordinals[mid];
+                    return ord == ordinal ? mid : -1;
+                }
+            }
+            return -1;
+        }
+
+        private Entry entryAt(int idx) {
+            Entry[] arr = materialized;
+            if (arr == null) {
+                arr = new Entry[keys.length];
+                materialized = arr;
+            }
+            Entry e = arr[idx];
+            if (e == null) {
+                long ord = ordinals == null ? commonOrdinal : ordinals[idx];
+                String wid = worldIds == null ? commonWorldId : worldIds[idx];
+                String did = domainIds == null ? commonDomainId : domainIds[idx];
+                e = new Entry(keys[idx], ord, wid, did, baseSequence + idx);
+                if (idx >= admittedCount) {
+                    e.closure = new Closure(Outcome.REJECTED_BEFORE_EFFECT, rejectCode);
+                    e.bucket = null;
+                }
+                arr[idx] = e;
+            }
+            return e;
+        }
+
+        private void appendAll(List<Entry> out) {
+            for (int i = 0, n = keys.length; i < n; i++) {
+                out.add(entryAt(i));
+            }
+        }
+
+        private long countSeated() {
+            Entry[] arr = materialized;
+            if (arr == null) {
+                return 0L;
+            }
+            long count = 0L;
+            for (Entry e : arr) {
+                if (e != null && e.seat != null) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        private long countClosed() {
+            Entry[] arr = materialized;
+            if (arr == null) {
+                return keys.length - admittedCount;
+            }
+            long count = 0L;
+            for (int i = 0, n = keys.length; i < n; i++) {
+                Entry e = arr[i];
+                if (e == null) {
+                    if (i >= admittedCount) {
+                        count++;
+                    }
+                } else if (e.closure != null) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        private long countPending(Bucket bucket) {
+            Entry[] arr = materialized;
+            if (arr == null) {
+                return bucket == Bucket.NOT_READY ? admittedCount : 0L;
+            }
+            long count = 0L;
+            for (int i = 0, n = keys.length; i < n; i++) {
+                Entry e = arr[i];
+                if (e == null) {
+                    if (i < admittedCount && bucket == Bucket.NOT_READY) {
+                        count++;
+                    }
+                } else if (e.closure == null && e.bucket == bucket) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        private long countClosedOutcome(Outcome outcome) {
+            Entry[] arr = materialized;
+            if (arr == null) {
+                return outcome == Outcome.REJECTED_BEFORE_EFFECT ? (keys.length - admittedCount) : 0L;
+            }
+            long count = 0L;
+            for (int i = 0, n = keys.length; i < n; i++) {
+                Entry e = arr[i];
+                if (e == null) {
+                    if (i >= admittedCount && outcome == Outcome.REJECTED_BEFORE_EFFECT) {
+                        count++;
+                    }
+                } else if (e.closure != null && e.closure.outcome() == outcome) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
     /** The running ledger is bounded by a two-generation table: once the active generation reaches
      * {@link #GEN_CAP}, it rolls to {@link #previousGen} in O(1) without per-entry eviction shifts. */
-    private static final int GEN_CAP = 8192;
-    private static final int BLOOM_WORDS = 1024;
+    private static final int GEN_CAP = 16384;
+    private static final int BLOOM_WORDS = 2048;
     private static final int BLOOM_MASK = BLOOM_WORDS - 1;
     private it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<Object, Entry> currentGen =
         new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(64, 0.5f);
     private it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<Object, Entry> previousGen;
+    private ArrayList<SortedBatch> currentSlabs;
+    private ArrayList<SortedBatch> prevSlabs;
+    private int currentSlabCount;
+    private int prevSlabCount;
+    private int currentOrdinalMapCount;
+    private int prevOrdinalMapCount;
+    private long currentMapMaxOrdinal = Long.MIN_VALUE;
+    private long prevMapMaxOrdinal = Long.MIN_VALUE;
     private long[] currentBloom = new long[BLOOM_WORDS];
     private long[] prevBloom;
     private long currentMaxOrdinal = Long.MIN_VALUE;
@@ -216,21 +419,87 @@ public final class WorkAccount {
         return (bloom[(h2 >>> 6) & BLOOM_MASK] & (1L << h2)) != 0L;
     }
 
+    private int currentTotalSize() {
+        return currentGen.size() + currentSlabCount;
+    }
+
     private int unitCount() {
-        return currentGen.size() + (previousGen == null ? 0 : previousGen.size());
+        return currentGen.size() + currentSlabCount
+            + (previousGen == null ? 0 : previousGen.size()) + prevSlabCount;
+    }
+
+    private void rotateGeneration() {
+        previousGen = currentGen;
+        prevSlabs = currentSlabs;
+        prevSlabCount = currentSlabCount;
+        prevOrdinalMapCount = currentOrdinalMapCount;
+        prevMapMaxOrdinal = currentMapMaxOrdinal;
+        prevBloom = currentBloom;
+        prevMaxOrdinal = currentMaxOrdinal;
+        prevHasNonOrdinal = currentHasNonOrdinal;
+        currentGen = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(64, 0.5f);
+        currentSlabs = null;
+        currentSlabCount = 0;
+        currentOrdinalMapCount = 0;
+        currentMapMaxOrdinal = Long.MIN_VALUE;
+        currentBloom = new long[BLOOM_WORDS];
+        currentMaxOrdinal = Long.MIN_VALUE;
+        currentHasNonOrdinal = false;
     }
 
     private void rotateIfFull() {
-        if (currentGen.size() >= GEN_CAP) {
-            previousGen = currentGen;
-            prevBloom = currentBloom;
-            prevMaxOrdinal = currentMaxOrdinal;
-            prevHasNonOrdinal = currentHasNonOrdinal;
-            currentGen = new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(GEN_CAP, 0.5f);
-            currentBloom = new long[BLOOM_WORDS];
-            currentMaxOrdinal = Long.MIN_VALUE;
-            currentHasNonOrdinal = false;
+        if (currentTotalSize() >= GEN_CAP) {
+            rotateGeneration();
         }
+    }
+
+    private SortedBatch latestBatchSlab() {
+        if (currentSlabs != null && !currentSlabs.isEmpty()) {
+            return currentSlabs.get(currentSlabs.size() - 1);
+        }
+        if (prevSlabs != null && !prevSlabs.isEmpty()) {
+            return prevSlabs.get(prevSlabs.size() - 1);
+        }
+        return null;
+    }
+
+    private static boolean overlapsAnySlab(ArrayList<SortedBatch> slabs, String[] keys,
+                                           long commonOrd, long[] ords, long minOrd, long maxOrd) {
+        if (slabs == null) {
+            return false;
+        }
+        for (int i = 0, n = slabs.size(); i < n; i++) {
+            if (slabs.get(i).overlapsSorted(keys, commonOrd, ords, minOrd, maxOrd)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsInSlabs(ArrayList<SortedBatch> slabs, String key, long ordinal) {
+        if (slabs == null) {
+            return false;
+        }
+        for (int i = 0, n = slabs.size(); i < n; i++) {
+            if (slabs.get(i).findIndex(key, ordinal) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Entry findInSlabs(ArrayList<SortedBatch> slabs, String key, long ordinal) {
+        if (slabs == null) {
+            return null;
+        }
+        for (int i = 0, n = slabs.size(); i < n; i++) {
+            SortedBatch batch = slabs.get(i);
+            int idx = batch.findIndex(key, ordinal);
+            if (idx >= 0) {
+                return batch.entryAt(idx);
+            }
+        }
+        return null;
     }
 
     private List<Entry> orderedEntries() {
@@ -238,7 +507,17 @@ public final class WorkAccount {
         if (previousGen != null) {
             all.addAll(previousGen.values());
         }
+        if (prevSlabs != null) {
+            for (int i = 0, n = prevSlabs.size(); i < n; i++) {
+                prevSlabs.get(i).appendAll(all);
+            }
+        }
         all.addAll(currentGen.values());
+        if (currentSlabs != null) {
+            for (int i = 0, n = currentSlabs.size(); i < n; i++) {
+                currentSlabs.get(i).appendAll(all);
+            }
+        }
         all.sort(java.util.Comparator.comparingLong(e -> e.sequence));
         return all;
     }
@@ -272,8 +551,150 @@ public final class WorkAccount {
      * exceed the caller's remaining capacity as REJECTED_BEFORE_EFFECT. Returns how many were admitted. */
     public synchronized int offerIntakeBatch(List<JobDeclaration> declarations, int remainingCapacity,
                                              String rejectCode) {
+        int declCount = declarations.size();
+        if (declCount == 0) {
+            return 0;
+        }
+        if (currentTotalSize() + declCount > GEN_CAP && currentTotalSize() > 0) {
+            // Rotate proactively so the incoming batch fits cleanly in one generation without mid-batch allocation.
+            rotateGeneration();
+        }
+        if (declCount >= 64) {
+            boolean mapsClean = currentOrdinalMapCount == 0 && prevOrdinalMapCount == 0;
+            SortedBatch latestSlab = mapsClean ? latestBatchSlab() : null;
+            boolean tryMonotone = latestSlab != null && latestSlab.monotoneOverPrior
+                && latestSlab.keys.length == declCount;
+            String[] keys = new String[declCount];
+            long commonOrdinal = 0L;
+            long[] ordinals = null;
+            long minOrd = Long.MAX_VALUE;
+            long maxOrd = Long.MIN_VALUE;
+            String commonWorld = null;
+            String[] worlds = null;
+            String commonDomain = null;
+            String[] domains = null;
+            String prevKey = null;
+            boolean slabOk = true;
+            for (int i = 0; i < declCount; i++) {
+                JobDeclaration d = declarations.get(i);
+                if (d == null) {
+                    throw new IllegalArgumentException("an intake takes declarations");
+                }
+                long ord = d.logicalUpdateOrdinal();
+                String key = d.key();
+                if (ord <= 0L || key == null || key.isEmpty()) {
+                    slabOk = false;
+                    break;
+                }
+                if (tryMonotone) {
+                    String priorKey = latestSlab.keys[i];
+                    if ((key == priorKey || key.equals(priorKey)) && ord > latestSlab.ordinalAt(i)) {
+                        keys[i] = priorKey;
+                    } else {
+                        tryMonotone = false;
+                        if (prevKey != null && prevKey.compareTo(key) >= 0) {
+                            slabOk = false;
+                            break;
+                        }
+                        keys[i] = key;
+                    }
+                } else {
+                    if (prevKey != null && prevKey.compareTo(key) >= 0) {
+                        slabOk = false;
+                        break;
+                    }
+                    keys[i] = key;
+                }
+                prevKey = keys[i];
+                if (ord < minOrd) minOrd = ord;
+                if (ord > maxOrd) maxOrd = ord;
+                String wid = d.worldId();
+                String did = d.domainId();
+                if (i == 0) {
+                    commonOrdinal = ord;
+                    commonWorld = wid;
+                    commonDomain = did;
+                } else {
+                    if (ordinals != null) {
+                        ordinals[i] = ord;
+                    } else if (ord != commonOrdinal) {
+                        ordinals = new long[declCount];
+                        java.util.Arrays.fill(ordinals, 0, i, commonOrdinal);
+                        ordinals[i] = ord;
+                    }
+                    if (worlds != null) {
+                        worlds[i] = wid;
+                    } else if (wid != commonWorld && !java.util.Objects.equals(commonWorld, wid)) {
+                        worlds = new String[declCount];
+                        java.util.Arrays.fill(worlds, 0, i, commonWorld);
+                        worlds[i] = wid;
+                    }
+                    if (domains != null) {
+                        domains[i] = did;
+                    } else if (did != commonDomain && !java.util.Objects.equals(commonDomain, did)) {
+                        domains = new String[declCount];
+                        java.util.Arrays.fill(domains, 0, i, commonDomain);
+                        domains[i] = did;
+                    }
+                }
+            }
+            if (slabOk && !tryMonotone) {
+                if (overlapsAnySlab(currentSlabs, keys, commonOrdinal, ordinals, minOrd, maxOrd)
+                    || overlapsAnySlab(prevSlabs, keys, commonOrdinal, ordinals, minOrd, maxOrd)) {
+                    slabOk = false;
+                } else if (!mapsClean) {
+                    boolean checkCur = currentOrdinalMapCount > 0 && minOrd <= currentMapMaxOrdinal;
+                    boolean checkPrev = prevOrdinalMapCount > 0 && previousGen != null
+                        && minOrd <= prevMapMaxOrdinal;
+                    if (checkCur || checkPrev) {
+                        for (int i = 0; i < declCount; i++) {
+                            long ord = ordinals == null ? commonOrdinal : ordinals[i];
+                            OrdinalKey ok = new OrdinalKey(keys[i], ord);
+                            int h = ok.hashCode();
+                            if ((checkCur && ord <= currentMapMaxOrdinal
+                                    && bloomMightContain(currentBloom, h)
+                                    && currentGen.containsKey(ok))
+                                || (checkPrev && ord <= prevMapMaxOrdinal
+                                    && (prevBloom == null || bloomMightContain(prevBloom, h))
+                                    && previousGen.containsKey(ok))) {
+                                slabOk = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (slabOk) {
+                boolean isMonotone = mapsClean
+                    && (tryMonotone || (currentSlabs == null && prevSlabs == null));
+                int admitted = Math.min(declCount, Math.max(0, remainingCapacity));
+                SortedBatch batch = new SortedBatch(keys, commonOrdinal, ordinals, minOrd, maxOrd,
+                    commonWorld, worlds, commonDomain, domains, sequence, admitted, rejectCode,
+                    isMonotone);
+                if (currentSlabs == null) {
+                    currentSlabs = new ArrayList<>(4);
+                }
+                currentSlabs.add(batch);
+                currentSlabCount += declCount;
+                if (maxOrd > currentMaxOrdinal) {
+                    currentMaxOrdinal = maxOrd;
+                }
+                sequence += declCount;
+                unitsOffered += declCount;
+                openUnits += admitted;
+                if (admitted > 0) {
+                    settled = false;
+                } else if (openUnits == 0) {
+                    settled = true;
+                }
+                rotateIfFull();
+                return admitted;
+            }
+        }
         int admitted = 0;
-        for (int i = 0; i < declarations.size(); i++) {
+        long startPrevMax = prevMaxOrdinal;
+        boolean hasPrev = previousGen != null || prevSlabs != null;
+        for (int i = 0; i < declCount; i++) {
             JobDeclaration declaration = declarations.get(i);
             if (declaration == null) {
                 throw new IllegalArgumentException("an intake takes declarations");
@@ -283,17 +704,25 @@ public final class WorkAccount {
             if (key != null && !key.isEmpty()) {
                 Object mapKey = ordinal > 0L ? new OrdinalKey(key, ordinal) : key;
                 int keyHash = mapKey.hashCode();
-                boolean existsInPrev = previousGen != null
-                    && (ordinal <= 0L ? prevHasNonOrdinal : ordinal <= prevMaxOrdinal)
-                    && (prevBloom == null || bloomMightContain(prevBloom, keyHash))
-                    && previousGen.containsKey(mapKey);
-                if (!existsInPrev) {
+                boolean existsInPrev = hasPrev
+                    && (ordinal <= 0L ? prevHasNonOrdinal : ordinal <= startPrevMax)
+                    && ((previousGen != null
+                            && (prevBloom == null || bloomMightContain(prevBloom, keyHash))
+                            && previousGen.containsKey(mapKey))
+                        || (ordinal > 0L && containsInSlabs(prevSlabs, key, ordinal)));
+                boolean existsInCurrentSlab = !existsInPrev && ordinal > 0L
+                    && containsInSlabs(currentSlabs, key, ordinal);
+                if (!existsInPrev && !existsInCurrentSlab) {
                     Entry fresh = ordinal > 0L
                         ? new Entry(key, ordinal, declaration.worldId(), declaration.domainId(), sequence)
                         : new Entry(new Unit(key, key, declaration.worldId(), declaration.domainId()), sequence);
                     if (currentGen.putIfAbsent(mapKey, fresh) == null) {
                         bloomMark(currentBloom, keyHash);
                         if (ordinal > 0L) {
+                            currentOrdinalMapCount++;
+                            if (ordinal > currentMapMaxOrdinal) {
+                                currentMapMaxOrdinal = ordinal;
+                            }
                             if (ordinal > currentMaxOrdinal) {
                                 currentMaxOrdinal = ordinal;
                             }
@@ -448,9 +877,19 @@ public final class WorkAccount {
                 }
             }
         }
+        if (prevSlabs != null) {
+            for (int i = 0, n = prevSlabs.size(); i < n; i++) {
+                count += prevSlabs.get(i).countSeated();
+            }
+        }
         for (Entry entry : currentGen.values()) {
             if (entry.seat != null) {
                 count++;
+            }
+        }
+        if (currentSlabs != null) {
+            for (int i = 0, n = currentSlabs.size(); i < n; i++) {
+                count += currentSlabs.get(i).countSeated();
             }
         }
         return count;
@@ -466,9 +905,19 @@ public final class WorkAccount {
                 }
             }
         }
+        if (prevSlabs != null) {
+            for (int i = 0, n = prevSlabs.size(); i < n; i++) {
+                count += prevSlabs.get(i).countClosed();
+            }
+        }
         for (Entry entry : currentGen.values()) {
             if (entry.closure != null) {
                 count++;
+            }
+        }
+        if (currentSlabs != null) {
+            for (int i = 0, n = currentSlabs.size(); i < n; i++) {
+                count += currentSlabs.get(i).countClosed();
             }
         }
         return count;
@@ -645,9 +1094,19 @@ public final class WorkAccount {
                 }
             }
         }
+        if (prevSlabs != null) {
+            for (int i = 0, n = prevSlabs.size(); i < n; i++) {
+                count += prevSlabs.get(i).countPending(bucket);
+            }
+        }
         for (Entry entry : currentGen.values()) {
             if (entry.closure == null && entry.bucket == bucket) {
                 count++;
+            }
+        }
+        if (currentSlabs != null) {
+            for (int i = 0, n = currentSlabs.size(); i < n; i++) {
+                count += currentSlabs.get(i).countPending(bucket);
             }
         }
         return count;
@@ -666,9 +1125,19 @@ public final class WorkAccount {
                 }
             }
         }
+        if (prevSlabs != null) {
+            for (int i = 0, n = prevSlabs.size(); i < n; i++) {
+                count += prevSlabs.get(i).countClosedOutcome(outcome);
+            }
+        }
         for (Entry entry : currentGen.values()) {
             if (entry.closure != null && entry.closure.outcome() == outcome) {
                 count++;
+            }
+        }
+        if (currentSlabs != null) {
+            for (int i = 0, n = currentSlabs.size(); i < n; i++) {
+                count += currentSlabs.get(i).countClosedOutcome(outcome);
             }
         }
         return count;
@@ -831,12 +1300,23 @@ public final class WorkAccount {
             try {
                 long ordinal = Long.parseLong(unitId, sep + 1, unitId.length(), 10);
                 if (ordinal > 0L) {
-                    OrdinalKey ok = new OrdinalKey(unitId.substring(0, sep), ordinal);
+                    String baseKey = unitId.substring(0, sep);
+                    OrdinalKey ok = new OrdinalKey(baseKey, ordinal);
                     found = currentGen.get(ok);
-                    if (found != null || previousGen == null) {
+                    if (found != null) {
                         return found;
                     }
-                    return previousGen.get(ok);
+                    found = findInSlabs(currentSlabs, baseKey, ordinal);
+                    if (found != null) {
+                        return found;
+                    }
+                    if (previousGen != null) {
+                        found = previousGen.get(ok);
+                        if (found != null) {
+                            return found;
+                        }
+                    }
+                    return findInSlabs(prevSlabs, baseKey, ordinal);
                 }
             } catch (NumberFormatException ignored) {
                 return null;

@@ -168,9 +168,13 @@ public final class TickPlanPlanner {
         Set<String> knownWorlds = new LinkedHashSet<>(input.worlds());
         Set<String> domains = new LinkedHashSet<>(input.declaredDomains());
         Map<String, PairSummary> byPair = new LinkedHashMap<>();
+        String lastKnownWorld = null;
         String lastPairWorld = null;
         String lastPairDomain = null;
         PairSummary lastPairSummary = null;
+        boolean singleWorldSorted = true;
+        String firstWorld = nodeCount > 0 ? allNodes.get(0).worldId() : null;
+        int prevNodePos = Integer.MIN_VALUE;
         for (int i = 0; i < nodeCount; i++) {
             JobGraph.Node node = allNodes.get(i);
             JobDeclaration.SiteClass sc = node.siteClass();
@@ -179,13 +183,25 @@ public final class TickPlanPlanner {
             }
             String w = node.worldId();
             String d = node.domainId();
-            if (!knownWorlds.contains(w)) {
-                if (extraWorldSet == null) {
-                    extraWorldSet = new LinkedHashSet<>();
+            if (singleWorldSorted) {
+                int np = node.position();
+                if ((w != firstWorld && !w.equals(firstWorld)) || np < prevNodePos) {
+                    singleWorldSorted = false;
+                } else {
+                    prevNodePos = np;
                 }
-                extraWorldSet.add(w);
             }
-            if (d.equals(lastDomain)) {
+            if (w != lastKnownWorld && !w.equals(lastKnownWorld)) {
+                if (knownWorlds.contains(w)) {
+                    lastKnownWorld = w;
+                } else {
+                    if (extraWorldSet == null) {
+                        extraWorldSet = new LinkedHashSet<>();
+                    }
+                    extraWorldSet.add(w);
+                }
+            }
+            if (d == lastDomain || d.equals(lastDomain)) {
                 lastDomainCount++;
             } else {
                 if (lastDomain != null) {
@@ -196,7 +212,8 @@ public final class TickPlanPlanner {
                 domains.add(d);
             }
             PairSummary summary;
-            if (w.equals(lastPairWorld) && d.equals(lastPairDomain)) {
+            if ((w == lastPairWorld || w.equals(lastPairWorld))
+                && (d == lastPairDomain || d.equals(lastPairDomain))) {
                 summary = lastPairSummary;
             } else {
                 summary = byPair.computeIfAbsent(w + "/" + d, k -> new PairSummary());
@@ -224,35 +241,66 @@ public final class TickPlanPlanner {
             orderedWorlds = new ArrayList<>(knownWorlds);
         }
 
-        List<Long> topologicalOrder = new ArrayList<>(graph.order());
-        List<TickPlan.CommitStep> commitOrder = new ArrayList<>(nodeCount + graph.splitIntents());
-        int position = 0;
-        for (int wIdx = 0, wLen = orderedWorlds.size(); wIdx < wLen; wIdx++) {
-            String world = orderedWorlds.get(wIdx);
-            List<JobGraph.Node> ofWorld = new ArrayList<>(wLen == 1 ? nodeCount : 16);
-            boolean sorted = true;
-            int prevPosition = Integer.MIN_VALUE;
-            for (int i = 0; i < nodeCount; i++) {
-                JobGraph.Node node = allNodes.get(i);
-                if (node.worldId().equals(world)) {
-                    int nodePosition = node.position();
-                    if (nodePosition < prevPosition) {
-                        sorted = false;
-                    }
-                    prevPosition = nodePosition;
-                    ofWorld.add(node);
+        List<Long> topologicalOrder = graph.order();
+        List<TickPlan.CommitStep> commitOrder;
+        boolean trustedImmutableCommitOrder = false;
+        if (singleWorldSorted && nodeCount > 0 && graph.splitIntents() == 0) {
+            TickPlan.CommitStep[] stepsArr = new TickPlan.CommitStep[nodeCount];
+            if (nodeCount >= 512 && fanout != null && fanout != PlanFanout.INLINE) {
+                int slices = Math.min(8, Math.max(2, nodeCount / 512));
+                int chunk = (nodeCount + slices - 1) / slices;
+                List<Runnable> tasks = new ArrayList<>(slices);
+                for (int from = 0; from < nodeCount; from += chunk) {
+                    int start = from;
+                    int end = Math.min(nodeCount, from + chunk);
+                    tasks.add(() -> {
+                        for (int i = start; i < end; i++) {
+                            JobGraph.Node node = allNodes.get(i);
+                            stepsArr[i] = new TickPlan.CommitStep(i, node.worldId(), node.domainId(),
+                                node.key(), node.nodeId(), node.batchKind(), node.batchBound(), false);
+                        }
+                    });
+                }
+                fanout.runAll(tasks);
+            } else {
+                for (int i = 0; i < nodeCount; i++) {
+                    JobGraph.Node node = allNodes.get(i);
+                    stepsArr[i] = new TickPlan.CommitStep(i, node.worldId(), node.domainId(),
+                        node.key(), node.nodeId(), node.batchKind(), node.batchBound(), false);
                 }
             }
-            if (!sorted) {
-                ofWorld.sort((left, right) -> Integer.compare(left.position(), right.position()));
-            }
-            for (int i = 0, len = ofWorld.size(); i < len; i++) {
-                JobGraph.Node node = ofWorld.get(i);
-                commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), node.domainId(),
-                    node.key(), node.nodeId(), node.batchKind(), node.batchBound(), false));
-                if (node.splitIntent()) {
-                    commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), "intent",
-                        node.key(), node.nodeId(), node.batchKind(), node.batchBound(), true));
+            commitOrder = java.util.Collections.unmodifiableList(java.util.Arrays.asList(stepsArr));
+            trustedImmutableCommitOrder = true;
+        } else {
+            commitOrder = new ArrayList<>(nodeCount + graph.splitIntents());
+            int position = 0;
+            for (int wIdx = 0, wLen = orderedWorlds.size(); wIdx < wLen; wIdx++) {
+                String world = orderedWorlds.get(wIdx);
+                List<JobGraph.Node> ofWorld = new ArrayList<>(wLen == 1 ? nodeCount : 16);
+                boolean sorted = true;
+                int prevPosition = Integer.MIN_VALUE;
+                for (int i = 0; i < nodeCount; i++) {
+                    JobGraph.Node node = allNodes.get(i);
+                    if (node.worldId().equals(world)) {
+                        int nodePosition = node.position();
+                        if (nodePosition < prevPosition) {
+                            sorted = false;
+                        }
+                        prevPosition = nodePosition;
+                        ofWorld.add(node);
+                    }
+                }
+                if (!sorted) {
+                    ofWorld.sort((left, right) -> Integer.compare(left.position(), right.position()));
+                }
+                for (int i = 0, len = ofWorld.size(); i < len; i++) {
+                    JobGraph.Node node = ofWorld.get(i);
+                    commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), node.domainId(),
+                        node.key(), node.nodeId(), node.batchKind(), node.batchBound(), false));
+                    if (node.splitIntent()) {
+                        commitOrder.add(new TickPlan.CommitStep(position++, node.worldId(), "intent",
+                            node.key(), node.nodeId(), node.batchKind(), node.batchBound(), true));
+                    }
                 }
             }
         }
@@ -265,7 +313,8 @@ public final class TickPlanPlanner {
         ModeCounts counts = new ModeCounts(nodesByDomain, modesByDomain);
         TickPlan plan = new TickPlan(input.tickIndex(), input.planSequence(),
             input.worldSetGeneration(), input.worlds(), graph, topologicalOrder, commitOrder,
-            input.shareTable(), modes, unknownSites, graph.splitIntents(), feedback);
+            input.shareTable(), modes, unknownSites, graph.splitIntents(), feedback,
+            trustedImmutableCommitOrder);
         return new Result(plan, null, "", counts, recompute);
     }
 

@@ -137,17 +137,22 @@ public final class WriteVersionSlots {
     /** Retires the version one slot carries and hands out a fresh one in its place, so a write that
      * was frozen against the old value is left behind. */
     public long advance(String worldId, WriteLevel level, String domainId) {
-        if (!enabled || worldId == null || domainId == null) {
+        return advanceBy(worldId, level, domainId, 1);
+    }
+
+    /** Advances one slot's version by {@code count} monotonic steps in a single map update. */
+    public long advanceBy(String worldId, WriteLevel level, String domainId, int count) {
+        if (!enabled || worldId == null || domainId == null || count <= 0) {
             return NOT_CARRIED;
         }
         OwnershipDomain domain = new OwnershipDomain(worldId, level, domainId);
         if (!slots.containsKey(domain)) {
             return NOT_CARRIED;
         }
-        long minted = nextVersion.getAndIncrement();
+        long minted = nextVersion.getAndAdd(count) + (count - 1L);
         slots.put(domain, minted);
         lastPeek = null;
-        advanced.incrementAndGet();
+        advanced.addAndGet(count);
         return minted;
     }
 

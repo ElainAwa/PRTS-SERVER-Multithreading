@@ -73,6 +73,9 @@ public final class PrtsEntityOwnershipEvents {
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                 .setPostReplayBatch(PrtsEntityOwnershipEvents::isSoloPostListener,
                     PrtsEntityOwnershipEvents::recordFastPostBatch);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setPreBatch(PrtsEntityOwnershipEvents::isSoloPreListener,
+                    PrtsEntityOwnershipEvents::recordFastPreBatch);
             net.neoforged.bus.ListenerList preList = listenerListOf(EntityTickEvent.Pre.class);
             net.neoforged.bus.ListenerList postList = listenerListOf(EntityTickEvent.Post.class);
             java.util.Set<net.neoforged.bus.api.EventListener> beforePre = snapshotListeners(preList);
@@ -136,6 +139,13 @@ public final class PrtsEntityOwnershipEvents {
     /** Records a Pre event handled via the solo-listener fast path. */
     public static void recordFastPre() {
         ENTITY_PRE.increment();
+    }
+
+    /** Records a batch of solo-listener Pre checks with one adder update. */
+    public static void recordFastPreBatch(int count) {
+        if (count > 0) {
+            ENTITY_PRE.add(count);
+        }
     }
 
     private static net.neoforged.bus.ListenerList listenerListOf(Class<?> eventClass) {

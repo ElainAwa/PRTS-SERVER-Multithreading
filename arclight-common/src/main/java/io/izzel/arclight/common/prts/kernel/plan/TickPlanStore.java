@@ -61,12 +61,49 @@ public final class TickPlanStore {
     private static final class PublishedPlan {
         private final TickPlan plan;
         private volatile Map<Pair, Map<String, StepRef>> index;
+        private volatile SortedStepMap singlePairFast;
+        private volatile boolean fastChecked;
 
         private PublishedPlan(TickPlan plan) {
             this.plan = plan;
         }
 
+        private SortedStepMap checkFastSinglePair() {
+            if (!fastChecked) {
+                List<TickPlan.CommitStep> steps = plan.commitOrder();
+                int n = steps.size();
+                if (n > 0) {
+                    TickPlan.CommitStep first = steps.get(0);
+                    String w = first.worldId();
+                    String d = first.domainId();
+                    boolean ok = first.position() == 0;
+                    String prevKey = first.nodeKey();
+                    for (int i = 1; ok && i < n; i++) {
+                        TickPlan.CommitStep s = steps.get(i);
+                        String nk = s.nodeKey();
+                        if (s.position() != i
+                            || (s.worldId() != w && !w.equals(s.worldId()))
+                            || (s.domainId() != d && !d.equals(s.domainId()))
+                            || prevKey.compareTo(nk) >= 0) {
+                            ok = false;
+                            break;
+                        }
+                        prevKey = nk;
+                    }
+                    if (ok) {
+                        singlePairFast = new SortedStepMap(w, d, plan.planSequence(), steps);
+                    }
+                }
+                fastChecked = true;
+            }
+            return singlePairFast;
+        }
+
         private Map<String, StepRef> domainMap(Pair pair) {
+            SortedStepMap fast = checkFastSinglePair();
+            if (fast != null) {
+                return fast.matchesPair(pair.worldId(), pair.domainId()) ? fast : null;
+            }
             Map<Pair, Map<String, StepRef>> pairs = index;
             if (pairs == null) {
                 pairs = buildIndex();
@@ -75,12 +112,100 @@ public final class TickPlanStore {
         }
 
         private StepRef resolve(Pair pair, String nodeKey) {
+            SortedStepMap fast = checkFastSinglePair();
+            if (fast != null) {
+                return fast.matchesPair(pair.worldId(), pair.domainId()) ? fast.get(nodeKey) : null;
+            }
             Map<Pair, Map<String, StepRef>> pairs = index;
             if (pairs == null) {
                 pairs = buildIndex();
             }
             Map<String, StepRef> nodes = pairs.get(pair);
             return nodes == null ? null : nodes.get(nodeKey);
+        }
+
+        private static final class SortedStepMap extends java.util.AbstractMap<String, StepRef> {
+            private final String worldId;
+            private final String domainId;
+            private final long planSequence;
+            private final List<TickPlan.CommitStep> steps;
+
+            private SortedStepMap(String worldId, String domainId, long planSequence,
+                                  List<TickPlan.CommitStep> steps) {
+                this.worldId = worldId;
+                this.domainId = domainId;
+                this.planSequence = planSequence;
+                this.steps = steps;
+            }
+
+            private boolean matchesPair(String w, String d) {
+                return (w == worldId || worldId.equals(w)) && (d == domainId || domainId.equals(d));
+            }
+
+            @Override
+            public StepRef get(Object key) {
+                if (!(key instanceof String target)) {
+                    return null;
+                }
+                int lo = 0;
+                int hi = steps.size() - 1;
+                while (lo <= hi) {
+                    int mid = (lo + hi) >>> 1;
+                    TickPlan.CommitStep s = steps.get(mid);
+                    int cmp = s.nodeKey().compareTo(target);
+                    if (cmp < 0) {
+                        lo = mid + 1;
+                    } else if (cmp > 0) {
+                        hi = mid - 1;
+                    } else {
+                        return new StepRef(planSequence, s.position(), s.intent(), s.nodeKey());
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return get(key) != null;
+            }
+
+            @Override
+            public int size() {
+                return steps.size();
+            }
+
+            @Override
+            public java.util.Set<Map.Entry<String, StepRef>> entrySet() {
+                return new java.util.AbstractSet<>() {
+                    @Override
+                    public int size() {
+                        return steps.size();
+                    }
+
+                    @Override
+                    public java.util.Iterator<Map.Entry<String, StepRef>> iterator() {
+                        return new java.util.Iterator<>() {
+                            private int i;
+
+                            @Override
+                            public boolean hasNext() {
+                                return i < steps.size();
+                            }
+
+                            @Override
+                            public Map.Entry<String, StepRef> next() {
+                                if (i >= steps.size()) {
+                                    throw new java.util.NoSuchElementException();
+                                }
+                                TickPlan.CommitStep s = steps.get(i++);
+                                StepRef ref = new StepRef(planSequence, s.position(), s.intent(),
+                                    s.nodeKey());
+                                return new SimpleImmutableEntry<>(s.nodeKey(), ref);
+                            }
+                        };
+                    }
+                };
+            }
         }
 
         private synchronized Map<Pair, Map<String, StepRef>> buildIndex() {

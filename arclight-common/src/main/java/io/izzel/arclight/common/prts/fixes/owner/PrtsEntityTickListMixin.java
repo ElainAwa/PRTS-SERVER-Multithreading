@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityTickList;
@@ -12,7 +13,7 @@ import java.util.function.Consumer;
 
 /** Synchronises EntityTickList mutations and iterates a lock-free snapshot so concurrent worker discards cannot corrupt fastutil maps. */
 @Mixin(EntityTickList.class)
-public abstract class PrtsEntityTickListMixin {
+public abstract class PrtsEntityTickListMixin implements ServerThreadOwnerPhase.EntityTickListSnapshot {
 
     @Shadow
     private Int2ObjectMap<Entity> active;
@@ -22,6 +23,16 @@ public abstract class PrtsEntityTickListMixin {
 
     @org.spongepowered.asm.mixin.Unique
     private Entity[] prts$cachedSnapshot;
+
+    @Override
+    public synchronized Entity[] prts$snapshotArray() {
+        Entity[] snapshot = this.prts$cachedSnapshot;
+        if (snapshot == null) {
+            snapshot = this.active.values().toArray(new Entity[0]);
+            this.prts$cachedSnapshot = snapshot;
+        }
+        return snapshot;
+    }
 
     /** @author PRTS @reason Synchronise concurrent worker additions to the entity tick list. */
     @Overwrite

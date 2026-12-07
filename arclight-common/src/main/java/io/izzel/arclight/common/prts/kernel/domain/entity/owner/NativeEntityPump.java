@@ -190,7 +190,8 @@ final class NativeEntityPump {
                     new IllegalStateException("a native batch must retain one logical plan"));
                 return;
             }
-            var known = row.phase().identities.get(row.entity().getId());
+            var known = row.identity() != null ? row.identity()
+                : row.phase().identities.get(row.entity().getId());
             if (known == null) {
                 prepError.compareAndSet(null,
                     new IllegalStateException("a native reader has no frozen object identity"));

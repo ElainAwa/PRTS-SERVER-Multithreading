@@ -24,6 +24,14 @@ public final class StageCounters {
         COUNTS.computeIfAbsent(stage, key -> new LongAdder()).increment();
     }
 
+    /** Counts a batch of entries of the named stage in one adder update. */
+    public static void add(String stage, long delta) {
+        if (!ENABLED || delta <= 0L) {
+            return;
+        }
+        COUNTS.computeIfAbsent(stage, key -> new LongAdder()).add(delta);
+    }
+
     /** Prints one sorted line per stage; diagnostic only. */
     public static void dump() {
         COUNTS.entrySet().stream()

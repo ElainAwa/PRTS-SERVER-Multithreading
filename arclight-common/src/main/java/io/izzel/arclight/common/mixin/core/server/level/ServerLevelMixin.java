@@ -2,6 +2,8 @@ package io.izzel.arclight.common.mixin.core.server.level;
 
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.bridge.bukkit.CraftServerBridge;
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
@@ -377,9 +379,9 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
      * failed freeze is dropped and the kernel keeps its legacy work source for the tick instead of
      * planning a partial window.
      */
-    private final long[] prts$chunkRangeKeys = new long[2048];
-    private final int[] prts$chunkRangeGen = new int[2048];
-    private final boolean[] prts$chunkRangeVal = new boolean[2048];
+    private final long[] prts$chunkRangeKeys = new long[8192];
+    private final int[] prts$chunkRangeGen = new int[8192];
+    private final boolean[] prts$chunkRangeVal = new boolean[8192];
     private int prts$chunkRangeTickGen;
     private final java.util.ArrayList<Entity> prts$dueEntities = new java.util.ArrayList<>(64);
 
@@ -401,41 +403,52 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             EntityDueCapture.begin(level.getServer().getTickCount(),
                 level.dimension().location().toString(), this.entityManager.count());
             var distanceManager = this.getChunkSource().chunkMap.getDistanceManager();
-            int gen = ++this.prts$chunkRangeTickGen;
-            if (gen == 0) {
-                java.util.Arrays.fill(this.prts$chunkRangeGen, 0);
-                gen = ++this.prts$chunkRangeTickGen;
-            }
-            long[] cacheKeys = this.prts$chunkRangeKeys;
-            int[] cacheGen = this.prts$chunkRangeGen;
-            boolean[] cacheVal = this.prts$chunkRangeVal;
-            int activeGen = gen;
             java.util.ArrayList<Entity> dueList = this.prts$dueEntities;
-            dueList.clear();
-            this.entityTickList.forEach(entity -> {
-                if (entity.isRemoved() || this.shouldDiscardEntity(entity)
-                    || this.tickRateManager().isEntityFrozen(entity)) {
-                    return;
+            boolean capturedParallel = false;
+            if (this.entityTickList instanceof ServerThreadOwnerPhase.EntityTickListSnapshot snap) {
+                Entity[] snapshot = snap.prts$snapshotArray();
+                if (snapshot.length >= 512) {
+                    var tickRate = this.tickRateManager();
+                    capturedParallel = ServerThreadOwnerPhase.captureDueSnapshotParallel(
+                        snapshot, this::shouldDiscardEntity, tickRate::isEntityFrozen,
+                        distanceManager::inEntityTickingRange, dueList);
                 }
-                long chunkLong = entity.chunkPosition().toLong();
-                int cx = (int) chunkLong;
-                int cz = (int) (chunkLong >>> 32);
-                int slot = (cx & 63) | ((cz & 31) << 6);
-                boolean inRange;
-                if (cacheGen[slot] == activeGen && cacheKeys[slot] == chunkLong) {
-                    inRange = cacheVal[slot];
-                } else {
-                    inRange = distanceManager.inEntityTickingRange(chunkLong);
-                    cacheKeys[slot] = chunkLong;
-                    cacheGen[slot] = activeGen;
-                    cacheVal[slot] = inRange;
+            }
+            if (!capturedParallel) {
+                int gen = ++this.prts$chunkRangeTickGen;
+                if (gen == 0) {
+                    java.util.Arrays.fill(this.prts$chunkRangeGen, 0);
+                    gen = ++this.prts$chunkRangeTickGen;
                 }
-                if (inRange) {
-                    dueList.add(entity);
-                }
-            });
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                .captureDueEntities(dueList);
+                long[] cacheKeys = this.prts$chunkRangeKeys;
+                int[] cacheGen = this.prts$chunkRangeGen;
+                boolean[] cacheVal = this.prts$chunkRangeVal;
+                int activeGen = gen;
+                dueList.clear();
+                this.entityTickList.forEach(entity -> {
+                    if (entity.isRemoved() || this.shouldDiscardEntity(entity)
+                        || this.tickRateManager().isEntityFrozen(entity)) {
+                        return;
+                    }
+                    long chunkLong = entity.chunkPosition().toLong();
+                    int cx = (int) chunkLong;
+                    int cz = (int) (chunkLong >>> 32);
+                    int slot = (cx & 127) | ((cz & 63) << 7);
+                    boolean inRange;
+                    if (cacheGen[slot] == activeGen && cacheKeys[slot] == chunkLong) {
+                        inRange = cacheVal[slot];
+                    } else {
+                        inRange = distanceManager.inEntityTickingRange(chunkLong);
+                        cacheKeys[slot] = chunkLong;
+                        cacheGen[slot] = activeGen;
+                        cacheVal[slot] = inRange;
+                    }
+                    if (inRange) {
+                        dueList.add(entity);
+                    }
+                });
+                ServerThreadOwnerPhase.captureDueEntities(dueList);
+            }
             EntityDueCapture.end();
         } catch (Throwable failure) {
             this.prts$dueEntities.clear();
@@ -452,6 +465,33 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
                 .clearCapturedDueEntities();
             this.prts$dueEntities.clear();
         }
+    }
+
+    /** Short-circuits the per-entity host loop for rows already admitted into the deferred batch
+     * when PRTS is the sole Pre listener and no observation or activation hooks are active.
+     * Unadmitted, passenger, vehicle, removed or external-listener rows still run the vanilla
+     * consumer unchanged. */
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
+    private void prts$fastDeferEntityTickLoop(EntityTickList list,
+                                              java.util.function.Consumer<Entity> action,
+                                              Operation<Void> original) {
+        ServerLevel level = (ServerLevel) (Object) this;
+        Object token = ServerThreadOwnerPhase.beginFastDeferHostLoop(level);
+        if (token == null) {
+            original.call(list, action);
+            return;
+        }
+        long startedAt = System.nanoTime();
+        int[] fastCount = new int[1];
+        original.call(list, (java.util.function.Consumer<Entity>) entity -> {
+            if (!ServerThreadOwnerPhase.tryFastDeferHostTick(token, entity)) {
+                action.accept(entity);
+            } else {
+                fastCount[0]++;
+            }
+        });
+        ServerThreadOwnerPhase.finishFastDeferHostLoop(token, fastCount[0], startedAt);
     }
 
     /** Observes the level's own discard decision for a pending owner row: the row will not reach

@@ -120,10 +120,12 @@ public final class CommitReservation {
     private String lastPrefixWorld;
     private String lastPrefixDomain;
     private SeatPrefix lastPrefix;
-    private int[] scratchPositions = new int[256];
-    private long[] scratchRefs = new long[256];
-    private int[] scratchMaxRecs = new int[256];
-    private int[] scratchMaxBytes = new int[256];
+    private int[] scratchPositions = new int[512];
+    private long[] scratchRefs = new long[512];
+    private int[] scratchMaxRecs = new int[512];
+    private int[] scratchMaxBytes = new int[512];
+    private TicketSlot[] scratchTicketSlots = new TicketSlot[512];
+    private TicketSlot[] scratchMatchedSlots = new TicketSlot[1024];
 
     /** The real state revision of one pair, read where a request is judged. A source that answers
      * {@link io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots#NOT_CARRIED} or another
@@ -138,6 +140,15 @@ public final class CommitReservation {
          * does nothing and answers the declared absence, which leaves every judgement as before. */
         default long advance(String worldId, String domainId) {
             return io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED;
+        }
+
+        /** Moves the pair's state revision by {@code count} published lines. */
+        default long advanceBy(String worldId, String domainId, int count) {
+            long last = io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots.NOT_CARRIED;
+            for (int i = 0; i < count; i++) {
+                last = advance(worldId, domainId);
+            }
+            return last;
         }
     }
     private final it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<Pending> pendings =
@@ -693,6 +704,10 @@ public final class CommitReservation {
         }
         long logLife = log.logLifetime();
         long baseTid = ticketIds.getAndAdd(count);
+        if (scratchTicketSlots.length < count) {
+            scratchTicketSlots = new TicketSlot[count];
+        }
+        TicketSlot[] newSlots = scratchTicketSlots;
         for (int i = 0; i < count; i++) {
             CommitTicket.ReserveRequest req = requests.get(i);
             CommitLog.Batch batch = req.cachedBatch();
@@ -703,9 +718,11 @@ public final class CommitReservation {
             CommitTicket ticket = new CommitTicket(baseTid + i + 1L, logLife,
                 batch, req.identity(), planSeq, positions[i], bulk[i], capSlots[i], liveCtrl);
             IdentityWitness.Obligation obligation = source.oblige(declarations);
-            ticketSlots.put(ticket.ticketId(), new TicketSlot(ticket, Phase.PUBLISHING, obligation));
+            newSlots[i] = new TicketSlot(ticket, Phase.PUBLISHING, obligation);
             outTickets[i] = ticket;
         }
+        ticketSlots.putContiguous(baseTid + 1L, newSlots, count);
+        java.util.Arrays.fill(newSlots, 0, count, null);
         reserveSuccess += count;
         return true;
     }
@@ -2261,7 +2278,16 @@ public final class CommitReservation {
         long currentStoreId = store.storeId();
         long currentCtrlLife = controller.lifetime();
         long maxFin = maxFinishedTicketId;
-        TicketSlot[] matchedSlots = new TicketSlot[count];
+        if (scratchMatchedSlots.length < count) {
+            scratchMatchedSlots = new TicketSlot[count];
+        }
+        TicketSlot[] matchedSlots = scratchMatchedSlots;
+        long firstTid = batchTickets.get(0) == null ? Long.MIN_VALUE : batchTickets.get(0).ticketId();
+        boolean contiguousTids = firstTid != Long.MIN_VALUE;
+        boolean anyObligation = false;
+        String firstWorld = null;
+        String firstDomain = null;
+        boolean uniformPair = versionSource != null;
         for (int i = 0; i < count; i++) {
             CommitTicket ticket = batchTickets.get(i);
             CommitTicket.Outcome outcome = batchOutcomes.get(i);
@@ -2270,6 +2296,9 @@ public final class CommitReservation {
                 return false;
             }
             long tid = ticket.ticketId();
+            if (contiguousTids && tid != firstTid + i) {
+                contiguousTids = false;
+            }
             if (tid <= maxFin && finished.contains(tid)) {
                 return false;
             }
@@ -2283,9 +2312,24 @@ public final class CommitReservation {
                 || malformedOutcome(outcome, ticket) != null) {
                 return false;
             }
+            if (slot.obligation != null) {
+                anyObligation = true;
+            }
+            if (uniformPair) {
+                String w = ticket.batch().worldId();
+                String d = ticket.batch().domainId();
+                if (i == 0) {
+                    firstWorld = w;
+                    firstDomain = d;
+                } else if ((w != firstWorld && !java.util.Objects.equals(firstWorld, w))
+                    || (d != firstDomain && !java.util.Objects.equals(firstDomain, d))) {
+                    uniformPair = false;
+                }
+            }
             matchedSlots[i] = slot;
         }
         if (!log.recordTicketBatchPublished(batchTickets, batchOutcomes, consumeImmediately)) {
+            java.util.Arrays.fill(matchedSlots, 0, count, null);
             return false;
         }
         boolean traceOn = UpdateIdentityTrace.on();
@@ -2297,13 +2341,19 @@ public final class CommitReservation {
             ledger.clear();
             finished.clear();
         }
+        if (contiguousTids) {
+            ticketSlots.removeContiguous(firstTid, count);
+        }
         long units = 0L;
         for (int i = 0; i < count; i++) {
             CommitTicket ticket = batchTickets.get(i);
             CommitTicket.Outcome outcome = batchOutcomes.get(i);
             TicketSlot slot = matchedSlots[i];
+            matchedSlots[i] = null;
             long tid = ticket.ticketId();
-            ticketSlots.remove(tid);
+            if (!contiguousTids) {
+                ticketSlots.remove(tid);
+            }
             if (hasPendings) {
                 pendings.remove(tid);
             }
@@ -2317,7 +2367,7 @@ public final class CommitReservation {
             } else {
                 remember(tid);
             }
-            if (slot.obligation != null) {
+            if (anyObligation && slot.obligation != null) {
                 log.holdUnread(slot.obligation);
             }
             if (traceOn) {
@@ -2335,9 +2385,12 @@ public final class CommitReservation {
                     append(entry);
                 }
             }
-            if (versionSource != null) {
+            if (versionSource != null && !uniformPair) {
                 versionSource.advance(ticket.batch().worldId(), ticket.batch().domainId());
             }
+        }
+        if (versionSource != null && uniformPair) {
+            versionSource.advanceBy(firstWorld, firstDomain, count);
         }
         finalized += count;
         publishedTotal += count;
