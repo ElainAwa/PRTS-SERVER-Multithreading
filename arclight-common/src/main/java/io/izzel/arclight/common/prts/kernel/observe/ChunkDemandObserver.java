@@ -164,7 +164,9 @@ public final class ChunkDemandObserver implements PrtsChunkDemand.DemandTap {
             return;
         }
         stack.startedAt[stack.depth] = System.nanoTime();
-        stack.cpuStartedAt[stack.depth] = PrtsCpuClock.now();
+        stack.cpuStartedAt[stack.depth] =
+            io.izzel.arclight.common.prts.kernel.config.KernelSettings.selfTimers()
+                ? PrtsCpuClock.now() : -1L;
         stack.depth++;
     }
 

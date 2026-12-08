@@ -50,6 +50,7 @@ public final class KernelStatusLines {
     public static List<String> status(KernelModule module) {
         List<String> lines = new ArrayList<>();
         lines.add("[PRTS] kernel: category=" + KernelSettings.enabled()
+            + " entity-parallel=" + KernelSettings.entityParallel()
             + " enforce-unregistered-writes=" + KernelSettings.enforceUnregisteredWrites()
             + " self-timers=" + KernelSettings.selfTimers()
             + " share-table=" + KernelSettings.shareTable()

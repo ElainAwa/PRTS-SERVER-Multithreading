@@ -51,7 +51,8 @@ public final class EntityDueCapture {
      */
     public static boolean armed() {
         return armed(KernelSettings.enabled(), KernelSettings.dispatchParallel(),
-            KernelSettings.jobGraph(), Boolean.getBoolean("arclight.prts.entityRowOwner"));
+            KernelSettings.jobGraph(),
+            Boolean.getBoolean("arclight.prts.entityRowOwner") || KernelSettings.entityParallel());
     }
 
     static boolean armed(boolean kernelEnabled, boolean dispatchParallel, boolean jobGraph,

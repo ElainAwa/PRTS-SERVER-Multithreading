@@ -32,9 +32,9 @@ public final class OwnerScale {
     private OwnerScale() {
     }
 
-    /** Whether the opt-in scale path is declared for this process. */
+    /** Whether the opt-in scale path is active via property or {@code entity-parallel}. */
     public static boolean enabled() {
-        return Boolean.getBoolean(PROPERTY);
+        return Boolean.getBoolean(PROPERTY) || KernelSettings.entityParallel();
     }
 
     /** The bound a declared worker count is clamped to; the historical bound unless the path is on. */

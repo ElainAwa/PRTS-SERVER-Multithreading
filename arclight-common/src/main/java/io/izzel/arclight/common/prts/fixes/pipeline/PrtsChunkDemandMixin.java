@@ -192,32 +192,9 @@ public abstract class PrtsChunkDemandMixin {
             return CompletableFuture.supplyAsync(
                 () -> this.getChunk(x, z, status, blocking), prts$mainLoop()).join();
         }
-        ServerChunkCache cache = (ServerChunkCache) (Object) this;
-        boolean absent = cache.getChunkNow(x, z) == null;
-        if (blocking) {
-            if (UnloadedReadReadings.shouldCount(true, true, !absent)) {
-                UnloadedReadReadings.noteColdLoad();
-            }
-        }
-        boolean demandInstalled = PrtsChunkDemand.installed();
-        if (demandInstalled) {
-            PrtsChunkDemand.demandStarted(prts$worldId(), x, z, status.getName(), blocking);
-        }
-        ChunkAccess result = prts$getChunkMainThread(x, z, status, blocking);
-        MaterializedUnloadedReadings.onSynchronousRead(prts$worldId(),
-            ChunkPos.asLong(x, z), blocking, absent, result != null);
-        if (demandInstalled) {
-            boolean satisfied = result != null && result.getPersistedStatus().isOrAfter(status);
-            PrtsChunkDemand.demandFinished(prts$worldId(), status.getName(), blocking, satisfied);
-        }
-        return result;
-    }
-
-    @org.spongepowered.asm.mixin.Unique
-    @Nullable
-    private ChunkAccess prts$getChunkMainThread(int x, int z, ChunkStatus status, boolean blocking) {
-        ProfilerFiller profiler = this.level.getProfiler();
-        profiler.incrementCounter("getChunk");
+        // Main-thread hot fast path: serve already-resident chunks directly from the 4-slot L1
+        // cache or visible holder before touching observer clocks, CHM counters, or synchronized
+        // unloaded-read accounting. Only genuine cache misses enter the cold-demand path below.
         long chunkPos = ChunkPos.asLong(x, z);
         for (int i = 0; i < 4; i++) {
             if (chunkPos == this.lastChunkPos[i] && status == this.lastChunkStatus[i]) {
@@ -227,13 +204,46 @@ public abstract class PrtsChunkDemandMixin {
                 }
             }
         }
-        ChunkHolder holder = this.getVisibleChunkIfPresent(chunkPos);
-        if (holder != null) {
-            ChunkAccess loading = prts$currentlyLoading(holder);
+        ChunkHolder visibleHolder = this.getVisibleChunkIfPresent(chunkPos);
+        if (visibleHolder != null) {
+            ChunkAccess present = visibleHolder.getChunkIfPresent(status);
+            if (present != null) {
+                this.storeInCache(chunkPos, present, status);
+                return present;
+            }
+            ChunkAccess loading = prts$currentlyLoading(visibleHolder);
             if (loading != null) {
                 return loading;
             }
         }
+        boolean absent = visibleHolder == null || visibleHolder.getChunkIfPresent(ChunkStatus.FULL) == null;
+        if (blocking) {
+            if (UnloadedReadReadings.shouldCount(true, true, !absent)) {
+                UnloadedReadReadings.noteColdLoad();
+            }
+        }
+        boolean demandInstalled = PrtsChunkDemand.installed();
+        if (demandInstalled) {
+            PrtsChunkDemand.demandStarted(prts$worldId(), x, z, status.getName(), blocking);
+        }
+        ChunkAccess result = prts$getChunkMainThreadCold(x, z, chunkPos, status, blocking);
+        if (blocking && absent && result != null) {
+            MaterializedUnloadedReadings.onSynchronousRead(prts$worldId(),
+                chunkPos, true, true, true);
+        }
+        if (demandInstalled) {
+            boolean satisfied = result != null && result.getPersistedStatus().isOrAfter(status);
+            PrtsChunkDemand.demandFinished(prts$worldId(), status.getName(), blocking, satisfied);
+        }
+        return result;
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    @Nullable
+    private ChunkAccess prts$getChunkMainThreadCold(int x, int z, long chunkPos,
+                                                    ChunkStatus status, boolean blocking) {
+        ProfilerFiller profiler = this.level.getProfiler();
+        profiler.incrementCounter("getChunk");
         profiler.incrementCounter("getChunkCacheMiss");
         CompletableFuture<ChunkResult<ChunkAccess>> future =
             this.getChunkFutureMainThread(x, z, status, blocking);

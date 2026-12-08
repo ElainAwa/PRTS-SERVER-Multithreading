@@ -1104,14 +1104,16 @@ public final class ServerThreadOwnerPhase {
         });
     }
 
-    /** Whether the opt-in batch deferral is declared; off in every shipped build. */
+    /** Whether the opt-in batch deferral is active via property or {@code entity-parallel}. */
     public static boolean batchEnabled() {
-        return Boolean.getBoolean(BATCH_PROPERTY);
+        return Boolean.getBoolean(BATCH_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Whether deferred bodies may overlap on several workers; off keeps one body in flight. */
     private static boolean parallelBatches() {
-        return Boolean.getBoolean(BATCH_PARALLEL_PROPERTY);
+        return Boolean.getBoolean(BATCH_PARALLEL_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Whether this row's body was deferred to the end of the level pass. */
@@ -2684,8 +2686,7 @@ public final class ServerThreadOwnerPhase {
         if (runtime.pool() == null && !runtime.open()) {
             throw new IllegalStateException("owner batch pool is unavailable");
         }
-        if (!OwnerBodyLease.enabled()
-            || !Boolean.getBoolean(OwnerBodyLease.AUTHORITY_PROPERTY)) {
+        if (!OwnerBodyLease.enabled() || !OwnerBodyLease.authorityEnabled()) {
             throw new IllegalStateException(
                 "owner batch needs the admitted lease and the authority decision");
         }

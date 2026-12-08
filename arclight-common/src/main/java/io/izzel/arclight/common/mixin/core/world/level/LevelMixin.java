@@ -380,7 +380,8 @@ public abstract class LevelMixin implements WorldBridge, LevelAccessor, LevelWri
     private static RandomSource prts$ownerThreadRandom(
         com.llamalad7.mixinextras.injector.wrapoperation.Operation<RandomSource> original) {
         RandomSource base = original.call();
-        if (Boolean.getBoolean("arclight.prts.ownerSharedRandom")) {
+        if (Boolean.getBoolean("arclight.prts.ownerSharedRandom")
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel()) {
             return new io.izzel.arclight.common.prts.kernel.domain.entity.owner
                 .OwnerSharedRandomSource(base);
         }

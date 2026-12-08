@@ -871,6 +871,8 @@ public final class KernelModule {
         syncPipelineRowTap(true);
         syncGenProgressWatermark();
         refreshMailboxPlacement();
+        io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
+            .syncConfigParallel(KernelSettings.entityParallel());
         syncLoadProbe(true);
         if (KernelSettings.commitLog()) {
             // The log of this tick collects what the commit walk and the domain work reach. The
@@ -1025,6 +1027,8 @@ public final class KernelModule {
     }
 
     private void syncLoadProbe(boolean wanted) {
+        io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
+            .syncConfigParallel(wanted && KernelSettings.entityParallel());
         if (loadProbeInstalled == wanted) {
             return;
         }

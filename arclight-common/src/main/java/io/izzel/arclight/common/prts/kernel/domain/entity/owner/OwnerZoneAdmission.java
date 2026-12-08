@@ -40,9 +40,10 @@ public final class OwnerZoneAdmission {
             && reason != EntityEligibility.Reason.LIFECYCLE;
     }
 
-    /** Whether the optional walking slice is declared for this owner process. */
+    /** Whether the walking slice is declared via system property or {@code entity-parallel}. */
     public static boolean walkSlice() {
-        return Boolean.getBoolean(WALK_SLICE_PROPERTY);
+        return Boolean.getBoolean(WALK_SLICE_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Whether the optional resting slice is declared for this owner process. */

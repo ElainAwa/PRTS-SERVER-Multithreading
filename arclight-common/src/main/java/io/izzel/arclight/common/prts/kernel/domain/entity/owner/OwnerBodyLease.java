@@ -116,7 +116,14 @@ public final class OwnerBodyLease {
     }
 
     public static boolean enabled() {
-        return Boolean.getBoolean(PROPERTY);
+        return Boolean.getBoolean(PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
+    }
+
+    /** Whether write-authority decisions are active via property or {@code entity-parallel}. */
+    public static boolean authorityEnabled() {
+        return Boolean.getBoolean(AUTHORITY_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Builds one actor's real write candidate before the body from the live version grant, keeping
@@ -225,7 +232,7 @@ public final class OwnerBodyLease {
         lease.previous = state.current;
         state.current = lease;
         lease.attached = true;
-        if (Boolean.getBoolean(AUTHORITY_PROPERTY)) {
+        if (authorityEnabled()) {
             WriteAttempt attempt = WriteAttempt
                 .builder(KernelModule.instance().authority().nextAttemptId(), worldId,
                     context.primarySite().siteId())

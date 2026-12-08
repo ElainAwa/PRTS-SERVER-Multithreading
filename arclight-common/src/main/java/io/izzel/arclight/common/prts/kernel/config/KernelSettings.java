@@ -160,13 +160,16 @@ public final class KernelSettings {
     /** Lets the next plan consume the planning period's own readings of the previous tick; off. */
     public static final String PLAN_FEEDBACK = "plan-feedback";
 
-    /** Turns the parallel dispatch of the first domain on; off, so nothing is dispatched. */
+    /** Turns the full-entity parallel write-wave pipeline on; off keeps the host path. */
+    public static final String ENTITY_PARALLEL = "entity-parallel";
+
+    /** Retired legacy kinematics dispatch switch; always inactive. */
     public static final String DISPATCH_PARALLEL = "dispatch-parallel";
 
-    /** Narrows the write-back to the kinematics the host itself already holds; off. */
+    /** Retired legacy kinematics identical-only switch; always inactive. */
     public static final String DISPATCH_IDENTICAL_ONLY = "dispatch-identical-only";
 
-    /** Lets the write-back own the kinematics it lands; off, so the domain only computes. */
+    /** Retired legacy kinematics takeover switch; always inactive. */
     public static final String DISPATCH_TAKEOVER = "dispatch-takeover";
 
     /** How many worker threads the pool holds; zero means derive it from the machine. */
@@ -268,7 +271,7 @@ public final class KernelSettings {
                             boolean shareTable, boolean waitRegistry,
                             boolean refuseUnregisteredWaits, boolean degradeActions,
                             boolean waitActions, boolean writePathGuard, boolean commitIntents,
-                            boolean routeUnregisteredWrites) {
+                            boolean routeUnregisteredWrites, boolean entityParallel) {
     }
 
     private static volatile HotFlags hotFlagsCache;
@@ -290,9 +293,15 @@ public final class KernelSettings {
             feature(WAIT_ACTIONS),
             feature(WRITE_PATH_GUARD),
             feature(COMMIT_INTENTS),
-            feature(ROUTE_UNREGISTERED_WRITES));
+            feature(ROUTE_UNREGISTERED_WRITES),
+            feature(ENTITY_PARALLEL));
         hotFlagsCache = fresh;
         return fresh;
+    }
+
+    /** Whether the unified opt-in full-entity parallel write-wave pipeline is active. */
+    public static boolean entityParallel() {
+        return enabled() && hotFlags().entityParallel;
     }
 
     public static boolean enforceUnregisteredWrites() {
@@ -326,7 +335,11 @@ public final class KernelSettings {
     /** The read-only scale threshold; 2000 is the documented scale reference, not a measured
      * scheduling limit. */
     public static int scaleEntityBudget() {
-        return clamp(number(SCALE_ENTITY_BUDGET), 1, 1_000_000);
+        int raw = number(SCALE_ENTITY_BUDGET);
+        if (entityParallel() && raw < 16384) {
+            raw = 16384;
+        }
+        return clamp(raw, 1, 1_000_000);
     }
 
     public static int quotaEntityMs() {
@@ -405,24 +418,19 @@ public final class KernelSettings {
         return number(RETRY_BUDGET);
     }
 
+    /** Retired legacy kinematics dispatch switch; superseded by {@link #entityParallel()}. */
     public static boolean dispatchParallel() {
-        return feature(DISPATCH_PARALLEL);
+        return false;
     }
 
-    /** On, the leg lands nothing it cannot prove the host path itself produced: a row whose
-     * position, orientation and velocity are bit-identical to the world's own values is counted as
-     * taken over and left untouched (writing it would be the same value through a setter with side
-     * effects), and a row that differs is counted and stays with the host path. */
+    /** Retired legacy kinematics switch; superseded by {@link #entityParallel()}. */
     public static boolean dispatchIdenticalOnly() {
-        return feature(DISPATCH_IDENTICAL_ONLY);
+        return false;
     }
 
-    /** Answers whether the write-back may own the kinematics it lands. Off, the domain only
-     * computes: the merge settles each batch by reading the world back in the same tick, counting
-     * how many rows the host path itself produced, and landing nothing, so every state change
-     * stays with the host. */
+    /** Retired legacy kinematics switch; superseded by {@link #entityParallel()}. */
     public static boolean dispatchTakeover() {
-        return feature(DISPATCH_TAKEOVER);
+        return false;
     }
 
     /** The declared worker count, clamped to the bound the declared mode owns: the historical one
@@ -437,7 +445,11 @@ public final class KernelSettings {
     }
 
     public static int workerQueueCap() {
-        return clamp(number(WORKER_QUEUE_CAP), 1, OwnerScale.workerQueueCapMax());
+        int raw = number(WORKER_QUEUE_CAP);
+        if (entityParallel() && raw < 4096) {
+            raw = 4096;
+        }
+        return clamp(raw, 1, OwnerScale.workerQueueCapMax());
     }
 
     public static int workerBatchChunks() {
@@ -453,23 +465,23 @@ public final class KernelSettings {
     }
 
     public static boolean tickPlan() {
-        return feature(TICK_PLAN);
+        return feature(TICK_PLAN) || entityParallel();
     }
 
     public static boolean writeVersionSlots() {
-        return feature(WRITE_VERSION_SLOTS);
+        return feature(WRITE_VERSION_SLOTS) || entityParallel();
     }
 
     public static boolean writeOwnerGrants() {
-        return feature(WRITE_OWNER_GRANTS);
+        return feature(WRITE_OWNER_GRANTS) || entityParallel();
     }
 
     public static boolean writeControlledSlot() {
-        return feature(WRITE_CONTROLLED_SLOT);
+        return feature(WRITE_CONTROLLED_SLOT) || entityParallel();
     }
 
     public static boolean jobGraph() {
-        return feature(JOB_GRAPH);
+        return feature(JOB_GRAPH) || entityParallel();
     }
 
     public static boolean pipelineJobs() {
@@ -485,17 +497,25 @@ public final class KernelSettings {
     }
 
     public static boolean commitLog() {
-        return feature(COMMIT_LOG);
+        return feature(COMMIT_LOG) || entityParallel();
     }
 
     /** The declaration bound, clamped to the bound the declared mode owns: the historical one unless
      * the scale path is on. */
     public static int jobQueueCap() {
-        return clamp(number(JOB_QUEUE_CAP), 1, OwnerScale.seatBound());
+        int raw = number(JOB_QUEUE_CAP);
+        if (entityParallel() && raw < 16384) {
+            raw = 16384;
+        }
+        return clamp(raw, 1, OwnerScale.seatBound());
     }
 
     public static int commitRingCap() {
-        return clamp(number(COMMIT_RING_CAP), 1, COMMIT_RING_CAP_MAX);
+        int raw = number(COMMIT_RING_CAP);
+        if (entityParallel() && raw < 32768) {
+            raw = 32768;
+        }
+        return clamp(raw, 1, COMMIT_RING_CAP_MAX);
     }
 
     public static int planHistoryCap() {
@@ -503,10 +523,22 @@ public final class KernelSettings {
     }
 
     public static ProductCommit productCommit() {
-        boolean enabled = feature(PRODUCT_COMMIT);
+        boolean auto = entityParallel();
+        boolean enabled = feature(PRODUCT_COMMIT) || auto;
         int schemaVersion = number(PRODUCT_SCHEMA_VERSION);
         int capacityBytes = number(EFFECT_CAPACITY_BYTES);
         int capacityRecords = number(EFFECT_CAPACITY_RECORDS);
+        if (auto) {
+            if (schemaVersion <= 0) {
+                schemaVersion = SUPPORTED_SCHEMA_VERSION;
+            }
+            if (capacityBytes < 268_435_456) {
+                capacityBytes = 268_435_456;
+            }
+            if (capacityRecords < 16_384) {
+                capacityRecords = 16_384;
+            }
+        }
         String refusal = "";
         if (enabled) {
             if (schemaVersion != SUPPORTED_SCHEMA_VERSION) {
