@@ -433,6 +433,13 @@ public final class OwnerBodyLease {
                     write.run();
                     return true;
                 }
+                if (OwnerWorkerSideEffects.active()) {
+                    OwnerWorkerSideEffects.runOnHost(() -> {
+                        write.run();
+                        return null;
+                    });
+                    return true;
+                }
                 return false;
             }
             if (io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.enabled()
@@ -450,6 +457,17 @@ public final class OwnerBodyLease {
                     var context = KernelModule.instance().ownerContext();
                     String domain = ENTITY_STATE_PREFIX + uuid.getMostSignificantBits() + ":"
                         + uuid.getLeastSignificantBits() + ":" + generation;
+                    // Host callbacks serviced mid-wave (e.g. cross-component hurt/die ->
+                    // refreshDimensions -> setPosRaw) must borrow the wave's retained token
+                    // instead of competing against it with a duplicate acquire.
+                    if (WriteWaveBorrow.active()) {
+                        OwnerToken borrowed = WriteWaveBorrow.borrow(
+                            new OwnerRegistry.OwnershipDomain(world, WriteLevel.OBJECT, domain));
+                        if (borrowed != null) {
+                            return LiveEntityAccess.admitNativeSetPos(entity, x, y, z, write,
+                                WriteWaveBorrow.registry(), context.versions(), borrowed);
+                        }
+                    }
                     context.versions().refresh(true);
                     long version = context.versions().grant(world, WriteLevel.OBJECT, domain);
                     long tick = level.getServer().getTickCount();

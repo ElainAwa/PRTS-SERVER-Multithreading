@@ -24,6 +24,7 @@ import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -252,6 +253,41 @@ public abstract class PrtsChunkDemandMixin {
             PrtsChunkDemand.demandFinished(prts$worldId(), status.getName(), blocking, satisfied);
         }
         return result;
+    }
+
+    // Serve already-loaded FULL chunks to admitted parallel workers on getChunkNow instead of
+    // vanilla's mainThread guard returning null (which blinds PathNavigationRegion pathfinding).
+    // Injected at HEAD to bypass the thread check without changing main-thread behavior; never
+    // triggers a load and returns null when the chunk is absent or not yet FULL.
+    @Inject(method = "getChunkNow", at = @At("HEAD"), cancellable = true)
+    private void prts$workerGetChunkNow(int x, int z, CallbackInfoReturnable<LevelChunk> cir) {
+        Thread current = Thread.currentThread();
+        if (current == mainThread) {
+            return;
+        }
+        if (current instanceof PrtsChunkDemand.WorkerChunkCache wt && wt.chunkDemandActive()) {
+            long chunkPos = ChunkPos.asLong(x, z);
+            Object cached = wt.lookupChunkCache(this, chunkPos);
+            if (cached instanceof LevelChunk levelChunk) {
+                cir.setReturnValue(levelChunk);
+                return;
+            }
+            ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap).prts$visibleChunk(chunkPos);
+            ChunkAccess loaded = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
+            if (loaded instanceof LevelChunk levelChunk) {
+                wt.storeChunkCache(this, chunkPos, levelChunk);
+                cir.setReturnValue(levelChunk);
+                return;
+            }
+            cir.setReturnValue(null);
+            return;
+        }
+        if (io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.chunkDemand()) {
+            long chunkPos = ChunkPos.asLong(x, z);
+            ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap).prts$visibleChunk(chunkPos);
+            ChunkAccess loaded = holder == null ? null : holder.getChunkIfPresent(ChunkStatus.FULL);
+            cir.setReturnValue(loaded instanceof LevelChunk levelChunk ? levelChunk : null);
+        }
     }
 
     @org.spongepowered.asm.mixin.Unique
