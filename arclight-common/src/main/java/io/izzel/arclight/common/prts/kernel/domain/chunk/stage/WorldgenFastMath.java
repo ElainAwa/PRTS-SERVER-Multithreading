@@ -1,11 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.chunk.stage;
 
-/**
- * Bit-identical pure-math kernels for vanilla world-generation hotspots ({@code ImprovedNoise} and
- * {@code Climate.RTree.Node}). Every floating-point and integer operation preserves exact vanilla
- * evaluation order so terrain and biome selection stay identical for any seed.
- */
+/** Bit-identical pure-math kernels for vanilla world-generation hotspots. */
 public final class WorldgenFastMath {
 
     private static final double SHIFT_UP_EPSILON = 1.0E-7F;
@@ -13,10 +9,7 @@ public final class WorldgenFastMath {
     private WorldgenFastMath() {
     }
 
-    /**
-     * Evaluates 3D improved Perlin noise with optional vertical quantization, matching
-     * {@code ImprovedNoise#noise(double, double, double, double, double)} bit-for-bit.
-     */
+    /** Evaluates 3D improved Perlin noise bit-for-bit identically to {@code ImprovedNoise#noise}. */
     public static double improvedNoise(
             byte[] p,
             double xo,
@@ -46,10 +39,7 @@ public final class WorldgenFastMath {
         return improvedNoiseSampleAndLerp(p, gx, gy, gz, dx, dy - shift, dz, dy);
     }
 
-    /**
-     * Evaluates the 8-corner Perlin gradient dot products and trilinear smoothstep interpolation,
-     * matching {@code ImprovedNoise#sampleAndLerp} bit-for-bit.
-     */
+    /** Evaluates 8-corner Perlin dot products and smoothstep interpolation bit-for-bit. */
     public static double improvedNoiseSampleAndLerp(
             byte[] p,
             int gridX,
@@ -92,9 +82,7 @@ public final class WorldgenFastMath {
         return y0 + fz * (y1 - y0);
     }
 
-    /**
-     * Computes the gradient dot product for the 16-entry Perlin gradient table without array lookup.
-     */
+    /** Computes the 16-entry Perlin gradient dot product without array indirection. */
     public static double gradDot(int hash15, double x, double y, double z) {
         return switch (hash15) {
             case 0, 12 -> x + y;
@@ -113,10 +101,7 @@ public final class WorldgenFastMath {
         };
     }
 
-    /**
-     * Computes the squared 7D Euclidean distance from {@code values} to flattened {@code [min, max]}
-     * bounds, matching {@code Climate.RTree.Node#distance(long[])} exactly.
-     */
+    /** Computes exact squared 7D Euclidean distance to flattened {@code [min, max]} bounds. */
     public static long climateDistance7(long[] bounds, long[] values) {
         long sum = 0L;
         long d;
@@ -136,6 +121,33 @@ public final class WorldgenFastMath {
         d = axisDistance(bounds[12], bounds[13], values[6]);
         sum += d * d;
         return sum;
+    }
+
+    /** Wraps a coordinate into the Perlin precision window bit-for-bit identically to {@code PerlinNoise#wrap}. */
+    public static double perlinWrap(double value) {
+        double scaled = value / 3.3554432E7 + 0.5;
+        long floor = (long) scaled;
+        if (scaled < (double) floor) {
+            floor--;
+        }
+        return value - (double) floor * 3.3554432E7;
+    }
+
+    /** Finds the last spline control-point index with {@code locations[i] <= value} without lambda capture. */
+    public static int splineIntervalStart(float[] locations, float value) {
+        int min = 0;
+        int len = locations.length;
+        while (len > 0) {
+            int half = len >>> 1;
+            int mid = min + half;
+            if (value < locations[mid]) {
+                len = half;
+            } else {
+                min = mid + 1;
+                len -= half + 1;
+            }
+        }
+        return min - 1;
     }
 
     private static long axisDistance(long min, long max, long value) {

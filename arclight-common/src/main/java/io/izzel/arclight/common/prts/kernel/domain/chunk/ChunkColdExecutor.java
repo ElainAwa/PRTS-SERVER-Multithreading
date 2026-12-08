@@ -54,6 +54,7 @@ public final class ChunkColdExecutor {
 
     private final Supplier<Executor> executorSupplier;
     private final IntSupplier maxConcurrencySupplier;
+    private final int urgentSurge;
     private final PriorityBlockingQueue<Entry> queue = new PriorityBlockingQueue<>();
     private final AtomicLong seq = new AtomicLong();
     private final AtomicInteger inFlight = new AtomicInteger();
@@ -63,13 +64,19 @@ public final class ChunkColdExecutor {
 
     /** Creates a dispatcher backed by a supplied shared executor and dynamic concurrency bound. */
     public ChunkColdExecutor(Supplier<Executor> executorSupplier, IntSupplier maxConcurrencySupplier) {
+        this(executorSupplier, maxConcurrencySupplier, 0);
+    }
+
+    /** Creates a dispatcher with an extra concurrency surge reserved exclusively for {@link Priority#URGENT} tasks. */
+    public ChunkColdExecutor(Supplier<Executor> executorSupplier, IntSupplier maxConcurrencySupplier, int urgentSurge) {
         this.executorSupplier = Objects.requireNonNull(executorSupplier, "executorSupplier");
         this.maxConcurrencySupplier = Objects.requireNonNull(maxConcurrencySupplier, "maxConcurrencySupplier");
+        this.urgentSurge = Math.max(0, urgentSurge);
     }
 
     /** Creates a dispatcher over a fixed executor and concurrency cap. */
     public ChunkColdExecutor(Executor executor, int maxConcurrency) {
-        this(() -> executor, () -> Math.max(1, maxConcurrency));
+        this(() -> executor, () -> Math.max(1, maxConcurrency), 0);
         Objects.requireNonNull(executor, "executor");
     }
 
@@ -116,12 +123,22 @@ public final class ChunkColdExecutor {
     private void pump(Executor backing) {
         int cap = Math.max(1, maxConcurrencySupplier.getAsInt());
         while (true) {
+            Entry head = queue.peek();
+            if (head == null) {
+                return;
+            }
+            int effectiveCap = head.rank == Priority.URGENT.rank ? cap + urgentSurge : cap;
             int active = inFlight.get();
-            if (active >= cap) {
+            if (active >= effectiveCap) {
                 return;
             }
             Entry next = queue.poll();
             if (next == null) {
+                return;
+            }
+            int nextCap = next.rank == Priority.URGENT.rank ? cap + urgentSurge : cap;
+            if (active >= nextCap) {
+                queue.offer(next);
                 return;
             }
             if (!inFlight.compareAndSet(active, active + 1)) {

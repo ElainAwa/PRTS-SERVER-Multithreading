@@ -191,6 +191,20 @@ public abstract class PrtsChunkDemandMixin {
                 return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                     .await((ServerChunkCache) (Object) this, x, z, status, blocking);
             }
+            if (KernelSettings.chunkParallelFast()) {
+                // Serve already-generated chunks lock-free from the immutable visibleChunkMap
+                // snapshot so off-thread worldgen queries (e.g. structure predicates) avoid
+                // bouncing to the main thread.
+                long chunkPos = ChunkPos.asLong(x, z);
+                ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap)
+                    .prts$visibleChunk(chunkPos);
+                if (holder != null) {
+                    ChunkAccess present = holder.getChunkIfPresent(status);
+                    if (present != null) {
+                        return present;
+                    }
+                }
+            }
             return CompletableFuture.supplyAsync(
                 () -> this.getChunk(x, z, status, blocking), prts$mainLoop()).join();
         }

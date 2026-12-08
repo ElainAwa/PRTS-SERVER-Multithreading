@@ -9,6 +9,9 @@
   "injectors": {
     "defaultRequire": 1
   },
+  "overwrites": {
+    "conformVisibility": true
+  },
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "PrtsCraftEntityTypeGuardMixin",
@@ -97,11 +100,19 @@
     "pipeline.PrtsChunkParallelGenerationMixin",
     "pipeline.PrtsStructureCheckConcurrentMixin",
     "pipeline.PrtsImprovedNoiseMixin",
+    "pipeline.PrtsPerlinNoiseFastMixin",
+    "pipeline.PrtsCubicSplineFastMixin",
     "pipeline.PrtsBeardifierMixin",
     "pipeline.PrtsClimateRTreeNodeMixin",
+    "pipeline.PrtsMultiNoiseBiomeSourceMixin",
     "pipeline.PrtsPalettedContainerFastMixin",
     "pipeline.PrtsNoiseChunkGeneratorDoFillMixin",
     "pipeline.PrtsAquiferFastMixin",
+    "pipeline.PrtsPlacementFilterAccessor",
+    "pipeline.PrtsRepeatingPlacementAccessor",
+    "pipeline.PrtsHeightmapPlacementAccessor",
+    "pipeline.PrtsHeightRangePlacementAccessor",
+    "pipeline.PrtsPlacedFeatureFastMixin",
     "pipeline.PrtsIOWorkerConcurrentMixin",
     "pipeline.PrtsPlayerChunkSenderMixin",
     "pipeline.PrtsLevelLightEngineMixin",

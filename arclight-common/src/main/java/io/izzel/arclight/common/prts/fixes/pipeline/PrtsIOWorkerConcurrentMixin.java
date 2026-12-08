@@ -131,7 +131,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
             this.prts$activeStoreGen.set(gen);
             return;
         }
-        ChunkColdExecutor executor = KernelModule.instance().chunkColdExecutor();
+        ChunkColdExecutor executor = KernelModule.instance().chunkIoExecutor();
         if (executor == null) {
             this.prts$activeStoreGen.set(gen);
             return;
@@ -199,7 +199,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
             cir.setReturnValue(CompletableFuture.completedFuture(overlay.toOptionalCopy()));
             return;
         }
-        ChunkColdExecutor executor = KernelModule.instance().chunkColdExecutor();
+        ChunkColdExecutor executor = KernelModule.instance().chunkIoExecutor();
         if (executor == null) {
             return;
         }

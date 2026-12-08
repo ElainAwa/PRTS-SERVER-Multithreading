@@ -3,7 +3,6 @@ package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
-import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Blocks;
@@ -14,18 +13,20 @@ import net.minecraft.world.level.levelgen.PositionalRandomFactory;
 import org.apache.commons.lang3.mutable.MutableDouble;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import javax.annotation.Nullable;
 
 /**
- * Accelerates {@link Aquifer.NoiseBasedAquifer#computeSubstance} when {@code chunk-parallel} is
- * enabled by caching unpacked cell coordinates, stepping flat grid indices without per-cell
- * multiplications, resolving {@code aquiferCache} directly by tracked cell index, and reusing the
- * per-aquifer barrier scratch holder. Preserves exact vanilla tie-breaking and fluid decisions.
+ * Accelerates {@link Aquifer.NoiseBasedAquifer#computeSubstance} by caching unpacked cell
+ * coordinates, stepping flat grid indices without per-cell multiplications, resolving
+ * {@code aquiferCache} directly by tracked cell index, and reusing the per-aquifer barrier
+ * scratch holder without {@code CallbackInfoReturnable} allocation.
  */
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(Aquifer.NoiseBasedAquifer.class)
@@ -107,9 +108,6 @@ public abstract class PrtsAquiferFastMixin {
 
     @Inject(method = "<init>", at = @At("RETURN"), require = 1)
     private void prts$initCoordinateCache(CallbackInfo ci) {
-        if (!KernelSettings.chunkParallelFast()) {
-            return;
-        }
         int len = this.aquiferLocationCache.length;
         this.prts$locX = new int[len];
         this.prts$locY = new int[len];
@@ -129,28 +127,24 @@ public abstract class PrtsAquiferFastMixin {
         return status;
     }
 
-    @Inject(method = "computeSubstance", at = @At("HEAD"), cancellable = true, require = 1)
-    private void prts$fastComputeSubstance(
-            DensityFunction.FunctionContext ctx,
-            double substance,
-            CallbackInfoReturnable<BlockState> cir) {
-        int[] locX = this.prts$locX;
-        if (locX == null) {
-            return;
-        }
+    /**
+     * @author PRTS
+     * @reason Eliminate per-block CallbackInfoReturnable allocation, bit-unpacking, and MutableDouble churn.
+     */
+    @Overwrite
+    @Nullable
+    public BlockState computeSubstance(DensityFunction.FunctionContext ctx, double substance) {
         int x = ctx.blockX();
         int y = ctx.blockY();
         int z = ctx.blockZ();
         if (substance > 0.0) {
             this.shouldScheduleFluidUpdate = false;
-            cir.setReturnValue(null);
-            return;
+            return null;
         }
         Aquifer.FluidStatus global = this.globalFluidPicker.computeFluid(x, y, z);
         if (global.at(y).is(Blocks.LAVA)) {
             this.shouldScheduleFluidUpdate = false;
-            cir.setReturnValue(Blocks.LAVA.defaultBlockState());
-            return;
+            return Blocks.LAVA.defaultBlockState();
         }
         int gx = (x - 5) >> 4;
         int gy = Math.floorDiv(y + 1, 12);
@@ -164,6 +158,7 @@ public abstract class PrtsAquiferFastMixin {
         int idx3 = 0;
 
         long[] packedCache = this.aquiferLocationCache;
+        int[] locX = this.prts$locX;
         int[] locY = this.prts$locY;
         int[] locZ = this.prts$locZ;
         int strideZ = this.gridSizeX;
@@ -226,13 +221,11 @@ public abstract class PrtsAquiferFastMixin {
         BlockState state = status1.at(y);
         if (sim12 <= 0.0) {
             this.shouldScheduleFluidUpdate = sim12 >= FLOWING_UPDATE_SIMULARITY;
-            cir.setReturnValue(state);
-            return;
+            return state;
         }
         if (state.is(Blocks.WATER) && this.globalFluidPicker.computeFluid(x, y - 1, z).at(y - 1).is(Blocks.LAVA)) {
             this.shouldScheduleFluidUpdate = true;
-            cir.setReturnValue(state);
-            return;
+            return state;
         }
         MutableDouble barrier = this.prts$barrierScratch;
         barrier.setValue(Double.NaN);
@@ -240,8 +233,7 @@ public abstract class PrtsAquiferFastMixin {
         double p12 = sim12 * this.calculatePressure(ctx, barrier, status1, status2);
         if (substance + p12 > 0.0) {
             this.shouldScheduleFluidUpdate = false;
-            cir.setReturnValue(null);
-            return;
+            return null;
         }
         Aquifer.FluidStatus status3 = this.prts$statusAtIndex(idx3);
         double sim13 = similarity(dist1, dist3);
@@ -249,8 +241,7 @@ public abstract class PrtsAquiferFastMixin {
             double p13 = sim12 * sim13 * this.calculatePressure(ctx, barrier, status1, status3);
             if (substance + p13 > 0.0) {
                 this.shouldScheduleFluidUpdate = false;
-                cir.setReturnValue(null);
-                return;
+                return null;
             }
         }
         double sim23 = similarity(dist2, dist3);
@@ -258,11 +249,10 @@ public abstract class PrtsAquiferFastMixin {
             double p23 = sim12 * sim23 * this.calculatePressure(ctx, barrier, status2, status3);
             if (substance + p23 > 0.0) {
                 this.shouldScheduleFluidUpdate = false;
-                cir.setReturnValue(null);
-                return;
+                return null;
             }
         }
         this.shouldScheduleFluidUpdate = true;
-        cir.setReturnValue(state);
+        return state;
     }
 }

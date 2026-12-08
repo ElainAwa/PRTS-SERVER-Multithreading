@@ -247,15 +247,12 @@ public final class KernelModule {
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
             () -> {
-                // Use the process background ForkJoinPool rather than the hot entity WorkerPool so
-                // OwnerReadDemand -> ChunkMap.applyStep can never deadlock with an active write wave.
                 try {
                     java.util.concurrent.ExecutorService bg = net.minecraft.Util.backgroundExecutor();
                     if (bg != null && !bg.isShutdown() && !bg.isTerminated()) {
                         return bg;
                     }
                 } catch (Throwable ignored) {
-                    // Headless unit test without Minecraft Util bootstrap: fall back to SharedRuntime.
                 }
                 SharedRuntime runtime = SharedRuntime.shared();
                 var pool = runtime.pool();
@@ -269,7 +266,30 @@ public final class KernelModule {
                 return KernelSettings.entityParallel()
                     ? Math.max(2, (cpus * 2) / 5)
                     : Math.max(4, cpus - 2);
-            });
+            },
+            8);
+    private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkIoExecutor =
+        new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
+            () -> {
+                try {
+                    java.util.concurrent.ExecutorService io = net.minecraft.Util.ioPool();
+                    if (io != null && !io.isShutdown() && !io.isTerminated()) {
+                        return io;
+                    }
+                } catch (Throwable ignored) {
+                }
+                SharedRuntime runtime = SharedRuntime.shared();
+                var pool = runtime.pool();
+                if (pool == null && runtime.open()) {
+                    pool = runtime.pool();
+                }
+                return pool != null && pool.accepting() ? pool.executor() : null;
+            },
+            () -> {
+                int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
+                return Math.max(4, Math.min(16, cpus / 2));
+            },
+            4);
     private final SelfCostTap selfCosts = new SelfCostTap();
     private final SharePlanner shares = new SharePlanner();
     /** The internal child split of the world-resource row: the pipeline tap measures generation and
@@ -2269,6 +2289,7 @@ public final class KernelModule {
         }
         noteOwnerSettlement();
         chunkColdExecutor.drainInline();
+        chunkIoExecutor.drainInline();
         // The module owns the shared runtime and closes it after the domains released their passes.
         SharedRuntime.shared().close();
     }
@@ -2477,6 +2498,11 @@ public final class KernelModule {
     /** Shared priority-aware bounded cold-work dispatcher backed by the single process worker pool. */
     public io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor() {
         return chunkColdExecutor;
+    }
+
+    /** Dedicated priority-aware chunk region I/O dispatcher backed by vanilla's {@code Util.ioPool()}. */
+    public io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkIoExecutor() {
+        return chunkIoExecutor;
     }
 
     /** How long the last plan build took, in nanoseconds. */
