@@ -31,8 +31,8 @@ Once the pure-JVM parallel kernel matures across core domains, the roadmap leave
 | Mid–Late 2026-11 to Early 12 | **Villager Pilot · Native Ownership & Correctness** | Done | Wired native read waves, ownership leases, real POI ticket control, and per-domain fault isolation; passed 96-villager event and 1:1 identity parity checks |
 | 2026-12 | **Villager Pilot · Parallel Write Waves & Base De-taxing** | Done | Added conflict-partitioned parallel write waves, fused batch commits, dynamic chunk stealing, and 15+ concurrent entity/AI/POI host refactors; passed 4,096 / 8,000 dense and dispersed steady-state runs |
 | 2026-12 | **Full Entity Domain Takeover** | Done | Expanded conflict-partitioned parallel write waves and commit gates across all living and non-living entities (villagers, passive/hostile mobs, items, XP orbs, projectiles, vehicles/jockeys, TNT); added conservative mod entity/AI admission & runtime circuit breaker; passed 10-minute 8,000-entity mixed & villager soaks and 2,000+ chain TNT stress tests |
-| Next | **Chunk / Light / Save Domain** | Up Next | Parallelize chunk loading/generation pipelines, lighting updates, and world saves to cut main-thread chunk overhead under wide dispersed loads |
-| Upcoming | **Block Entities / Redstone / Scheduled Ticks / Net & Commands** | Planned | Move block entities and high-frequency block updates onto the kernel and optimize command/network paths |
+| 2026-12 | **Chunk / Light / Save Domain & Explosion Acceleration** | Done | Parallelized chunk generation stages, region file I/O, dual-engine deduplicated lighting, and background/unload save serialization; added bit-identical worldgen hotspot optimizations (noise, aquifers, climate R-tree, splines, placement modifiers) and cached/parallel explosion raycasts & entity exposure; verified on 24,576 pure chunks (430.9 chunks/s avg) and a 204-mod pack (6,144 chunks, 7.19× steady speedup, 0 errors) |
+| Next | **Block Entities / Redstone / Scheduled Ticks / Net & Commands** | Up Next | Move block entities and high-frequency block updates onto the kernel and optimize command/network paths |
 | Upcoming | **Multi-World Soak & Default-On Release** | Planned | Multi-dimension long-run stress tests, mod/plugin compatibility hardening, and promoting verified domains to default-on |
 | Optional | **C++20 Native Acceleration** | Optional | Offload suitable compute-heavy vanilla hot paths to optional C++20 native modules where benchmarks show clear net gain |
 | Optional | **Multi-Instance Logical Server (1,000+ Players)** | Optional | Coordinate multiple server instances into a single logical server to scale past single-host limits |
@@ -51,7 +51,21 @@ JVM flags: `-Xms8G -Xmx14G -XX:+UseZGC -XX:+ZGenerational`.
 | PRTS · 8,000 mixed entities | All entity types / 1,444 chunks (28w) | **10 min** (102.1M updates) | **20.00** | **29.6 ms** (29.1 / 38.2 / 45.0) | 24.3% | **1.85 ms** / 0 | 0 |
 | PRTS · 8,000 villagers (dispersed) | 8-block / 2,376 chunks (28w) | **10 min** (103.2M updates) | **20.00** | **39.1 ms** (38.3 / 49.0 / —) | 35.6% | **0.06 ms** / 0 | 0 |
 
-- **Massive TNT Chain-Reaction Stress (16w, ZGC)**: 500 simultaneous primed TNT + 40 mobs followed by a 2,016-block (`12×12×14`) TNT cube chain detonation completed with **0 faults, 0 crashes, and 0 concurrent exceptions** (`168K+` entity updates), holding post-blast tick time at **1.8–2.4 ms/tick** (vs vanilla baseline `2.1–3.9 ms/tick`).
+- **Massive TNT Chain-Reaction & Burst Acceleration (ON vs OFF, G1GC, `maxTntTicksPerTick=10000`)**:
+  - **500 simultaneous `PrimedTnt` burst**: peak explosion tick dropped from `2,014.2 ms` (OFF) to **`363.3 ms`** (**`5.54×` faster**, `-82.0%`), total tick sum `2,038.0 ms` → **`444.1 ms`** (**`4.59×`**), 0 errors.
+  - **1,000-TNT (`10×10×10`) enclosed chain detonation**: avg tick dropped from `83.69 ms` (`11.95 TPS`, OFF) to **`31.05 ms` (`20.00 TPS`)** (**`2.70×`**), P95 `190.78 ms` → **`85.95 ms`**, P99/max `441.68 ms` → **`99.94 ms`** (**`4.42×`**), 0 faults / 0 crashes.
+  - Earlier 16w ZGC stress run (500 primed TNT + 40 mobs + 2,016-block `12×12×14` TNT cube, `168K+` entity updates): **0 faults, 0 crashes**, post-blast steady tick **1.8–2.4 ms/tick** (vs vanilla `2.1–3.9 ms/tick`).
+
+### Chunk / Light / Save Domain · Multi-Core Worldgen & Save Throughput (G1GC)
+
+Measured on the same **i9-14900KF (32 threads)** with identical Overworld seed (`42424242`), async concurrent chunk requests, and zero skipped vanilla/mod features. All pure-worldgen terrain and biomes remain **100% bit-identical** (`4,096/4,096` biomes verified).
+
+| Scenario | Workload & Heap | Vanilla Baseline (`chunk-parallel: false`) | PRTS (`chunk-parallel: true`) | Speedup & Integrity |
+|---|---|---|---|---|
+| **Pure NeoForge · Cold Worldgen** | `4,096` chunks (`64×64`) | `49.62s` (`82.5 chunks/s`) · `save-all 5.71s` | **`12.78s`** (**`320.4` avg / `385–391` steady `chunks/s`**, peak 97.2% CPU) · `save-all 2.71s` | **`3.88×`** gen · **`2.11×`** save · **4,096/4,096 biomes bit-identical** |
+| **Pure NeoForge · Large-Scale Sustained** | `24,576` chunks (`192×128`, 18G) | `75.8` avg / `79.5` steady `chunks/s` | **`57.03s`** (**`430.9` avg / `523–567` steady `chunks/s`**, P90 90.9% / peak 95.0% CPU) · **`save-all 0.16s`** | **`5.22×`–`5.68×`** · `24,576/24,576` ok · 0 quarantines / 0 errors |
+| **204-Mod Pack · Cold Worldgen** | `6,144` chunks (`96×64`, 18G; Tectonic, Lithostitched, Create, Steam 'n' Rails, MineColonies, Quark, ModernFix, FerriteCore, etc.) | `25.4 chunks/s` | **`42.07s`** (**`146.0` avg / `182.5` steady / `244.0` peak-window `chunks/s`**, P90 95.0% / peak 99.8% CPU) · **`save-all 0.44s`** | **`5.75×` avg / `7.19×` steady / `9.6×` peak window** · `6,144/6,144` ok · 0 quarantines / 0 errors |
+| **204-Mod Pack · Warm Disk Reload** | `6,144` chunks after restart | — | **`13.22s`** (**`464.7` avg / `626.2` steady / `1,233.6` peak `chunks/s`**) | Multi-region concurrent I/O · 0 errors |
 
 ### Normal-AI Villager Scaling Baseline (60s Steady-State, G1GC)
 
