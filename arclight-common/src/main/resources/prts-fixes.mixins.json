@@ -135,6 +135,7 @@
     "owner.PrtsEntitySectionStorageMixin",
     "owner.PrtsServerLevelEntityRegistriesMixin",
     "owner.PrtsChunkMapEntityMapMixin",
+    "owner.PrtsTrackedEntityFastMixin",
     "owner.PrtsBrainFastTickMixin",
     "owner.PrtsMemoryModuleIndexMixin",
     "owner.PrtsBehaviorFastCheckMixin",

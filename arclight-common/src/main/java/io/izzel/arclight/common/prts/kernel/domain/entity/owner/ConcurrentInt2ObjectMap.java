@@ -11,7 +11,9 @@ import it.unimi.dsi.fastutil.objects.ObjectSet;
 
 import java.util.Iterator;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /** Thread-safe fastutil Int2ObjectMap with a wait-free paged array fast path for dense non-negative
@@ -27,6 +29,8 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
     private final AtomicReferenceArray<AtomicReferenceArray<V>> pages =
         new AtomicReferenceArray<>(MAX_PAGES);
     private final ConcurrentHashMap<Integer, V> delegate = new ConcurrentHashMap<>();
+    private final AtomicLong mutationVersion = new AtomicLong();
+    private volatile Object[] valuesSnapshot;
 
     @Override
     public int size() {
@@ -72,6 +76,8 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
                 page.set(key & PAGE_MASK, value);
             }
         }
+        mutationVersion.incrementAndGet();
+        valuesSnapshot = null;
         return previous != null ? previous : defRetValue;
     }
 
@@ -84,6 +90,10 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
             }
         }
         V previous = delegate.remove(key);
+        if (previous != null) {
+            mutationVersion.incrementAndGet();
+            valuesSnapshot = null;
+        }
         return previous != null ? previous : defRetValue;
     }
 
@@ -93,6 +103,21 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
         for (int i = 0; i < MAX_PAGES; i++) {
             pages.set(i, null);
         }
+        mutationVersion.incrementAndGet();
+        valuesSnapshot = null;
+    }
+
+    private Object[] snapshotValues() {
+        Object[] snap = valuesSnapshot;
+        if (snap != null) {
+            return snap;
+        }
+        long ver = mutationVersion.get();
+        Object[] built = delegate.values().toArray();
+        if (mutationVersion.get() == ver) {
+            valuesSnapshot = built;
+        }
+        return built;
     }
 
     @Override
@@ -100,21 +125,37 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
         return new AbstractObjectCollection<>() {
             @Override
             public ObjectIterator<V> iterator() {
-                Iterator<V> it = delegate.values().iterator();
+                Object[] items = snapshotValues();
                 return new ObjectIterator<>() {
+                    private int idx;
+                    private V last;
+
                     @Override
                     public boolean hasNext() {
-                        return it.hasNext();
+                        return idx < items.length;
                     }
 
                     @Override
+                    @SuppressWarnings("unchecked")
                     public V next() {
-                        return it.next();
+                        if (idx >= items.length) {
+                            throw new NoSuchElementException();
+                        }
+                        last = (V) items[idx++];
+                        return last;
                     }
 
                     @Override
                     public void remove() {
-                        it.remove();
+                        if (last == null) {
+                            throw new IllegalStateException();
+                        }
+                        V target = last;
+                        last = null;
+                        if (delegate.values().remove(target)) {
+                            mutationVersion.incrementAndGet();
+                            valuesSnapshot = null;
+                        }
                     }
                 };
             }
