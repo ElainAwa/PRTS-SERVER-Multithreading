@@ -825,9 +825,9 @@ final class NativeEntityPump {
                 ? (int) (NativePathStage.mismatchedOrdinary() - mismatchedBefore) : 0;
             int unusedOrdinary = unusedOrdinary(plannedOrdinary, comparedOrdinary);
             record(TOTALS, witness, result, rows.size(), planned, plannedOrdinary, comparedOrdinary,
-                mismatchOrdinary, unusedOrdinary, readNanos, planNanos, tick);
-            if (NativeNeighborStage.staged() > 0L || NativeGoalStage.staged() > 0L
-                || ServerThreadOwnerPhase.trace()) {
+                mismatchOrdinary, unusedOrdinary, readNanos, planNanos, tick,
+                ServerThreadOwnerPhase.trace());
+            if (ServerThreadOwnerPhase.trace()) {
                 System.out.println("[PRTS] native-neighbor staged="
                     + NativeNeighborStage.staged() + " consumed=" + NativeNeighborStage.consumed());
                 System.out.println("[PRTS] native-goal staged="
@@ -896,7 +896,7 @@ final class NativeEntityPump {
         void finish(int rows, int pumped, int refused, boolean faulted, long writeNanos) {
             var result = new NativeWritePump.Result(faulted, pumped, refused, writeNanos);
             record(TOTALS, witness, result, rows, planned, plannedOrdinary, 0, 0,
-                plannedOrdinary, readNanos, planNanos, tick);
+                plannedOrdinary, readNanos, planNanos, tick, ServerThreadOwnerPhase.trace());
         }
     }
 
@@ -1803,7 +1803,8 @@ final class NativeEntityPump {
                     return StartStatus.NOT_STARTED;
                 }
                 opened.retainReadLease(lease);
-                Component.Issued data = issueRead(component, row.phase(), plan, row.mob());
+                Component.Issued data = row.mob() == null ? null
+                    : issueRead(component, row.phase(), plan, row.mob());
                 if (data != null) {
                     component.issued.put(entityKey, data);
                 }
@@ -2255,14 +2256,24 @@ final class NativeEntityPump {
                        NativeWritePump.Result result, int rows, int planned, int plannedOrdinary,
                        int comparedOrdinary, int mismatchOrdinary, int unusedOrdinary, long readNanos,
                        long planNanos, long tick) {
+        record(totals, witness, result, rows, planned, plannedOrdinary, comparedOrdinary,
+            mismatchOrdinary, unusedOrdinary, readNanos, planNanos, tick, true);
+    }
+
+    static void record(NativeEntityEvidence totals, NativeReadWave.Witness witness,
+                       NativeWritePump.Result result, int rows, int planned, int plannedOrdinary,
+                       int comparedOrdinary, int mismatchOrdinary, int unusedOrdinary, long readNanos,
+                       long planNanos, long tick, boolean emitLine) {
         int[] refusals = classify(witness);
         NativeEntityEvidence.Batch batch = new NativeEntityEvidence.Batch(tick, rows, planned,
             witness.ready(), rows - planned, refusals[0], refusals[1], refusals[2], refusals[3],
             witness.foreignWrites(), readNanos, result.pumped(), result.nanos(), planNanos,
             result.faulted(), plannedOrdinary, comparedOrdinary, mismatchOrdinary, unusedOrdinary);
         totals.add(batch);
-        System.out.println(totals.sample(NativePathStage.hits())
-            .line(result.faulted(), refusalSummary(witness)));
+        if (emitLine) {
+            System.out.println(totals.sample(NativePathStage.hits())
+                .line(result.faulted(), refusalSummary(witness)));
+        }
     }
 
     /** The planned ordinary searches the body never took: no search, a different request, or the

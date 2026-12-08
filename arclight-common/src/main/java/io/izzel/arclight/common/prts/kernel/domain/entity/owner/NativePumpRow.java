@@ -104,23 +104,25 @@ final class NativePumpRow implements NativeWritePump.Row {
 
     @Override
     public boolean begin() {
-        if (!(row.mob() instanceof LivingEntityAiStepStages)
-            || !(row.mob() instanceof MobTickTailStages)
-            || !(row.mob() instanceof PrtsLivingEntityTickStateMixin)) {
-            throw new IllegalStateException("a split update requires its original native stages");
-        }
-        requireStage(row.mob().getClass(), "prts$aiStepLooting");
-        requireStage(row.mob().getClass(), "prts$mobTickTail");
-        requireStage(row.mob().getClass(), "prts$aiStepPhaseB");
-        requireStage(row.mob().getClass(), "prts$tickTail");
-        if (row.mob() instanceof net.minecraft.world.entity.AgeableMob) {
-            requireStage(row.mob().getClass(), "prts$ageStepTail");
-        }
-        if (row.mob() instanceof net.minecraft.world.entity.animal.Animal) {
-            requireStage(row.mob().getClass(), "prts$animalStepTail");
-        }
-        if (row.mob() instanceof net.minecraft.world.entity.npc.Villager) {
-            requireStage(row.mob().getClass(), "prts$villagerTickTail");
+        if (row.mob() != null) {
+            if (!(row.mob() instanceof LivingEntityAiStepStages)
+                || !(row.mob() instanceof MobTickTailStages)
+                || !(row.mob() instanceof PrtsLivingEntityTickStateMixin)) {
+                throw new IllegalStateException("a split update requires its original native stages");
+            }
+            requireStage(row.mob().getClass(), "prts$aiStepLooting");
+            requireStage(row.mob().getClass(), "prts$mobTickTail");
+            requireStage(row.mob().getClass(), "prts$aiStepPhaseB");
+            requireStage(row.mob().getClass(), "prts$tickTail");
+            if (row.mob() instanceof net.minecraft.world.entity.AgeableMob) {
+                requireStage(row.mob().getClass(), "prts$ageStepTail");
+            }
+            if (row.mob() instanceof net.minecraft.world.entity.animal.Animal) {
+                requireStage(row.mob().getClass(), "prts$animalStepTail");
+            }
+            if (row.mob() instanceof net.minecraft.world.entity.npc.Villager) {
+                requireStage(row.mob().getClass(), "prts$villagerTickTail");
+            }
         }
         String frozenDomain = frozenDomain(admission);
         if (frozenDomain == null || !frozenMatches(row, admission, frozenDomain)) {
@@ -192,13 +194,15 @@ final class NativePumpRow implements NativeWritePump.Row {
             scope = EntityTickOwnership.beginOwnerBodyScope(row.entity(),
                 ServerThreadOwnerPhase.poiIdentity(row.phase(), row.entity()));
             scopeEntered = true;
-            OwnerRandomContext.enter(row.level(), row.mob(), "entity");
+            OwnerRandomContext.enter(row.level(), row.entity(), "entity");
             randomEntered = true;
             EntityUpdateProgramContext.begin(
                 ServerThreadOwnerPhase.programIdentity(row.phase(), row.entity()));
             programEntered = true;
-            NativeMovePhaseContext.beginPhaseA(row.mob());
-            phaseEntered = true;
+            if (row.mob() != null) {
+                NativeMovePhaseContext.beginPhaseA(row.mob());
+                phaseEntered = true;
+            }
             held.witness.markEffectPossible();
             before = ServerThreadOwnerPhase.captureRow(row);
             boundPath = terrain != null
@@ -219,7 +223,7 @@ final class NativePumpRow implements NativeWritePump.Row {
             // path/sensor/goal result is consumed by the existing phase split so a suspended cut
             // can never strand an input the read wave already issued.
             NativeAirFrame boundAir = null;
-            if (!boundPath && !boundNeighbours && !boundGoals) {
+            if (row.mob() != null && !boundPath && !boundNeighbours && !boundGoals) {
                 if (row.mob().getClass() == net.minecraft.world.entity.npc.Villager.class
                     && row.level().getProfiler() == net.minecraft.util.profiling.InactiveProfiler.INSTANCE) {
                     NativeMovePhaseContext.allowAi(row.mob());
@@ -229,9 +233,10 @@ final class NativePumpRow implements NativeWritePump.Row {
             }
             try {
                 executed = ServerThreadOwnerPhase.runWalkBody(row);
-                aiSuspended = NativeMovePhaseContext.aiPending(row.mob());
-                List<Runnable> successors = NativeMovePhaseContext.takeSuccessors();
-                if (NativeMovePhaseContext.bound()
+                aiSuspended = row.mob() != null && NativeMovePhaseContext.aiPending(row.mob());
+                List<Runnable> successors = row.mob() != null
+                    ? NativeMovePhaseContext.takeSuccessors() : List.of();
+                if (row.mob() != null && NativeMovePhaseContext.bound()
                     && row.mob() instanceof PrtsLivingEntityTickStateMixin state) {
                     callerFrame = new CallerFrame(held, row.mob(), new NativeMovePhaseContext.Control(
                         state.prts$xxa(), state.prts$zza(), state.prts$jumping()), successors);

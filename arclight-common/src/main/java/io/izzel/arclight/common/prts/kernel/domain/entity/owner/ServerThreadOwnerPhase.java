@@ -848,8 +848,8 @@ public final class ServerThreadOwnerPhase {
         if (phase == null) {
             return false;
         }
-        Object row = phase.rows.get(entity.getId());
-        if (!(row instanceof Mob selected)) {
+        net.minecraft.world.entity.Entity selected = phase.rows.get(entity.getId());
+        if (selected == null) {
             return false;
         }
         return sameLogicalRow(phase, selected, entity);
@@ -1481,7 +1481,7 @@ public final class ServerThreadOwnerPhase {
         // thread first so the workers only read the table while they run.
         for (DeferredRow row : rows) {
             if (row.level().getRandom() instanceof OwnerSharedRandomSource shared) {
-                shared.prepareOwnerRow(row.level(), row.mob(), "entity");
+                shared.prepareOwnerRow(row.level(), row.entity(), "entity");
             }
         }
         LevelPhase phase = rows.get(0).phase();
@@ -1621,13 +1621,15 @@ public final class ServerThreadOwnerPhase {
         } finally {
             OwnerControlledExecution.handOverPending(rows);
         }
-        System.out.println(OwnerScale.evidence(count, phase.selected,
-            phase.executed - executedBefore, phase.compat, window, begun, parallelBodies,
-            parallelWaits, pumpNanos, beginNanos, controlNanos, dispatchNanos, waitNanos,
-            finishNanos, System.nanoTime() - startedAt));
-        System.out.println("[PRTS] owner-pump readNanos=" + readPumpNanos + " eventNanos="
-            + eventPumpNanos + " drainNanos=" + drainPumpNanos + " readCalls=" + readCalls
-            + " readServed=" + readServed);
+        if (trace()) {
+            System.out.println(OwnerScale.evidence(count, phase.selected,
+                phase.executed - executedBefore, phase.compat, window, begun, parallelBodies,
+                parallelWaits, pumpNanos, beginNanos, controlNanos, dispatchNanos, waitNanos,
+                finishNanos, System.nanoTime() - startedAt));
+            System.out.println("[PRTS] owner-pump readNanos=" + readPumpNanos + " eventNanos="
+                + eventPumpNanos + " drainNanos=" + drainPumpNanos + " readCalls=" + readCalls
+                + " readServed=" + readServed);
+        }
         return faulted;
     }
 
@@ -3262,7 +3264,7 @@ public final class ServerThreadOwnerPhase {
             return;
         }
         net.minecraft.world.entity.Entity selected = phase.rows.get(entity.getId());
-        if (!sameLogicalRow(level, selected, entity)) {
+        if (!sameSeatOwner(phase, dimensionKey(level), selected, entity)) {
             if (trace()) {
                 System.out.println("[PRTS] native-skip no-row entity=" + entity.getId()
                     + " selected=" + (selected != null) + " cause=" + cause);
@@ -3288,6 +3290,49 @@ public final class ServerThreadOwnerPhase {
         noteNativeSkip(level, entity, "compat-" + cause);
     }
 
+    /** Whether this entity owns the frozen seat recorded under its id in {@code phase}, including
+     * non-Mob admitted entities and entities that changed dimension or admission state mid-tick. */
+    private static boolean sameSeatOwner(LevelPhase phase, String worldId,
+                                         net.minecraft.world.entity.Entity selected,
+                                         net.minecraft.world.entity.Entity entity) {
+        if (phase == null || entity == null || worldId == null) {
+            return false;
+        }
+        RowIdentity identity = phase.identities.get(entity.getId());
+        if (identity == null || !identity.worldId().equals(worldId)) {
+            return false;
+        }
+        io.izzel.arclight.common.prts.kernel.KernelModule module =
+            io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (module.guard().worldEpochs().epochOf(worldId) != identity.worldEpoch()) {
+            return false;
+        }
+        if (entity.getUUID().getMostSignificantBits() != identity.uuidHigh()
+            || entity.getUUID().getLeastSignificantBits() != identity.uuidLow()) {
+            return false;
+        }
+        if (selected != null && selected != entity) {
+            return false;
+        }
+        if (entity.level() == phase.level) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.Entry genEntry =
+                identity.genEntry();
+            if (genEntry == null) {
+                genEntry = io.izzel.arclight.common.prts.kernel.domain.entity
+                    .EntityObjectGenerations.shared().entryForEntity(worldId, entity.getId(),
+                        entity.getUUID());
+            }
+            long generation = genEntry == null ? 0L : genEntry.generation();
+            if (generation != identity.generation()) {
+                return false;
+            }
+        } else if (selected != entity) {
+            return false;
+        }
+        return entity.tickCount == identity.updateTick()
+            || entity.tickCount == identity.updateTick() + 1;
+    }
+
     /** Disposes the frozen seat of one row that ended before its owner body: the plan's place must
      * not stay open, or every later seat waits on it. */
     private static boolean disposeSeat(ServerLevel level, net.minecraft.world.entity.Entity entity,
@@ -3307,7 +3352,7 @@ public final class ServerThreadOwnerPhase {
         }
         String worldId = dimensionKey(level);
         LevelPhase phase = PENDING.get(worldId);
-        if (!(entity instanceof Mob mob) || !sameLogicalRow(phase, mob, entity)) {
+        if (!sameSeatOwner(phase, worldId, null, entity)) {
             return false;
         }
         var plan = phase.frozenPlan;
@@ -3374,11 +3419,11 @@ public final class ServerThreadOwnerPhase {
             if (level == null) {
                 continue;
             }
-            phase.rows.forEach((entityId, villager) -> {
-                if (started.contains(entityId) || villager == null) {
+            phase.rows.forEach((entityId, entity) -> {
+                if (started.contains(entityId) || entity == null) {
                     return;
                 }
-                String cause = null;
+                String cause;
                 if (phase.nativeSkips.containsKey(entityId)) {
                     cause = phase.nativeSkips.get(entityId);
                 } else if (phase.inactiveRows.contains(entityId)) {
@@ -3388,12 +3433,22 @@ public final class ServerThreadOwnerPhase {
                     cause = "inactive-tick";
                 } else if (phase.preCanceledRows.contains(entityId)) {
                     cause = "pre-cancelled";
-                } else if (villager.isRemoved() || !villager.isAlive()) {
+                } else if (entity.isRemoved() || !entity.isAlive()) {
                     cause = "removed";
+                } else if (entity.isPassenger()) {
+                    cause = "passenger";
+                } else if (entity.level() != level) {
+                    cause = "level-changed";
+                } else if (level.tickRateManager().isEntityFrozen(entity)) {
+                    cause = "frozen";
+                } else if (!level.isPositionEntityTicking(entity.blockPosition())) {
+                    cause = "out-of-range";
+                } else {
+                    // The host EntityTickList pass already finished without deferring this row;
+                    // close its declared seat no-effect so later seats never stall behind it.
+                    cause = "host-skipped";
                 }
-                if (cause != null) {
-                    noteNativeSkip(level, villager, cause);
-                }
+                noteNativeSkip(level, entity, cause);
             });
         }
     }
