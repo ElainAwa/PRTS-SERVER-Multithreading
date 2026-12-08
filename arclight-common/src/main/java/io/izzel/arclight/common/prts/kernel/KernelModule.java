@@ -268,7 +268,7 @@ public final class KernelModule {
                 int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
                 return KernelSettings.entityParallel()
                     ? Math.max(2, (cpus * 2) / 5)
-                    : Math.max(4, (cpus * 3) / 4);
+                    : Math.max(4, cpus - 2);
             });
     private final SelfCostTap selfCosts = new SelfCostTap();
     private final SharePlanner shares = new SharePlanner();

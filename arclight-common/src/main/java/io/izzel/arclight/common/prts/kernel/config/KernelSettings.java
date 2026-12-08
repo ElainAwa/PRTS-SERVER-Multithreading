@@ -279,6 +279,8 @@ public final class KernelSettings {
     }
 
     private static volatile HotFlags hotFlagsCache;
+    private static volatile boolean chunkParallelLive;
+    private static volatile boolean entityParallelLive;
 
     private static HotFlags hotFlags() {
         int rev = PrtsConfigManager.revision();
@@ -301,17 +303,32 @@ public final class KernelSettings {
             feature(ENTITY_PARALLEL),
             feature(CHUNK_PARALLEL));
         hotFlagsCache = fresh;
+        boolean kernelOn = enabled();
+        entityParallelLive = kernelOn && fresh.entityParallel;
+        chunkParallelLive = kernelOn && fresh.chunkParallel;
         return fresh;
     }
 
     /** Whether the unified opt-in full-entity parallel write-wave pipeline is active. */
     public static boolean entityParallel() {
-        return enabled() && hotFlags().entityParallel;
+        boolean active = enabled() && hotFlags().entityParallel;
+        entityParallelLive = active;
+        return active;
     }
 
     /** Whether the unified opt-in parallel chunk/light/save pipeline is active. */
     public static boolean chunkParallel() {
-        return enabled() && hotFlags().chunkParallel;
+        boolean active = enabled() && hotFlags().chunkParallel;
+        chunkParallelLive = active;
+        return active;
+    }
+
+    /**
+     * Lock-free cached view of {@link #chunkParallel()} for inner per-block world-generation loops,
+     * refreshed on every config revision change and chunk-stage boundary.
+     */
+    public static boolean chunkParallelFast() {
+        return chunkParallelLive;
     }
 
     public static boolean enforceUnregisteredWrites() {

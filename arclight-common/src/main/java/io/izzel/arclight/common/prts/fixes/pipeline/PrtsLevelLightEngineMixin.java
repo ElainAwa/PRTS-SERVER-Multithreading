@@ -5,10 +5,9 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
-import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
-import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.light.LightParallelRuntime;
+import net.minecraft.Util;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.lighting.LightEngine;
 import org.spongepowered.asm.mixin.Final;
@@ -17,11 +16,13 @@ import org.spongepowered.asm.mixin.Shadow;
 
 import javax.annotation.Nullable;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 
 /**
  * Parallelizes independent block-light and sky-light solves inside {@link LevelLightEngine#runLightUpdates}
- * over {@link ChunkColdExecutor} when {@code chunk-parallel} is enabled and both engines have queued work.
- * Because block and sky engines own disjoint storage and queues, converged light values stay bit-identical.
+ * over the shared background executor when {@code chunk-parallel} is enabled and both engines have queued
+ * work. Submitting directly to the background pool prevents world-generation slot saturation from stalling
+ * dual-engine light solves, and disjoint storage keeps converged light values bit-identical.
  */
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(LevelLightEngine.class)
@@ -42,12 +43,18 @@ public abstract class PrtsLevelLightEngineMixin {
         if (!KernelSettings.chunkParallel() || this.blockEngine == null || this.skyEngine == null) {
             return original.call();
         }
-        ChunkColdExecutor cold = KernelModule.instance().chunkColdExecutor();
-        if (cold == null || !cold.hasFreeSlot()) {
+        ExecutorService background = Util.backgroundExecutor();
+        if (background == null || background.isShutdown() || background.isTerminated()) {
             return original.call();
         }
         Executor submitter = task -> {
-            if (!cold.submit(ChunkColdExecutor.Priority.URGENT, task)) {
+            if (background.isShutdown() || background.isTerminated()) {
+                task.run();
+                return;
+            }
+            try {
+                background.execute(task);
+            } catch (RuntimeException rejected) {
                 task.run();
             }
         };
