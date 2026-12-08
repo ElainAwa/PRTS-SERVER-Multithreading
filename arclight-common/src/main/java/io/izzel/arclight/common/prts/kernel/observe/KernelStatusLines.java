@@ -51,6 +51,7 @@ public final class KernelStatusLines {
         List<String> lines = new ArrayList<>();
         lines.add("[PRTS] kernel: category=" + KernelSettings.enabled()
             + " entity-parallel=" + KernelSettings.entityParallel()
+            + " chunk-parallel=" + KernelSettings.chunkParallel()
             + " enforce-unregistered-writes=" + KernelSettings.enforceUnregisteredWrites()
             + " self-timers=" + KernelSettings.selfTimers()
             + " share-table=" + KernelSettings.shareTable()

@@ -163,6 +163,9 @@ public final class KernelSettings {
     /** Turns the full-entity parallel write-wave pipeline on; off keeps the host path. */
     public static final String ENTITY_PARALLEL = "entity-parallel";
 
+    /** Turns the parallel chunk, light, and background save pipeline on; off keeps the host path. */
+    public static final String CHUNK_PARALLEL = "chunk-parallel";
+
     /** Retired legacy kinematics dispatch switch; always inactive. */
     public static final String DISPATCH_PARALLEL = "dispatch-parallel";
 
@@ -271,7 +274,8 @@ public final class KernelSettings {
                             boolean shareTable, boolean waitRegistry,
                             boolean refuseUnregisteredWaits, boolean degradeActions,
                             boolean waitActions, boolean writePathGuard, boolean commitIntents,
-                            boolean routeUnregisteredWrites, boolean entityParallel) {
+                            boolean routeUnregisteredWrites, boolean entityParallel,
+                            boolean chunkParallel) {
     }
 
     private static volatile HotFlags hotFlagsCache;
@@ -294,7 +298,8 @@ public final class KernelSettings {
             feature(WRITE_PATH_GUARD),
             feature(COMMIT_INTENTS),
             feature(ROUTE_UNREGISTERED_WRITES),
-            feature(ENTITY_PARALLEL));
+            feature(ENTITY_PARALLEL),
+            feature(CHUNK_PARALLEL));
         hotFlagsCache = fresh;
         return fresh;
     }
@@ -302,6 +307,11 @@ public final class KernelSettings {
     /** Whether the unified opt-in full-entity parallel write-wave pipeline is active. */
     public static boolean entityParallel() {
         return enabled() && hotFlags().entityParallel;
+    }
+
+    /** Whether the unified opt-in parallel chunk/light/save pipeline is active. */
+    public static boolean chunkParallel() {
+        return enabled() && hotFlags().chunkParallel;
     }
 
     public static boolean enforceUnregisteredWrites() {

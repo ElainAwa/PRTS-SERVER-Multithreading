@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.kernel.domain.chunk.save;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
 
 /** The six-level watermark of one chunk revision: APPLIED, ENCODED, OS_ACCEPTED, PERSISTED,
  * DURABLE and RESTART_VERIFIED only rise with their evidence; a disk-full, short-write, I/O or
@@ -32,6 +33,33 @@ public final class SaveWatermarkLedger {
     public record State(Level level, Failure failure, boolean obligationRetained, String evidence) {
     }
 
+    /** Wait-point progress source identifier for monotonic save completions. */
+    public static final String PROGRESS_SOURCE = "chunk.save.completed";
+
+    private static final LongAdder GLOBAL_PROGRESS = new LongAdder();
+
+    /** Records real save progress reaching its declared storage watermark. */
+    public static void noteGlobalProgress() {
+        GLOBAL_PROGRESS.increment();
+    }
+
+    /** Records multiple completed save units reaching their declared storage watermark. */
+    public static void noteGlobalProgress(long count) {
+        if (count > 0L) {
+            GLOBAL_PROGRESS.add(count);
+        }
+    }
+
+    /** Monotonic count of completed save units for wait-point progress observation. */
+    public static long globalProgress() {
+        return GLOBAL_PROGRESS.sum();
+    }
+
+    /** Resets process save progress counter; test use only. */
+    public static void resetGlobalProgress() {
+        GLOBAL_PROGRESS.reset();
+    }
+
     private final Map<Long, State> chunks = new LinkedHashMap<>();
     private long advanced;
     private long failed;
@@ -55,6 +83,9 @@ public final class SaveWatermarkLedger {
         }
         chunks.put(chunkPos, new State(level, Failure.NONE, false, evidence == null ? "" : evidence));
         advanced++;
+        if (level == Level.PERSISTED || level == Level.DURABLE) {
+            GLOBAL_PROGRESS.increment();
+        }
         return true;
     }
 

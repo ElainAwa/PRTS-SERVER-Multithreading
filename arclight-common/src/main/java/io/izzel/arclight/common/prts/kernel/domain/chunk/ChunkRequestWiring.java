@@ -179,18 +179,29 @@ public final class ChunkRequestWiring {
 
     /** One materialized chunk advances only the layers the materialization really reports. */
     public static void materialized(String worldId, long chunkPos, String status) {
+        materialized(worldId, chunkPos, HOLDER_GEN_UNAVAILABLE, status);
+    }
+
+    /** Materialization callback carrying the real holder generation when known. */
+    public static void materialized(String worldId, long chunkPos, long holderGen, String status) {
+        long gen = Math.max(0L, holderGen);
         ChunkCompletionState state = completion(worldId, chunkPos);
-        state.mark(HOLDER_GEN_UNAVAILABLE, ChunkCompletionLayer.LOADED);
+        state.mark(gen, ChunkCompletionLayer.LOADED);
         if (PrtsChunkMaterialization.STATUS_FULL.equals(status)) {
-            state.mark(HOLDER_GEN_UNAVAILABLE, ChunkCompletionLayer.TARGET_STATUS_READY);
+            state.mark(gen, ChunkCompletionLayer.TARGET_STATUS_READY);
         }
-        // The other six layers have no production signal here; they stay NOT_OBSERVED.
-        complete(worldId, chunkPos, status);
+        // The remaining layers have no production signal here; they stay NOT_OBSERVED.
+        complete(worldId, chunkPos, gen, status);
     }
 
     /** Marks the chunk's send-ready layer from the host's own ready notification. */
     public static void sendReady(String worldId, long chunkPos) {
-        completion(worldId, chunkPos).mark(HOLDER_GEN_UNAVAILABLE,
+        sendReady(worldId, chunkPos, HOLDER_GEN_UNAVAILABLE);
+    }
+
+    /** Marks send-ready with a concrete holder generation when available. */
+    public static void sendReady(String worldId, long chunkPos, long holderGen) {
+        completion(worldId, chunkPos).mark(Math.max(0L, holderGen),
             ChunkCompletionLayer.SEND_READY);
     }
 
@@ -253,8 +264,13 @@ public final class ChunkRequestWiring {
     }
 
     private static void complete(String worldId, long chunkPos, String achievedStatus) {
-        LEDGER.complete(identity(worldId, chunkX(chunkPos), chunkZ(chunkPos), achievedStatus,
-            DEADLINE_UNAVAILABLE, null), achievedStatus);
+        complete(worldId, chunkPos, HOLDER_GEN_UNAVAILABLE, achievedStatus);
+    }
+
+    private static void complete(String worldId, long chunkPos, long holderGen, String achievedStatus) {
+        LEDGER.complete(new ChunkRequestIdentity(worldIncarnation(worldId), chunkX(chunkPos),
+            chunkZ(chunkPos), holderGen, achievedStatus,
+            subscriberId(DEADLINE_UNAVAILABLE, null), DEADLINE_UNAVAILABLE), achievedStatus);
     }
 
     private static ChunkRequestIdentity identity(String worldId, int chunkX, int chunkZ,

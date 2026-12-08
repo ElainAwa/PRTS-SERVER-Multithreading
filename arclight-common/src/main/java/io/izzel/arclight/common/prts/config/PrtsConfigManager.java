@@ -188,6 +188,8 @@ public final class PrtsConfigManager {
                 + "# all entities run on the host tick. On, admitted living and non-living entities\n"
                 + "# execute concurrently in conflict-partitioned write waves and the required plan,\n"
                 + "# commit, and scale capacities are enabled automatically.\n"
+                + "# 'chunk-parallel: false' leaves the parallel chunk generation, light solving, and\n"
+                + "# background save pipeline off so chunk/light/save stay on the host path.\n"
                 + "# 'worker-count: 0' derives the pool size from the machine (up to eight workers,\n"
                 + "# never more than processors minus one); set explicitly (1..32) to match your CPU.\n"
                 + "# 'worker-queue-cap' bounds in-flight batches, 'worker-batch-chunks' sets chunk\n"
@@ -290,6 +292,7 @@ public final class PrtsConfigManager {
         features.put("commit-intents", false);
         features.put("route-unregistered-writes", false);
         features.put("entity-parallel", false);
+        features.put("chunk-parallel", false);
         features.put("tick-plan", false);
         features.put("write-version-slots", false);
         features.put("write-owner-grants", false);

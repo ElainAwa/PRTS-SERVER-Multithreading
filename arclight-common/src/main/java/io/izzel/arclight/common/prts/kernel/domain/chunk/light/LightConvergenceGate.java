@@ -174,13 +174,15 @@ public final class LightConvergenceGate {
     public static List<Long> neighbours(long sectionPos) {
         int x = (int) (sectionPos & 0x3FFFFFL);
         int z = (int) ((sectionPos >> 22) & 0x3FFFFFL);
+        long xBits = sectionPos & 0x3FFFFFL;
+        long zBits = ((sectionPos >> 22) & 0x3FFFFFL) << 22;
         long y = sectionPos & ~0x3FFFFFL & ~(0x3FFFFFL << 22);
         List<Long> neighbours = new ArrayList<>(5);
         neighbours.add(sectionPos);
-        neighbours.add((long) (x + 1) & 0x3FFFFFL | y);
-        neighbours.add(((long) (x - 1) & 0x3FFFFFL) | y);
-        neighbours.add((((long) z + 1) & 0x3FFFFFL) << 22 | y);
-        neighbours.add((((long) z - 1) & 0x3FFFFFL) << 22 | y);
+        neighbours.add(((long) (x + 1) & 0x3FFFFFL) | zBits | y);
+        neighbours.add(((long) (x - 1) & 0x3FFFFFL) | zBits | y);
+        neighbours.add(xBits | (((long) (z + 1) & 0x3FFFFFL) << 22) | y);
+        neighbours.add(xBits | (((long) (z - 1) & 0x3FFFFFL) << 22) | y);
         return List.copyOf(neighbours);
     }
 }

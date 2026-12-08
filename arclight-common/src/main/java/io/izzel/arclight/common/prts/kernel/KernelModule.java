@@ -244,6 +244,32 @@ public final class KernelModule {
     private final WorldLifecycleOwner worldLifecycle = new WorldLifecycleOwner();
     private final StallAttributionObserver attribution = new StallAttributionObserver();
     private final ChunkDemandObserver chunkDemand = new ChunkDemandObserver();
+    private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor =
+        new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
+            () -> {
+                // Use the process background ForkJoinPool rather than the hot entity WorkerPool so
+                // OwnerReadDemand -> ChunkMap.applyStep can never deadlock with an active write wave.
+                try {
+                    java.util.concurrent.ExecutorService bg = net.minecraft.Util.backgroundExecutor();
+                    if (bg != null && !bg.isShutdown() && !bg.isTerminated()) {
+                        return bg;
+                    }
+                } catch (Throwable ignored) {
+                    // Headless unit test without Minecraft Util bootstrap: fall back to SharedRuntime.
+                }
+                SharedRuntime runtime = SharedRuntime.shared();
+                var pool = runtime.pool();
+                if (pool == null && runtime.open()) {
+                    pool = runtime.pool();
+                }
+                return pool != null && pool.accepting() ? pool.executor() : null;
+            },
+            () -> {
+                int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
+                return KernelSettings.entityParallel()
+                    ? Math.max(2, (cpus * 2) / 5)
+                    : Math.max(4, (cpus * 3) / 4);
+            });
     private final SelfCostTap selfCosts = new SelfCostTap();
     private final SharePlanner shares = new SharePlanner();
     /** The internal child split of the world-resource row: the pipeline tap measures generation and
@@ -1051,8 +1077,12 @@ public final class KernelModule {
             // whose producer is switched off keeps reporting an unbound slot rather than a zero.
             waitPoints.progress().bind("chunk", PrtsChunkMaterialization.SOURCE,
                 chunkMaterialization::value);
+            waitPoints.progress().bind("save",
+                io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveWatermarkLedger.PROGRESS_SOURCE,
+                io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveWatermarkLedger::globalProgress);
         } else {
             waitPoints.progress().unbind("chunk");
+            waitPoints.progress().unbind("save");
             loadThread.boundaryListener(null);
             loadThread.uninstall();
             chunkFlow.detach();
@@ -2238,6 +2268,7 @@ public final class KernelModule {
             domain.shutdown();
         }
         noteOwnerSettlement();
+        chunkColdExecutor.drainInline();
         // The module owns the shared runtime and closes it after the domains released their passes.
         SharedRuntime.shared().close();
     }
@@ -2441,6 +2472,11 @@ public final class KernelModule {
     /** The demand side counters of the chunk cache. */
     public ChunkDemandObserver chunkDemand() {
         return chunkDemand;
+    }
+
+    /** Shared priority-aware bounded cold-work dispatcher backed by the single process worker pool. */
+    public io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor() {
+        return chunkColdExecutor;
     }
 
     /** How long the last plan build took, in nanoseconds. */

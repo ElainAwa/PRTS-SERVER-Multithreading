@@ -8,6 +8,8 @@ import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalLongRef;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.observe.MaterializedUnloadedReadings;
 import io.izzel.arclight.common.prts.kernel.observe.UnloadedReadReadings;
 import io.izzel.arclight.common.prts.support.PrtsChunkDemand;
@@ -245,17 +247,28 @@ public abstract class PrtsChunkDemandMixin {
         ProfilerFiller profiler = this.level.getProfiler();
         profiler.incrementCounter("getChunk");
         profiler.incrementCounter("getChunkCacheMiss");
-        CompletableFuture<ChunkResult<ChunkAccess>> future =
-            this.getChunkFutureMainThread(x, z, status, blocking);
-        prts$mainLoop().managedBlock(future::isDone);
-        ChunkResult<ChunkAccess> chunkResult = future.join();
-        ChunkAccess loaded = chunkResult.orElse(null);
-        if (loaded == null && blocking) {
-            throw Util.pauseInIde(new IllegalStateException(
-                "Chunk not there when requested: " + chunkResult.getError()));
+        boolean urgentMarked = blocking && KernelSettings.chunkParallel();
+        String worldId = urgentMarked ? prts$worldId() : null;
+        if (urgentMarked) {
+            ChunkParallelRuntime.instance().markUrgent(worldId, chunkPos);
         }
-        this.storeInCache(chunkPos, loaded, status);
-        return loaded;
+        try {
+            CompletableFuture<ChunkResult<ChunkAccess>> future =
+                this.getChunkFutureMainThread(x, z, status, blocking);
+            prts$mainLoop().managedBlock(future::isDone);
+            ChunkResult<ChunkAccess> chunkResult = future.join();
+            ChunkAccess loaded = chunkResult.orElse(null);
+            if (loaded == null && blocking) {
+                throw Util.pauseInIde(new IllegalStateException(
+                    "Chunk not there when requested: " + chunkResult.getError()));
+            }
+            this.storeInCache(chunkPos, loaded, status);
+            return loaded;
+        } finally {
+            if (urgentMarked) {
+                ChunkParallelRuntime.instance().unmarkUrgent(worldId, chunkPos);
+            }
+        }
     }
 
     // The call's own name travels in a share: MixinExtras hands both handlers of one invocation the

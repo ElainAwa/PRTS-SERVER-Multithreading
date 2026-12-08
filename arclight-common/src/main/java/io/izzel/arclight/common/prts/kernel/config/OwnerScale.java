@@ -32,9 +32,10 @@ public final class OwnerScale {
     private OwnerScale() {
     }
 
-    /** Whether the opt-in scale path is active via property or {@code entity-parallel}. */
+    /** Whether the opt-in scale path is active via property, {@code entity-parallel}, or {@code chunk-parallel}. */
     public static boolean enabled() {
-        return Boolean.getBoolean(PROPERTY) || KernelSettings.entityParallel();
+        return Boolean.getBoolean(PROPERTY) || KernelSettings.entityParallel()
+            || KernelSettings.chunkParallel();
     }
 
     /** The bound a declared worker count is clamped to; the historical bound unless the path is on. */
