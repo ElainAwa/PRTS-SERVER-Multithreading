@@ -153,7 +153,9 @@ public abstract class ExplosionMixin implements ExplosionBridge {
 
     @Decorate(method = "finalizeExplosion", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/state/BlockState;onExplosionHit(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/Explosion;Ljava/util/function/BiConsumer;)V"))
     private void arclight$tntPrime(BlockState instance, Level level, BlockPos pos, Explosion explosion, BiConsumer<?, ?> biConsumer) throws Throwable {
-        if (instance.getBlock() instanceof TntBlock) {
+        if (instance.getBlock() instanceof TntBlock
+            && (!io.izzel.arclight.common.prts.kernel.config.KernelSettings.explosionFast()
+                || TNTPrimeEvent.getHandlerList().getRegisteredListeners().length > 0)) {
             var sourceEntity = source == null ? null : source;
             var sourceBlock = sourceEntity == null ? BlockPos.containing(this.x, this.y, this.z) : null;
             if (!CraftEventFactory.callTNTPrimeEvent(this.level, pos, TNTPrimeEvent.PrimeCause.EXPLOSION, sourceEntity, sourceBlock)) {
@@ -186,6 +188,14 @@ public abstract class ExplosionMixin implements ExplosionBridge {
         // No Bukkit world can host the explode event, so the blast list stays and nothing is cancelled.
         if (world == null) {
             return false;
+        }
+        if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.explosionFast()) {
+            if (this.source != null && EntityExplodeEvent.getHandlerList().getRegisteredListeners().length == 0) {
+                return false;
+            }
+            if (this.source == null && BlockExplodeEvent.getHandlerList().getRegisteredListeners().length == 0) {
+                return false;
+            }
         }
         Location location = new Location(world, this.x, this.y, this.z);
         List<org.bukkit.block.Block> blockList = new ObjectArrayList<>();

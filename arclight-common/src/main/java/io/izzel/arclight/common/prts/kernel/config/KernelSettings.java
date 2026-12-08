@@ -270,8 +270,8 @@ public final class KernelSettings {
         }
     }
 
-    private record HotFlags(int revision, boolean enforceUnregisteredWrites, boolean selfTimers,
-                            boolean shareTable, boolean waitRegistry,
+    private record HotFlags(int revision, boolean kernelEnabled, boolean enforceUnregisteredWrites,
+                            boolean selfTimers, boolean shareTable, boolean waitRegistry,
                             boolean refuseUnregisteredWaits, boolean degradeActions,
                             boolean waitActions, boolean writePathGuard, boolean commitIntents,
                             boolean routeUnregisteredWrites, boolean entityParallel,
@@ -288,8 +288,10 @@ public final class KernelSettings {
         if (current != null && current.revision == rev) {
             return current;
         }
+        boolean kernelOn = enabled();
         HotFlags fresh = new HotFlags(
             rev,
+            kernelOn,
             feature(ENFORCE_UNREGISTERED_WRITES),
             feature(SELF_TIMERS),
             feature(SHARE_TABLE),
@@ -303,10 +305,15 @@ public final class KernelSettings {
             feature(ENTITY_PARALLEL),
             feature(CHUNK_PARALLEL));
         hotFlagsCache = fresh;
-        boolean kernelOn = enabled();
         entityParallelLive = kernelOn && fresh.entityParallel;
         chunkParallelLive = kernelOn && fresh.chunkParallel;
         return fresh;
+    }
+
+    /** Whether the fast cached/parallel explosion path is active (requires kernel enabled + parallel engine). */
+    public static boolean explosionFast() {
+        HotFlags flags = hotFlags();
+        return flags.kernelEnabled && (flags.entityParallel || flags.chunkParallel);
     }
 
     /** Whether the unified opt-in full-entity parallel write-wave pipeline is active. */
