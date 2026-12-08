@@ -227,7 +227,7 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         int writeRadius = Math.max(0, step.blockStateWriteRadius());
         String worldId = this.prts$worldId();
 
-        CompletableFuture<ChunkAccess> future = ChunkParallelRuntime.instance().dispatchStep(
+        CompletableFuture<ChunkAccess> future = ChunkParallelRuntime.instance().dispatchStepWithCause(
             executor,
             worldId,
             pos.x,
@@ -236,9 +236,9 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
             nearPlayer,
             generatorClass,
             () -> step.apply(ctx, cache, parent),
-            () -> PRTS_LOGGER.warn(
-                "Quarantined non-thread-safe ChunkGenerator {} in world {} to serialized lane",
-                generatorClass == null ? "unknown" : generatorClass.getName(), worldId));
+            thrown -> PRTS_LOGGER.warn(
+                "Quarantined non-thread-safe ChunkGenerator {} in world {} to serialized lane after {} at stage {}",
+                generatorClass == null ? "unknown" : generatorClass.getName(), worldId, thrown.toString(), target, thrown));
         if (future == null) {
             return;
         }

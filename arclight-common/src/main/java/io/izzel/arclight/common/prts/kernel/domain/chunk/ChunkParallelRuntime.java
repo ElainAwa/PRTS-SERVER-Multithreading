@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -165,6 +166,24 @@ public final class ChunkParallelRuntime {
             Class<?> generatorClass,
             Supplier<CompletableFuture<T>> stepWork,
             Runnable onFirstQuarantine) {
+        return dispatchStepWithCause(executor, worldId, chunkX, chunkZ, writeRadius, nearPlayer, generatorClass,
+            stepWork, onFirstQuarantine == null ? null : ignored -> onFirstQuarantine.run());
+    }
+
+    /**
+     * Dispatches one generation step onto the shared cold executor with optional multi-chunk write
+     * locking and per-class circuit-breaker fallback, reporting the triggering fault on first trip.
+     */
+    public <T> CompletableFuture<T> dispatchStepWithCause(
+            ChunkColdExecutor executor,
+            String worldId,
+            int chunkX,
+            int chunkZ,
+            int writeRadius,
+            boolean nearPlayer,
+            Class<?> generatorClass,
+            Supplier<CompletableFuture<T>> stepWork,
+            Consumer<Throwable> onFirstQuarantine) {
         Objects.requireNonNull(executor, "executor");
         Objects.requireNonNull(stepWork, "stepWork");
         WorldState state = world(worldId);
@@ -218,14 +237,14 @@ public final class ChunkParallelRuntime {
                                  CompletableFuture<T> out,
                                  ChunkRegionLockTable.Lease lease,
                                  long startedNs,
-                                 Runnable onFirstQuarantine) {
+                                 Consumer<Throwable> onFirstQuarantine) {
         CompletableFuture<T> inner;
         try {
             inner = stepWork.get();
         } catch (Throwable thrown) {
             if (generatorClass != null && isRecoverableConcurrencyFault(thrown)) {
                 if (quarantine(generatorClass) && onFirstQuarantine != null) {
-                    onFirstQuarantine.run();
+                    onFirstQuarantine.accept(thrown);
                 }
                 if (lease != null) {
                     lease.close();

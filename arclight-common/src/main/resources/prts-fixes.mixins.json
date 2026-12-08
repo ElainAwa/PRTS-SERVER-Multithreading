@@ -95,6 +95,7 @@
     "pipeline.PrtsChunkDemandMixin",
     "pipeline.PrtsGenerationChunkHolderMixin",
     "pipeline.PrtsChunkParallelGenerationMixin",
+    "pipeline.PrtsStructureCheckConcurrentMixin",
     "pipeline.PrtsImprovedNoiseMixin",
     "pipeline.PrtsBeardifierMixin",
     "pipeline.PrtsClimateRTreeNodeMixin",
