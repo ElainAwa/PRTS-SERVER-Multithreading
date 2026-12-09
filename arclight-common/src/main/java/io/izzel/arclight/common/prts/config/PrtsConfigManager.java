@@ -31,19 +31,21 @@ public final class PrtsConfigManager {
     public static final String OPTIONAL_SERVERCORE = "optional-servercore";
     public static final String KERNEL = "kernel";
 
-    private static final String VERSION = "2";
+    private static final String VERSION = "3";
 
     private static final String AUTO = "auto";
 
     private static final String HEADER =
-        "# PRTS configuration. Generated on first start; an existing file is never overwritten.\n"
-            + "# On start, a key this build declares and this file does not have is appended below\n"
-            + "# its group with the default of this build, and a comment block written by an older\n"
-            + "# build is replaced. Values set here are never changed.\n"
-            + "# Reload with /prts reload (no restart).\n"
-            + "# Settings that belong to a kernel seam (scheduling, tick loop, chunk pipeline,\n"
-            + "# entity queries, lighting, networking, world lifecycle, storage) belong in kernel.yml\n"
-            + "# only.\n";
+        "# PRTS configuration. Generated on first start; operator values are preserved on upgrade.\n"
+            + "# Reload with /prts reload (no restart).\n";
+
+    private record KeyDoc(String key, String comment) {
+    }
+
+    private record Section(String title, List<KeyDoc> items) {
+    }
+
+    private static final Map<String, List<Section>> LAYOUTS = new LinkedHashMap<>();
 
     private static final Map<String, Entry> ENTRIES = new LinkedHashMap<>();
 
@@ -91,166 +93,126 @@ public final class PrtsConfigManager {
             "# Correctness fixes (crashes, injection anchors, serialization fallbacks)."));
         ENTRIES.put(MODSUPPORT, new Entry("modsupport.yml", true, modSupportFeatures(),
             modSupportNumbers(),
-            "# Mod interoperability. 'auto' means: apply only when the matching mod is present.\n"
-                + "# Every switch here is read at the moment its patch runs, so /prts reload applies a\n"
-                + "# change without a restart. A switch that repairs a fault defaults to true; a switch\n"
-                + "# that only changes how much work a mod does defaults to false and is turned on\n"
-                + "# deliberately.\n"
-                + "# 'guard-create-funnel-pickup: true' skips a funnel pickup whose filtering behaviour\n"
-                + "# cannot be read instead of letting the mod throw out of the block tick. It is off by\n"
-                + "# default, because no reading justifies changing funnel behaviour without the observed\n"
-                + "# fault.\n"
-                + "# 'guard-create-tree-cutter-bounds: true' answers air for a tree search that reaches a\n"
-                + "# chunk which is not loaded, so a saw cannot pull a ring of chunks into memory.\n"
-                + "# 'guard-sable-voxel-cache: true' takes the memoized block lookup of the physics mod\n"
-                + "# under one lock, which keeps two threads from corrupting the same cache table.\n"
-                + "# 'serialize-sable-native-calls: true' runs the physics step and the rope calls of that\n"
-                + "# mod under one lock, so its native library is never entered twice at the same time.\n"
-                + "# 'narrow-unlockable-recipes-login-sync: true' sends the recipe refresh of the recipe\n"
-                + "# mod to the player who logged in instead of to every player online.\n"
-                + "# 'guard-minecolonies-compat-discovery: true' keeps one failing compatibility scan\n"
-                + "# from ending the remaining scan steps of the colony mod.\n"
-                + "# 'shorten-sbw-projectile-life: true' answers a shorter default lifetime for a\n"
-                + "# projectile of the vehicle mod.\n"
-                + "# 'spread-sbw-motion-sync: true' answers a wider motion sync interval for its fast\n"
-                + "# projectiles.\n"
-                + "# 'narrow-sbw-particle-viewers: true' sends a particle of that mod only to players\n"
-                + "# within 96 blocks instead of to every player of the level.\n"
-                + "# 'throttle-sbw-iff-payloads: true' sends the friend-or-foe update every third tick,\n"
-                + "# and only while the mod setting still holds the value the mod ships.\n"
-                + "# 'narrow-sbw-vehicle-shoot: true' sends the shoot broadcast of that mod to the players\n"
-                + "# tracking the vehicle instead of to the whole server.\n"
-                + "# 'resync-tacz-gun-state-on-respawn: true' re-sends the gun state of a player whose\n"
-                + "# respawn packet was pushed out, which a skin refresh does without the client\n"
-                + "# rebuilding that state.\n"
-                + "# 'disable-bukkit-reload-command: true' removes /reload and /bukkit:reload. A whole\n"
-                + "# server reload re-enters plugin loading inside a live hybrid server and can leave\n"
-                + "# plugins and mods in a state neither expects, so both commands stay available by\n"
-                + "# default and a restart of the process is the supported way to reload.\n"
-                + "# 'tree-cutter-node-budget' and 'tree-cutter-time-budget-ms' bound one tree search of\n"
-                + "# the machinery mod (block lookups, wall clock). Zero means the unbounded search of\n"
-                + "# the mod; a search that runs out of budget is cut short and the saw continues with\n"
-                + "# the next one."));
+            "# Mod interoperability ('auto' applies only when the matching mod is present)."));
         ENTRIES.put(PERFORMANCE, new Entry("performance.yml", true, Map.of(),
-            "# Performance work that does not land on a new-kernel seam."));
+            "# Performance work outside parallel kernel seams."));
         ENTRIES.put(OPTIONAL_SERVERCORE, new Entry("optional/servercore.yml", false, journalFeatures(),
             journalNumbers(),
-            "# Optional ServerCore layer: opt-in, mutually exclusive with an external ServerCore.\n"
-                + "# Reserved for the reliable chunk-save journal only. Chunk pipeline, entity tracking\n"
-                + "# and networking stay with the kernel and are never configured here.\n"
-                + "# 'reliable-chunk-save: true' writes each flush cycle to a journal file before the\n"
-                + "# region files are touched, and replays it after an unclean exit; it needs the\n"
-                + "# category itself to be enabled as well.\n"
-                + "# 'journal-interval-seconds' is how often a cycle starts (at least 5 seconds),\n"
-                + "# 'journal-chunks-per-tick' caps how many chunks one tick serializes."));
+            "# Optional reliable chunk-save journal (opt-in; mutually exclusive with external ServerCore)."));
         ENTRIES.put(KERNEL, new Entry("kernel.yml", false, kernelFeatures(), kernelNumbers(),
-            "# The new kernel scaffolding: the write decision point, the per-class self timer, the\n"
-                + "# time-budget share table and the wait point registry. The metering pieces observe;\n"
-                + "# the intent channel can apply deferred writes on the server thread when both routing\n"
-                + "# and commit are enabled. The category is off, so a server that does not opt in\n"
-                + "# pays only the lightweight reload hook.\n"
-                + "# 'write-path-guard: true' watches the write paths this build already hooks: the\n"
-                + "# server thread writing its own world takes a short path that allocates nothing,\n"
-                + "# and every other writer is counted by thread and holder. It records by default;\n"
-                + "# enforcement or routing changes the disposition explicitly.\n"
-                + "# 'enforce-unregistered-writes: false' is the switch that would refuse instead of\n"
-                + "# record: off, an unregistered write remains on its original path; on, the same write\n"
-                + "# is refused with a code and a count.\n"
-                + "# 'commit-intents: false' leaves the intent channel alone: what a routed write\n"
-                + "# froze into it stays there, and the depth in the readout says how many wait. On,\n"
-                + "# the commit segment applies each intent it reaches, on the thread that drives the\n"
-                + "# tick, and the channel drains in the order it froze.\n"
-                + "# 'route-unregistered-writes: false' leaves an unregistered write on its original\n"
-                + "# path after recording the decision. On, the write is handed to the intent channel\n"
-                + "# instead of being written immediately. The two switches answer different questions\n"
-                + "# - which writes are deferred, and when a deferred write lands.\n"
-                + "# 'self-timers', 'share-table' and 'wait-registry' turn the three metering pieces on\n"
-                + "# once the category is on; every row they publish is also published as zero.\n"
-                + "# 'self-window-seconds' is the metering window (at least ten minutes) and\n"
-                + "# 'self-warmup-seconds' is the leading part published as warm-up.\n"
-                + "# 'e-budget-ms' is what one tick may spend, 'world-share-ms' is the fair share of\n"
-                + "# one world inside it, 'reserve-ms' is the single column only a forced\n"
-                + "# materialization or a migration wait may draw from, and 'host-overhead-ms' is the\n"
-                + "# part the class rows may not borrow. 'quota-machine-ms' is the MACHINE family's own\n"
-                + "# wall-time limit per segment second, read by the machine window alone, so the\n"
-                + "# global tick budget cannot stand in for it.\n"
-                + "# 'intent-queue-cap' is the depth at which one world's intent shard refuses instead\n"
-                + "# of growing and 'commit-budget' is how many intents one tick's commit walk may\n"
-                + "# reach, so a large queue cannot turn one tick into a long synchronous drain.\n"
-                + "# 'wait-bound-ms' is the upper bound of one wait, and 'retry-budget' is how many\n"
-                + "# retries an intent carries when its payload can still prove the native action was\n"
-                + "# not entered; once entered, the first refusal is final and the channel releases it.\n"
-                + "# 'refuse-unregistered-waits: false' leaves a wait at a call site no row covers on\n"
-                + "# its original path and only counts it. On, the registry answers that wait with a\n"
-                + "# refusal code as well; the count is kept and the call site still runs the host\n"
-                + "# path unchanged, because the refusal is an answer and not an interception.\n"
-                + "# 'entity-parallel: false' leaves the parallel entity write-wave pipeline off so\n"
-                + "# all entities run on the host tick. On, admitted living and non-living entities\n"
-                + "# execute concurrently in conflict-partitioned write waves and the required plan,\n"
-                + "# commit, and scale capacities are enabled automatically.\n"
-                + "# 'chunk-parallel: false' leaves the parallel chunk generation, light solving, and\n"
-                + "# background save pipeline off so chunk/light/save stay on the host path.\n"
-                + "# 'worker-count: 0' derives the pool size from the machine (up to eight workers,\n"
-                + "# never more than processors minus one); set explicitly (1..32) to match your CPU.\n"
-                + "# 'worker-queue-cap' bounds in-flight batches, 'worker-batch-chunks' sets chunk\n"
-                + "# span per batch, 'worker-deadline-grace-ms' bounds merge wait past tick boundary,\n"
-                + "# and 'worker-retry-budget' bounds retryable worker faults.\n"
-                + "# 'commit-lanes: 0' keeps every commit call on the server thread; one to sixteen\n"
-                + "# lanes each own a disjoint shard of the (world, domain) pairs, so a pair's rows\n"
-                + "# always reach the same lane and no two lanes write the same commit state.\n"
-                + "# 'tick-plan: false' leaves the planning period switched off: no plan is frozen and\n"
-                + "# nothing consumes an order. On, the tick freezes one plan - the job graph, its\n"
-                + "# topological order, the commit order derived from it, the share table and the mode\n"
-                + "# of every world and domain pair - and publishes it for the next tick.\n"
-                + "# 'write-version-slots: false' leaves the version of a write right domain unkept.\n"
-                + "# The planning period grants nothing when it declares a job, and a write carries no\n"
-                + "# version. On, a declared domain keeps a version when the plan is frozen, a world that\n"
-                + "# leaves the live set retires and reclaims its slots, and a write that names the wrong\n"
-                + "# version is refused with a code and the site, thread, world and tick it happened on.\n"
-                + "# 'write-owner-grants: false' leaves the write right a job declares unheld. On, the\n"
-                + "# planning period turns the right a frozen job asks for into the one credential a writer\n"
-                + "# may hold, for the hold window the declaration named, and releases it when the job is\n"
-                + "# gone from the plan; a demand it cannot grant is refused with a code and the site,\n"
-                + "# thread, world and tick it was refused on.\n"
-                + "# 'write-controlled-slot: false' leaves every write on the default path. On, a slot a\n"
-                + "# domain declared - one world, one domain, one level and the write set it covers - claims\n"
-                + "# the writes that fall inside that set: a claimed write whose contract (holder token,\n"
-                + "# expected version, generation, expiry, plan step) still holds is handed to the write\n"
-                + "# decision point, and a claimed write whose contract does not hold is refused with the\n"
-                + "# world, the tick, the holder, the versions and the slot it was refused against. A write\n"
-                + "# no slot covers is not a domain write and keeps the path it always had.\n"
-                + "# 'job-graph: false' leaves the job layer switched off, so a domain dispatches in the\n"
-                + "# order it always did. On, the declared jobs are frozen into a graph, the scheduler\n"
-                + "# hands them out along that order and along their affinity, the declared bound of\n"
-                + "# jobs in flight is enforced instead of growing a queue, and the cost of the layer is\n"
-                + "# metered into the same per-class timers the share table is planned from.\n"
-                + "# 'pipeline-jobs: false' declares nothing of the chunk pipeline's own work as a job of\n"
-                + "# the planning period. On, every drain round a mailbox of a world carried becomes one\n"
-                + "# batch job of that world and domain, so the plan orders the rounds the pipeline ran; a\n"
-                + "# round whose mailbox no world was read for is counted apart and no job is declared for\n"
-                + "# it. It needs 'tick-plan: true' as well: without a plan nothing consumes a declaration.\n"
-                + "# 'commit-log: false' leaves every commit producer on its own path. On, the producers\n"
-                + "# report what they committed to one log, which accepts a report only while the order\n"
-                + "# of each world and domain pair keeps rising, keeps it in a ring per pair and folds\n"
-                + "# what it read so a replayed run can be compared with the run that happened. The log\n"
-                + "# records and judges; it does not intercept a write.\n"
-                + "# 'product-commit: false' leaves the log writing exactly the columns it always wrote.\n"
-                + "# On, a report may declare a schema version, the identity of the instance it published\n"
-                + "# and the effect record it points at: the ring slot and the room of the record are taken\n"
-                + "# before anything is stored, and the record is copied into the replay before the line\n"
-                + "# lets its reference go. 'product-schema-version' declares which schema is wanted; the\n"
-                + "# declared default declares none and any version this build does not know is refused by\n"
-                + "# name instead of being obeyed. The store is in memory only, and the room it gets is\n"
-                + "# 'effect-capacity-bytes' and 'effect-capacity-records': a face that is switched on with\n"
-                + "# no room is not executable and names the piece that is missing.\n"
-                + "# 'job-queue-cap' is the upper bound of the declarations one tick may hand to the\n"
-                + "# planning period, 'commit-ring-cap' the capacity of one world and domain ring and\n"
-                + "# 'plan-history-cap' how many recent plans an order may be resolved against.\n"
-                + "# 'wait-actions: false' keeps the wait ladder counting only: a rung that was\n"
-                + "# reached publishes its entered count and no action runs. On, a rung may report\n"
-                + "# the action it ran, and 'wait-rollback-ticks' is the run of clean ticks its return\n"
-                + "# gate waits for beside the progress signal of the wait point having to move again.\n"
-                + "# Both are off or declared, so a shipped server keeps its wait behaviour."));
+            "# Parallel kernel configuration (scheduling, tick loop, chunk pipeline, entities, lighting, network, storage)."));
+
+        LAYOUTS.put("modsupport.yml", modSupportLayout());
+        LAYOUTS.put("optional/servercore.yml", journalLayout());
+        LAYOUTS.put("kernel.yml", kernelLayout());
+    }
+
+    private static KeyDoc doc(String key, String comment) {
+        return new KeyDoc(key, comment);
+    }
+
+    private static Section section(String title, KeyDoc... items) {
+        return new Section(title, List.of(items));
+    }
+
+    private static List<Section> modSupportLayout() {
+        return List.of(
+            section("General",
+                doc("preload-bungee-chat-classes", "Preload Bungee chat classes at startup for plugin compatibility."),
+                doc("disable-bukkit-reload-command", "Disable /reload and /bukkit:reload to avoid hybrid mod/plugin reload corruption.")),
+            section("Create",
+                doc("guard-create-funnel-pickup", "Skip Create funnel pickups whose filter state cannot be read instead of throwing."),
+                doc("guard-create-tree-cutter-bounds", "Treat unloaded chunks as air during Create saw tree scans so saws never force-load chunk rings."),
+                doc("tree-cutter-node-budget", "Max block lookups per Create tree scan (0 = unbounded, range 0..65536)."),
+                doc("tree-cutter-time-budget-ms", "Max wall time per Create tree scan in ms (0 = unbounded, range 0..60000).")),
+            section("Sable / Physics",
+                doc("guard-sable-voxel-cache", "Guard memoized voxel lookups under a lock to prevent concurrent cache corruption."),
+                doc("serialize-sable-native-calls", "Serialize physics step and rope native calls so the native library is never re-entered concurrently.")),
+            section("MineColonies & Recipes",
+                doc("guard-minecolonies-compat-discovery", "Isolate failing MineColonies compatibility scans so remaining steps still complete."),
+                doc("narrow-unlockable-recipes-login-sync", "Send recipe refresh packets only to the logging-in player instead of all online players.")),
+            section("Superb Warfare (SBW)",
+                doc("shorten-sbw-projectile-life", "Use a shorter default lifetime for SBW projectiles."),
+                doc("spread-sbw-motion-sync", "Use a wider motion-sync interval for fast SBW projectiles."),
+                doc("narrow-sbw-particle-viewers", "Send SBW particles only to players within 96 blocks."),
+                doc("throttle-sbw-iff-payloads", "Send SBW friend-or-foe updates every third tick when using mod defaults."),
+                doc("narrow-sbw-vehicle-shoot", "Send SBW shoot broadcasts only to players tracking the vehicle.")),
+            section("TaCZ",
+                doc("resync-tacz-gun-state-on-respawn", "Re-send TaCZ gun state after respawn when skin refresh packets push out the initial state.")));
+    }
+
+    private static List<Section> journalLayout() {
+        return List.of(
+            section("Reliable Chunk Save Journal",
+                doc("reliable-chunk-save", "Write each flush cycle to a journal before touching region files and replay after unclean exits."),
+                doc("journal-interval-seconds", "Interval between journal flush cycles in seconds (range 5..3600)."),
+                doc("journal-chunks-per-tick", "Max chunks serialized per tick during a journal cycle (range 1..4096).")));
+    }
+
+    private static List<Section> kernelLayout() {
+        return List.of(
+            section("Core Parallel Switches",
+                doc("entity-parallel", "Parallel entity, AI, block-entity, scheduled/random tick, and multi-world execution."),
+                doc("chunk-parallel", "Parallel chunk generation, light solving, and concurrent region I/O / saving."),
+                doc("worker-count", "Worker pool size (0 = auto from CPU count, range 0..32).")),
+            section("Worker Pool & Batching",
+                doc("worker-queue-cap", "Max in-flight worker batches before backpressure (range 1..4096)."),
+                doc("worker-batch-chunks", "Chunk span grouped into one worker batch (range 1..64)."),
+                doc("worker-deadline-grace-ms", "Extra merge-wait grace past tick boundary in ms (range 0..1000)."),
+                doc("worker-retry-budget", "Retry budget for retryable worker faults (range 0..2)."),
+                doc("commit-lanes", "Parallel commit lanes (0 = server thread only, range 0..16)."),
+                doc("scale-entity-budget", "Entity scale budget per tick window (range 1..1000000).")),
+            section("Write Guard & Intent Routing",
+                doc("write-path-guard", "Observe world write paths by thread and holder."),
+                doc("enforce-unregistered-writes", "Refuse unregistered off-thread writes instead of only recording them."),
+                doc("route-unregistered-writes", "Defer unregistered writes into the intent queue instead of running inline."),
+                doc("commit-intents", "Apply queued intents on the server thread during the commit phase."),
+                doc("intent-queue-cap", "Per-world intent queue capacity (range 1..65536)."),
+                doc("commit-budget", "Max intents drained per tick commit walk (range 1..4096)."),
+                doc("retry-budget", "Retry budget for retryable deferred intents (range 0..16).")),
+            section("Metering & Tick Budgets",
+                doc("self-timers", "Enable per-class wall-time self timers."),
+                doc("share-table", "Enable time-budget share table across domains and worlds."),
+                doc("wait-registry", "Enable wait-point registry and bounded wait accounting."),
+                doc("self-window-seconds", "Self-timer aggregation window in seconds (range 600..86400)."),
+                doc("self-warmup-seconds", "Leading warm-up window in seconds (range 0..3600)."),
+                doc("e-budget-ms", "Target tick time budget in ms (range 1..1000)."),
+                doc("world-share-ms", "Fair per-world share inside the tick budget in ms (range 1..1000)."),
+                doc("reserve-ms", "Reserve budget for forced materialization or migration waits in ms (range 0..500)."),
+                doc("host-overhead-ms", "Host overhead reserved outside domain budgets in ms (range 0..500)."),
+                doc("quota-entity-ms", "Entity family wall-time quota per segment second in ms (range 0..1000)."),
+                doc("quota-machine-ms", "Machine family wall-time quota per segment second in ms (range 0..1000)."),
+                doc("wait-bound-ms", "Upper bound for one registered wait in ms (range 1..60000).")),
+            section("Wait Ladder & Safety Controls",
+                doc("refuse-unregistered-waits", "Report a refusal code for waits not covered by a registered wait point."),
+                doc("wait-actions", "Run wait-ladder actions when a wait rung is reached."),
+                doc("wait-rollback-ticks", "Clean ticks required before stepping down wait-ladder state (range 1..600)."),
+                doc("degrade-actions", "Run degrade-ladder actions under sustained budget overrun."),
+                doc("degrade-rollback-ticks", "Clean ticks required before stepping down degrade state (range 1..600)."),
+                doc("safety-net", "Enable safety-net zero-effect and cascade monitoring."),
+                doc("safety-degrade", "Allow safety-net to trigger automatic degradation."),
+                doc("safety-zero-effect-ticks", "Consecutive zero-effect ticks before safety-net trips (range 1..6000)."),
+                doc("safety-cascade-cap", "Max safety cascades before latching (range 1..64)."),
+                doc("dual-exits", "Enable dual-exit window tracking."),
+                doc("exit-window-ticks", "Window length in ticks for dual-exit checks (range 1..6000).")),
+            section("Advanced / Internal Contracts (auto-managed when entity-parallel is true)",
+                doc("tick-plan", "Freeze per-tick job graph, commit order, and share plan."),
+                doc("write-version-slots", "Track write-domain version slots across ticks."),
+                doc("write-owner-grants", "Issue exclusive owner grants for planned jobs."),
+                doc("write-controlled-slot", "Claim declared domain write sets through controlled slots."),
+                doc("job-graph", "Schedule declared jobs through the dependency job graph."),
+                doc("pipeline-jobs", "Declare chunk-pipeline mailbox drain rounds as planned batch jobs (requires tick-plan)."),
+                doc("commit-log", "Record ordered commits in per-(world, domain) replayable ring logs."),
+                doc("product-commit", "Attach schema version, instance identity, and effect records to commit-log rows."),
+                doc("plan-feedback", "Feed runtime observations back into the next tick plan."),
+                doc("r02-identity-digest", "Publish entity identity digests for diagnostic readouts."),
+                doc("world-set-readouts", "Publish world-set plan/commit alignment readouts."),
+                doc("job-queue-cap", "Max job declarations accepted per tick (range 1..16384)."),
+                doc("commit-ring-cap", "Per-(world, domain) commit-log ring capacity (range 1..65536)."),
+                doc("plan-history-cap", "Recent tick plans retained for order lookup (range 1..64)."),
+                doc("product-schema-version", "Product-commit schema version (-1 = unset, range -1..255)."),
+                doc("effect-capacity-bytes", "In-memory effect store byte capacity (range 0..1073741824)."),
+                doc("effect-capacity-records", "In-memory effect store record capacity (range 0..1048576).")));
     }
 
     private static Map<String, Boolean> modSupportFeatures() {
@@ -540,20 +502,77 @@ public final class PrtsConfigManager {
         return numbers == null ? Map.of() : numbers;
     }
 
-    /** @return the generated content of one category file, header comments included */
+    /** @return the generated content of one category file, header and per-key comments included */
     public static String defaults(Entry entry) {
+        return renderLayout(entry, String.valueOf(entry.defaultEnabled()), Map.of(), List.of());
+    }
+
+    private static String renderLayout(Entry entry, String enabledValue,
+                                       Map<String, String> existingFeatures,
+                                       List<String> extraTopLevel) {
         StringBuilder builder = new StringBuilder(HEADER)
             .append(entry.comment()).append('\n')
             .append("version: ").append(VERSION).append('\n')
-            .append("enabled: ").append(entry.defaultEnabled()).append('\n');
-        if (entry.features().isEmpty() && entry.numbers().isEmpty()) {
-            return builder.append("features: {}\n").toString();
+            .append("enabled: ").append(enabledValue).append('\n');
+        Map<String, String> declared = declaredEntries(entry);
+        if (declared.isEmpty() && existingFeatures.isEmpty()) {
+            builder.append("features: {}\n");
+        } else {
+            builder.append('\n').append("features:\n");
+            List<Section> sections = LAYOUTS.get(entry.file());
+            Set<String> emitted = new LinkedHashSet<>();
+            if (sections != null && !sections.isEmpty()) {
+                for (int s = 0; s < sections.size(); s++) {
+                    Section sec = sections.get(s);
+                    if (s > 0) {
+                        builder.append('\n');
+                    }
+                    builder.append("  # === ").append(sec.title()).append(" ===\n");
+                    for (KeyDoc item : sec.items()) {
+                        String fallback = declared.get(item.key());
+                        if (fallback == null) {
+                            continue;
+                        }
+                        String val = existingFeatures.getOrDefault(item.key(), fallback);
+                        if (item.comment() != null && !item.comment().isEmpty()) {
+                            builder.append("  # ").append(item.comment()).append('\n');
+                        }
+                        builder.append("  ").append(item.key()).append(": ").append(val).append('\n');
+                        emitted.add(item.key());
+                    }
+                }
+            }
+            boolean extraDeclaredHeader = false;
+            for (Map.Entry<String, String> item : declared.entrySet()) {
+                if (emitted.contains(item.getKey())) {
+                    continue;
+                }
+                if (!extraDeclaredHeader && !emitted.isEmpty()) {
+                    builder.append('\n').append("  # === Other Settings ===\n");
+                    extraDeclaredHeader = true;
+                }
+                String val = existingFeatures.getOrDefault(item.getKey(), item.getValue());
+                builder.append("  ").append(item.getKey()).append(": ").append(val).append('\n');
+                emitted.add(item.getKey());
+            }
+            boolean customHeader = false;
+            for (Map.Entry<String, String> item : existingFeatures.entrySet()) {
+                if (emitted.contains(item.getKey())) {
+                    continue;
+                }
+                if (!customHeader) {
+                    builder.append('\n').append("  # === Custom / Preserved Keys ===\n");
+                    customHeader = true;
+                }
+                builder.append("  ").append(item.getKey()).append(": ").append(item.getValue()).append('\n');
+            }
         }
-        builder.append("features:").append('\n');
-        entry.features().forEach((name, value) ->
-            builder.append("  ").append(name).append(": ").append(value).append('\n'));
-        entry.numbers().forEach((name, setting) ->
-            builder.append("  ").append(name).append(": ").append(setting.defaultValue()).append('\n'));
+        if (!extraTopLevel.isEmpty()) {
+            builder.append('\n');
+            for (String line : extraTopLevel) {
+                builder.append(line).append('\n');
+            }
+        }
         return builder.toString();
     }
 
@@ -566,14 +585,45 @@ public final class PrtsConfigManager {
 
     /**
      * Brings one file up to the layout of this build without touching a value the operator set: it
-     * appends the keys this build declares, replaces the comment block of an older build and writes
-     * the layout version back. A file that declares a newer version is left alone.
+     * reformats pre-v3 layouts once into grouped sections while preserving all operator values and
+     * custom blocks, appends newly declared keys, and leaves newer-version files untouched.
      */
     static Upgraded upgrade(Entry entry, String content) {
         List<String> lines = new ArrayList<>(Arrays.asList(content.split("\n", -1)));
-        Integer declared = topLevelKeys(lines, 0).get("version");
-        if (declared != null && isNewerVersion(value(lines.get(declared)))) {
+        Map<String, Integer> initialKeys = topLevelKeys(lines, 0);
+        Integer declared = initialKeys.get("version");
+        String currentVersion = declared == null ? null : value(lines.get(declared));
+        if (currentVersion != null && isNewerVersion(currentVersion)) {
             return new Upgraded(content, null);
+        }
+
+        if ((currentVersion == null || !VERSION.equals(currentVersion)) && LAYOUTS.containsKey(entry.file())) {
+            Integer enabledIndex = initialKeys.get("enabled");
+            String enabledVal = enabledIndex == null
+                ? String.valueOf(entry.defaultEnabled())
+                : rawValue(lines.get(enabledIndex));
+            Integer featuresIndex = initialKeys.get("features");
+            Map<String, String> existingFeatures = featuresIndex == null
+                ? Map.of()
+                : featureRawEntries(lines, featuresIndex);
+            List<String> extraTopLevel = extractExtraTopLevelLines(lines, initialKeys);
+            String reformatted = renderLayout(entry, enabledVal, existingFeatures, extraTopLevel);
+            if (reformatted.equals(content)) {
+                return new Upgraded(content, null);
+            }
+            int added = 0;
+            for (String key : declaredEntries(entry).keySet()) {
+                if (!existingFeatures.containsKey(key)) {
+                    added++;
+                }
+            }
+            List<String> changes = new ArrayList<>();
+            changes.add("version " + (currentVersion == null ? "none" : currentVersion) + " -> " + VERSION);
+            changes.add("reformatted layout");
+            if (added > 0) {
+                changes.add("added " + added + (added == 1 ? " key" : " keys"));
+            }
+            return new Upgraded(reformatted, String.join(", ", changes));
         }
 
         String versionChange = null;
@@ -593,8 +643,7 @@ public final class PrtsConfigManager {
 
         Map<String, Integer> keys = topLevelKeys(lines, headerRefreshed ? expected.size() : headerEnd);
         Integer versionIndex = keys.get("version");
-        if (versionIndex == null) {
-        } else {
+        if (versionIndex != null) {
             String current = value(lines.get(versionIndex));
             if (!VERSION.equals(current)) {
                 lines.set(versionIndex, "version: " + VERSION);
@@ -616,6 +665,7 @@ public final class PrtsConfigManager {
 
         List<Edit> edits = new ArrayList<>();
         Map<String, String> defaults = declaredEntries(entry);
+        Map<String, String> docs = keyDocs(entry);
         Integer featuresIndex = keys.get("features");
         if (featuresIndex == null) {
             appended.add("# added in v" + VERSION);
@@ -625,6 +675,10 @@ public final class PrtsConfigManager {
             } else {
                 appended.add("features:");
                 for (Map.Entry<String, String> feature : defaults.entrySet()) {
+                    String desc = docs.get(feature.getKey());
+                    if (desc != null && !desc.isEmpty()) {
+                        appended.add("  # " + desc);
+                    }
                     appended.add("  " + feature.getKey() + ": " + feature.getValue());
                     added++;
                 }
@@ -636,7 +690,10 @@ public final class PrtsConfigManager {
                 if (present.contains(feature.getKey())) {
                     continue;
                 }
-                missing.add("  # added in v" + VERSION);
+                String desc = docs.get(feature.getKey());
+                missing.add(desc != null && !desc.isEmpty()
+                    ? "  # " + desc + " (added in v" + VERSION + ")"
+                    : "  # added in v" + VERSION);
                 missing.add("  " + feature.getKey() + ": " + feature.getValue());
                 added++;
             }
@@ -673,6 +730,71 @@ public final class PrtsConfigManager {
             changes.add("refreshed header");
         }
         return new Upgraded(upgraded, changes.isEmpty() ? "layout" : String.join(", ", changes));
+    }
+
+    private static Map<String, String> keyDocs(Entry entry) {
+        Map<String, String> map = new LinkedHashMap<>();
+        List<Section> sections = LAYOUTS.get(entry.file());
+        if (sections != null) {
+            for (Section sec : sections) {
+                for (KeyDoc item : sec.items()) {
+                    map.put(item.key(), item.comment());
+                }
+            }
+        }
+        return map;
+    }
+
+    private static Map<String, String> featureRawEntries(List<String> lines, int header) {
+        Map<String, String> entries = new LinkedHashMap<>();
+        int end = featuresEnd(lines, header);
+        for (int index = header + 1; index < end; index++) {
+            String trimmed = lines.get(index).trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue;
+            }
+            int colon = trimmed.indexOf(':');
+            if (colon > 0) {
+                entries.put(trimmed.substring(0, colon).trim(), trimmed.substring(colon + 1).trim());
+            }
+        }
+        return entries;
+    }
+
+    private static List<String> extractExtraTopLevelLines(List<String> lines, Map<String, Integer> keys) {
+        List<String> extra = new ArrayList<>();
+        for (Map.Entry<String, Integer> kv : keys.entrySet()) {
+            String key = kv.getKey();
+            if ("version".equals(key) || "enabled".equals(key) || "features".equals(key)) {
+                continue;
+            }
+            int start = kv.getValue();
+            int end = start + 1;
+            while (end < lines.size()) {
+                String line = lines.get(end);
+                if (isIndented(line) || line.isBlank()) {
+                    end++;
+                } else {
+                    break;
+                }
+            }
+            while (end > start + 1 && lines.get(end - 1).isBlank()) {
+                end--;
+            }
+            if (!extra.isEmpty()) {
+                extra.add("");
+            }
+            for (int i = start; i < end; i++) {
+                extra.add(lines.get(i));
+            }
+        }
+        return extra;
+    }
+
+    private static String rawValue(String line) {
+        String trimmed = line.trim();
+        int colon = trimmed.indexOf(':');
+        return colon < 0 ? "" : trimmed.substring(colon + 1).trim();
     }
 
     private static Map<String, String> declaredEntries(Entry entry) {
