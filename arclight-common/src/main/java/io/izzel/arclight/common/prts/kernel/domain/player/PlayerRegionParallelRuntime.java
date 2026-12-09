@@ -581,20 +581,32 @@ public final class PlayerRegionParallelRuntime {
             || org.bukkit.event.entity.EntityRegainHealthEvent.getHandlerList().getRegisteredListeners().length > 0;
     }
 
+    /** Completed off-host parallel ServerPlayer entity-tick wave awaiting deterministic host flush. */
+    public static final class PreparedPlayerWave {
+        private final List<ServerPlayer> players;
+        private final OwnerWorkerSideEffects[] sideEffects;
+        private final Throwable[] failures;
+
+        PreparedPlayerWave(List<ServerPlayer> players, OwnerWorkerSideEffects[] sideEffects,
+                           Throwable[] failures) {
+            this.players = players;
+            this.sideEffects = sideEffects;
+            this.failures = failures;
+        }
+
+        public List<ServerPlayer> players() {
+            return this.players;
+        }
+    }
+
     /** Executes eligible ServerPlayer entity-list ticks concurrently across spatially disjoint
-     * 32x32 player clusters on WorkerPool, flushing deferred side effects in ascending order. */
-    public static void runParallelPlayerEntityTicks(List<ServerPlayer> players,
-                                                    Consumer<ServerPlayer> serialTick) {
+     * 32x32 player clusters on WorkerPool without flushing side effects yet, allowing multi-world
+     * ticks to overlap player entity waves across dimensions before host-thread flush. */
+    public static PreparedPlayerWave prepareParallelPlayerEntityTicks(List<ServerPlayer> players) {
         int n = players.size();
         WorkerPool pool = SharedRuntime.shared().pool();
         if (n < 2 || pool == null || !pool.accepting() || pool.count() < 2) {
-            for (int i = 0; i < n; i++) {
-                ServerPlayer sp = players.get(i);
-                if (!sp.isRemoved()) {
-                    serialTick.accept(sp);
-                }
-            }
-            return;
+            return null;
         }
         long[] worldIds = new long[n];
         int[] cellXs = new int[n];
@@ -619,8 +631,17 @@ public final class PlayerRegionParallelRuntime {
                 }
             }
         });
+        return new PreparedPlayerWave(players, sideEffects, failures);
+    }
 
-        for (int i = 0; i < n; i++) {
+    /** Flushes a pre-computed parallel ServerPlayer entity-tick wave on the primary server thread
+     * in ascending player order, falling back to serialTick for any player that threw off-host. */
+    public static void finishPreparedPlayerEntityTicks(PreparedPlayerWave wave,
+                                                       Consumer<ServerPlayer> serialTick) {
+        List<ServerPlayer> players = wave.players;
+        OwnerWorkerSideEffects[] sideEffects = wave.sideEffects;
+        Throwable[] failures = wave.failures;
+        for (int i = 0, n = players.size(); i < n; i++) {
             if (sideEffects[i] != null) {
                 sideEffects[i].flushOnServerThread();
             }
@@ -631,6 +652,23 @@ public final class PlayerRegionParallelRuntime {
                 }
             }
         }
+    }
+
+    /** Executes eligible ServerPlayer entity-list ticks concurrently across spatially disjoint
+     * 32x32 player clusters on WorkerPool, flushing deferred side effects in ascending order. */
+    public static void runParallelPlayerEntityTicks(List<ServerPlayer> players,
+                                                    Consumer<ServerPlayer> serialTick) {
+        PreparedPlayerWave wave = prepareParallelPlayerEntityTicks(players);
+        if (wave == null) {
+            for (int i = 0, n = players.size(); i < n; i++) {
+                ServerPlayer sp = players.get(i);
+                if (!sp.isRemoved()) {
+                    serialTick.accept(sp);
+                }
+            }
+            return;
+        }
+        finishPreparedPlayerEntityTicks(wave, serialTick);
     }
 
     private static OwnerWorkerSideEffects runPlayerEntityTickOnWorker(ServerPlayer player,
@@ -792,14 +830,20 @@ public final class PlayerRegionParallelRuntime {
         for (int w = 0; w < workers; w++) {
             WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
                 int doneLocal = 0;
-                int s;
-                while ((s = cursor.getAndIncrement()) < slices) {
-                    int from = s * step;
-                    task.run(from, Math.min(count, from + step));
-                    doneLocal++;
-                }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
+                try {
+                    int s;
+                    while ((s = cursor.getAndIncrement()) < slices) {
+                        int from = s * step;
+                        try {
+                            task.run(from, Math.min(count, from + step));
+                        } finally {
+                            doneLocal++;
+                        }
+                    }
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        waveDone.complete(null);
+                    }
                 }
             }, NO_CANCEL);
             if (handle != null) {
@@ -812,14 +856,20 @@ public final class PlayerRegionParallelRuntime {
         }
         if (!primary) {
             int doneLocal = 0;
-            int s;
-            while ((s = cursor.getAndIncrement()) < slices) {
-                int from = s * step;
-                task.run(from, Math.min(count, from + step));
-                doneLocal++;
-            }
-            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                waveDone.complete(null);
+            try {
+                int s;
+                while ((s = cursor.getAndIncrement()) < slices) {
+                    int from = s * step;
+                    try {
+                        task.run(from, Math.min(count, from + step));
+                    } finally {
+                        doneLocal++;
+                    }
+                }
+            } finally {
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    waveDone.complete(null);
+                }
             }
         }
         int spins = 0;

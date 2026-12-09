@@ -745,15 +745,17 @@ public final class WorkerPool {
     }
 
     private static final long ADAPTIVE_SPIN_NANOS = 300_000L;
-    private static final long OVERSUBSCRIBED_SPIN_NANOS = 60_000L;
+    private static final long WIDE_POOL_SPIN_NANOS = 15_000L;
+    private static final long OVERSUBSCRIBED_SPIN_NANOS = 10_000L;
 
-    /** Computes worker spin budget in nanoseconds, backing off when workers approach host core count. */
+    /** Computes worker spin budget in nanoseconds, backing off on wide pools so idle workers yield
+     * SMT sibling cores promptly instead of burning cycles polling the shared semaphore. */
     public static long spinBudgetNanos(int workerCount, int availableProcessors) {
         int headroomThreshold = Math.max(2, availableProcessors - 2);
         if (workerCount >= headroomThreshold) {
             return OVERSUBSCRIBED_SPIN_NANOS;
         }
-        return workerCount >= 12 ? 100_000L : ADAPTIVE_SPIN_NANOS;
+        return workerCount >= 12 ? WIDE_POOL_SPIN_NANOS : ADAPTIVE_SPIN_NANOS;
     }
 
     private void work() {
@@ -765,13 +767,14 @@ public final class WorkerPool {
             boolean acquired = signals.availablePermits() > 0 && signals.tryAcquire();
             if (!acquired && recentlyActive) {
                 long spinDeadline = System.nanoTime() + spinBudget;
+                int iter = 0;
                 while (!shuttingDown.get()) {
                     Thread.onSpinWait();
                     if (signals.availablePermits() > 0 && signals.tryAcquire()) {
                         acquired = true;
                         break;
                     }
-                    if (System.nanoTime() >= spinDeadline) {
+                    if ((++iter & 31) == 0 && System.nanoTime() >= spinDeadline) {
                         break;
                     }
                 }

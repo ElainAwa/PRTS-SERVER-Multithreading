@@ -271,7 +271,7 @@ public final class TickParallelRuntime {
     private static final int FLUID_ISLAND_MERGE_RADIUS = 1;
     private static final int BLOCK_ISLAND_MERGE_RADIUS = 3;
     private static final int RANDOM_TICK_COLORS = 9;
-    private static final int MIN_COLOR_PARALLEL_CHUNKS = 4;
+    private static final int MIN_COLOR_PARALLEL_CHUNKS = 12;
 
     private static volatile java.util.function.BooleanSupplier CREATE_FLUID_SOURCE_PROBE = () -> true;
 
@@ -301,7 +301,7 @@ public final class TickParallelRuntime {
     private static final ThreadLocal<Scope> FALLBACK_SCOPE = new ThreadLocal<>();
     private static final ThreadLocal<RandomTickBatch> ACTIVE_RANDOM_BATCH = new ThreadLocal<>();
     private static final ConcurrentHashMap<String, SharedBlockMutex> WORLD_MUTEXES = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, ConcurrentHashMap<Long, SharedStream>> RANDOM_STREAMS =
+    private static final ConcurrentHashMap<String, io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<SharedStream>> RANDOM_STREAMS =
         new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RedstoneWavefront> WAVEFRONTS = new ConcurrentHashMap<>();
 
@@ -565,14 +565,20 @@ public final class TickParallelRuntime {
         for (int w = 0; w < workers; w++) {
             WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
                 int doneLocal = 0;
-                int idx;
-                while ((idx = cursor.getAndIncrement()) < islandCount) {
-                    runIslandOnWorker(level, worldId, business, finalIslands.get(idx), scopes[idx],
-                        ticker, failures, idx);
-                    doneLocal++;
-                }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
+                try {
+                    int idx;
+                    while ((idx = cursor.getAndIncrement()) < islandCount) {
+                        try {
+                            runIslandOnWorker(level, worldId, business, finalIslands.get(idx), scopes[idx],
+                                ticker, failures, idx);
+                        } finally {
+                            doneLocal++;
+                        }
+                    }
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        waveDone.complete(null);
+                    }
                 }
             }, NO_CANCEL);
             if (h != null) {
@@ -722,14 +728,20 @@ public final class TickParallelRuntime {
                 for (int w = 0; w < workers; w++) {
                     WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
                         int doneLocal = 0;
-                        int idx;
-                        while ((idx = cursor.getAndIncrement()) < islandCount) {
-                            runIslandOnWorker(level, worldId, "fluid_tick", finalBorder.get(idx),
-                                scopes[idx], ticker, failures, idx);
-                            doneLocal++;
-                        }
-                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                            waveDone.complete(null);
+                        try {
+                            int idx;
+                            while ((idx = cursor.getAndIncrement()) < islandCount) {
+                                try {
+                                    runIslandOnWorker(level, worldId, "fluid_tick", finalBorder.get(idx),
+                                        scopes[idx], ticker, failures, idx);
+                                } finally {
+                                    doneLocal++;
+                                }
+                            }
+                        } finally {
+                            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                                waveDone.complete(null);
+                            }
                         }
                     }, NO_CANCEL);
                     if (h != null) {
@@ -851,14 +863,20 @@ public final class TickParallelRuntime {
             for (int w = 0; w < workers; w++) {
                 WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
                     int doneLocal = 0;
-                    int slot;
-                    while ((slot = cursor.getAndIncrement()) < chunkCount) {
-                        runIslandOnWorker(level, worldId, "fluid_tick", passIslands[slot],
-                            scopes[slot], ticker, failures, slot);
-                        doneLocal++;
-                    }
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
+                    try {
+                        int slot;
+                        while ((slot = cursor.getAndIncrement()) < chunkCount) {
+                            try {
+                                runIslandOnWorker(level, worldId, "fluid_tick", passIslands[slot],
+                                    scopes[slot], ticker, failures, slot);
+                            } finally {
+                                doneLocal++;
+                            }
+                        }
+                    } finally {
+                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                            waveDone.complete(null);
+                        }
                     }
                 }, NO_CANCEL);
                 if (h != null) {
@@ -972,7 +990,111 @@ public final class TickParallelRuntime {
         return true;
     }
 
-    /** Flushes the active random-tick batch via two-stage parallel sampling + 16-color disjoint waves. */
+    /** Handle for an asynchronously launched read-only random-tick sampling wave overlapped with NaturalSpawner. */
+    public static final class PreparedRandomBatch {
+        final ServerLevel level;
+        final String worldId;
+        final ChunkSample[] samples;
+        final int count;
+        final CompletableFuture<Void> samplingDone;
+
+        PreparedRandomBatch(ServerLevel level, String worldId, ChunkSample[] samples, int count,
+                            CompletableFuture<Void> samplingDone) {
+            this.level = level;
+            this.worldId = worldId;
+            this.samples = samples;
+            this.count = count;
+            this.samplingDone = samplingDone;
+        }
+    }
+
+    /** Launches the read-only random-tick sampling pass asynchronously so it overlaps with
+     * NaturalSpawner.finishSpawnBatch before the 9-color mutation waves run. */
+    public static PreparedRandomBatch startRandomTickSamplingAsync(ServerLevel level) {
+        RandomTickBatch batch = ACTIVE_RANDOM_BATCH.get();
+        if (batch == null || batch.level != level) {
+            return null;
+        }
+        List<LevelChunk> chunks = batch.chunks;
+        int count = chunks.size();
+        int speed = batch.randomTickSpeed;
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (count < MIN_PARALLEL_RANDOM_CHUNKS || speed <= 0 || pool == null
+            || !pool.accepting() || pool.count() <= 4) {
+            return null;
+        }
+        ACTIVE_RANDOM_BATCH.remove();
+        LevelChunk[] chunkArr = chunks.toArray(new LevelChunk[count]);
+        String worldId = level.dimension().location().toString();
+        long seed = level.getSeed();
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<SharedStream> worldStreams =
+            RANDOM_STREAMS.computeIfAbsent(worldId,
+                ignored -> new io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<>());
+        boolean raining = level.isRaining();
+        boolean thundering = raining && level.isThundering();
+        int thunderChance = thunderChanceOf(level);
+        ChunkSample[] samples = new ChunkSample[count];
+        FluidState emptyFluid = net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
+
+        int grain = 64;
+        int totalSlices = (count + grain - 1) / grain;
+        AtomicInteger cursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(totalSlices);
+        CompletableFuture<Void> samplingDone = new CompletableFuture<>();
+        int workers = Math.min(Math.max(1, pool.count() / 3), totalSlices);
+        int submitted = 0;
+        for (int w = 0; w < workers; w++) {
+            WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
+                int doneLocal = 0;
+                int s;
+                while ((s = cursor.getAndIncrement()) < totalSlices) {
+                    int from = s * grain;
+                    int to = Math.min(count, from + grain);
+                    for (int i = from; i < to; i++) {
+                        ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
+                            raining, thundering, thunderChance, emptyFluid);
+                        if (hit != null) {
+                            samples[i] = hit;
+                        }
+                    }
+                    doneLocal++;
+                }
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    samplingDone.complete(null);
+                }
+            }, NO_CANCEL);
+            if (h != null) {
+                submitted++;
+            }
+        }
+        if (submitted == 0) {
+            for (int i = 0; i < count; i++) {
+                ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
+                    raining, thundering, thunderChance, emptyFluid);
+                if (hit != null) {
+                    samples[i] = hit;
+                }
+            }
+            samplingDone.complete(null);
+        }
+        return new PreparedRandomBatch(level, worldId, samples, count, samplingDone);
+    }
+
+    /** Joins an overlapping random-tick sampling wave and executes the 9-color disjoint mutation waves. */
+    public static void finishPreparedRandomTickBatch(ServerLevel level, PreparedRandomBatch prepared) {
+        if (prepared == null || prepared.level != level) {
+            return;
+        }
+        if (!prepared.samplingDone.isDone()) {
+            pumpHostUntilDone(prepared.samplingDone);
+        } else {
+            prepared.samplingDone.join();
+        }
+        WorkerPool pool = SharedRuntime.shared().pool();
+        executeSampledRandomBatch(level, prepared.worldId, prepared.samples, prepared.count, pool);
+    }
+
+    /** Flushes the active random-tick batch via two-stage parallel sampling + 9-color disjoint waves. */
     public static void finishRandomTickBatch(ServerLevel level) {
         RandomTickBatch batch = ACTIVE_RANDOM_BATCH.get();
         if (batch == null || batch.level != level) {
@@ -996,8 +1118,9 @@ public final class TickParallelRuntime {
 
         String worldId = level.dimension().location().toString();
         long seed = level.getSeed();
-        ConcurrentHashMap<Long, SharedStream> worldStreams =
-            RANDOM_STREAMS.computeIfAbsent(worldId, ignored -> new ConcurrentHashMap<>());
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<SharedStream> worldStreams =
+            RANDOM_STREAMS.computeIfAbsent(worldId,
+                ignored -> new io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<>());
         boolean raining = level.isRaining();
         boolean thundering = raining && level.isThundering();
         int thunderChance = thunderChanceOf(level);
@@ -1014,6 +1137,11 @@ public final class TickParallelRuntime {
                 }
             }
         });
+        executeSampledRandomBatch(level, worldId, samples, count, pool);
+    }
+
+    private static void executeSampledRandomBatch(ServerLevel level, String worldId,
+                                                  ChunkSample[] samples, int count, WorkerPool pool) {
 
         @SuppressWarnings("unchecked")
         List<ChunkSample>[] colorBuckets = new List[RANDOM_TICK_COLORS];
@@ -1086,14 +1214,20 @@ public final class TickParallelRuntime {
                 for (int w = 0; w < workers; w++) {
                     WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
                         int doneLocal = 0;
-                        int idx;
-                        while ((idx = cursor.getAndAdd(1)) < bSize) {
-                            runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
-                                failures, idx);
-                            doneLocal++;
-                        }
-                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                            waveDone.complete(null);
+                        try {
+                            int idx;
+                            while ((idx = cursor.getAndAdd(1)) < bSize) {
+                                try {
+                                    runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
+                                        failures, idx);
+                                } finally {
+                                    doneLocal++;
+                                }
+                            }
+                        } finally {
+                            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                                waveDone.complete(null);
+                            }
                         }
                     }, NO_CANCEL);
                     if (h != null) {
@@ -1130,16 +1264,17 @@ public final class TickParallelRuntime {
         RANDOM_HITS_PARALLEL.addAndGet(parallelHitsTotal);
     }
 
-    private static ChunkSample sampleChunk(LevelChunk chunk, ConcurrentHashMap<Long, SharedStream> streams,
-                                           long seed, String worldId, int speed, boolean raining,
-                                           boolean thundering, int thunderChance, FluidState emptyFluid) {
+    private static ChunkSample sampleChunk(
+            LevelChunk chunk,
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<SharedStream> streams,
+            long seed, String worldId, int speed, boolean raining,
+            boolean thundering, int thunderChance, FluidState emptyFluid) {
         ChunkPos cp = chunk.getPos();
         long chunkKey = cp.toLong();
-        long mixedKey = it.unimi.dsi.fastutil.HashCommon.mix(chunkKey);
-        SharedStream rng = streams.get(mixedKey);
+        SharedStream rng = streams.get(chunkKey);
         if (rng == null) {
-            rng = streams.computeIfAbsent(mixedKey,
-                k -> new SharedStream(StreamKey.of(seed, worldId, worldId, "random_tick", chunkKey)));
+            rng = streams.computeIfAbsent(chunkKey,
+                () -> new SharedStream(StreamKey.of(seed, worldId, worldId, "random_tick", chunkKey)));
         }
         int minX = cp.getMinBlockX();
         int minZ = cp.getMinBlockZ();

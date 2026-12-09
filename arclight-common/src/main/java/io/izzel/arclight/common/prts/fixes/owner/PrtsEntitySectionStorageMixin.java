@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectFunction;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -22,12 +23,10 @@ import org.spongepowered.asm.mixin.Unique;
 
 import javax.annotation.Nullable;
 import java.util.Arrays;
-import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
-/** Lock-free EntitySectionStorage reads backed by a ConcurrentHashMap and volatile sorted ID array synced on section mutations. */
+/** Lock-free primitive-long EntitySectionStorage reads backed by sharded copy-on-write tables. */
 @Mixin(EntitySectionStorage.class)
 public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
 
@@ -48,24 +47,12 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
     private LongSortedSet sectionIds;
 
     @Unique
-    private static final long PRTS_FIB_MIX = 0x9E3779B97F4A7C15L;
+    private final ConcurrentLongObjectMap<EntitySection<T>> prts$sections =
+        new ConcurrentLongObjectMap<>();
 
     @Unique
-    private static long prts$mix(long raw) {
-        return raw * PRTS_FIB_MIX;
-    }
-
-    @Unique
-    private final ConcurrentHashMap<Long, EntitySection<T>> prts$sections =
-        new ConcurrentHashMap<>();
-
-    @Unique
-    private final ConcurrentHashMap<Long, long[]> prts$chunkSectionIds =
-        new ConcurrentHashMap<>();
-
-    @Unique
-    private final ConcurrentHashMap<Long, EntitySection<T>[]> prts$chunkSections =
-        new ConcurrentHashMap<>();
+    private final ConcurrentLongObjectMap<ConcurrentLongObjectMap.SectionBucket<EntitySection<T>>> prts$chunkBuckets =
+        new ConcurrentLongObjectMap<>();
 
     @Unique
     private volatile long[] prts$sortedIds = new long[0];
@@ -97,7 +84,7 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
         long[] ids = this.sectionIds.toLongArray();
         EntitySection<T>[] secs = new EntitySection[ids.length];
         for (int i = 0; i < ids.length; i++) {
-            secs[i] = this.prts$sections.get(prts$mix(ids[i]));
+            secs[i] = this.prts$sections.get(ids[i]);
         }
         this.prts$sortedSections = secs;
         this.prts$sortedIds = ids;
@@ -109,7 +96,7 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
         return pos >= 0 ? pos : -pos - 1;
     }
 
-    /** @author PRTS @reason Lock-free range scan over the volatile sorted section snapshot. */
+    /** @author PRTS @reason Lock-free range scan over sharded primitive-long chunk buckets. */
     @Overwrite
     public void forEachAccessibleNonEmptySection(
             AABB box, AbortableIterationConsumer<EntitySection<T>> consumer) {
@@ -124,21 +111,19 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
         if (spanX > 0L && spanZ > 0L && spanX * spanZ <= 1024L) {
             for (int x = minX; x <= maxX; x++) {
                 for (int z = minZ; z <= maxZ; z++) {
-                    long mixedChunk = prts$mix(ChunkPos.asLong(x, z));
-                    long[] chunkSecs = this.prts$chunkSectionIds.get(mixedChunk);
-                    if (chunkSecs == null) {
+                    ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> bucket =
+                        this.prts$chunkBuckets.get(ChunkPos.asLong(x, z));
+                    if (bucket == null) {
                         continue;
                     }
-                    EntitySection<T>[] chunkArr = this.prts$chunkSections.get(mixedChunk);
-                    boolean alignedArr = chunkArr != null && chunkArr.length == chunkSecs.length;
-                    for (int i = 0; i < chunkSecs.length; i++) {
-                        long sectionKey = chunkSecs[i];
-                        int y = SectionPos.y(sectionKey);
+                    int[] ys = bucket.ys();
+                    EntitySection<T>[] chunkArr = bucket.sections();
+                    for (int i = 0; i < ys.length; i++) {
+                        int y = ys[i];
                         if (y < minY || y > maxY) {
                             continue;
                         }
-                        EntitySection<T> section = alignedArr ? chunkArr[i]
-                            : this.prts$sections.get(prts$mix(sectionKey));
+                        EntitySection<T> section = chunkArr[i];
                         if (section != null && !section.isEmpty() && section.getStatus().isAccessible()
                             && consumer.accept(section).shouldAbort()) {
                             return;
@@ -167,7 +152,7 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
                 int y = SectionPos.y(sectionKey);
                 int z = SectionPos.z(sectionKey);
                 if (y >= minY && y <= maxY && z >= minZ && z <= maxZ) {
-                    EntitySection<T> section = aligned ? secs[idx] : this.prts$sections.get(prts$mix(sectionKey));
+                    EntitySection<T> section = aligned ? secs[idx] : this.prts$sections.get(sectionKey);
                     if (section != null && !section.isEmpty() && section.getStatus().isAccessible()
                         && consumer.accept(section).shouldAbort()) {
                         return;
@@ -181,20 +166,21 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
     /** @author PRTS @reason O(1) lock-free per-chunk section lookup without rebuilding global sortedIds. */
     @Overwrite
     public LongStream getExistingSectionPositionsInChunk(long chunkKey) {
-        long[] ids = this.prts$chunkSectionIds.get(prts$mix(chunkKey));
-        if (ids == null || ids.length == 0) {
+        ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> bucket = this.prts$chunkBuckets.get(chunkKey);
+        if (bucket == null || bucket.ids().length == 0) {
             return LongStream.empty();
         }
-        return Arrays.stream(ids);
+        return Arrays.stream(bucket.ids());
     }
 
-    /** @author PRTS @reason O(1) lock-free per-chunk section lookup via ConcurrentHashMap. */
+    /** @author PRTS @reason O(1) lock-free per-chunk section lookup via primitive-long bucket. */
     @Overwrite
     public Stream<EntitySection<T>> getExistingSectionsInChunk(long chunkKey) {
-        EntitySection<T>[] secs = this.prts$chunkSections.get(prts$mix(chunkKey));
-        if (secs == null || secs.length == 0) {
+        ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> bucket = this.prts$chunkBuckets.get(chunkKey);
+        if (bucket == null || bucket.sections().length == 0) {
             return Stream.empty();
         }
+        EntitySection<T>[] secs = bucket.sections();
         if (secs.length == 1) {
             return Stream.of(secs[0]);
         }
@@ -204,13 +190,12 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
     /** @author PRTS @reason Lock-free fast path with synchronised section creation. */
     @Overwrite
     public EntitySection<T> getOrCreateSection(long sectionKey) {
-        long mixed = prts$mix(sectionKey);
-        EntitySection<T> existing = this.prts$sections.get(mixed);
+        EntitySection<T> existing = this.prts$sections.get(sectionKey);
         if (existing != null) {
             return existing;
         }
         synchronized (this) {
-            existing = this.prts$sections.get(mixed);
+            existing = this.prts$sections.get(sectionKey);
             if (existing != null) {
                 return existing;
             }
@@ -219,7 +204,7 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
             EntitySection<T> created = new EntitySection<>(this.entityClass, visibility);
             this.sections.put(sectionKey, created);
             this.sectionIds.add(sectionKey);
-            this.prts$sections.put(mixed, created);
+            this.prts$sections.put(sectionKey, created);
             this.prts$addChunkSectionId(chunkKey, sectionKey, created);
             this.prts$dirty = true;
             return created;
@@ -229,15 +214,15 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
     @Unique
     @SuppressWarnings("unchecked")
     private void prts$addChunkSectionId(long chunkKey, long sectionKey, EntitySection<T> section) {
-        long mixedChunk = prts$mix(chunkKey);
-        long[] cur = this.prts$chunkSectionIds.get(mixedChunk);
-        EntitySection<T>[] curSecs = this.prts$chunkSections.get(mixedChunk);
-        if (cur == null || cur.length == 0) {
+        ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> curBucket = this.prts$chunkBuckets.get(chunkKey);
+        int y = SectionPos.y(sectionKey);
+        if (curBucket == null || curBucket.ids().length == 0) {
             EntitySection<T>[] secs = new EntitySection[]{section};
-            this.prts$chunkSections.put(mixedChunk, secs);
-            this.prts$chunkSectionIds.put(mixedChunk, new long[]{sectionKey});
+            this.prts$chunkBuckets.put(chunkKey,
+                new ConcurrentLongObjectMap.SectionBucket<>(new long[]{sectionKey}, new int[]{y}, secs));
             return;
         }
+        long[] cur = curBucket.ids();
         int pos = Arrays.binarySearch(cur, sectionKey);
         if (pos >= 0) {
             return;
@@ -247,59 +232,56 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
         System.arraycopy(cur, 0, nextKeys, 0, ins);
         nextKeys[ins] = sectionKey;
         System.arraycopy(cur, ins, nextKeys, ins + 1, cur.length - ins);
+        int[] curYs = curBucket.ys();
+        int[] nextYs = new int[cur.length + 1];
+        System.arraycopy(curYs, 0, nextYs, 0, ins);
+        nextYs[ins] = y;
+        System.arraycopy(curYs, ins, nextYs, ins + 1, cur.length - ins);
+        EntitySection<T>[] curSecs = curBucket.sections();
         EntitySection<T>[] nextSecs = new EntitySection[cur.length + 1];
-        if (curSecs != null && curSecs.length == cur.length) {
-            System.arraycopy(curSecs, 0, nextSecs, 0, ins);
-            nextSecs[ins] = section;
-            System.arraycopy(curSecs, ins, nextSecs, ins + 1, cur.length - ins);
-        } else {
-            for (int i = 0; i < nextKeys.length; i++) {
-                nextSecs[i] = i == ins ? section : this.prts$sections.get(prts$mix(nextKeys[i]));
-            }
-        }
-        this.prts$chunkSections.put(mixedChunk, nextSecs);
-        this.prts$chunkSectionIds.put(mixedChunk, nextKeys);
+        System.arraycopy(curSecs, 0, nextSecs, 0, ins);
+        nextSecs[ins] = section;
+        System.arraycopy(curSecs, ins, nextSecs, ins + 1, cur.length - ins);
+        this.prts$chunkBuckets.put(chunkKey,
+            new ConcurrentLongObjectMap.SectionBucket<>(nextKeys, nextYs, nextSecs));
     }
 
     @Unique
     @SuppressWarnings("unchecked")
     private void prts$removeChunkSectionId(long chunkKey, long sectionKey) {
-        long mixedChunk = prts$mix(chunkKey);
-        long[] cur = this.prts$chunkSectionIds.get(mixedChunk);
-        if (cur == null) {
+        ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> curBucket = this.prts$chunkBuckets.get(chunkKey);
+        if (curBucket == null) {
             return;
         }
+        long[] cur = curBucket.ids();
         int pos = Arrays.binarySearch(cur, sectionKey);
         if (pos < 0) {
             return;
         }
         if (cur.length == 1) {
-            this.prts$chunkSectionIds.remove(mixedChunk);
-            this.prts$chunkSections.remove(mixedChunk);
+            this.prts$chunkBuckets.remove(chunkKey);
             return;
         }
         long[] nextKeys = new long[cur.length - 1];
         System.arraycopy(cur, 0, nextKeys, 0, pos);
         System.arraycopy(cur, pos + 1, nextKeys, pos, cur.length - pos - 1);
-        EntitySection<T>[] curSecs = this.prts$chunkSections.get(mixedChunk);
+        int[] curYs = curBucket.ys();
+        int[] nextYs = new int[cur.length - 1];
+        System.arraycopy(curYs, 0, nextYs, 0, pos);
+        System.arraycopy(curYs, pos + 1, nextYs, pos, cur.length - pos - 1);
+        EntitySection<T>[] curSecs = curBucket.sections();
         EntitySection<T>[] nextSecs = new EntitySection[cur.length - 1];
-        if (curSecs != null && curSecs.length == cur.length) {
-            System.arraycopy(curSecs, 0, nextSecs, 0, pos);
-            System.arraycopy(curSecs, pos + 1, nextSecs, pos, cur.length - pos - 1);
-        } else {
-            for (int i = 0; i < nextKeys.length; i++) {
-                nextSecs[i] = this.prts$sections.get(prts$mix(nextKeys[i]));
-            }
-        }
-        this.prts$chunkSections.put(mixedChunk, nextSecs);
-        this.prts$chunkSectionIds.put(mixedChunk, nextKeys);
+        System.arraycopy(curSecs, 0, nextSecs, 0, pos);
+        System.arraycopy(curSecs, pos + 1, nextSecs, pos, cur.length - pos - 1);
+        this.prts$chunkBuckets.put(chunkKey,
+            new ConcurrentLongObjectMap.SectionBucket<>(nextKeys, nextYs, nextSecs));
     }
 
     /** @author PRTS @reason Lock-free section lookup. */
     @Overwrite
     @Nullable
     public EntitySection<T> getSection(long sectionKey) {
-        return this.prts$sections.get(prts$mix(sectionKey));
+        return this.prts$sections.get(sectionKey);
     }
 
     /** @author PRTS @reason Read existing chunk keys from the volatile snapshot without racing mutations. */
@@ -318,7 +300,7 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
     @Overwrite
     public synchronized void remove(long sectionKey) {
         this.sections.remove(sectionKey);
-        this.prts$sections.remove(prts$mix(sectionKey));
+        this.prts$sections.remove(sectionKey);
         this.prts$removeChunkSectionId(ChunkPos.asLong(SectionPos.x(sectionKey), SectionPos.z(sectionKey)),
             sectionKey);
         if (this.sectionIds.remove(sectionKey)) {
@@ -326,7 +308,7 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
         }
     }
 
-    /** @author PRTS @reason Read count lock-free from ConcurrentHashMap. */
+    /** @author PRTS @reason Read count lock-free from primitive-long map. */
     @Overwrite
     public int count() {
         return this.prts$sections.size();

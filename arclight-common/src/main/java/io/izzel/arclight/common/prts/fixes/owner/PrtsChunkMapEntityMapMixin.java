@@ -342,6 +342,8 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
         String worldId = this.level.dimension().location().toString();
         net.minecraft.server.level.DistanceManager distanceMgr = this.getDistanceManager();
         ConcurrentLinkedQueue<ChunkMap.TrackedEntity> serialDeferred = new ConcurrentLinkedQueue<>();
+        SpatialTrackerGrid.MovedPlayerGrid movedGrid =
+            SpatialTrackerGrid.MovedPlayerGrid.build(movedArr, movedBx, movedBz, movedCount);
 
         pool.parallelFor(count, 64, (from, to) -> {
             boolean enteredPermit = !OwnerUnitPermit.authorized();
@@ -356,6 +358,7 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             try {
                 long[] rangeKeys = new long[256];
                 byte[] rangeState = new byte[256];
+                ServerPlayer[] outBuf = movedGrid != null ? new ServerPlayer[16] : null;
                 for (int i = from; i < to; i++) {
                     ChunkMap.TrackedEntity tracker = (ChunkMap.TrackedEntity) trackers[i];
                     if (tracker == null) {
@@ -387,12 +390,16 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                     } else if (movedCount > 0) {
                         java.util.Set<net.minecraft.server.network.ServerPlayerConnection> seen =
                             bridge.prts$seenBy();
-                        for (int m = 0; m < movedCount; m++) {
-                            ServerPlayer mp = movedArr[m];
-                            if (mp != entity && ((Math.abs(movedBx[m] - bx) <= checkRange
-                                    && Math.abs(movedBz[m] - bz) <= checkRange)
-                                || seen.contains(mp.connection))) {
-                                tracker.updatePlayer(mp);
+                        if (movedGrid != null) {
+                            movedGrid.updateTracker(tracker, entity, bx, bz, checkRange, seen, outBuf);
+                        } else {
+                            for (int m = 0; m < movedCount; m++) {
+                                ServerPlayer mp = movedArr[m];
+                                if (mp != entity && ((Math.abs(movedBx[m] - bx) <= checkRange
+                                        && Math.abs(movedBz[m] - bz) <= checkRange)
+                                    || seen.contains(mp.connection))) {
+                                    tracker.updatePlayer(mp);
+                                }
                             }
                         }
                     }

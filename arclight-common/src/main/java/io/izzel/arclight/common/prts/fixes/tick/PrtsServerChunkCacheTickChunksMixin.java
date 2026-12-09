@@ -411,8 +411,8 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                             long key = cp.toLong();
                             boolean forced = forcedTickets != null
                                 && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                            boolean canTick = (lvl.isNaturalSpawningAllowed(cp)
-                                && bridge.prts$anyPlayerCloseForSpawning(cp)) || forced;
+                            boolean canTick = (bridge.prts$anyPlayerCloseForSpawning(cp)
+                                && lvl.isNaturalSpawningAllowed(cp)) || forced;
                             if (!canTick) {
                                 continue;
                             }
@@ -439,7 +439,7 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                         long key = cp.toLong();
                         boolean forced = forcedTickets != null
                             && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                        if ((lvl.isNaturalSpawningAllowed(cp) && bridge.prts$anyPlayerCloseForSpawning(cp))
+                        if ((bridge.prts$anyPlayerCloseForSpawning(cp) && lvl.isNaturalSpawningAllowed(cp))
                             || forced) {
                             lc.incrementInhabitedTime(inhabitedDelta);
                             if (spawnChunks != null && border.isWithinBounds(cp)) {
@@ -454,7 +454,6 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                 if ((Object) lvl instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
                     wb.prts$joinPendingFluid();
                 }
-                this.prts$joinPendingTracker();
                 if (spawnChunks != null) {
                     int offset = Math.floorMod((int) (worldGameTime * 2654435761L), total);
                     for (int k = 0; k < total; k++) {
@@ -481,15 +480,27 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                 if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
                     wb.prts$joinPendingFluid();
                 }
-                this.prts$joinPendingTracker();
             }
+            TickParallelRuntime.PreparedRandomBatch randPrep =
+                TickParallelRuntime.startRandomTickSamplingAsync(this.level);
             NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
-            TickParallelRuntime.finishRandomTickBatch(this.level);
+            if (randPrep != null) {
+                TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
+            } else {
+                TickParallelRuntime.finishRandomTickBatch(this.level);
+            }
+            this.prts$joinPendingTracker();
             return;
         }
-        this.prts$joinPendingTracker();
+        TickParallelRuntime.PreparedRandomBatch randPrep =
+            TickParallelRuntime.startRandomTickSamplingAsync(this.level);
         NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
-        TickParallelRuntime.finishRandomTickBatch(this.level);
+        if (randPrep != null) {
+            TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
+        } else {
+            TickParallelRuntime.finishRandomTickBatch(this.level);
+        }
+        this.prts$joinPendingTracker();
     }
 
     @Unique

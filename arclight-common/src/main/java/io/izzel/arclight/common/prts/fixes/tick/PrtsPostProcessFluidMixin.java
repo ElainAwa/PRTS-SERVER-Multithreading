@@ -19,7 +19,7 @@ public abstract class PrtsPostProcessFluidMixin {
     @Redirect(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/material/FluidState;tick(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V"))
     private void prts$schedulePostProcessFluid(FluidState fluidState, Level level, BlockPos pos) {
-        if (KernelSettings.entityParallel() && level instanceof ServerLevel) {
+        if (KernelSettings.entityParallelFast() && level instanceof ServerLevel) {
             level.scheduleTick(pos, fluidState.getType(), 0);
             return;
         }

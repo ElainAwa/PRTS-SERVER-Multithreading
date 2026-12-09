@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.pipeline;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap;
 import io.izzel.arclight.common.prts.kernel.domain.light.LightStorageBridge;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongIterator;
@@ -18,12 +21,9 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import java.util.concurrent.ConcurrentHashMap;
-
-/** Publishes SkyLightSectionStorage column top-sections incrementally into a lock-free map so
- * SkyLightSectionStorage.getLightValue(..., false) reads without cloning topSections on swaps. */
+/** Publishes SkyLightSectionStorage column top-sections incrementally into a primitive-long map so
+ * SkyLightSectionStorage.getLightValue(..., false) reads without cloning topSections or boxing. */
 @Mixin(SkyLightSectionStorage.class)
 @SuppressWarnings("rawtypes")
 public abstract class PrtsSkyLightSectionStorageMixin extends LayerLightSectionStorage
@@ -34,7 +34,7 @@ public abstract class PrtsSkyLightSectionStorageMixin extends LayerLightSectionS
     }
 
     @Unique
-    private final ConcurrentHashMap<Long, Integer> prts$visibleTopSections = new ConcurrentHashMap<>(2048);
+    private final ConcurrentLongObjectMap<Integer> prts$visibleTopSections = new ConcurrentLongObjectMap<>(2048);
 
     @Unique
     private final LongOpenHashSet prts$dirtyTopColumns = new LongOpenHashSet(64);
@@ -73,31 +73,28 @@ public abstract class PrtsSkyLightSectionStorageMixin extends LayerLightSectionS
         LongIterator it = this.prts$dirtyTopColumns.iterator();
         while (it.hasNext()) {
             long zeroNode = it.nextLong();
-            long key = LightStorageBridge.mixKey(zeroNode);
             if (topMap.containsKey(zeroNode)) {
-                this.prts$visibleTopSections.put(key, topMap.get(zeroNode));
+                this.prts$visibleTopSections.put(zeroNode, topMap.get(zeroNode));
             } else {
-                this.prts$visibleTopSections.remove(key);
+                this.prts$visibleTopSections.remove(zeroNode);
             }
         }
         this.prts$dirtyTopColumns.clear();
     }
 
-    @Inject(method = "getLightValue(JZ)I", at = @At("HEAD"), cancellable = true)
-    private void prts$fastVisibleSkyLightValue(long blockPos, boolean cached,
-                                               CallbackInfoReturnable<Integer> cir) {
+    @WrapMethod(method = "getLightValue(JZ)I")
+    private int prts$fastVisibleSkyLightValue(long blockPos, boolean cached,
+                                              Operation<Integer> original) {
         if (cached || !KernelSettings.chunkParallelFast()) {
-            return;
+            return original.call(blockPos, cached);
         }
         long sectionPos = SectionPos.blockToSection(blockPos);
         int sectionY = SectionPos.y(sectionPos);
         int lowestY = this.prts$visibleLowestY;
-        Integer topObj = this.prts$visibleTopSections.get(
-            LightStorageBridge.mixKey(SectionPos.getZeroNode(sectionPos)));
+        Integer topObj = this.prts$visibleTopSections.get(SectionPos.getZeroNode(sectionPos));
         int topY = topObj != null ? topObj.intValue() : lowestY;
         if (topY == lowestY || sectionY >= topY) {
-            cir.setReturnValue(15);
-            return;
+            return 15;
         }
         DataLayer layer = this.prts$getVisibleLayer(sectionPos);
         if (layer == null) {
@@ -105,16 +102,15 @@ public abstract class PrtsSkyLightSectionStorageMixin extends LayerLightSectionS
             while (layer == null) {
                 sectionY++;
                 if (sectionY >= topY) {
-                    cir.setReturnValue(15);
-                    return;
+                    return 15;
                 }
                 sectionPos = SectionPos.offset(sectionPos, Direction.UP);
                 layer = this.prts$getVisibleLayer(sectionPos);
             }
         }
-        cir.setReturnValue(layer.get(
+        return layer.get(
             SectionPos.sectionRelative(BlockPos.getX(blockPos)),
             SectionPos.sectionRelative(BlockPos.getY(blockPos)),
-            SectionPos.sectionRelative(BlockPos.getZ(blockPos))));
+            SectionPos.sectionRelative(BlockPos.getZ(blockPos)));
     }
 }

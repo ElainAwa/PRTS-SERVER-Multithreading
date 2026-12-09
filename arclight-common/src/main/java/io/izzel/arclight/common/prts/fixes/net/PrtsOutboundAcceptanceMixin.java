@@ -72,7 +72,7 @@ public abstract class PrtsOutboundAcceptanceMixin implements PlayerRegionParalle
         at = @At(value = "INVOKE", target =
             "Lio/netty/channel/Channel;writeAndFlush(Ljava/lang/Object;)Lio/netty/channel/ChannelFuture;"))
     private ChannelFuture prts$writeAndFlush(Channel instance, Object message, Operation<ChannelFuture> original) {
-        if (!OutboundAcceptance.enabled() && KernelSettings.entityParallel()
+        if (!OutboundAcceptance.enabled() && KernelSettings.entityParallelFast()
             && prts$isCoalesceableBroadcast(message)
             && instance != null && instance.isActive()) {
             if (!this.prts$flushDirty.get()) {

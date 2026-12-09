@@ -71,12 +71,16 @@ public final class RegionEntityBatchRuntime {
         final Throwable[] failures;
         final Entity[] serialArr;
         final int serialCount;
+        final io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.PreparedPlayerWave
+            preparedPlayerWave;
 
         PreparedWave(int serverTick, Entity[] parallelArr, int parallelCount,
                      int inactiveParallelCount,
                      OwnerWorkerSideEffects[] sideEffects, AtomicLongArray fxBits,
                      AtomicBoolean anyPortal, AtomicBoolean anyFailure, Throwable[] failures,
-                     Entity[] serialArr, int serialCount) {
+                     Entity[] serialArr, int serialCount,
+                     io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.PreparedPlayerWave
+                         preparedPlayerWave) {
             this.serverTick = serverTick;
             this.parallelArr = parallelArr;
             this.parallelCount = parallelCount;
@@ -88,6 +92,7 @@ public final class RegionEntityBatchRuntime {
             this.failures = failures;
             this.serialArr = serialArr;
             this.serialCount = serialCount;
+            this.preparedPlayerWave = preparedPlayerWave;
         }
     }
 
@@ -239,8 +244,8 @@ public final class RegionEntityBatchRuntime {
             long[] cacheKeys = slotCacheKeys[slot];
             byte[] cacheState = slotCacheState[slot];
             if (cacheKeys == null) {
-                cacheKeys = new long[2048];
-                cacheState = new byte[2048];
+                cacheKeys = new long[4096];
+                cacheState = new byte[4096];
                 slotCacheKeys[slot] = cacheKeys;
                 slotCacheState[slot] = cacheState;
             }
@@ -261,7 +266,7 @@ public final class RegionEntityBatchRuntime {
                     continue;
                 }
                 long ck = e.chunkPosition().toLong();
-                int idx = (((int) ck) ^ (((int) (ck >>> 32)) * 31)) & 2047;
+                int idx = (int) ((ck * 0x9E3779B97F4A7C15L) >>> 52);
                 boolean inRange;
                 if (cacheKeys[idx] == ck && cacheState[idx] != 0) {
                     inRange = cacheState[idx] == 1;
@@ -367,8 +372,46 @@ public final class RegionEntityBatchRuntime {
             executeParallelWave(level, parallelArr, resetNoAction, pOut, pool, onHostThread,
                 sideEffects, fxBits, anyPortal, anyFailure, failures);
         }
+        io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.PreparedPlayerWave
+            preparedPlayerWave = null;
+        if (!onHostThread && sOut >= 2
+            && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .hasNeoForgePlayerTickPreListeners()
+            && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .hasNeoForgePlayerTickPostListeners()) {
+            boolean foodListeners = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .hasFoodOrRegainListeners();
+            List<net.minecraft.server.level.ServerPlayer> parallelPlayers = null;
+            boolean[] selectedPlayer = null;
+            for (int i = 0; i < sOut; i++) {
+                Entity e = serialArr[i];
+                if (e instanceof net.minecraft.server.level.ServerPlayer sp
+                    && isParallelPlayerEntityTickEligible(sp, foodListeners)) {
+                    if (parallelPlayers == null) {
+                        parallelPlayers = new ArrayList<>(16);
+                        selectedPlayer = new boolean[sOut];
+                    }
+                    parallelPlayers.add(sp);
+                    selectedPlayer[i] = true;
+                }
+            }
+            if (parallelPlayers != null && parallelPlayers.size() >= 2) {
+                preparedPlayerWave = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                    .prepareParallelPlayerEntityTicks(parallelPlayers);
+                if (preparedPlayerWave != null) {
+                    int remOut = 0;
+                    for (int i = 0; i < sOut; i++) {
+                        if (!selectedPlayer[i]) {
+                            serialArr[remOut++] = serialArr[i];
+                        }
+                    }
+                    sOut = remOut;
+                }
+            }
+        }
         return new PreparedWave(serverTick, parallelArr, pOut, inactiveParallelTotal,
-            sideEffects, fxBits, anyPortal, anyFailure, failures, serialArr, sOut);
+            sideEffects, fxBits, anyPortal, anyFailure, failures, serialArr, sOut,
+            preparedPlayerWave);
     }
 
     /** Exact read-only classification matching vanilla Mob.checkDespawn() when difficulty != PEACEFUL
@@ -442,7 +485,17 @@ public final class RegionEntityBatchRuntime {
             }
         }
         int sOut = wave.serialCount;
-        if (sOut > 0) {
+        if (wave.preparedPlayerWave != null) {
+            BATCH_ENTITIES_SERIAL.addAndGet(wave.preparedPlayerWave.players().size() + sOut);
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .finishPreparedPlayerEntityTicks(wave.preparedPlayerWave, vanillaTickAction::accept);
+            for (int i = 0; i < sOut; i++) {
+                Entity e = wave.serialArr[i];
+                if (!e.isRemoved()) {
+                    vanillaTickAction.accept(e);
+                }
+            }
+        } else if (sOut > 0) {
             BATCH_ENTITIES_SERIAL.addAndGet(sOut);
             List<net.minecraft.server.level.ServerPlayer> parallelPlayers = null;
             List<Entity> serialOthers = null;
@@ -497,20 +550,24 @@ public final class RegionEntityBatchRuntime {
             || sp.isPassenger() || sp.isVehicle()
             || sp.isSleeping() || sp.isChangingDimension()
             || sp.portalProcess != null
-            || sp.hurtTime > 0 || sp.isOnFire() || sp.isInLava()
-            || sp.getAirSupply() < sp.getMaxAirSupply()
             || sp.containerMenu != sp.inventoryMenu
             || !((Object) sp.gameMode instanceof io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.GameModeBridge gm
                 && !gm.prts$hasDelayedDestroy())) {
             return false;
         }
-        var food = sp.getFoodData();
-        if (sp.getHealth() <= 0.0F || food.getFoodLevel() <= 0) {
-            return false;
-        }
-        if (foodListeners
-            && (sp.getHealth() < sp.getMaxHealth() || food.getExhaustionLevel() >= 3.5F)) {
-            return false;
+        if (!sp.getAbilities().invulnerable) {
+            if (sp.hurtTime > 0 || sp.isOnFire() || sp.isInLava()
+                || sp.getAirSupply() < sp.getMaxAirSupply()) {
+                return false;
+            }
+            var food = sp.getFoodData();
+            if (sp.getHealth() <= 0.0F || food.getFoodLevel() <= 0) {
+                return false;
+            }
+            if (foodListeners
+                && (sp.getHealth() < sp.getMaxHealth() || food.getExhaustionLevel() >= 3.5F)) {
+                return false;
+            }
         }
         ServerLevel lvl = sp.serverLevel();
         return io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.isParallelEligible(lvl);
@@ -599,13 +656,14 @@ public final class RegionEntityBatchRuntime {
                 }
             }
         }
-        // Cluster remaining independent entities by 2x2-chunk spatial buckets (O(N) counting sort)
-        // so each worker processes co-located entities back-to-back with warm chunk/L2 caches
-        // while side-effect flush order remains strictly ascending by original seat index.
+        // Cluster independent entities by 2x2-chunk spatial buckets with 3-tier LPT priority
+        // (dense >=8 buckets first, medium 3..7 second, sparse 1..2 last) so hot chunks launch
+        // immediately while sparse singletons fill the wave tail cleanly.
         int indepCount = readyCount - insert;
         if (indepCount >= 64) {
             final int buckets = 1024;
             int[] counts = new int[buckets];
+            int[] offsets = new int[buckets];
             int[] scratch = new int[indepCount];
             for (int r = insert; r < readyCount; r++) {
                 Entity e = entities[readyBuf[r]];
@@ -615,14 +673,30 @@ public final class RegionEntityBatchRuntime {
             int acc = 0;
             for (int b = 0; b < buckets; b++) {
                 int c = counts[b];
-                counts[b] = acc;
-                acc += c;
+                if (c >= 8) {
+                    offsets[b] = acc;
+                    acc += c;
+                }
+            }
+            for (int b = 0; b < buckets; b++) {
+                int c = counts[b];
+                if (c >= 3 && c < 8) {
+                    offsets[b] = acc;
+                    acc += c;
+                }
+            }
+            for (int b = 0; b < buckets; b++) {
+                int c = counts[b];
+                if (c > 0 && c < 3) {
+                    offsets[b] = acc;
+                    acc += c;
+                }
             }
             for (int r = insert; r < readyCount; r++) {
                 int idx = readyBuf[r];
                 Entity e = entities[idx];
                 int b = (((e.getBlockX() >> 5) * 31) ^ (e.getBlockZ() >> 5)) & (buckets - 1);
-                scratch[counts[b]++] = idx;
+                scratch[offsets[b]++] = idx;
             }
             System.arraycopy(scratch, 0, readyBuf, insert, indepCount);
         }
@@ -643,13 +717,14 @@ public final class RegionEntityBatchRuntime {
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
         int workerCount = Math.min(pool.count(), Math.max(1, readyCount));
         int submitCount = onHostThread ? workerCount : Math.max(0, workerCount - 1);
-        int bulkClaim = Math.min(32, Math.max(4, readyCount / Math.max(1, workerCount * 4)));
-        int tailThreshold = (readyCount * 4) / 5;
+        int bulkClaim = Math.min(24, Math.max(4, readyCount / Math.max(1, workerCount * 4)));
+        int midThreshold = (readyCount * 3) / 4;
+        int fineThreshold = (readyCount * 92) / 100;
         String worldId = level.dimension().location().toString();
         final int finalReadyCount = readyCount;
 
-        // Zero-parking work-stealing with batched remaining decrements (1 atomic op per slice
-        // instead of per entity) and dynamic bulk->tail claim sizing.
+        // Zero-parking work-stealing with batched remaining decrements and 3-tier dynamic
+        // bulk -> 4 -> 1 claim sizing to flatten wave-tail skew.
         Runnable workerBody = () -> {
             WorkerPool.PrtsWorkerThread wt =
                 Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
@@ -668,7 +743,8 @@ public final class RegionEntityBatchRuntime {
             }
             try {
                 while (true) {
-                    int step = readyCursor.get() < tailThreshold ? bulkClaim : 4;
+                    int curPos = readyCursor.get();
+                    int step = curPos < midThreshold ? bulkClaim : (curPos < fineThreshold ? 4 : 1);
                     int start = readyCursor.getAndAdd(step);
                     if (start >= finalReadyCount) {
                         break;

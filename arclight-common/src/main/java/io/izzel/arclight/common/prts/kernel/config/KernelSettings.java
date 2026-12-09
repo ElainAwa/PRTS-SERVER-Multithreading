@@ -339,6 +339,12 @@ public final class KernelSettings {
         return chunkParallelLive;
     }
 
+    /** Lock-free cached view of {@link #entityParallel()} for per-packet and per-entity hot loops,
+     * refreshed on every config revision change and tick boundary. */
+    public static boolean entityParallelFast() {
+        return entityParallelLive;
+    }
+
     /** Lock-free cached view of whether either the entity or chunk parallel engine is active. */
     public static boolean entityOrChunkParallelFast() {
         return entityParallelLive || chunkParallelLive;

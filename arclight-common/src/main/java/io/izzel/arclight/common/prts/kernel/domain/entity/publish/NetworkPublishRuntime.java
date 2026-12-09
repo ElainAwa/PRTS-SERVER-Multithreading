@@ -33,7 +33,7 @@ public final class NetworkPublishRuntime {
 
     /** Publishes a committed entity snapshot at the tracker broadcast point. */
     public static PublishedSnapshot publishEntity(ServerLevel level, Entity entity) {
-        if (!KernelSettings.entityParallel() || level == null || entity == null) {
+        if (!KernelSettings.entityParallelFast() || level == null || entity == null) {
             return null;
         }
         CompositeWorldIdentity id = identityOf(level, entity);
@@ -72,7 +72,7 @@ public final class NetworkPublishRuntime {
 
     /** Invalidates an entity's publish session generation on disconnect, removal, or dimension change. */
     public static long invalidateSession(ServerLevel level, Entity entity) {
-        if (!KernelSettings.entityParallel() || level == null || entity == null) {
+        if (!KernelSettings.entityParallelFast() || level == null || entity == null) {
             return 0L;
         }
         SESSION_INVALIDATIONS.incrementAndGet();
@@ -81,7 +81,7 @@ public final class NetworkPublishRuntime {
 
     /** Removes a permanently removed entity's snapshot and generation from the publish store. */
     public static void evictRemovedEntity(ServerLevel level, Entity entity) {
-        if (!KernelSettings.entityParallel() || level == null || entity == null) {
+        if (!KernelSettings.entityParallelFast() || level == null || entity == null) {
             return;
         }
         STORE.evict(identityOf(level, entity));

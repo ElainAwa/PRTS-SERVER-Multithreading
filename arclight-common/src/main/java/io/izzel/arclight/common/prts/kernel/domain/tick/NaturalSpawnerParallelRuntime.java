@@ -471,11 +471,21 @@ public final class NaturalSpawnerParallelRuntime {
                 }
             }
         };
+        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        int grain = 16;
+        int totalSlices = (count + grain - 1) / grain;
+        boolean[] failedSlices = new boolean[totalSlices];
         if (!ArclightServer.isPrimaryThread()) {
-            pool.parallelFor(count, 16, sliceRunner);
+            pool.parallelFor(count, grain, (start, end) -> {
+                try {
+                    sliceRunner.run(start, end);
+                } catch (Throwable thrown) {
+                    failedSlices[start / grain] = true;
+                    firstFailure.compareAndSet(null, thrown);
+                }
+            });
         } else {
-            int grain = 16;
-            int totalSlices = (count + grain - 1) / grain;
             java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
             java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(totalSlices);
             CompletableFuture<Void> waveDone = new CompletableFuture<>();
@@ -484,14 +494,23 @@ public final class NaturalSpawnerParallelRuntime {
             for (int w = 0; w < workers; w++) {
                 WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
                     int doneLocal = 0;
-                    int s;
-                    while ((s = cursor.getAndIncrement()) < totalSlices) {
-                        int from = s * grain;
-                        sliceRunner.run(from, Math.min(count, from + grain));
-                        doneLocal++;
-                    }
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
+                    try {
+                        int s;
+                        while ((s = cursor.getAndIncrement()) < totalSlices) {
+                            int from = s * grain;
+                            try {
+                                sliceRunner.run(from, Math.min(count, from + grain));
+                            } catch (Throwable thrown) {
+                                failedSlices[s] = true;
+                                firstFailure.compareAndSet(null, thrown);
+                            } finally {
+                                doneLocal++;
+                            }
+                        }
+                    } finally {
+                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                            waveDone.complete(null);
+                        }
                     }
                 }, NO_CANCEL);
                 if (h != null) {
@@ -512,7 +531,7 @@ public final class NaturalSpawnerParallelRuntime {
                             .drainWorkerSupportQueue(server);
                     }
                     if (!waveDone.isDone()) {
-                        if (onHost || served || ++spins < 32) {
+                        if (served || ++spins < 64) {
                             Thread.onSpinWait();
                         } else {
                             java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
@@ -525,6 +544,22 @@ public final class NaturalSpawnerParallelRuntime {
                     OwnerHostEventDispatch.service();
                     io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                         .drainWorkerSupportQueue(server);
+                }
+            }
+        }
+        Throwable workerFailure = firstFailure.get();
+        if (workerFailure != null) {
+            ArclightServer.LOGGER.warn("Parallel natural spawn slice fell back to serial after worker exception",
+                workerFailure);
+            for (int s = 0; s < totalSlices; s++) {
+                if (!failedSlices[s]) {
+                    continue;
+                }
+                int from = s * grain;
+                int to = Math.min(count, from + grain);
+                for (int i = from; i < to; i++) {
+                    NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
+                        batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
                 }
             }
         }

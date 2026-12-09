@@ -124,22 +124,26 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
             || sp.isPassenger() || sp.isVehicle()
             || sp.isSleeping() || sp.isChangingDimension()
             || sp.portalProcess != null
-            || sp.hurtTime > 0 || sp.isOnFire() || sp.isInLava()
-            || sp.getAirSupply() < sp.getMaxAirSupply()
             || sp.containerMenu != sp.inventoryMenu
             || sp.getY() < sp.serverLevel().getMinBuildHeight() - 32) {
             return false;
         }
-        if (this.clientIsFloating && this.aboveGroundTickCount >= 70) {
+        if (!sp.getAbilities().mayfly && this.clientIsFloating && this.aboveGroundTickCount >= 70) {
             return false;
         }
-        FoodData food = sp.getFoodData();
-        if (sp.getHealth() <= 0.0F || food.getFoodLevel() <= 0) {
-            return false;
-        }
-        if (foodListeners
-            && (sp.getHealth() < sp.getMaxHealth() || food.getExhaustionLevel() >= 3.5F)) {
-            return false;
+        if (!sp.getAbilities().invulnerable) {
+            if (sp.hurtTime > 0 || sp.isOnFire() || sp.isInLava()
+                || sp.getAirSupply() < sp.getMaxAirSupply()) {
+                return false;
+            }
+            FoodData food = sp.getFoodData();
+            if (sp.getHealth() <= 0.0F || food.getFoodLevel() <= 0) {
+                return false;
+            }
+            if (foodListeners
+                && (sp.getHealth() < sp.getMaxHealth() || food.getExhaustionLevel() >= 3.5F)) {
+                return false;
+            }
         }
         ServerLevel level = sp.serverLevel();
         if (!MultiWorldTickRuntime.isParallelEligible(level)) {

@@ -137,10 +137,10 @@ public final class SpatialTrackerGrid {
         return false;
     }
 
-    private final ConcurrentHashMap<Long, CopyOnWriteArrayList<ChunkMap.TrackedEntity>> cells =
-        new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, CopyOnWriteArrayList<ServerPlayer>> playerCells =
-        new ConcurrentHashMap<>();
+    private final ConcurrentLongObjectMap<CopyOnWriteArrayList<ChunkMap.TrackedEntity>> cells =
+        new ConcurrentLongObjectMap<>();
+    private final ConcurrentLongObjectMap<CopyOnWriteArrayList<ServerPlayer>> playerCells =
+        new ConcurrentLongObjectMap<>();
     private final ConcurrentHashMap<Integer, Entry> byId = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<ChunkMap.TrackedEntity> globalTrackers =
         new CopyOnWriteArrayList<>();
@@ -166,9 +166,9 @@ public final class SpatialTrackerGrid {
                 }
             }
         }
-        cells.computeIfAbsent(key, k -> new CopyOnWriteArrayList<>()).add(tracker);
+        cells.computeIfAbsent(key, CopyOnWriteArrayList::new).add(tracker);
         if (entity instanceof ServerPlayer player) {
-            playerCells.computeIfAbsent(pKey, k -> new CopyOnWriteArrayList<>()).add(player);
+            playerCells.computeIfAbsent(pKey, CopyOnWriteArrayList::new).add(player);
         }
         if (global) {
             globalTrackers.add(tracker);
@@ -211,9 +211,9 @@ public final class SpatialTrackerGrid {
         }
         if (newKey != cur.cellKey || newPKey != cur.playerCellKey) {
             removeFromCell(cur.cellKey, cur.playerCellKey, cur.tracker, entity);
-            cells.computeIfAbsent(newKey, k -> new CopyOnWriteArrayList<>()).add(cur.tracker);
+            cells.computeIfAbsent(newKey, CopyOnWriteArrayList::new).add(cur.tracker);
             if (entity instanceof ServerPlayer player) {
-                playerCells.computeIfAbsent(newPKey, k -> new CopyOnWriteArrayList<>()).add(player);
+                playerCells.computeIfAbsent(newPKey, CopyOnWriteArrayList::new).add(player);
             }
         }
         if (nowGlobal && !cur.global) {
@@ -668,5 +668,141 @@ public final class SpatialTrackerGrid {
     private static long playerCellKey(Entity entity) {
         return mixCell(Mth.floor(entity.getX()) >> PLAYER_CELL_SHIFT,
             Mth.floor(entity.getZ()) >> PLAYER_CELL_SHIFT);
+    }
+
+    /** Per-tick primitive 64x64 spatial index over players that moved this tick, turning
+     * ChunkMap's O(entities * movedPlayers) tracking scan into O(local) L1-resident probes. */
+    public static final class MovedPlayerGrid {
+        private final ServerPlayer[] players;
+        private final int[] bx;
+        private final int[] bz;
+        private final int count;
+        private final long[] cellKeys;
+        private final int[] cellHead;
+        private final int[] nextIdx;
+        private final int cellMask;
+        private final int[] idKeys;
+        private final int[] idToIdx;
+        private final int idMask;
+
+        private MovedPlayerGrid(ServerPlayer[] players, int[] bx, int[] bz, int count) {
+            this.players = players;
+            this.bx = bx;
+            this.bz = bz;
+            this.count = count;
+            int cap = Integer.highestOneBit(Math.max(16, count * 2)) << 1;
+            int mask = cap - 1;
+            this.cellMask = mask;
+            this.cellKeys = new long[cap];
+            this.cellHead = new int[cap];
+            this.nextIdx = new int[count];
+            this.idMask = mask;
+            this.idKeys = new int[cap];
+            this.idToIdx = new int[cap];
+            for (int m = 0; m < count; m++) {
+                long ck = ChunkPos.asLong(bx[m] >> CELL_SHIFT, bz[m] >> CELL_SHIFT);
+                int slot = ((int) (ck * FIBONACCI_MIX >>> 32)) & mask;
+                while (cellHead[slot] != 0 && cellKeys[slot] != ck) {
+                    slot = (slot + 1) & mask;
+                }
+                if (cellHead[slot] == 0) {
+                    cellKeys[slot] = ck;
+                }
+                nextIdx[m] = cellHead[slot];
+                cellHead[slot] = m + 1;
+
+                int pid = players[m].getId();
+                int islot = ((pid * 0x9E3779B9) >>> 16) & mask;
+                while (idToIdx[islot] != 0 && idKeys[islot] != pid) {
+                    islot = (islot + 1) & mask;
+                }
+                idKeys[islot] = pid;
+                idToIdx[islot] = m + 1;
+            }
+        }
+
+        public static MovedPlayerGrid build(ServerPlayer[] players, int[] bx, int[] bz, int count) {
+            return count >= 8 ? new MovedPlayerGrid(players, bx, bz, count) : null;
+        }
+
+        private int movedIndexOf(int playerId) {
+            int slot = ((playerId * 0x9E3779B9) >>> 16) & idMask;
+            while (true) {
+                int entry = idToIdx[slot];
+                if (entry == 0) {
+                    return -1;
+                }
+                if (idKeys[slot] == playerId) {
+                    return entry - 1;
+                }
+                slot = (slot + 1) & idMask;
+            }
+        }
+
+        /** Invokes tracker.updatePlayer for every moved player within checkRange or already in seen,
+         * matching the exact set of pairs of a full movedArr scan without CME on seen removal. */
+        public void updateTracker(ChunkMap.TrackedEntity tracker, Entity entity, int ex, int ez,
+                                  int checkRange,
+                                  java.util.Set<net.minecraft.server.network.ServerPlayerConnection> seen,
+                                  ServerPlayer[] outBuf) {
+            int minCx = (ex - checkRange) >> CELL_SHIFT;
+            int maxCx = (ex + checkRange) >> CELL_SHIFT;
+            int minCz = (ez - checkRange) >> CELL_SHIFT;
+            int maxCz = (ez + checkRange) >> CELL_SHIFT;
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                for (int cz = minCz; cz <= maxCz; cz++) {
+                    long ck = ChunkPos.asLong(cx, cz);
+                    int slot = ((int) (ck * FIBONACCI_MIX >>> 32)) & cellMask;
+                    int head;
+                    while ((head = cellHead[slot]) != 0) {
+                        if (cellKeys[slot] == ck) {
+                            for (int cur = head; cur != 0; cur = nextIdx[cur - 1]) {
+                                int m = cur - 1;
+                                ServerPlayer mp = players[m];
+                                if (mp != entity
+                                    && Math.abs(bx[m] - ex) <= checkRange
+                                    && Math.abs(bz[m] - ez) <= checkRange) {
+                                    tracker.updatePlayer(mp);
+                                }
+                            }
+                            break;
+                        }
+                        slot = (slot + 1) & cellMask;
+                    }
+                }
+            }
+            if (seen == null || seen.isEmpty()) {
+                return;
+            }
+            int outCount = 0;
+            List<ServerPlayer> overflow = null;
+            for (net.minecraft.server.network.ServerPlayerConnection conn : seen) {
+                ServerPlayer sp = conn.getPlayer();
+                if (sp == entity) {
+                    continue;
+                }
+                int m = movedIndexOf(sp.getId());
+                if (m >= 0 && (Math.abs(bx[m] - ex) > checkRange || Math.abs(bz[m] - ez) > checkRange)) {
+                    if (outCount < outBuf.length) {
+                        outBuf[outCount++] = sp;
+                    } else {
+                        if (overflow == null) {
+                            overflow = new ArrayList<>(4);
+                        }
+                        overflow.add(sp);
+                    }
+                }
+            }
+            for (int i = 0; i < outCount; i++) {
+                ServerPlayer sp = outBuf[i];
+                outBuf[i] = null;
+                tracker.updatePlayer(sp);
+            }
+            if (overflow != null) {
+                for (int i = 0, on = overflow.size(); i < on; i++) {
+                    tracker.updatePlayer(overflow.get(i));
+                }
+            }
+        }
     }
 }
