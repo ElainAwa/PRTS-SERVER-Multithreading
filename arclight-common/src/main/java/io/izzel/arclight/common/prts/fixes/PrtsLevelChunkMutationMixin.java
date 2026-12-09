@@ -6,8 +6,9 @@
  * returned only for a reference replacement, and the requested state is read back as the witness. */
 package io.izzel.arclight.common.prts.fixes;
 
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps;
@@ -17,23 +18,27 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(LevelChunk.class)
 public abstract class PrtsLevelChunkMutationMixin {
 
-    @WrapMethod(method = "setBlockState(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;")
-    private BlockState prts$ownChunkMutation(BlockPos pos, BlockState state, boolean isMoving,
-                                             Operation<BlockState> original) {
+    @WrapOperation(
+        method = "setBlockState(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;",
+        at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/chunk/LevelChunkSection;setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/block/state/BlockState;"),
+        require = 1)
+    private BlockState prts$ownChunkMutation(LevelChunkSection section, int localX, int localY, int localZ,
+                                             BlockState state, Operation<BlockState> original,
+                                             @Local(argsOnly = true) BlockPos pos) {
         if (!PrtsWorldWriteTaps.installed()) {
-            return original.call(pos, state, isMoving);
+            return original.call(section, localX, localY, localZ, state);
         }
         LevelChunk chunk = (LevelChunk) (Object) this;
         int x = pos.getX();
         int y = pos.getY();
         int z = pos.getZ();
-        // The original resolves this same section first; reading it here keeps an invalid-Y result.
-        LevelChunkSection section = chunk.getSection(chunk.getSectionIndex(y));
         Level level = chunk.getLevel();
         PrtsWorldWriteTaps.Decision decision = PrtsWorldWriteTaps.beginSectionMutation(level, x, y, z);
         boolean judged = decision.judge();
@@ -41,15 +46,15 @@ public abstract class PrtsLevelChunkMutationMixin {
             String worldId = level.dimension().location().toString();
             if (!decision.admitLazy(level, worldId, () -> null)) {
                 decision.abort(level);
-                return null;
+                return state;
             }
         }
         try {
-            BlockState previous = original.call(pos, state, isMoving);
+            BlockState previous = original.call(section, localX, localY, localZ, state);
             if (judged) {
-                BlockState current = section.getBlockState(x & 15, y & 15, z & 15);
-                // The setter returns a previous reference only when it replaced a different state;
-                // the current cell must be the requested one. Both together are the mutation witness.
+                BlockState current = section.getBlockState(localX, localY, localZ);
+                // Confirm the section replacement immediately before onRemove/onPlace callbacks run
+                // so nested block updates in the same section see the updated revision.
                 boolean applied = previous != null && previous != state && current == state;
                 decision.complete(level, x, y, z, current, applied);
             }

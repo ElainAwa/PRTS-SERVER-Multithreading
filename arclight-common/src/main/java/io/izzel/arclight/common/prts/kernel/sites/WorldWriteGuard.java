@@ -763,6 +763,38 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
     }
 
     @Override
+    public void noteDirectSectionMutation(Object sectionRef, long newRevision) {
+        if (sectionRef == null || newRevision == Long.MAX_VALUE || newRevision == NO_SECTION_REVISION) {
+            return;
+        }
+        Map<OwnerRegistry.OwnershipDomain, SectionHold> holds = sectionHolds.get();
+        if (holds.isEmpty()) {
+            return;
+        }
+        PendingLanding top = pendingLandings.get().peek();
+        if (top != null && top.sectionMutation()) {
+            // An active section-mutation frame validates its own +1 delta in completeBlockWrite.
+            return;
+        }
+        OwnerRegistry registry = owners;
+        if (registry == null) {
+            return;
+        }
+        for (SectionHold hold : holds.values()) {
+            if (hold.bound && hold.revisionUsable && hold.sectionRef == sectionRef
+                && hold.expectedRevision + 1L == newRevision) {
+                String world = hold.domain.worldId();
+                if (!registry.isIsolated(world, hold.domain.domainId())
+                    && checkIncarnation(world, hold.worldEpoch) == null
+                    && hold.token.equals(registry.lookup(world, WriteLevel.SECTION, hold.domain.domainId()).orElse(null))) {
+                    hold.expectedRevision = newRevision;
+                }
+                return;
+            }
+        }
+    }
+
+    @Override
     public Outcome apply(WriteIntent intent) {
         Thread thread = Thread.currentThread();
         ThreadOrigin origin = thread == serverThread ? ThreadOrigin.MAIN : ThreadOrigin.WORKER;

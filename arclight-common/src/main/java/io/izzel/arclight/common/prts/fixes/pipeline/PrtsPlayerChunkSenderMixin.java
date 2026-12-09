@@ -85,15 +85,21 @@ public abstract class PrtsPlayerChunkSenderMixin {
                     center.distanceSquared(a.getPos()), center.distanceSquared(b.getPos())));
             }
         } else {
-            long[] keys = new long[size];
+            LevelChunk[] ready = new LevelChunk[size];
             int[] dists = new int[size];
             int n = 0;
             var it = this.pendingChunks.iterator();
             while (it.hasNext()) {
                 long packed = it.nextLong();
-                keys[n] = packed;
-                dists[n] = center.distanceSquared(packed);
-                n++;
+                LevelChunk lc = chunkMap.getChunkToSend(packed);
+                if (lc != null) {
+                    ready[n] = lc;
+                    dists[n] = center.distanceSquared(packed);
+                    n++;
+                }
+            }
+            if (n == 0) {
+                return List.of();
             }
             int take = Math.min(limit, n);
             result = new ArrayList<>(take);
@@ -107,16 +113,13 @@ public abstract class PrtsPlayerChunkSenderMixin {
                     }
                 }
                 if (best != i) {
-                    long tk = keys[i];
-                    keys[i] = keys[best];
-                    keys[best] = tk;
+                    LevelChunk tc = ready[i];
+                    ready[i] = ready[best];
+                    ready[best] = tc;
                     dists[best] = dists[i];
                     dists[i] = bestD;
                 }
-                LevelChunk lc = chunkMap.getChunkToSend(keys[i]);
-                if (lc != null) {
-                    result.add(lc);
-                }
+                result.add(ready[i]);
             }
         }
         for (int i = 0, rn = result.size(); i < rn; i++) {

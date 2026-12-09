@@ -178,7 +178,9 @@ public final class MultiWorldTickRuntime {
         if (pool == null || !pool.accepting() || pool.count() < 2) {
             return;
         }
-        tuneBackgroundPoolOnce(pool.count());
+        if (server.getPlayerCount() >= 32) {
+            tuneBackgroundPoolOnce(pool.count());
+        }
         List<ServerLevel> active = new ArrayList<>(4);
         for (ServerLevel level : server.getAllLevels()) {
             if (level == null || (level.players().isEmpty() && level.getForcedChunks().isEmpty())) {

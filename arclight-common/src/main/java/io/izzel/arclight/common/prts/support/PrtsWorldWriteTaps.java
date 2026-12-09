@@ -45,6 +45,9 @@ public final class PrtsWorldWriteTaps {
         /** Reports an admitted write that left by an exception; its effect is unknown and retained. */
         default void abortBlockWrite(Object levelRef) {
         }
+
+        default void noteDirectSectionMutation(Object sectionRef, long newRevision) {
+        }
     }
 
     private static volatile BlockWriteTap blockWriteTap;
@@ -58,6 +61,13 @@ public final class PrtsWorldWriteTaps {
 
     public static boolean installed() {
         return blockWriteTap != null;
+    }
+
+    public static void noteDirectSectionMutation(Object sectionRef, long newRevision) {
+        BlockWriteTap tap = blockWriteTap;
+        if (tap != null) {
+            tap.noteDirectSectionMutation(sectionRef, newRevision);
+        }
     }
 
     /** Opens one decision; the handle carries the watcher and level, so a reload between the fast

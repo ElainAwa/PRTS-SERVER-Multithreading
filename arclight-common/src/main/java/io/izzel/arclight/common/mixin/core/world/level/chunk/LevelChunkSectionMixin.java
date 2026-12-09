@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.level.chunk;
 
 import io.izzel.arclight.common.bridge.core.world.level.chunk.LevelChunkSectionBridge;
+import io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
@@ -43,10 +44,15 @@ public class LevelChunkSectionMixin implements LevelChunkSectionBridge {
                                                  CallbackInfoReturnable<BlockState> cir) {
         BlockState previous = cir.getReturnValue();
         if (previous != null && previous != state) {
+            long updated;
             synchronized (this) {
                 if (this.arclight$stateRevision != Long.MAX_VALUE) {
                     this.arclight$stateRevision++;
                 }
+                updated = this.arclight$stateRevision;
+            }
+            if (PrtsWorldWriteTaps.installed()) {
+                PrtsWorldWriteTaps.noteDirectSectionMutation(this, updated);
             }
         }
     }
