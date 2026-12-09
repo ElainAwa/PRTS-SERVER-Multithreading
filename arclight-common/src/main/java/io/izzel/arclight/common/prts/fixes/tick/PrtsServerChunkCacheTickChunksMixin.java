@@ -119,9 +119,6 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
     private NaturalSpawner.SpawnState lastSpawnState;
 
     @Unique
-    private int prts$lastPollDmTick = Integer.MIN_VALUE;
-
-    @Unique
     private int prts$earlyChunkMapTickAt = Integer.MIN_VALUE;
 
     @Unique
@@ -200,55 +197,6 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                 bridge.prts$finishParallelTracking();
             }
         }
-    }
-
-    // Under high player counts, skip redundant DistanceManager.runAllUpdates calls within the same
-    // tick while always running ChunkMap.promoteChunkMap and ChunkMap.runGenerationTasks so chunk
-    // generation stages advance immediately between ticks.
-    @WrapMethod(method = "pollTask()Z")
-    private boolean prts$throttlePollTaskDm(Operation<Boolean> original) {
-        MinecraftServer server = this.level.getServer();
-        if (!KernelSettings.entityParallel() || server == null || !server.isReady()
-            || !server.isRunning() || this.level.players().size() < 16) {
-            return original.call();
-        }
-        int tick = server.getTickCount();
-        if (this.prts$lastPollDmTick == tick) {
-            GameEventFastTrack.enterThrottledPollDm();
-            try {
-                return original.call();
-            } finally {
-                GameEventFastTrack.exitThrottledPollDm();
-            }
-        }
-        this.prts$lastPollDmTick = tick;
-        return original.call();
-    }
-
-    @org.spongepowered.asm.mixin.injection.Redirect(method = "runDistanceManagerUpdates()Z",
-        at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/server/level/DistanceManager;runAllUpdates(Lnet/minecraft/server/level/ChunkMap;)Z"))
-    private boolean prts$skipThrottledPollDm(net.minecraft.server.level.DistanceManager dm, ChunkMap map) {
-        if (GameEventFastTrack.shouldSkipPollDm()) {
-            return false;
-        }
-        return dm.runAllUpdates(map);
-    }
-
-    // Bound per-tick chunk unload processing under heavy server load so unload bursts do not spike
-    // busy ticks; on lightly loaded servers and during shutdown let vanilla unload drain freely.
-    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;Z)V", at = @At(value = "INVOKE",
-        target = "Lnet/minecraft/server/level/ChunkMap;tick(Ljava/util/function/BooleanSupplier;)V"))
-    private void prts$boundChunkUnloadBudget(ChunkMap map, java.util.function.BooleanSupplier hasTime,
-                                             Operation<Void> original) {
-        java.util.function.BooleanSupplier effective = hasTime;
-        MinecraftServer srv = this.level.getServer();
-        if (KernelSettings.entityParallelFast() && srv != null && srv.isRunning()
-            && (this.level.players().size() >= 16 || srv.getAverageTickTimeNanos() >= 25_000_000L)) {
-            long deadline = System.nanoTime() + 1_500_000L;
-            effective = () -> hasTime.getAsBoolean() && System.nanoTime() < deadline;
-        }
-        original.call(map, effective);
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;Z)V", at = @At(value = "INVOKE",

@@ -92,34 +92,6 @@ public final class MultiWorldTickRuntime {
     private static final AtomicLong PARALLEL_WORLD_TICKS = new AtomicLong();
     private static final AtomicLong WORLDS_DISPATCHED = new AtomicLong();
     private static final AtomicLong COMPAT_SERIAL_WORLDS = new AtomicLong();
-    private static final java.util.concurrent.atomic.AtomicBoolean BG_POOL_TUNED =
-        new java.util.concurrent.atomic.AtomicBoolean();
-
-    private static void tuneBackgroundPoolOnce(int workerCount) {
-        if (!BG_POOL_TUNED.compareAndSet(false, true)) {
-            return;
-        }
-        if (System.getProperty("max.bg.threads") != null) {
-            return;
-        }
-        int cores = Runtime.getRuntime().availableProcessors();
-        if (cores < 8 || workerCount < 8) {
-            return;
-        }
-        java.util.concurrent.ExecutorService bg = net.minecraft.Util.backgroundExecutor();
-        if (bg instanceof java.util.concurrent.ForkJoinPool fjp) {
-            int current = fjp.getParallelism();
-            // Keep total active pool parallelism near physical+SMT cores so background worldgen
-            // does not starve synchronous WorkerPool tick barriers on wide worker pools.
-            int target = Math.max(8, Math.min(current, cores - workerCount + 4));
-            if (target < current) {
-                try {
-                    fjp.setParallelism(target);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-    }
 
     static {
         WorkerPool.installHostWaitPump(() -> {
@@ -177,9 +149,6 @@ public final class MultiWorldTickRuntime {
         WorkerPool pool = SharedRuntime.shared().pool();
         if (pool == null || !pool.accepting() || pool.count() < 2) {
             return;
-        }
-        if (server.getPlayerCount() >= 32) {
-            tuneBackgroundPoolOnce(pool.count());
         }
         List<ServerLevel> active = new ArrayList<>(4);
         for (ServerLevel level : server.getAllLevels()) {

@@ -263,9 +263,7 @@ public final class KernelModule {
             },
             () -> {
                 int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
-                return KernelSettings.entityParallel()
-                    ? Math.max(2, (cpus * 2) / 5)
-                    : Math.max(4, cpus - 2);
+                return Math.max(4, cpus - 2);
             },
             8);
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkIoExecutor =
@@ -287,7 +285,7 @@ public final class KernelModule {
             },
             () -> {
                 int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
-                return Math.max(4, Math.min(16, cpus / 2));
+                return Math.max(4, cpus - 2);
             },
             4);
     private final SelfCostTap selfCosts = new SelfCostTap();

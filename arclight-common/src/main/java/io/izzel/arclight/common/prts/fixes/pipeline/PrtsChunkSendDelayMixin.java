@@ -28,7 +28,7 @@ public abstract class PrtsChunkSendDelayMixin {
 
     @Inject(method = "sendNextChunks", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$delayUnderBudget(ServerPlayer player, CallbackInfo ci) {
-        if (player == null) {
+        if (player == null || io.izzel.arclight.common.prts.kernel.config.KernelSettings.chunkParallelFast()) {
             return;
         }
         try {

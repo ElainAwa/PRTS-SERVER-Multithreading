@@ -180,43 +180,61 @@ public abstract class PrtsPlayerChunkSenderMixin {
         if (chunks.size() < 2) {
             return chunks;
         }
-        ChunkColdExecutor executor = KernelModule.instance().chunkColdExecutor();
-        if (executor == null) {
-            return chunks;
-        }
         long startedNs = System.nanoTime();
         int count = chunks.size();
         ClientboundLevelChunkWithLightPacket[] built = new ClientboundLevelChunkWithLightPacket[count];
-        CountDownLatch latch = new CountDownLatch(count - 1);
-        for (int i = 1; i < count; i++) {
-            final int index = i;
-            final LevelChunk chunk = chunks.get(index);
-            boolean accepted = executor.submit(ChunkColdExecutor.Priority.URGENT, () -> {
-                try {
-                    built[index] = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
-                } catch (Throwable ignored) {
-                    // Fall back to direct main-thread construction in sendChunk if worker construction fails.
-                } finally {
-                    latch.countDown();
+        io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
+            io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
+        if (pool != null && pool.accepting() && pool.count() >= 2) {
+            // Serialize chunk packets on the synchronous WorkerPool so the server thread never
+            // waits behind long-running background worldgen tasks in ChunkColdExecutor.
+            final List<LevelChunk> batch = chunks;
+            pool.parallelFor(count, 1, (from, to) -> {
+                for (int i = from; i < to; i++) {
+                    try {
+                        built[i] = new ClientboundLevelChunkWithLightPacket(batch.get(i), lightEngine, null, null);
+                    } catch (Throwable ignored) {
+                        // Fall back to direct main-thread construction in sendChunk if worker construction fails.
+                    }
                 }
             });
-            if (!accepted) {
-                built[index] = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
-                latch.countDown();
+        } else {
+            java.util.concurrent.ExecutorService ioPool = net.minecraft.Util.ioPool();
+            if (ioPool == null || ioPool.isShutdown() || ioPool.isTerminated()) {
+                return chunks;
             }
-        }
-        built[0] = new ClientboundLevelChunkWithLightPacket(chunks.get(0), lightEngine, null, null);
-        boolean interrupted = false;
-        while (true) {
-            try {
-                latch.await();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;
+            CountDownLatch latch = new CountDownLatch(count - 1);
+            for (int i = 1; i < count; i++) {
+                final int index = i;
+                final LevelChunk chunk = chunks.get(index);
+                try {
+                    ioPool.execute(() -> {
+                        try {
+                            built[index] = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
+                        } catch (Throwable ignored) {
+                            // Fall back to direct main-thread construction in sendChunk if worker construction fails.
+                        } finally {
+                            latch.countDown();
+                        }
+                    });
+                } catch (Throwable rejected) {
+                    built[index] = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
+                    latch.countDown();
+                }
             }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+            built[0] = new ClientboundLevelChunkWithLightPacket(chunks.get(0), lightEngine, null, null);
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    latch.await();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
         Map<Long, ClientboundLevelChunkWithLightPacket> map = new HashMap<>(count * 2);
         for (int i = 0; i < count; i++) {
