@@ -28,8 +28,16 @@ public final class PrtsSwitches {
     }
 
     public static String systemOverride(String category) {
+        String key = switch (category) {
+            case FIXES -> "arclight.prts.fixes";
+            case MODSUPPORT -> "arclight.prts.modsupport";
+            case PERFORMANCE -> "arclight.prts.performance";
+            case OPTIONAL_SERVERCORE -> "arclight.prts.optional.servercore";
+            case KERNEL -> "arclight.prts.kernel";
+            default -> "arclight.prts." + category;
+        };
         try {
-            return System.getProperty("arclight.prts." + category);
+            return System.getProperty(key);
         } catch (Throwable ignored) {
             return null;
         }

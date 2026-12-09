@@ -216,20 +216,27 @@ public final class ServerThreadOwnerPhase {
     /** Dense array-backed entity-id map with Int2ObjectOpenHashMap spillover for negative or huge ids. */
     static final class FastEntityIdMap<V> {
         private static final int ARRAY_LIMIT = 262144;
+        private static final Object REMOVED = new Object();
         private Object[] dense;
+        private int[] activeIds;
+        private int activeCount;
         private Int2ObjectOpenHashMap<V> overflow;
         private int size;
-        private int maxId = -1;
 
         FastEntityIdMap(int expected) {
             int init = Math.min(ARRAY_LIMIT, Math.max(64, Integer.highestOneBit(Math.max(16, expected - 1)) << 1));
             this.dense = new Object[init];
+            this.activeIds = new int[Math.max(64, Math.min(4096, expected))];
         }
 
         @SuppressWarnings("unchecked")
         V get(int id) {
             if (id >= 0 && id < ARRAY_LIMIT) {
-                return id < dense.length ? (V) dense[id] : null;
+                if (id >= dense.length) {
+                    return null;
+                }
+                Object v = dense[id];
+                return v == REMOVED ? null : (V) v;
             }
             return overflow == null ? null : overflow.get(id);
         }
@@ -244,13 +251,17 @@ public final class ServerThreadOwnerPhase {
                         highWaterEntityId = next;
                     }
                 }
-                V prev = (V) dense[id];
-                dense[id] = value;
+                Object rawPrev = dense[id];
+                V prev = rawPrev == REMOVED ? null : (V) rawPrev;
+                if (rawPrev == null && value != null) {
+                    if (activeCount == activeIds.length) {
+                        activeIds = java.util.Arrays.copyOf(activeIds, activeIds.length << 1);
+                    }
+                    activeIds[activeCount++] = id;
+                }
+                dense[id] = value == null ? (rawPrev == null ? null : REMOVED) : value;
                 if (prev == null && value != null) {
                     size++;
-                    if (id > maxId) {
-                        maxId = id;
-                    }
                 } else if (prev != null && value == null) {
                     size--;
                 }
@@ -274,12 +285,13 @@ public final class ServerThreadOwnerPhase {
                 if (id >= dense.length) {
                     return null;
                 }
-                V prev = (V) dense[id];
-                if (prev != null) {
-                    dense[id] = null;
+                Object rawPrev = dense[id];
+                if (rawPrev != null && rawPrev != REMOVED) {
+                    dense[id] = REMOVED;
                     size--;
+                    return (V) rawPrev;
                 }
-                return prev;
+                return null;
             }
             if (overflow == null) {
                 return null;
@@ -300,10 +312,10 @@ public final class ServerThreadOwnerPhase {
         }
 
         void clear() {
-            if (maxId >= 0) {
-                java.util.Arrays.fill(dense, 0, Math.min(maxId + 1, dense.length), null);
-                maxId = -1;
+            for (int i = 0; i < activeCount; i++) {
+                dense[activeIds[i]] = null;
             }
+            activeCount = 0;
             size = 0;
             if (overflow != null && !overflow.isEmpty()) {
                 overflow.clear();
@@ -315,11 +327,11 @@ public final class ServerThreadOwnerPhase {
             if (size == 0) {
                 return;
             }
-            int limit = Math.min(maxId, dense.length - 1);
-            for (int id = 0; id <= limit; id++) {
-                V v = (V) dense[id];
-                if (v != null) {
-                    consumer.accept(id, v);
+            for (int i = 0; i < activeCount; i++) {
+                int id = activeIds[i];
+                Object v = dense[id];
+                if (v != null && v != REMOVED) {
+                    consumer.accept(id, (V) v);
                 }
             }
             if (overflow != null && !overflow.isEmpty()) {
@@ -334,12 +346,14 @@ public final class ServerThreadOwnerPhase {
     static final class FastEntityIdLongMap {
         private static final int ARRAY_LIMIT = 262144;
         private long[] dense;
+        private int[] activeIds;
+        private int activeCount;
         private Int2LongOpenHashMap overflow;
-        private int maxId = -1;
 
         FastEntityIdLongMap(int expected) {
             int init = Math.min(ARRAY_LIMIT, Math.max(64, Integer.highestOneBit(Math.max(16, expected - 1)) << 1));
             this.dense = new long[init];
+            this.activeIds = new int[Math.max(64, Math.min(4096, expected))];
         }
 
         void put(int id, long value) {
@@ -351,10 +365,13 @@ public final class ServerThreadOwnerPhase {
                         highWaterEntityId = next;
                     }
                 }
-                dense[id] = value;
-                if (id > maxId) {
-                    maxId = id;
+                if (dense[id] == 0L && value != 0L) {
+                    if (activeCount == activeIds.length) {
+                        activeIds = java.util.Arrays.copyOf(activeIds, activeIds.length << 1);
+                    }
+                    activeIds[activeCount++] = id;
                 }
+                dense[id] = value;
                 return;
             }
             if (overflow == null) {
@@ -364,10 +381,10 @@ public final class ServerThreadOwnerPhase {
         }
 
         void clear() {
-            if (maxId >= 0) {
-                java.util.Arrays.fill(dense, 0, Math.min(maxId + 1, dense.length), 0L);
-                maxId = -1;
+            for (int i = 0; i < activeCount; i++) {
+                dense[activeIds[i]] = 0L;
             }
+            activeCount = 0;
             if (overflow != null && !overflow.isEmpty()) {
                 overflow.clear();
             }
@@ -697,7 +714,7 @@ public final class ServerThreadOwnerPhase {
             OwnerScale.armSeats(declared.size());
         }
         io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.arm(level, window, declared);
-        module.freezeAtEntityPhase(phase.tick);
+        module.freezeAtEntityPhase(phase.tick, declared.isEmpty() ? null : dimension);
         phase.frozenPlan = module.plans().latest();
         phase.frozenDeclarations = module.declarations();
         phase.prepareContext = declared.isEmpty() ? null : OwnerControlledWrite.prepareContext(level);
@@ -1145,6 +1162,49 @@ public final class ServerThreadOwnerPhase {
     /** Opens a fast host-loop defer session for this level when PRTS is the sole Pre listener,
      * no retained components or isolated actors exist, and no activation/observation hooks need
      * per-entity wrapper entry. Returns null when the vanilla host loop must run directly. */
+    /** Whether the current tick and world satisfy all safety gates for region-batched entity
+     * execution (sole Pre listener, full owner gate enabled, no isolated/retained obligations,
+     * no diagnostic trace or ownership capture active). */
+    static boolean isFastRegionBatchSafe(ServerLevel level) {
+        if (level == null || level.getClass() != ServerLevel.class
+            || level.tickRateManager().isFrozen()
+            || !EntityRowOwnershipWindow.enabled()
+            || !batchEnabled()
+            || io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace.on()
+            || io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership.live()
+            || io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
+            return false;
+        }
+        if (NativeEntityPump.hasPendingComponents() || NativeEntityPump.hasRetainedObligations()) {
+            return false;
+        }
+        var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (module == null || module.owners().hasAnyIsolated()
+            || !OwnerFullGate.fullEnabled(module.ownerSyncListeners().admission())
+            || !io.izzel.arclight.common.prts.kernel.decision.EventChainAdmission.rowAdmissible(
+                module.ownerSyncListeners().admission())) {
+            return false;
+        }
+        java.util.function.BooleanSupplier preCheck = soloPreCheck;
+        return preCheck != null && preCheck.getAsBoolean();
+    }
+
+    static boolean areRegionBatchSegmentsAdmitted() {
+        return EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS)
+            && ServerAiStepPrefixProgram.segmentAdmitted();
+    }
+
+    static boolean admitsRegionBatchEntity(net.minecraft.world.entity.Entity entity) {
+        return admitsControlledBody(entity);
+    }
+
+    static void recordRegionBatchPreCount(int count) {
+        java.util.function.IntConsumer recorder = soloPreBatchRecorder;
+        if (recorder != null && count > 0) {
+            recorder.accept(count);
+        }
+    }
+
     public static Object beginFastDeferHostLoop(ServerLevel level) {
         if (!phaseActive || level == null) {
             return null;
@@ -1218,9 +1278,8 @@ public final class ServerThreadOwnerPhase {
         if (identity == null || entity.tickCount != identity.updateTick()) {
             return false;
         }
-        if (phase.activationCheck && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
-            return false;
-        }
+        // preAdmittedControlled rows already passed hostWouldRunFullBody(ActivationRange.checkIfActive)
+        // in captureDueSnapshotParallel on this same tick.
         entity.checkDespawn();
         if (entity.isRemoved()) {
             return false;
@@ -2603,7 +2662,7 @@ public final class ServerThreadOwnerPhase {
     /** Drains only Arclight's synchronous worker Waitable queue while a parallel entity wave is in
      * flight, leaving server.pollTask() (RCON/console commands such as save-all or stop) until the
      * wave settles so commands never re-enter against prts$saveFence. */
-    static void drainWorkerSupportQueue(MinecraftServer server) {
+    public static void drainWorkerSupportQueue(MinecraftServer server) {
         if (server != null) {
             ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
         }
@@ -3398,15 +3457,31 @@ public final class ServerThreadOwnerPhase {
     /** Closes the seat of a declared row the host ended without an owner body, using only the
      * native state of this same level pass; a still-live row stays open. */
     private static void disposeNativeCancelledRows(java.util.List<DeferredRow> controlled) {
-        boolean anyRemaining = false;
+        int totalRows = 0;
+        boolean anyNativeSkips = false;
         for (LevelPhase phase : PENDING.values()) {
-            if (phase.level != null && (!phase.rows.isEmpty() || !phase.nativeSkips.isEmpty())) {
-                anyRemaining = true;
-                break;
+            if (phase.level != null) {
+                totalRows += phase.rows.size();
+                if (!phase.nativeSkips.isEmpty()) {
+                    anyNativeSkips = true;
+                }
             }
         }
-        if (!anyRemaining) {
+        if (totalRows == 0 && !anyNativeSkips) {
             return;
+        }
+        if (!anyNativeSkips && totalRows == controlled.size()) {
+            boolean allInPending = true;
+            for (int i = 0, n = controlled.size(); i < n; i++) {
+                DeferredRow row = controlled.get(i);
+                if (row.phase() == null || row.phase().rows.get(row.entity().getId()) == null) {
+                    allInPending = false;
+                    break;
+                }
+            }
+            if (allInPending) {
+                return;
+            }
         }
         it.unimi.dsi.fastutil.ints.IntOpenHashSet started =
             new it.unimi.dsi.fastutil.ints.IntOpenHashSet(Math.max(16, controlled.size() * 2));
@@ -3732,18 +3807,34 @@ public final class ServerThreadOwnerPhase {
         RowIdentity[] matchedIdentity = new RowIdentity[rowCount];
         boolean ownerEnabled = EntityRowOwnershipWindow.enabled();
         boolean segmentsAdmitted = EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS);
-        boolean reuseLiveDue = dueEntities != null && dueEntities.size() == rowCount;
+        boolean reuseLiveDue = dueEntities != null && !dueEntities.isEmpty();
         java.util.concurrent.atomic.AtomicBoolean anyRest = new java.util.concurrent.atomic.AtomicBoolean(false);
         if (parallel) {
             if (ownerEnabled) {
                 if (reuseLiveDue) {
+                    boolean aligned = dueEntities.size() == rowCount
+                        && dueEntities.get(0) != null
+                        && dueEntities.get(0).getId() == worldRows.get(0).entityId()
+                        && dueEntities.get(rowCount - 1) != null
+                        && dueEntities.get(rowCount - 1).getId() == worldRows.get(rowCount - 1).entityId();
+                    FastEntityIdMap<net.minecraft.world.entity.Entity> dueById = null;
+                    if (!aligned) {
+                        dueById = new FastEntityIdMap<>(dueEntities.size());
+                        for (int i = 0, n = dueEntities.size(); i < n; i++) {
+                            net.minecraft.world.entity.Entity e = dueEntities.get(i);
+                            if (e != null) {
+                                dueById.put(e.getId(), e);
+                            }
+                        }
+                    }
+                    final FastEntityIdMap<net.minecraft.world.entity.Entity> lookup = dueById;
                     java.util.concurrent.atomic.AtomicBoolean anyMismatch =
                         new java.util.concurrent.atomic.AtomicBoolean(false);
                     pool.parallelFor(rowCount, 256, (start, end) ->
-                        classifyLiveDueRange(dueEntities, worldRows, levelId, worldEpoch,
-                            walkEnabled, tier1, tier2, tier3, segmentsAdmitted, generations,
-                            matchedEntity, matchedKind, matchedControlled, matchedHostStep,
-                            matchedIdentity, anyRest, anyMismatch, start, end));
+                        classifyLiveDueRange(dueEntities, lookup, worldRows, levelId, worldEpoch,
+                            walkEnabled, activationCheck, tier1, tier2, tier3, segmentsAdmitted,
+                            generations, matchedEntity, matchedKind, matchedControlled,
+                            matchedHostStep, matchedIdentity, anyRest, anyMismatch, start, end));
                     if (anyMismatch.get()) {
                         for (int i = 0; i < rowCount; i++) {
                             if (matchedKind[i] != 0) {
@@ -3753,7 +3844,9 @@ public final class ServerThreadOwnerPhase {
                             if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
                                 continue;
                             }
-                            net.minecraft.world.entity.Entity candidate = dueEntities.get(i);
+                            net.minecraft.world.entity.Entity candidate = lookup != null
+                                ? lookup.get(row.entityId())
+                                : (i < dueEntities.size() ? dueEntities.get(i) : null);
                             if (candidate != null && candidate.getId() == row.entityId()
                                 && candidate.tickCount == row.tickCount()) {
                                 continue;
@@ -3762,6 +3855,11 @@ public final class ServerThreadOwnerPhase {
                                 tier1, tier2, tier3, true, segmentsAdmitted, generations,
                                 matchedEntity, matchedKind, matchedControlled, matchedHostStep,
                                 matchedIdentity, anyRest, i, i + 1);
+                            if (matchedKind[i] != 0 && activationCheck
+                                && !org.spigotmc.ActivationRange.checkIfActive(matchedEntity[i])) {
+                                matchedKind[i] = 0;
+                                matchedEntity[i] = null;
+                            }
                         }
                     }
                 } else {
@@ -3790,6 +3888,7 @@ public final class ServerThreadOwnerPhase {
             new ArrayList<>(Math.min(rowCap, rowCount));
         boolean scaleOn = OwnerScale.enabled();
         int firstPass = anyRest.get() ? 1 : 2;
+        boolean activeCheckedInWorker = parallel && ownerEnabled && reuseLiveDue;
         for (int pass = firstPass; pass <= 2; pass++) {
             Slice targetSlice = pass == 1 ? Slice.REST : Slice.WALK;
             for (int i = 0; i < rowCount; i++) {
@@ -3797,7 +3896,7 @@ public final class ServerThreadOwnerPhase {
                     continue;
                 }
                 net.minecraft.world.entity.Entity entity = matchedEntity[i];
-                if (activationCheck && entity instanceof Villager
+                if (activationCheck && !activeCheckedInWorker
                     && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
                     continue;
                 }
@@ -3875,9 +3974,10 @@ public final class ServerThreadOwnerPhase {
 
     private static void classifyLiveDueRange(
             java.util.List<net.minecraft.world.entity.Entity> dueEntities,
+            FastEntityIdMap<net.minecraft.world.entity.Entity> dueById,
             List<EntityDueWindow.Row> worldRows, String levelId, long worldEpoch,
-            boolean walkEnabled, boolean tier1, boolean tier2, boolean tier3,
-            boolean segmentsAdmitted,
+            boolean walkEnabled, boolean activationCheck, boolean tier1, boolean tier2,
+            boolean tier3, boolean segmentsAdmitted,
             io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
             net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
             boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
@@ -3885,6 +3985,7 @@ public final class ServerThreadOwnerPhase {
             java.util.concurrent.atomic.AtomicBoolean anyMismatch, int start, int end) {
         boolean localRest = false;
         boolean localMismatch = false;
+        int dueSize = dueEntities.size();
         for (int i = start; i < end; i++) {
             EntityDueWindow.Row row = worldRows.get(i);
             if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
@@ -3895,7 +3996,9 @@ public final class ServerThreadOwnerPhase {
                 }
                 continue;
             }
-            net.minecraft.world.entity.Entity entity = dueEntities.get(i);
+            net.minecraft.world.entity.Entity entity = dueById != null
+                ? dueById.get(row.entityId())
+                : (i < dueSize ? dueEntities.get(i) : null);
             if (entity == null || entity.getId() != row.entityId()
                 || entity.tickCount != row.tickCount()) {
                 localMismatch = true;
@@ -3903,6 +4006,9 @@ public final class ServerThreadOwnerPhase {
             }
             byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
             if (kind == 0) {
+                continue;
+            }
+            if (activationCheck && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
                 continue;
             }
             if (kind == 1) {

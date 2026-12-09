@@ -11,15 +11,56 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.common.CommonHooks;
 import net.neoforged.neoforge.common.extensions.IBlockExtension;
 import org.jetbrains.annotations.Nullable;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 @Mixin(Block.class)
 public abstract class BlockMixin_NeoForge implements BlockBridge, IBlockExtension {
+
+    // Isolate NeoForge's static Block.capturedDrops stack per thread so concurrent worlds/ticks never race.
+    @Unique
+    private static final ThreadLocal<ArrayDeque<List<ItemEntity>>> PRTS_CAPTURED_DROPS = new ThreadLocal<>();
+
+    @Inject(method = "beginCapturingDrops", at = @At("HEAD"), cancellable = true, remap = false, require = 1)
+    private static void prts$beginCapturingDrops(CallbackInfo ci) {
+        ArrayDeque<List<ItemEntity>> stack = PRTS_CAPTURED_DROPS.get();
+        if (stack == null) {
+            stack = new ArrayDeque<>(2);
+            PRTS_CAPTURED_DROPS.set(stack);
+        }
+        stack.push(new ArrayList<>());
+        ci.cancel();
+    }
+
+    @Inject(method = "stopCapturingDrops", at = @At("HEAD"), cancellable = true, remap = false, require = 1)
+    private static void prts$stopCapturingDrops(CallbackInfoReturnable<List<ItemEntity>> cir) {
+        ArrayDeque<List<ItemEntity>> stack = PRTS_CAPTURED_DROPS.get();
+        List<ItemEntity> drops = (stack == null || stack.isEmpty()) ? null : stack.pop();
+        cir.setReturnValue(drops);
+    }
+
+    @Redirect(
+        method = "popResource(Lnet/minecraft/world/level/Level;Ljava/util/function/Supplier;Lnet/minecraft/world/item/ItemStack;)V",
+        at = @At(value = "FIELD", opcode = Opcodes.GETSTATIC,
+            target = "Lnet/minecraft/world/level/block/Block;capturedDrops:Ljava/util/List;", remap = false),
+        require = 2
+    )
+    private static List<ItemEntity> prts$readCapturedDrops() {
+        ArrayDeque<List<ItemEntity>> stack = PRTS_CAPTURED_DROPS.get();
+        return (stack == null || stack.isEmpty()) ? null : stack.peek();
+    }
 
     /**
      * Replaces a missing drop list with an empty one on the way into the block drop event.

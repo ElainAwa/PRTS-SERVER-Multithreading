@@ -44,7 +44,9 @@ public final class WorkerPool {
             implements io.izzel.arclight.common.prts.support.PrtsChunkDemand.WorkerChunkCache {
         public boolean ownerBodyActive;
         public boolean chunkDemandActive;
+        public boolean playerRegionWorker;
         public Object ownerRandomContext;
+        public Object workerFastRandom;
         public Object ownerUnitPermit;
         public Object ownerLeaseState;
         public Object ownerSideEffects;
@@ -54,12 +56,19 @@ public final class WorkerPool {
         public Object captureTickingLevel;
         public Object captureTickingPos;
         public Object captureTickingEntity;
+        public Object captureEntityChangeBlock;
+        public boolean captureLastEntityChangeBlockResult;
+        public Object arclightWorkerCaptures;
         public Object gossipFrame;
+        public long[] waitSiteOpen;
         public Object lastChunkCache;
-        public long lastChunkPos0 = Long.MIN_VALUE;
-        public Object lastChunk0;
-        public long lastChunkPos1 = Long.MIN_VALUE;
-        public Object lastChunk1;
+        public Object lastLevel;
+        public long lastLevelChunkPos = Long.MIN_VALUE;
+        public Object lastLevelChunk;
+        public final long[] chunkCacheKeys = new long[16];
+        public final Object[] chunkCacheVals = new Object[16];
+        public int chunkCacheGen = 1;
+        public final int[] chunkCacheSlotGen = new int[16];
         volatile boolean retired;
 
         PrtsWorkerThread(Runnable target, String name) {
@@ -74,11 +83,9 @@ public final class WorkerPool {
         @Override
         public Object lookupChunkCache(Object cache, long chunkPos) {
             if (lastChunkCache == cache) {
-                if (lastChunkPos0 == chunkPos) {
-                    return lastChunk0;
-                }
-                if (lastChunkPos1 == chunkPos) {
-                    return lastChunk1;
+                int slot = (((int) chunkPos) ^ (((int) (chunkPos >>> 32)) * 31)) & 15;
+                if (chunkCacheSlotGen[slot] == chunkCacheGen && chunkCacheKeys[slot] == chunkPos) {
+                    return chunkCacheVals[slot];
                 }
             }
             return null;
@@ -86,25 +93,30 @@ public final class WorkerPool {
 
         @Override
         public void storeChunkCache(Object cache, long chunkPos, Object chunk) {
-            if (lastChunkCache == cache) {
-                lastChunkPos1 = lastChunkPos0;
-                lastChunk1 = lastChunk0;
-            } else {
+            if (lastChunkCache != cache) {
                 lastChunkCache = cache;
-                lastChunkPos1 = Long.MIN_VALUE;
-                lastChunk1 = null;
+                if (++chunkCacheGen == 0) {
+                    java.util.Arrays.fill(chunkCacheSlotGen, 0);
+                    chunkCacheGen = 1;
+                }
             }
-            lastChunkPos0 = chunkPos;
-            lastChunk0 = chunk;
+            int slot = (((int) chunkPos) ^ (((int) (chunkPos >>> 32)) * 31)) & 15;
+            chunkCacheKeys[slot] = chunkPos;
+            chunkCacheVals[slot] = chunk;
+            chunkCacheSlotGen[slot] = chunkCacheGen;
         }
 
-        /** Clears the wave-scoped 2-slot chunk cache so entries never outlive a tick wave. */
+        /** Clears the wave-scoped 16-slot direct-mapped chunk cache in O(1) via generation bump. */
         public void clearChunkCache() {
             lastChunkCache = null;
-            lastChunkPos0 = Long.MIN_VALUE;
-            lastChunk0 = null;
-            lastChunkPos1 = Long.MIN_VALUE;
-            lastChunk1 = null;
+            lastLevel = null;
+            lastLevelChunkPos = Long.MIN_VALUE;
+            lastLevelChunk = null;
+            if (++chunkCacheGen == 0) {
+                java.util.Arrays.fill(chunkCacheSlotGen, 0);
+                java.util.Arrays.fill(chunkCacheVals, null);
+                chunkCacheGen = 1;
+            }
         }
     }
 
@@ -313,86 +325,211 @@ public final class WorkerPool {
         }
     };
 
-    /** Executes {@code [0, count)} across up to 12 pool workers plus the calling thread using
-     * dynamic chunk stealing, eliminating P-core/E-core straggler tails on short barriers. */
+    /** Executes {@code [0, count)} across pool workers plus the calling thread using dynamic
+     * chunk stealing and a work-count completion barrier, so the caller returns as soon as the
+     * last real slice finishes without waiting for unstarted queued helper tasks. */
     public void parallelFor(int count, int minChunk, RangeTask task) {
         if (count <= 0) {
             return;
         }
         int chunk = Math.max(minChunk, (count + 47) / 48);
         int chunks = (count + chunk - 1) / chunk;
-        int workers = Math.min(12, Math.min(count() - 1, chunks - 1));
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? 12 : 24;
+        int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
         if (workers <= 0 || !accepting()) {
             task.run(0, count);
             return;
         }
-        AtomicInteger cursor = new AtomicInteger(0);
-        List<CompletableFuture<Void>> futures = new ArrayList<>(workers);
+        AtomicInteger sliceCursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(chunks);
+        CompletableFuture<Void> allDone = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        int submitted = 0;
         for (int w = 0; w < workers; w++) {
             GenericHandle h = submitGeneric(ignored -> {
-                int from;
-                while ((from = cursor.getAndAdd(chunk)) < count) {
-                    task.run(from, Math.min(count, from + chunk));
+                int doneLocal = 0;
+                try {
+                    int idx;
+                    while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                        int from = idx * chunk;
+                        task.run(from, Math.min(count, from + chunk));
+                        doneLocal++;
+                    }
+                } catch (Throwable t) {
+                    firstFailure.compareAndSet(null, t);
+                    doneLocal++;
+                    allDone.completeExceptionally(t);
+                    return;
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        allDone.complete(null);
+                    }
                 }
             }, PARALLEL_FOR_CANCEL);
             if (h != null) {
-                futures.add(h.future());
+                submitted++;
             }
         }
-        int from;
-        while ((from = cursor.getAndAdd(chunk)) < count) {
-            task.run(from, Math.min(count, from + chunk));
+        int doneLocal = 0;
+        try {
+            int idx;
+            while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                int from = idx * chunk;
+                task.run(from, Math.min(count, from + chunk));
+                doneLocal++;
+            }
+        } catch (Throwable t) {
+            firstFailure.compareAndSet(null, t);
+            allDone.completeExceptionally(t);
+            throw t;
+        } finally {
+            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                allDone.complete(null);
+            }
         }
-        joinAll(futures);
+        if (submitted > 0 && !allDone.isDone()) {
+            awaitSingle(allDone);
+        }
+        Throwable failure = firstFailure.get();
+        if (failure != null) {
+            rethrowUnchecked(failure);
+        }
     }
 
     /** Executes {@code [0, count)} using dynamic chunk stealing with a unique slot index in
-     * {@code [0, slots)} per participating thread (slot 0 is always the calling thread). Returns
-     * the number of slots {@code slots <= maxSlots}. */
+     * {@code [0, slots)} per participating thread (slot 0 is always the calling thread) and a
+     * work-count completion barrier. Returns the number of slots {@code slots <= maxSlots}. */
     public int parallelForIndexed(int count, int minChunk, int maxSlots, IndexedRangeTask task) {
         if (count <= 0) {
             return 0;
         }
         int chunk = Math.max(minChunk, (count + 47) / 48);
         int chunks = (count + chunk - 1) / chunk;
-        int workers = Math.min(maxSlots - 1, Math.min(count() - 1, chunks - 1));
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Math.min(12, maxSlots - 1) : (maxSlots - 1);
+        int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
         if (workers <= 0 || !accepting()) {
             task.run(0, 0, count);
             return 1;
         }
-        AtomicInteger cursor = new AtomicInteger(0);
-        List<CompletableFuture<Void>> futures = new ArrayList<>(workers);
+        AtomicInteger sliceCursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(chunks);
+        CompletableFuture<Void> allDone = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
         int allocated = 1;
         for (int w = 0; w < workers; w++) {
             int slot = allocated;
             GenericHandle h = submitGeneric(ignored -> {
-                int from;
-                while ((from = cursor.getAndAdd(chunk)) < count) {
-                    task.run(slot, from, Math.min(count, from + chunk));
+                int doneLocal = 0;
+                try {
+                    int idx;
+                    while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                        int from = idx * chunk;
+                        task.run(slot, from, Math.min(count, from + chunk));
+                        doneLocal++;
+                    }
+                } catch (Throwable t) {
+                    firstFailure.compareAndSet(null, t);
+                    doneLocal++;
+                    allDone.completeExceptionally(t);
+                    return;
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        allDone.complete(null);
+                    }
                 }
             }, PARALLEL_FOR_CANCEL);
             if (h != null) {
-                futures.add(h.future());
                 allocated++;
             }
         }
-        int from;
-        while ((from = cursor.getAndAdd(chunk)) < count) {
-            task.run(0, from, Math.min(count, from + chunk));
+        int doneLocal = 0;
+        try {
+            int idx;
+            while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                int from = idx * chunk;
+                task.run(0, from, Math.min(count, from + chunk));
+                doneLocal++;
+            }
+        } catch (Throwable t) {
+            firstFailure.compareAndSet(null, t);
+            allDone.completeExceptionally(t);
+            throw t;
+        } finally {
+            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                allDone.complete(null);
+            }
         }
-        joinAll(futures);
+        if (allocated > 1 && !allDone.isDone()) {
+            awaitSingle(allDone);
+        }
+        Throwable failure = firstFailure.get();
+        if (failure != null) {
+            rethrowUnchecked(failure);
+        }
         return allocated;
+    }
+
+    private static void awaitSingle(CompletableFuture<Void> done) {
+        if (done.isDone()) {
+            return;
+        }
+        boolean onWorker = Thread.currentThread() instanceof PrtsWorkerThread;
+        Runnable pump = onWorker ? null : hostWaitPump;
+        long deadline = System.nanoTime() + AWAIT_SPIN_NANOS;
+        while (!done.isDone() && System.nanoTime() < deadline) {
+            if (pump != null) {
+                pump.run();
+            }
+            Thread.onSpinWait();
+        }
+        if (!done.isDone()) {
+            if (pump != null) {
+                while (!done.isDone()) {
+                    pump.run();
+                    if (!done.isDone()) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                    }
+                }
+            } else {
+                try {
+                    done.join();
+                } catch (java.util.concurrent.CompletionException ignored) {
+                }
+            }
+        }
+    }
+
+    private static void rethrowUnchecked(Throwable t) {
+        if (t instanceof RuntimeException re) {
+            throw re;
+        }
+        if (t instanceof Error err) {
+            throw err;
+        }
+        throw new RuntimeException(t);
     }
 
     private static final long AWAIT_SPIN_NANOS = 600_000L;
 
+    /** Optional host-pump callback invoked while a non-worker (server) thread awaits futures in
+     * {@link #joinAll}, preventing AB-BA deadlocks if a worker issues a host read/event demand. */
+    private static volatile Runnable hostWaitPump;
+
+    /** Installs the host read/event pump executed during server-thread {@link #joinAll} waits. */
+    public static void installHostWaitPump(Runnable pump) {
+        hostWaitPump = pump;
+    }
+
     /** Waits for every future in {@code futures} using a brief bounded spin before blocking, so
-     * short parallel slices avoid OS futex park/wakeup latency. */
+     * short parallel slices avoid OS futex park/wakeup latency while servicing any host demands. */
     public static void joinAll(List<CompletableFuture<Void>> futures) {
         int n = futures.size();
         if (n == 0) {
             return;
         }
+        Runnable pump = Thread.currentThread() instanceof PrtsWorkerThread ? null : hostWaitPump;
         long deadline = 0L;
         for (int i = 0; i < n; i++) {
             CompletableFuture<Void> f = futures.get(i);
@@ -401,11 +538,23 @@ public final class WorkerPool {
                     deadline = System.nanoTime() + AWAIT_SPIN_NANOS;
                 }
                 while (!f.isDone() && System.nanoTime() < deadline) {
+                    if (pump != null) {
+                        pump.run();
+                    }
                     Thread.onSpinWait();
                 }
                 if (!f.isDone()) {
-                    f.join();
-                    continue;
+                    if (pump != null) {
+                        while (!f.isDone()) {
+                            pump.run();
+                            if (!f.isDone()) {
+                                java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                            }
+                        }
+                    } else {
+                        f.join();
+                        continue;
+                    }
                 }
             }
             f.join();
@@ -601,7 +750,10 @@ public final class WorkerPool {
     /** Computes worker spin budget in nanoseconds, backing off when workers approach host core count. */
     public static long spinBudgetNanos(int workerCount, int availableProcessors) {
         int headroomThreshold = Math.max(2, availableProcessors - 2);
-        return workerCount >= headroomThreshold ? OVERSUBSCRIBED_SPIN_NANOS : ADAPTIVE_SPIN_NANOS;
+        if (workerCount >= headroomThreshold) {
+            return OVERSUBSCRIBED_SPIN_NANOS;
+        }
+        return workerCount >= 12 ? 100_000L : ADAPTIVE_SPIN_NANOS;
     }
 
     private void work() {
@@ -610,12 +762,12 @@ public final class WorkerPool {
         long spinBudget = spinBudgetNanos(spec.count(), Runtime.getRuntime().availableProcessors());
         boolean recentlyActive = false;
         while (!shuttingDown.get()) {
-            boolean acquired = signals.tryAcquire();
+            boolean acquired = signals.availablePermits() > 0 && signals.tryAcquire();
             if (!acquired && recentlyActive) {
                 long spinDeadline = System.nanoTime() + spinBudget;
                 while (!shuttingDown.get()) {
                     Thread.onSpinWait();
-                    if (signals.tryAcquire()) {
+                    if (signals.availablePermits() > 0 && signals.tryAcquire()) {
                         acquired = true;
                         break;
                     }

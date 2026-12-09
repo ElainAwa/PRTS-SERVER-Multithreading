@@ -690,6 +690,15 @@ public final class EffectStore {
         int addedBytes = 0;
         long seq = sequence;
         long maxRef = maxRecordedRef;
+        int genLimit = Math.max(1, archiveCap / 2);
+        int keepConsumedStart = 0;
+        if (consumeImmediately && count > genLimit * 2) {
+            keepConsumedStart = count - genLimit * 2;
+            consumedOverflowPrevious = null;
+            consumedOverflowCurrent = null;
+            consumedGeneration += 2;
+            consumedCurrentCount = 0;
+        }
         for (int i = 0; i < count; i++) {
             CommitTicket t = tickets.get(i);
             CapacitySlot held = t.effectSlot();
@@ -698,18 +707,23 @@ public final class EffectStore {
             if (!contiguousCapTickets) {
                 capacitySlots.remove(held.ticket());
             }
-            reservedEffectRefs.remove(held.effectRef());
+            long ref = held.effectRef();
+            reservedEffectRefs.remove(ref);
             freedBytes += held.maxBytes();
             freedRecords += held.maxRecords();
-            long ref = held.effectRef();
-            Recorded record = new Recorded(ref, o.operationKind(), o.label(), pre.declared,
-                pre.content, pre.digestHex, (int) pre.charge, ++seq);
+            ++seq;
             if (ref > maxRef) {
                 maxRef = ref;
             }
             if (consumeImmediately) {
-                putConsumed(ref, record);
+                if (i >= keepConsumedStart) {
+                    Recorded record = new Recorded(ref, o.operationKind(), o.label(), pre.declared,
+                        pre.content, pre.digestHex, (int) pre.charge, seq);
+                    putConsumed(ref, record);
+                }
             } else {
+                Recorded record = new Recorded(ref, o.operationKind(), o.label(), pre.declared,
+                    pre.content, pre.digestHex, (int) pre.charge, seq);
                 records.put(ref, record);
                 pins.put(ref, 1L);
                 addedBytes += record.bytes();

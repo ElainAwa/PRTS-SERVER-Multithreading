@@ -26,9 +26,36 @@ public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.T
     @Final
     Entity entity;
 
+    @Shadow
+    @Final
+    net.minecraft.server.level.ServerEntity serverEntity;
+
+    @Shadow
+    net.minecraft.core.SectionPos lastSectionPos;
+
     @Override
     public Entity prts$entity() {
         return this.entity;
+    }
+
+    @Override
+    public net.minecraft.core.SectionPos prts$lastSectionPos() {
+        return this.lastSectionPos;
+    }
+
+    @Override
+    public void prts$setLastSectionPos(net.minecraft.core.SectionPos pos) {
+        this.lastSectionPos = pos;
+    }
+
+    @Override
+    public net.minecraft.server.level.ServerEntity prts$serverEntity() {
+        return this.serverEntity;
+    }
+
+    @Override
+    public Set<ServerPlayerConnection> prts$seenBy() {
+        return this.seenBy;
     }
 
     @Shadow

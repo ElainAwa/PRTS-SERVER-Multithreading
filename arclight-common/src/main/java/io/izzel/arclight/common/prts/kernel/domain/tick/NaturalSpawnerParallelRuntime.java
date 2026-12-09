@@ -1,0 +1,531 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.tick;
+
+import io.izzel.arclight.common.mod.server.ArclightServer;
+import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
+import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.QuartPos;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LocalMobCapCalculator;
+import net.minecraft.world.level.NaturalSpawner;
+import net.minecraft.world.level.PotentialCalculator;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.chunk.LevelChunk;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongFunction;
+import java.util.function.Supplier;
+
+/** Parallelizes NaturalSpawner.spawnForChunk candidate probing across WorkerPool while keeping
+ * SpawnState cap updates synchronized and committing actual addFreshEntityWithPassengers calls
+ * sequentially on the owning world thread after the parallel wave finishes. */
+public final class NaturalSpawnerParallelRuntime {
+
+    /** Bridge on NaturalSpawner.SpawnState exposing backing maps for parallel createState merging. */
+    public interface SpawnStateBridge {
+        Object2IntOpenHashMap<MobCategory> prts$mobCategoryCounts();
+
+        PotentialCalculator prts$spawnPotential();
+    }
+
+    /** Bridge on LocalMobCapCalculator to install parallel-computed nearby-player lists and batch-merge counts. */
+    public interface LocalMobCapBridge {
+        void prts$putPlayersNear(long chunkPosLong, List<net.minecraft.server.level.ServerPlayer> players);
+
+        void prts$addMobsBatch(long chunkPosLong, List<net.minecraft.server.level.ServerPlayer> players,
+                              int[] counts, MobCategory[] categories);
+    }
+
+    /** Bridge on LocalMobCapCalculator.MobCounts for zero-boxing primitive delta additions. */
+    public interface MobCountsBridge {
+        void prts$addMany(MobCategory category, int delta);
+    }
+
+    private record ChargeSample(BlockPos pos, double charge) {
+    }
+
+    private static final MobCategory[] MOB_CATEGORIES = MobCategory.values();
+    private static final Object CHUNK_MISS = new Object();
+    private static final int MIN_PARALLEL_STATE_ENTITIES = 256;
+    private static final int MIN_PARALLEL_CHUNKS = 32;
+    private static final GenericCancel NO_CANCEL = new GenericCancel() {
+        @Override
+        public boolean cancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+    };
+
+    private static final ThreadLocal<SpawnBatch> ACTIVE_BATCH = new ThreadLocal<>();
+    private static final ThreadLocal<SpawnBatch> REUSABLE_BATCH = new ThreadLocal<>();
+    private static final ThreadLocal<ConcurrentLinkedQueue<Entity>> WORKER_DEFERRED_SPAWNS =
+        new ThreadLocal<>();
+
+    private static final AtomicLong PARALLEL_WAVES = new AtomicLong();
+    private static final AtomicLong CHUNKS_PROBED_PARALLEL = new AtomicLong();
+    private static final AtomicLong DEFERRED_SPAWNS_COMMITTED = new AtomicLong();
+    private static final WeakHashMap<Registry<Biome>, Set<EntityType<?>>> SPAWN_COST_TYPES =
+        new WeakHashMap<>();
+
+    /** Invalidates cached biome spawn-cost sets at a /reload safe point. */
+    public static void invalidateSpawnCostCache() {
+        synchronized (SPAWN_COST_TYPES) {
+            SPAWN_COST_TYPES.clear();
+        }
+    }
+
+    private static Set<EntityType<?>> spawnCostTypesFor(ServerLevel level) {
+        if (level == null) {
+            return null;
+        }
+        Registry<Biome> biomes = level.registryAccess().registryOrThrow(Registries.BIOME);
+        synchronized (SPAWN_COST_TYPES) {
+            Set<EntityType<?>> cached = SPAWN_COST_TYPES.get(biomes);
+            if (cached != null) {
+                return cached;
+            }
+            Set<EntityType<?>> types = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (Biome biome : biomes) {
+                MobSpawnSettings settings = biome.getMobSettings();
+                for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+                    if (settings.getMobSpawnCost(type) != null) {
+                        types.add(type);
+                    }
+                }
+            }
+            SPAWN_COST_TYPES.put(biomes, types);
+            return types;
+        }
+    }
+
+    private static final class SpawnBatch {
+        ServerLevel level;
+        final List<LevelChunk> chunks = new ArrayList<>(4096);
+        NaturalSpawner.SpawnState spawnState;
+        boolean spawnFriendlies;
+        boolean spawnEnemies;
+        boolean spawnPassives;
+
+        SpawnBatch(ServerLevel level) {
+            this.level = level;
+        }
+
+        void reset(ServerLevel nextLevel) {
+            this.level = nextLevel;
+            this.chunks.clear();
+            this.spawnState = null;
+            this.spawnFriendlies = false;
+            this.spawnEnemies = false;
+            this.spawnPassives = false;
+        }
+    }
+
+    private NaturalSpawnerParallelRuntime() {
+    }
+
+    /** Builds a vanilla-equivalent NaturalSpawner.SpawnState in parallel over WorkerPool without
+     * per-entity lambda allocations, merging per-slot counts and spawn potentials deterministically. */
+    public static NaturalSpawner.SpawnState createStateParallel(
+            ServerLevel level,
+            List<Entity> entities,
+            LongFunction<LevelChunk> fullChunkLookup,
+            LocalMobCapCalculator calculator,
+            Supplier<NaturalSpawner.SpawnState> emptyStateFactory) {
+        int count = entities.size();
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (count < MIN_PARALLEL_STATE_ENTITIES || pool == null || !pool.accepting() || pool.count() < 2) {
+            return null;
+        }
+        NaturalSpawner.SpawnState state = emptyStateFactory.get();
+        if (!((Object) state instanceof SpawnStateBridge bridge)) {
+            return null;
+        }
+        Set<EntityType<?>> spawnCostTypes = spawnCostTypesFor(level);
+        int catLen = MOB_CATEGORIES.length;
+        int maxSlots = Math.min(20, pool.count());
+        int[][] slotCats = new int[maxSlots][catLen];
+        long[][] slotCkKeys = new long[maxSlots][];
+        Object[][] slotCkVals = new Object[maxSlots][];
+        @SuppressWarnings("unchecked")
+        Long2ObjectOpenHashMap<int[]>[] slotChunkMobs = new Long2ObjectOpenHashMap[maxSlots];
+        @SuppressWarnings("unchecked")
+        List<ChargeSample>[] slotCharges = new List[maxSlots];
+
+        int usedSlots = pool.parallelForIndexed(count, 128, maxSlots, (slot, from, to) -> {
+            int[] cats = slotCats[slot];
+            long[] ckKeys = slotCkKeys[slot];
+            Object[] ckVals = slotCkVals[slot];
+            if (ckKeys == null) {
+                ckKeys = new long[256];
+                ckVals = new Object[256];
+                slotCkKeys[slot] = ckKeys;
+                slotCkVals[slot] = ckVals;
+            }
+            Long2ObjectOpenHashMap<int[]> chunkMobs = slotChunkMobs[slot];
+            if (chunkMobs == null) {
+                chunkMobs = new Long2ObjectOpenHashMap<>(256);
+                slotChunkMobs[slot] = chunkMobs;
+            }
+            List<ChargeSample> charges = slotCharges[slot];
+            long lastChunkKey = Long.MIN_VALUE;
+            Object lastChunkObj = null;
+            int[] lastPerChunk = null;
+            for (int i = from; i < to; i++) {
+                Entity entity = entities.get(i);
+                if (entity == null) {
+                    continue;
+                }
+                EntityType<?> entityType = entity.getType();
+                MobCategory cat = entityType.getCategory();
+                if (cat == MobCategory.MISC) {
+                    continue;
+                }
+                boolean isMob = entity instanceof Mob;
+                if (isMob) {
+                    Mob mob = (Mob) entity;
+                    if (mob.isPersistenceRequired() || mob.requiresCustomPersistence()) {
+                        continue;
+                    }
+                }
+                BlockPos blockPos = entity.blockPosition();
+                long chunkKey = ChunkPos.asLong(blockPos);
+                Object cached;
+                if (chunkKey == lastChunkKey) {
+                    cached = lastChunkObj;
+                } else {
+                    int idx = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 255;
+                    if (ckKeys[idx] == chunkKey && ckVals[idx] != null) {
+                        cached = ckVals[idx];
+                    } else {
+                        LevelChunk lookedUp = fullChunkLookup.apply(chunkKey);
+                        cached = lookedUp != null ? lookedUp : CHUNK_MISS;
+                        ckKeys[idx] = chunkKey;
+                        ckVals[idx] = cached;
+                    }
+                    lastChunkKey = chunkKey;
+                    lastChunkObj = cached;
+                    lastPerChunk = null;
+                }
+                if (cached == CHUNK_MISS) {
+                    continue;
+                }
+                if (spawnCostTypes == null || spawnCostTypes.contains(entityType)) {
+                    LevelChunk chunk = (LevelChunk) cached;
+                    Biome biome = chunk.getNoiseBiome(
+                        QuartPos.fromBlock(blockPos.getX()),
+                        QuartPos.fromBlock(blockPos.getY()),
+                        QuartPos.fromBlock(blockPos.getZ())).value();
+                    MobSpawnSettings.MobSpawnCost cost = biome.getMobSettings().getMobSpawnCost(entityType);
+                    if (cost != null) {
+                        if (charges == null) {
+                            charges = new ArrayList<>(64);
+                            slotCharges[slot] = charges;
+                        }
+                        charges.add(new ChargeSample(blockPos, cost.charge()));
+                    }
+                }
+                int ord = cat.ordinal();
+                cats[ord]++;
+                if (isMob) {
+                    int[] perChunk = lastPerChunk;
+                    if (perChunk == null) {
+                        perChunk = chunkMobs.get(chunkKey);
+                        if (perChunk == null) {
+                            perChunk = new int[catLen];
+                            chunkMobs.put(chunkKey, perChunk);
+                        }
+                        lastPerChunk = perChunk;
+                    }
+                    perChunk[ord]++;
+                }
+            }
+        });
+
+        Object2IntOpenHashMap<MobCategory> mobCounts = bridge.prts$mobCategoryCounts();
+        PotentialCalculator potential = bridge.prts$spawnPotential();
+        Long2ObjectOpenHashMap<int[]> mergedChunkMobs = new Long2ObjectOpenHashMap<>(4096);
+        for (int s = 0; s < usedSlots; s++) {
+            int[] cats = slotCats[s];
+            for (int c = 0; c < catLen; c++) {
+                if (cats[c] > 0) {
+                    mobCounts.addTo(MOB_CATEGORIES[c], cats[c]);
+                }
+            }
+            List<ChargeSample> charges = slotCharges[s];
+            if (charges != null) {
+                for (int i = 0, n = charges.size(); i < n; i++) {
+                    ChargeSample sample = charges.get(i);
+                    potential.addCharge(sample.pos(), sample.charge());
+                }
+            }
+            Long2ObjectOpenHashMap<int[]> cm = slotChunkMobs[s];
+            if (cm != null && !cm.isEmpty()) {
+                for (Long2ObjectMap.Entry<int[]> entry : cm.long2ObjectEntrySet()) {
+                    long ck = entry.getLongKey();
+                    int[] src = entry.getValue();
+                    int[] dst = mergedChunkMobs.get(ck);
+                    if (dst == null) {
+                        mergedChunkMobs.put(ck, src);
+                    } else {
+                        for (int c = 0; c < catLen; c++) {
+                            dst[c] += src[c];
+                        }
+                    }
+                }
+            }
+        }
+        if (!mergedChunkMobs.isEmpty()) {
+            int mCount = mergedChunkMobs.size();
+            if (mCount >= 64
+                && (Object) calculator instanceof LocalMobCapBridge capBridge
+                && (Object) level.getChunkSource().chunkMap instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid.SpatialTrackerBridge trackerBridge) {
+                long[] chunkKeys = new long[mCount];
+                int[][] chunkCounts = new int[mCount][];
+                int idx = 0;
+                for (Long2ObjectMap.Entry<int[]> entry : mergedChunkMobs.long2ObjectEntrySet()) {
+                    chunkKeys[idx] = entry.getLongKey();
+                    chunkCounts[idx] = entry.getValue();
+                    idx++;
+                }
+                @SuppressWarnings("unchecked")
+                List<net.minecraft.server.level.ServerPlayer>[] nearArr = new List[mCount];
+                pool.parallelFor(mCount, 32, (from, to) -> {
+                    for (int i = from; i < to; i++) {
+                        nearArr[i] = trackerBridge.prts$playersCloseForSpawning(new ChunkPos(chunkKeys[i]));
+                    }
+                });
+                for (int i = 0; i < mCount; i++) {
+                    List<net.minecraft.server.level.ServerPlayer> near = nearArr[i];
+                    if (near == null || near.isEmpty()) {
+                        continue;
+                    }
+                    capBridge.prts$addMobsBatch(chunkKeys[i], near, chunkCounts[i], MOB_CATEGORIES);
+                }
+            } else {
+                for (Long2ObjectMap.Entry<int[]> entry : mergedChunkMobs.long2ObjectEntrySet()) {
+                    ChunkPos cp = new ChunkPos(entry.getLongKey());
+                    int[] counts = entry.getValue();
+                    for (int c = 0; c < catLen; c++) {
+                        int n = counts[c];
+                        if (n > 0) {
+                            MobCategory cat = MOB_CATEGORIES[c];
+                            for (int k = 0; k < n; k++) {
+                                calculator.addMob(cp, cat);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return state;
+    }
+
+    /** Returns true on a worker thread executing parallel NaturalSpawner probing. */
+    public static boolean isWorkerActive() {
+        return WORKER_DEFERRED_SPAWNS.get() != null;
+    }
+
+    /** Defers addFreshEntityWithPassengers on a spawn worker until post-wave sequential commit. */
+    public static boolean tryDeferSpawn(Entity entity) {
+        ConcurrentLinkedQueue<Entity> queue = WORKER_DEFERRED_SPAWNS.get();
+        if (queue == null || entity == null) {
+            return false;
+        }
+        queue.add(entity);
+        return true;
+    }
+
+    /** Opens a per-tick natural spawn batch for one ServerLevel. */
+    public static void beginSpawnBatch(ServerLevel level) {
+        if (!KernelSettings.entityParallel() || level == null) {
+            ACTIVE_BATCH.remove();
+            return;
+        }
+        SpawnBatch batch = REUSABLE_BATCH.get();
+        if (batch == null) {
+            batch = new SpawnBatch(level);
+            REUSABLE_BATCH.set(batch);
+        } else {
+            batch.reset(level);
+        }
+        ACTIVE_BATCH.set(batch);
+    }
+
+    /** Enqueues one eligible chunk for parallel NaturalSpawner.spawnForChunk execution. */
+    public static boolean enqueueSpawnChunk(ServerLevel level, LevelChunk chunk,
+                                            NaturalSpawner.SpawnState spawnState,
+                                            boolean spawnFriendlies, boolean spawnEnemies,
+                                            boolean spawnPassives) {
+        SpawnBatch batch = ACTIVE_BATCH.get();
+        if (batch == null || batch.level != level || chunk == null || spawnState == null) {
+            return false;
+        }
+        batch.spawnState = spawnState;
+        batch.spawnFriendlies = spawnFriendlies;
+        batch.spawnEnemies = spawnEnemies;
+        batch.spawnPassives = spawnPassives;
+        batch.chunks.add(chunk);
+        return true;
+    }
+
+    /** Flushes the collected spawn batch across WorkerPool and commits spawned entities sequentially. */
+    public static void finishSpawnBatch(ServerLevel level) {
+        SpawnBatch batch = ACTIVE_BATCH.get();
+        if (batch == null || batch.level != level) {
+            return;
+        }
+        ACTIVE_BATCH.remove();
+        int count = batch.chunks.size();
+        if (count == 0 || batch.spawnState == null) {
+            return;
+        }
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (count < MIN_PARALLEL_CHUNKS || pool == null || !pool.accepting() || pool.count() < 2) {
+            for (int i = 0; i < count; i++) {
+                NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
+                    batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
+            }
+            return;
+        }
+        String worldId = level.dimension().location().toString();
+        ConcurrentLinkedQueue<Entity> pendingSpawns = new ConcurrentLinkedQueue<>();
+        WorkerPool.RangeTask sliceRunner = (start, end) -> {
+            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t
+                ? t : null;
+            boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+            boolean enteredPermit = !OwnerUnitPermit.authorized();
+            if (enteredPermit) {
+                OwnerUnitPermit.enter(worldId);
+                OwnerUnitPermit.bindLease("natural-spawn:" + worldId);
+                OwnerBodyMarker.enter();
+            }
+            if (wt != null) {
+                wt.chunkDemandActive = true;
+            }
+            WORKER_DEFERRED_SPAWNS.set(pendingSpawns);
+            long sliceSeed = batch.chunks.get(start).getPos().toLong()
+                ^ (((long) start) * 0x9E3779B97F4A7C15L);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext
+                .enter(level, "natural_spawn", sliceSeed);
+            try {
+                for (int i = start; i < end; i++) {
+                    NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
+                        batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
+                }
+            } finally {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext.exit();
+                WORKER_DEFERRED_SPAWNS.remove();
+                if (enteredPermit) {
+                    OwnerBodyMarker.exit();
+                    OwnerUnitPermit.exit();
+                }
+                if (wt != null) {
+                    wt.chunkDemandActive = priorChunkDemand;
+                    wt.clearChunkCache();
+                }
+            }
+        };
+        if (!ArclightServer.isPrimaryThread()) {
+            pool.parallelFor(count, 16, sliceRunner);
+        } else {
+            int grain = 16;
+            int totalSlices = (count + grain - 1) / grain;
+            java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
+            java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(totalSlices);
+            CompletableFuture<Void> waveDone = new CompletableFuture<>();
+            int workers = Math.min(pool.count(), totalSlices);
+            int submitted = 0;
+            for (int w = 0; w < workers; w++) {
+                WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
+                    int doneLocal = 0;
+                    int s;
+                    while ((s = cursor.getAndIncrement()) < totalSlices) {
+                        int from = s * grain;
+                        sliceRunner.run(from, Math.min(count, from + grain));
+                        doneLocal++;
+                    }
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        waveDone.complete(null);
+                    }
+                }, NO_CANCEL);
+                if (h != null) {
+                    submitted++;
+                }
+            }
+            if (submitted == 0) {
+                sliceRunner.run(0, count);
+            } else {
+                while (!waveDone.isDone()) {
+                    OwnerReadDemand.service();
+                    OwnerHostEventDispatch.service();
+                    if (!waveDone.isDone()) {
+                        Thread.onSpinWait();
+                    }
+                }
+                waveDone.join();
+                OwnerReadDemand.service();
+                OwnerHostEventDispatch.service();
+            }
+        }
+        PARALLEL_WAVES.incrementAndGet();
+        CHUNKS_PROBED_PARALLEL.addAndGet(count);
+
+        Entity spawned;
+        int committed = 0;
+        while ((spawned = pendingSpawns.poll()) != null) {
+            if (spawned.isRemoved() || level.getEntity(spawned.getUUID()) != null) {
+                continue;
+            }
+            ((io.izzel.arclight.common.bridge.core.world.level.WorldBridge) level)
+                .bridge$pushAddEntityReason(org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL);
+            level.addFreshEntityWithPassengers(spawned);
+            committed++;
+        }
+        if (committed > 0) {
+            DEFERRED_SPAWNS_COMMITTED.addAndGet(committed);
+        }
+    }
+
+    public static long parallelWaves() {
+        return PARALLEL_WAVES.get();
+    }
+
+    public static long chunksProbedParallel() {
+        return CHUNKS_PROBED_PARALLEL.get();
+    }
+
+    public static long deferredSpawnsCommitted() {
+        return DEFERRED_SPAWNS_COMMITTED.get();
+    }
+}

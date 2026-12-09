@@ -5,6 +5,7 @@ import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.core.BlockPos;
@@ -256,8 +257,15 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         at = @At("HEAD"), cancellable = true)
     private void prts$deferWorkerGameEvent(Holder<GameEvent> holder, Vec3 pos,
                                            GameEvent.Context context, CallbackInfo ci) {
+        ServerLevel self = (ServerLevel) (Object) this;
+        if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityOrChunkParallelFast()
+            && holder != null
+            && io.izzel.arclight.common.prts.kernel.domain.tick.GameEventFastTrack.canSkipFullGameEvent(
+                self, pos, holder.value().notificationRadius())) {
+            ci.cancel();
+            return;
+        }
         if (OwnerWorkerSideEffects.active()) {
-            ServerLevel self = (ServerLevel) (Object) this;
             if (OwnerWorkerSideEffects.deferBroadcast(() -> self.gameEvent(holder, pos, context))) {
                 ci.cancel();
             }
@@ -265,14 +273,12 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         }
         TickParallelRuntime.Scope tickScope = TickParallelRuntime.current();
         if (tickScope != null) {
-            ServerLevel self = (ServerLevel) (Object) this;
             tickScope.deferPostAction(() -> self.gameEvent(holder, pos, context));
             ci.cancel();
             return;
         }
         BlockEntityParallelRuntime.Scope beScope = BlockEntityParallelRuntime.current();
         if (beScope != null) {
-            ServerLevel self = (ServerLevel) (Object) this;
             beScope.deferPostAction(() -> self.gameEvent(holder, pos, context));
             ci.cancel();
         }
@@ -281,10 +287,19 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
     @Inject(method = "addFreshEntity(Lnet/minecraft/world/entity/Entity;)Z",
         at = @At("HEAD"), cancellable = true)
     private void prts$gateTickAddFreshEntity(Entity entity, CallbackInfoReturnable<Boolean> cir) {
-        if (!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active()) {
+        if (NaturalSpawnerParallelRuntime.tryDeferSpawn(entity)) {
+            cir.setReturnValue(true);
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;
+        if ((Object) this instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb
+            && wb.prts$tryDeferAsyncFluidAction(() -> self.addFreshEntity(entity))) {
+            cir.setReturnValue(true);
+            return;
+        }
+        if (!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active()) {
+            return;
+        }
         if (TickParallelRuntime.active()) {
             TickParallelRuntime.noteHostEscalation();
         }

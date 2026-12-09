@@ -59,12 +59,14 @@ public final class WaitSiteReadings {
         long duration = Math.max(0L, waitMs);
         observed[siteIndex].increment();
         observedTotal.increment();
-        maxMs.accumulateAndGet(siteIndex, duration, Math::max);
+        if (duration > maxMs.get(siteIndex)) {
+            maxMs.accumulateAndGet(siteIndex, duration, Math::max);
+        }
         if (duration > ONE_TICK_MS) {
             overOneTick[siteIndex].increment();
             overOneTickTotal.increment();
         }
-        if (convergenceCandidate && duration > boundMs.getAsInt()) {
+        if (convergenceCandidate && duration > 0L && duration > boundMs.getAsInt()) {
             convergenceCandidates[siteIndex].increment();
             convergenceCandidateTotal.increment();
         }

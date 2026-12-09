@@ -8,13 +8,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * The committed publish store: one object publishes its state only after its owner effect
- * committed, the revision only moves forward, and a session generation invalidates every reader of
- * an older session. A half-written or uncommitted state is never published, so a tracker that reads
- * the store sees the last committed state instead of a partial one. The store keeps no world object
- * and waits for nothing.
- */
+/** Committed publish store: revisions are monotonic and session generations invalidate stale readers. */
 public final class PublishStore {
 
     /** Why one tracker read had no state to send. */
@@ -78,6 +72,15 @@ public final class PublishStore {
         Objects.requireNonNull(identity, "identity");
         return generations.compute(identity, (key, generation) ->
             generation == null ? 1L : generation + 1L);
+    }
+
+    /** Evicts a permanently removed entity from the store so dead snapshots do not accumulate. */
+    public void evict(CompositeWorldIdentity identity) {
+        if (identity == null) {
+            return;
+        }
+        published.remove(identity);
+        generations.remove(identity);
     }
 
     /** The generation a reader must present to read one object. */

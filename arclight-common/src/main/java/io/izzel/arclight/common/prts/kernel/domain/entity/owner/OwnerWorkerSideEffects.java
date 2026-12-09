@@ -214,7 +214,7 @@ public final class OwnerWorkerSideEffects {
     }
 
     /** Flushes all collected side effects on the server thread in deterministic recording order. */
-    void flushOnServerThread() {
+    public void flushOnServerThread() {
         if (pushes != null) {
             for (int i = 0, n = pushes.size(); i < n; i++) {
                 PushIntent intent = pushes.get(i);

@@ -9,6 +9,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -26,13 +27,14 @@ public final class ChunkFlowObserver implements PrtsChunkFlow.FlowTap {
 
         private final LongAdder submitted = new LongAdder();
         private final LongAdder completed = new LongAdder();
-        private volatile int depth;
+        private final AtomicInteger depth = new AtomicInteger();
         private volatile int depthPeak;
     }
 
     private final Map<String, Counters> mailboxes = new ConcurrentHashMap<>();
     private final LongAdder submitted = new LongAdder();
     private final LongAdder completed = new LongAdder();
+    private final AtomicInteger totalDepth = new AtomicInteger();
     private volatile long startedAtNanos;
     private volatile long observedNanos;
     private volatile int depth;
@@ -49,27 +51,28 @@ public final class ChunkFlowObserver implements PrtsChunkFlow.FlowTap {
 
     @Override
     public void submitted(String mailbox, int depth) {
-        counters(mailbox).submitted.increment();
+        Counters c = counters(mailbox);
+        c.submitted.increment();
         submitted.increment();
-        note(mailbox, depth);
+        note(c, depth);
     }
 
     @Override
     public void completed(String mailbox, int depth) {
-        counters(mailbox).completed.increment();
+        Counters c = counters(mailbox);
+        c.completed.increment();
         completed.increment();
-        note(mailbox, depth);
+        note(c, depth);
     }
 
-    private void note(String mailbox, int depth) {
-        Counters counters = counters(mailbox);
-        counters.depth = depth;
+    private void note(Counters counters, int depth) {
+        int prev = counters.depth.getAndSet(depth);
         if (depth > counters.depthPeak) {
             counters.depthPeak = depth;
         }
-        int total = 0;
-        for (Counters each : mailboxes.values()) {
-            total += each.depth;
+        int total = totalDepth.addAndGet(depth - prev);
+        if (total < 0) {
+            total = 0;
         }
         this.depth = total;
         if (total > depthPeak) {
@@ -120,7 +123,7 @@ public final class ChunkFlowObserver implements PrtsChunkFlow.FlowTap {
 
     public int depth(String mailbox) {
         Counters counters = mailboxes.get(mailbox);
-        return counters == null ? 0 : counters.depth;
+        return counters == null ? 0 : counters.depth.get();
     }
 
     public int depthPeak(String mailbox) {
@@ -154,6 +157,7 @@ public final class ChunkFlowObserver implements PrtsChunkFlow.FlowTap {
         mailboxes.clear();
         submitted.reset();
         completed.reset();
+        totalDepth.set(0);
         depth = 0;
         depthPeak = 0;
         observedNanos = 0L;

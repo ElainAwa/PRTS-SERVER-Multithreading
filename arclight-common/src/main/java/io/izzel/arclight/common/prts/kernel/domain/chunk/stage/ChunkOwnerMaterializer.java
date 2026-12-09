@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.chunk.stage;
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -44,22 +46,26 @@ public final class ChunkOwnerMaterializer {
     }
 
     private final Map<Key, Object> built = new LinkedHashMap<>();
-    private final Map<Long, Long> generations = new LinkedHashMap<>();
+    private final Long2LongOpenHashMap generations = new Long2LongOpenHashMap();
     private final java.util.Set<Key> registered = new java.util.LinkedHashSet<>();
     private long registeredCount;
     private long duplicateCount;
     private long staleCount;
 
+    {
+        generations.defaultReturnValue(Long.MIN_VALUE);
+    }
+
     /** Runs the pure build of one holder generation; a stale generation builds nothing. */
     public synchronized Built build(Key key, Supplier<Object> pureBuild) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(pureBuild, "pureBuild");
-        Long current = generations.get(key.chunkPos());
-        if (current != null && key.holderGen() < current) {
+        long current = generations.get(key.chunkPos());
+        if (current != Long.MIN_VALUE && key.holderGen() < current) {
             staleCount++;
             return null;
         }
-        generations.merge(key.chunkPos(), key.holderGen(), Math::max);
+        generations.put(key.chunkPos(), Math.max(current, key.holderGen()));
         Built built = new Built(key, pureBuild.get());
         this.built.put(key, built.value());
         return built;
@@ -70,8 +76,8 @@ public final class ChunkOwnerMaterializer {
         Objects.requireNonNull(candidate, "candidate");
         Objects.requireNonNull(serialRegister, "serialRegister");
         Key key = candidate.key();
-        Long current = generations.get(key.chunkPos());
-        if (current != null && key.holderGen() < current) {
+        long current = generations.get(key.chunkPos());
+        if (current != Long.MIN_VALUE && key.holderGen() < current) {
             staleCount++;
             return new Outcome(Result.STALE_GENERATION, null);
         }
@@ -81,7 +87,7 @@ public final class ChunkOwnerMaterializer {
         }
         serialRegister.accept(candidate.value());
         registered.add(key);
-        generations.merge(key.chunkPos(), key.holderGen(), Math::max);
+        generations.put(key.chunkPos(), Math.max(current, key.holderGen()));
         registeredCount++;
         return new Outcome(Result.REGISTERED, candidate.value());
     }
@@ -89,7 +95,8 @@ public final class ChunkOwnerMaterializer {
     /** Advances one chunk's holder generation; an older generation can no longer register. */
     public synchronized void advanceGeneration(Key key) {
         Objects.requireNonNull(key, "key");
-        generations.merge(key.chunkPos(), key.holderGen(), Math::max);
+        long current = generations.get(key.chunkPos());
+        generations.put(key.chunkPos(), Math.max(current, key.holderGen()));
     }
 
     public synchronized long registeredCount() {

@@ -112,6 +112,41 @@ public final class OwnerUnitPermit {
         if (unit == null || !unit.authorized() || unit.leasedDomain().isEmpty()) {
             return false;
         }
+        boolean worldTickLease = unit.leasedDomain().equals("world-tick:" + unit.worldId());
+        if (worldTickLease) {
+            if ("net/minecraftforge/network/NetworkHooks".equals(ownerClass)) {
+                return false;
+            }
+            if ("net/minecraft/world/level/block/state/BlockBehaviour".equals(ownerClass)) {
+                return arguments.length > 2 && worldOf(arguments[2], unit);
+            }
+            if ("net/minecraft/server/level/ChunkMap$TrackedEntity".equals(ownerClass)) {
+                return arguments.length > 1 && worldOf(arguments[1], unit);
+            }
+            if ("net/minecraft/server/level/ServerLevel".equals(ownerClass)
+                || "net/minecraft/server/level/ChunkMap".equals(ownerClass)
+                || "net/minecraft/server/level/ServerLevel$EntityCallbacks".equals(ownerClass)) {
+                return arguments.length > 0 && (worldOf(arguments[0], unit)
+                    || (arguments.length > 1 && worldOf(arguments[1], unit)));
+            }
+            if ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)) {
+                return arguments.length > 0 && worldOf(arguments[0], unit);
+            }
+            if ("net/minecraft/world/level/storage/loot/LootTable".equals(ownerClass)) {
+                return true;
+            }
+        }
+        if ("net/minecraft/world/level/block/state/BlockBehaviour".equals(ownerClass)
+            && (unit.leasedDomain().startsWith("tick-island:")
+                || unit.leasedDomain().startsWith("random-chunk:")
+                || unit.leasedDomain().startsWith("be-component:"))) {
+            return arguments.length > 2 && worldOf(arguments[2], unit);
+        }
+        if (unit.leasedDomain().equals("natural-spawn:" + unit.worldId())
+            && ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)
+                || "net/minecraft/world/level/storage/loot/LootTable".equals(ownerClass))) {
+            return true;
+        }
         if ("net/minecraft/server/level/ServerLevel".equals(ownerClass)) {
             if ("getEntities".equals(method)) {
                 return arguments.length > 0 && worldOf(arguments[0], unit);

@@ -26,7 +26,15 @@ public abstract class BaseSpawnerMixin implements BaseSpawnerBridge {
 
     // @formatter:off
     @Shadow public SimpleWeightedRandomList<SpawnData> spawnPotentials;
+    @Shadow private int requiredPlayerRange;
     // @formatter:on
+
+    // Expose requiredPlayerRange so BlockEntityParallelRuntime can skip idle vanilla spawners
+    // off the main thread without invoking BoundTickingBlockEntity.tick().
+    @Override
+    public int bridge$requiredPlayerRange() {
+        return this.requiredPlayerRange;
+    }
 
     @Inject(method = "setEntityId", at = @At("RETURN"))
     public void arclight$clearMobs(CallbackInfo ci) {

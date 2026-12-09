@@ -64,4 +64,29 @@ public abstract class EntityMixin_ActivationRange implements EntityBridge_Activa
             }
         }
     }
+
+    @Override
+    public void bridge$markActivated(int currentTick) {
+        this.activatedTick = currentTick;
+    }
+
+    @Override
+    public void bridge$updateActivationWithBoxes(int currentTick, AABB miscBB, AABB raiderBB,
+                                                 AABB animalBB, AABB monsterBB) {
+        if (currentTick > this.activatedTick) {
+            if (this.defaultActivationState) {
+                this.activatedTick = currentTick;
+                return;
+            }
+            AABB target = switch (this.activationType) {
+                case MISC -> miscBB;
+                case RAIDER -> raiderBB;
+                case ANIMAL -> animalBB;
+                case MONSTER -> monsterBB;
+            };
+            if (target.intersects(this.getBoundingBox())) {
+                this.activatedTick = currentTick;
+            }
+        }
+    }
 }

@@ -76,4 +76,11 @@ public abstract class PrtsOutboundAcceptanceMixin {
     private void prts$dropOnInactive(CallbackInfo ci) {
         OutboundAcceptance.drop(this);
     }
+
+    @Inject(method = "handleDisconnection", at = @At("HEAD"), cancellable = true)
+    private void prts$deferWorkerDisconnection(CallbackInfo ci) {
+        if (io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isWorkerActive()) {
+            ci.cancel();
+        }
+    }
 }

@@ -13,4 +13,7 @@ public interface PrtsChunkMapAccessor {
 
     @Invoker("getVisibleChunkIfPresent")
     ChunkHolder prts$visibleChunk(long chunkPos);
+
+    @Invoker("tick")
+    void prts$tickChunkMap();
 }

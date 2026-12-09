@@ -165,7 +165,98 @@ import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
 
 @Mixin(ServerGamePacketListenerImpl.class)
-public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPacketListenerImplMixin implements ServerGamePacketListenerImplBridge {
+public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPacketListenerImplMixin
+        implements ServerGamePacketListenerImplBridge,
+        io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.MoveEventPreApprovalBridge {
+
+    private transient ServerboundMovePlayerPacket prts$preApprovedSingle;
+    private transient java.util.ArrayList<ServerboundMovePlayerPacket> prts$preApprovedExtra;
+
+    @Override
+    public boolean prts$preApproveMoveEvent(ServerboundMovePlayerPacket packetplayinflying) {
+        if (this.player == null || this.player.wonGame || ((ServerPlayerBridge) this.player).bridge$isMovementBlocked()) {
+            return false;
+        }
+        double prevX = this.player.getX();
+        double prevY = this.player.getY();
+        double prevZ = this.player.getZ();
+        float prevYaw = this.player.getYRot();
+        float prevPitch = this.player.getXRot();
+        CraftPlayer craftPlayer = this.getCraftPlayer();
+        if (!this.hasMoved) {
+            this.lastPosX = prevX;
+            this.lastPosY = prevY;
+            this.lastPosZ = prevZ;
+            this.lastYaw = prevYaw;
+            this.lastPitch = prevPitch;
+            this.hasMoved = true;
+        }
+        Location from = new Location(craftPlayer.getWorld(), this.lastPosX, this.lastPosY, this.lastPosZ, this.lastYaw, this.lastPitch);
+        Location to = craftPlayer.getLocation().clone();
+        if (packetplayinflying.hasPos) {
+            to.setX(packetplayinflying.x);
+            to.setY(packetplayinflying.y);
+            to.setZ(packetplayinflying.z);
+        }
+        if (packetplayinflying.hasRot) {
+            to.setYaw(packetplayinflying.yRot);
+            to.setPitch(packetplayinflying.xRot);
+        }
+        double delta = Math.pow(this.lastPosX - to.getX(), 2.0) + Math.pow(this.lastPosY - to.getY(), 2.0) + Math.pow(this.lastPosZ - to.getZ(), 2.0);
+        float deltaAngle = Math.abs(this.lastYaw - to.getYaw()) + Math.abs(this.lastPitch - to.getPitch());
+        if ((delta > 1f / 256 || deltaAngle > 10f) && !((ServerPlayerBridge) this.player).bridge$isMovementBlocked()) {
+            this.lastPosX = to.getX();
+            this.lastPosY = to.getY();
+            this.lastPosZ = to.getZ();
+            this.lastYaw = to.getYaw();
+            this.lastPitch = to.getPitch();
+            Location oldTo = to.clone();
+            PlayerMoveEvent event = new PlayerMoveEvent(craftPlayer, from, to);
+            this.cserver.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                this.teleport(from);
+                return false;
+            }
+            if (!oldTo.equals(event.getTo()) && !event.isCancelled()) {
+                getCraftPlayer().teleport(event.getTo(), PlayerTeleportEvent.TeleportCause.PLUGIN);
+                return false;
+            }
+            if (!from.equals(this.getCraftPlayer().getLocation()) && this.justTeleported) {
+                this.justTeleported = false;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void prts$markMoveEventPreApproved(ServerboundMovePlayerPacket packet) {
+        if (this.prts$preApprovedSingle == null) {
+            this.prts$preApprovedSingle = packet;
+            return;
+        }
+        if (this.prts$preApprovedExtra == null) {
+            this.prts$preApprovedExtra = new java.util.ArrayList<>(2);
+        }
+        this.prts$preApprovedExtra.add(packet);
+    }
+
+    @Override
+    public boolean prts$consumeMoveEventPreApproved(ServerboundMovePlayerPacket packet) {
+        if (this.prts$preApprovedSingle == packet) {
+            this.prts$preApprovedSingle = null;
+            return true;
+        }
+        if (this.prts$preApprovedExtra != null) {
+            for (int i = 0, n = this.prts$preApprovedExtra.size(); i < n; i++) {
+                if (this.prts$preApprovedExtra.get(i) == packet) {
+                    this.prts$preApprovedExtra.remove(i);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     // @formatter:off
     @Shadow public ServerPlayer player;
@@ -623,50 +714,81 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                                 this.teleport(d3, d4, d5, f, f1, Collections.emptySet()); // CraftBukkit - SPIGOT-1807: Don't call teleport event, when the client thinks the player is falling, because the chunks are not loaded on the client yet.
                                 this.player.doCheckFallDamage(this.player.getX() - d3, this.player.getY() - d4, this.player.getZ() - d5, packetplayinflying.isOnGround());
                             } else {
-                                // Reset to old location first
-                                this.player.absMoveTo(prevX, prevY, prevZ, prevYaw, prevPitch);
-                                CraftPlayer player = this.getCraftPlayer();
-                                if (!this.hasMoved) {
-                                    this.lastPosX = prevX;
-                                    this.lastPosY = prevY;
-                                    this.lastPosZ = prevZ;
-                                    this.lastYaw = prevYaw;
-                                    this.lastPitch = prevPitch;
-                                    this.hasMoved = true;
-                                }
-                                Location from = new Location(player.getWorld(), this.lastPosX, this.lastPosY, this.lastPosZ, this.lastYaw, this.lastPitch);
-                                Location to = player.getLocation().clone();
-                                if (packetplayinflying.hasPos) {
-                                    to.setX(packetplayinflying.x);
-                                    to.setY(packetplayinflying.y);
-                                    to.setZ(packetplayinflying.z);
-                                }
-                                if (packetplayinflying.hasRot) {
-                                    to.setYaw(packetplayinflying.yRot);
-                                    to.setPitch(packetplayinflying.xRot);
-                                }
-                                double delta = Math.pow(this.lastPosX - to.getX(), 2.0) + Math.pow(this.lastPosY - to.getY(), 2.0) + Math.pow(this.lastPosZ - to.getZ(), 2.0);
-                                float deltaAngle = Math.abs(this.lastYaw - to.getYaw()) + Math.abs(this.lastPitch - to.getPitch());
-                                if ((delta > 1f / 256 || deltaAngle > 10f) && !((ServerPlayerBridge) this.player).bridge$isMovementBlocked()) {
-                                    this.lastPosX = to.getX();
-                                    this.lastPosY = to.getY();
-                                    this.lastPosZ = to.getZ();
-                                    this.lastYaw = to.getYaw();
-                                    this.lastPitch = to.getPitch();
-                                    Location oldTo = to.clone();
-                                    PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
-                                    this.cserver.getPluginManager().callEvent(event);
-                                    if (event.isCancelled()) {
-                                        this.teleport(from);
-                                        return;
+                                // Skip Location/PlayerMoveEvent allocations when no listeners are registered or when
+                                // the server thread already approved this packet before the parallel physics wave.
+                                boolean prts$preApproved = this.prts$consumeMoveEventPreApproved(packetplayinflying);
+                                if (!prts$preApproved && PlayerMoveEvent.getHandlerList().getRegisteredListeners().length == 0) {
+                                    if (!this.hasMoved) {
+                                        this.lastPosX = prevX;
+                                        this.lastPosY = prevY;
+                                        this.lastPosZ = prevZ;
+                                        this.lastYaw = prevYaw;
+                                        this.lastPitch = prevPitch;
+                                        this.hasMoved = true;
                                     }
-                                    if (!oldTo.equals(event.getTo()) && !event.isCancelled()) {
-                                        getCraftPlayer().teleport(event.getTo(), PlayerTeleportEvent.TeleportCause.PLUGIN);
-                                        return;
+                                    double toX = packetplayinflying.hasPos ? packetplayinflying.x : prevX;
+                                    double toY = packetplayinflying.hasPos ? packetplayinflying.y : prevY;
+                                    double toZ = packetplayinflying.hasPos ? packetplayinflying.z : prevZ;
+                                    float toYaw = packetplayinflying.hasRot ? packetplayinflying.yRot : prevYaw;
+                                    float toPitch = packetplayinflying.hasRot ? packetplayinflying.xRot : prevPitch;
+                                    double dx = this.lastPosX - toX;
+                                    double dy = this.lastPosY - toY;
+                                    double dz = this.lastPosZ - toZ;
+                                    double delta = dx * dx + dy * dy + dz * dz;
+                                    float deltaAngle = Math.abs(this.lastYaw - toYaw) + Math.abs(this.lastPitch - toPitch);
+                                    if ((delta > 1f / 256 || deltaAngle > 10f) && !((ServerPlayerBridge) this.player).bridge$isMovementBlocked()) {
+                                        this.lastPosX = toX;
+                                        this.lastPosY = toY;
+                                        this.lastPosZ = toZ;
+                                        this.lastYaw = toYaw;
+                                        this.lastPitch = toPitch;
                                     }
-                                    if (!from.equals(this.getCraftPlayer().getLocation()) && this.justTeleported) {
-                                        this.justTeleported = false;
-                                        return;
+                                } else if (!prts$preApproved) {
+                                    // Reset to old location first
+                                    this.player.absMoveTo(prevX, prevY, prevZ, prevYaw, prevPitch);
+                                    CraftPlayer player = this.getCraftPlayer();
+                                    if (!this.hasMoved) {
+                                        this.lastPosX = prevX;
+                                        this.lastPosY = prevY;
+                                        this.lastPosZ = prevZ;
+                                        this.lastYaw = prevYaw;
+                                        this.lastPitch = prevPitch;
+                                        this.hasMoved = true;
+                                    }
+                                    Location from = new Location(player.getWorld(), this.lastPosX, this.lastPosY, this.lastPosZ, this.lastYaw, this.lastPitch);
+                                    Location to = player.getLocation().clone();
+                                    if (packetplayinflying.hasPos) {
+                                        to.setX(packetplayinflying.x);
+                                        to.setY(packetplayinflying.y);
+                                        to.setZ(packetplayinflying.z);
+                                    }
+                                    if (packetplayinflying.hasRot) {
+                                        to.setYaw(packetplayinflying.yRot);
+                                        to.setPitch(packetplayinflying.xRot);
+                                    }
+                                    double delta = Math.pow(this.lastPosX - to.getX(), 2.0) + Math.pow(this.lastPosY - to.getY(), 2.0) + Math.pow(this.lastPosZ - to.getZ(), 2.0);
+                                    float deltaAngle = Math.abs(this.lastYaw - to.getYaw()) + Math.abs(this.lastPitch - to.getPitch());
+                                    if ((delta > 1f / 256 || deltaAngle > 10f) && !((ServerPlayerBridge) this.player).bridge$isMovementBlocked()) {
+                                        this.lastPosX = to.getX();
+                                        this.lastPosY = to.getY();
+                                        this.lastPosZ = to.getZ();
+                                        this.lastYaw = to.getYaw();
+                                        this.lastPitch = to.getPitch();
+                                        Location oldTo = to.clone();
+                                        PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
+                                        this.cserver.getPluginManager().callEvent(event);
+                                        if (event.isCancelled()) {
+                                            this.teleport(from);
+                                            return;
+                                        }
+                                        if (!oldTo.equals(event.getTo()) && !event.isCancelled()) {
+                                            getCraftPlayer().teleport(event.getTo(), PlayerTeleportEvent.TeleportCause.PLUGIN);
+                                            return;
+                                        }
+                                        if (!from.equals(this.getCraftPlayer().getLocation()) && this.justTeleported) {
+                                            this.justTeleported = false;
+                                            return;
+                                        }
                                     }
                                 }
 
@@ -1147,24 +1269,29 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
 
     @Inject(method = "handleAnimate", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerPlayer;swing(Lnet/minecraft/world/InteractionHand;)V"))
     private void arclight$animateEvents(ServerboundSwingPacket packet, CallbackInfo ci) {
-        float f1 = this.player.getXRot();
-        float f2 = this.player.getYRot();
-        double d0 = this.player.getX();
-        double d2 = this.player.getY() + this.player.getEyeHeight();
-        double d3 = this.player.getZ();
-        double d4 = ((PlayerBridge) this.player).bridge$platform$getBlockReach();
-        var origin = new Location(this.player.level().bridge$getWorld(), d0, d2, d3, f1, f2);
-        var result = this.player.level().bridge$getWorld().rayTrace(origin, origin.getDirection(), d4, org.bukkit.FluidCollisionMode.NEVER, false, 0.1, entity -> {
-            Entity handle = ((CraftEntity) entity).getHandle();
-            return handle != this.player && ((ServerPlayerBridge) this.player).bridge$getBukkitEntity().canSee(entity) && !handle.isSpectator() && handle.isPickable() && !handle.isPassengerOfSameVehicle(player);
-        });
-        if (result == null) {
-            CraftEventFactory.callPlayerInteractEvent(this.player, Action.LEFT_CLICK_AIR, this.player.getInventory().getSelected(), InteractionHand.MAIN_HAND);
+        // Skip the Bukkit world rayTrace and event construction when no plugin listens to them.
+        if (org.bukkit.event.player.PlayerInteractEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            float f1 = this.player.getXRot();
+            float f2 = this.player.getYRot();
+            double d0 = this.player.getX();
+            double d2 = this.player.getY() + this.player.getEyeHeight();
+            double d3 = this.player.getZ();
+            double d4 = ((PlayerBridge) this.player).bridge$platform$getBlockReach();
+            var origin = new Location(this.player.level().bridge$getWorld(), d0, d2, d3, f1, f2);
+            var result = this.player.level().bridge$getWorld().rayTrace(origin, origin.getDirection(), d4, org.bukkit.FluidCollisionMode.NEVER, false, 0.1, entity -> {
+                Entity handle = ((CraftEntity) entity).getHandle();
+                return handle != this.player && ((ServerPlayerBridge) this.player).bridge$getBukkitEntity().canSee(entity) && !handle.isSpectator() && handle.isPickable() && !handle.isPassengerOfSameVehicle(player);
+            });
+            if (result == null) {
+                CraftEventFactory.callPlayerInteractEvent(this.player, Action.LEFT_CLICK_AIR, this.player.getInventory().getSelected(), InteractionHand.MAIN_HAND);
+            }
         }
-        PlayerAnimationEvent event = new PlayerAnimationEvent(this.getCraftPlayer(), packet.getHand() == InteractionHand.MAIN_HAND ? PlayerAnimationType.ARM_SWING : PlayerAnimationType.OFF_ARM_SWING);
-        this.cserver.getPluginManager().callEvent(event);
-        if (event.isCancelled()) {
-            ci.cancel();
+        if (PlayerAnimationEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            PlayerAnimationEvent event = new PlayerAnimationEvent(this.getCraftPlayer(), packet.getHand() == InteractionHand.MAIN_HAND ? PlayerAnimationType.ARM_SWING : PlayerAnimationType.OFF_ARM_SWING);
+            this.cserver.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                ci.cancel();
+            }
         }
     }
 

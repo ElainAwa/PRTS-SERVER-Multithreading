@@ -226,10 +226,15 @@ public final class WorkAccount {
             if (otherMaxOrd < minOrdinal || otherMinOrd > maxOrdinal) {
                 return false;
             }
-            int i = 0;
-            int j = 0;
             int n = keys.length;
             int m = otherKeys.length;
+            if (n == 0 || m == 0
+                || keys[n - 1].compareTo(otherKeys[0]) < 0
+                || otherKeys[m - 1].compareTo(keys[0]) < 0) {
+                return false;
+            }
+            int i = 0;
+            int j = 0;
             while (i < n && j < m) {
                 String k1 = keys[i];
                 String k2 = otherKeys[j];
@@ -256,7 +261,10 @@ public final class WorkAccount {
         }
 
         private int findIndex(String key, long ordinal) {
-            if (ordinal < minOrdinal || ordinal > maxOrdinal) {
+            if (ordinal < minOrdinal || ordinal > maxOrdinal || keys.length == 0) {
+                return -1;
+            }
+            if (key.compareTo(keys[0]) < 0 || key.compareTo(keys[keys.length - 1]) > 0) {
                 return -1;
             }
             int lo = 0;
@@ -453,6 +461,26 @@ public final class WorkAccount {
         }
     }
 
+    private SortedBatch latestBatchSlabForWorld(String worldId) {
+        if (currentSlabs != null) {
+            for (int i = currentSlabs.size() - 1; i >= 0; i--) {
+                SortedBatch b = currentSlabs.get(i);
+                if (worldId == null || worldId.equals(b.commonWorldId)) {
+                    return b;
+                }
+            }
+        }
+        if (prevSlabs != null) {
+            for (int i = prevSlabs.size() - 1; i >= 0; i--) {
+                SortedBatch b = prevSlabs.get(i);
+                if (worldId == null || worldId.equals(b.commonWorldId)) {
+                    return b;
+                }
+            }
+        }
+        return latestBatchSlab();
+    }
+
     private SortedBatch latestBatchSlab() {
         if (currentSlabs != null && !currentSlabs.isEmpty()) {
             return currentSlabs.get(currentSlabs.size() - 1);
@@ -559,9 +587,11 @@ public final class WorkAccount {
             // Rotate proactively so the incoming batch fits cleanly in one generation without mid-batch allocation.
             rotateGeneration();
         }
-        if (declCount >= 64) {
+        if (declCount >= 8) {
             boolean mapsClean = currentOrdinalMapCount == 0 && prevOrdinalMapCount == 0;
-            SortedBatch latestSlab = mapsClean ? latestBatchSlab() : null;
+            JobDeclaration firstDecl = declarations.get(0);
+            String firstWorld = firstDecl == null ? null : firstDecl.worldId();
+            SortedBatch latestSlab = mapsClean ? latestBatchSlabForWorld(firstWorld) : null;
             boolean tryMonotone = latestSlab != null && latestSlab.monotoneOverPrior
                 && latestSlab.keys.length == declCount;
             String[] keys = new String[declCount];
@@ -692,6 +722,9 @@ public final class WorkAccount {
             }
         }
         int admitted = 0;
+        if (declCount > 32) {
+            currentGen.ensureCapacity(currentGen.size() + declCount);
+        }
         long startPrevMax = prevMaxOrdinal;
         boolean hasPrev = previousGen != null || prevSlabs != null;
         for (int i = 0; i < declCount; i++) {

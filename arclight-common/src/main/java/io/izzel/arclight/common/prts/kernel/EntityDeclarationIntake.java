@@ -24,7 +24,8 @@ import java.util.List;
 public final class EntityDeclarationIntake {
 
     private static final int PARALLEL_MIN = 256;
-    private static volatile int[] cachedPerm;
+    private static final java.util.concurrent.ConcurrentHashMap<String, int[]> CACHED_PERMS =
+        new java.util.concurrent.ConcurrentHashMap<>(4);
     private static final GenericCancel NO_CANCEL = new GenericCancel() {
         @Override public boolean cancelled() { return false; }
         @Override public boolean cancel() { return false; }
@@ -38,6 +39,13 @@ public final class EntityDeclarationIntake {
     private static Armed armed;
 
     private EntityDeclarationIntake() {
+    }
+
+    /** Evicts cached permutation state when a dynamic world unloads. */
+    public static void evictWorld(String worldId) {
+        if (worldId != null) {
+            CACHED_PERMS.remove(worldId);
+        }
     }
 
     /** Arms the next freeze with this level's selected rows; called after the due window froze and
@@ -74,7 +82,7 @@ public final class EntityDeclarationIntake {
         WorkerPool pool = SharedRuntime.shared().pool();
         if (count >= PARALLEL_MIN && pool != null && pool.accepting() && pool.count() > 1) {
             int dynChunk = Math.max(256, (count + 47) / 48);
-            int[] perm = cachedPerm;
+            int[] perm = CACHED_PERMS.get(worldId);
             if (perm != null && perm.length == count) {
                 JobDeclaration[] sortedDecls = new JobDeclaration[count];
                 FrozenDeclarations.Candidate[] sortedCands = new FrozenDeclarations.Candidate[count];
@@ -101,7 +109,7 @@ public final class EntityDeclarationIntake {
                 buildRange(selected, worldId, siteId, worldEpoch, worldScope, entityRef,
                     generations, declarations, candidates, start, end));
             int[] freshPerm = sortIndicesParallel(declarations, count, pool);
-            cachedPerm = freshPerm;
+            CACHED_PERMS.put(worldId, freshPerm);
             JobDeclaration[] sortedDecls = new JobDeclaration[count];
             FrozenDeclarations.Candidate[] sortedCands = new FrozenDeclarations.Candidate[count];
             for (int i = 0; i < count; i++) {

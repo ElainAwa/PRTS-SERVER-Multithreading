@@ -5,12 +5,14 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalBooleanRef;
+import com.llamalad7.mixinextras.sugar.ref.LocalIntRef;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveManifestVector;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.Util;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ChunkHolder;
@@ -75,10 +77,22 @@ public abstract class PrtsChunkDurableSaveMixin {
     private String prts$saveWorldId;
 
     @Unique
+    private static final int PRTS_SAVE_WAVE_SIZE = 256;
+
+    @Unique
     private static final ThreadLocal<ActiveSave> PRTS_ACTIVE_SAVE = new ThreadLocal<>();
 
     @Unique
     private static final ThreadLocal<Map<Long, CompoundTag>> PRTS_PREBUILT_NBT = new ThreadLocal<>();
+
+    @Unique
+    private static final ThreadLocal<List<ChunkAccess>> PRTS_PREBUILT_QUEUE = new ThreadLocal<>();
+
+    @Unique
+    private static final ThreadLocal<int[]> PRTS_PREBUILT_CURSOR = new ThreadLocal<>();
+
+    @Unique
+    private static final ThreadLocal<LongOpenHashSet> PRTS_PREBUILT_QUEUED_KEYS = new ThreadLocal<>();
 
     @Unique
     private String prts$saveWorldId() {
@@ -178,9 +192,19 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (dirty.size() < 2) {
             return;
         }
-        Map<Long, CompoundTag> cache = new HashMap<>(dirty.size() * 2);
-        this.prts$parallelEncodeBatch(dirty, cache);
+        int firstBatch = Math.min(dirty.size(), PRTS_SAVE_WAVE_SIZE);
+        Map<Long, CompoundTag> cache = new HashMap<>(firstBatch * 2);
+        this.prts$parallelEncodeBatch(dirty.subList(0, firstBatch), cache);
         PRTS_PREBUILT_NBT.set(cache);
+        if (firstBatch < dirty.size()) {
+            PRTS_PREBUILT_QUEUE.set(dirty);
+            PRTS_PREBUILT_CURSOR.set(new int[]{firstBatch});
+            LongOpenHashSet queuedKeys = new LongOpenHashSet(dirty.size() - firstBatch);
+            for (int i = firstBatch, n = dirty.size(); i < n; i++) {
+                queuedKeys.add(dirty.get(i).getPos().toLong());
+            }
+            PRTS_PREBUILT_QUEUED_KEYS.set(queuedKeys);
+        }
     }
 
     @Inject(method = "processUnloads",
@@ -190,21 +214,30 @@ public abstract class PrtsChunkDurableSaveMixin {
             ordinal = 0),
         require = 1)
     private void prts$parallelEncodePendingUnloads(BooleanSupplier hasMoreTime, CallbackInfo ci,
-                                                   @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
+                                                   @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache,
+                                                   @Share("prts$unloadPollCap") LocalIntRef pollCap) {
         if (!KernelSettings.chunkParallelFast()) {
+            pollCap.set(Integer.MAX_VALUE);
             return;
         }
-        int queueSize = this.unloadQueue.size();
+        if (this.unloadQueue.isEmpty()) {
+            pollCap.set(0);
+            return;
+        }
+        int pendingSize = this.pendingUnloads.size();
+        int queueSize = Math.max(2, pendingSize);
+        pollCap.set(Math.max(2048, pendingSize * 2));
         if (queueSize < 2) {
             return;
         }
-        if (queueSize <= 2000 && !hasMoreTime.getAsBoolean()) {
+        boolean hasBudget = hasMoreTime.getAsBoolean();
+        if (queueSize <= 2000 && !hasBudget) {
             return;
         }
         int forced = Math.max(0, queueSize - 2000);
-        int limit = Math.min(queueSize, Math.max(256, forced + 64));
+        int limit = hasBudget ? Math.max(queueSize, 64) : Math.min(queueSize, Math.max(64, forced + 64));
         Map<Long, CompoundTag> existing = PRTS_PREBUILT_NBT.get();
-        List<ChunkAccess> dirty = new ArrayList<>(Math.min(limit, 256));
+        List<ChunkAccess> dirty = new ArrayList<>(Math.min(limit, 512));
         for (ChunkHolder holder : this.pendingUnloads.values()) {
             if (dirty.size() >= limit) {
                 break;
@@ -225,13 +258,38 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (dirty.size() < 2) {
             return;
         }
+        int firstBatch = Math.min(dirty.size(), PRTS_SAVE_WAVE_SIZE);
         Map<Long, CompoundTag> cache = existing;
         if (cache == null) {
-            cache = new HashMap<>(dirty.size() * 2);
+            cache = new HashMap<>(firstBatch * 2);
             PRTS_PREBUILT_NBT.set(cache);
             ownedCache.set(true);
         }
-        this.prts$parallelEncodeBatch(dirty, cache);
+        this.prts$parallelEncodeBatch(dirty.subList(0, firstBatch), cache);
+        if (firstBatch < dirty.size()) {
+            PRTS_PREBUILT_QUEUE.set(dirty);
+            PRTS_PREBUILT_CURSOR.set(new int[]{firstBatch});
+            LongOpenHashSet queuedKeys = new LongOpenHashSet(dirty.size() - firstBatch);
+            for (int i = firstBatch, n = dirty.size(); i < n; i++) {
+                queuedKeys.add(dirty.get(i).getPos().toLong());
+            }
+            PRTS_PREBUILT_QUEUED_KEYS.set(queuedKeys);
+            ownedCache.set(true);
+        }
+    }
+
+    // Prevent saveAllChunks's processUnloads(() -> true) from spinning infinitely when a chunk
+    // with generationRefCount > 0 and completed saveSync re-enqueues itself into unloadQueue.
+    @WrapOperation(method = "processUnloads", at = @At(value = "INVOKE",
+        target = "Ljava/util/Queue;poll()Ljava/lang/Object;"))
+    private Object prts$boundUnloadQueuePolls(Queue<?> queue, Operation<Object> original,
+                                              @Share("prts$unloadPollCap") LocalIntRef pollCap) {
+        int remaining = pollCap.get();
+        if (remaining <= 0) {
+            return null;
+        }
+        pollCap.set(remaining - 1);
+        return original.call(queue);
     }
 
     @Inject(method = "processUnloads", at = @At("RETURN"), require = 1)
@@ -239,12 +297,18 @@ public abstract class PrtsChunkDurableSaveMixin {
                                              @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
         if (ownedCache.get()) {
             PRTS_PREBUILT_NBT.remove();
+            PRTS_PREBUILT_QUEUE.remove();
+            PRTS_PREBUILT_CURSOR.remove();
+            PRTS_PREBUILT_QUEUED_KEYS.remove();
         }
     }
 
     @Inject(method = "saveAllChunks", at = @At("RETURN"), require = 1)
     private void prts$finalizeDurableSaveAll(boolean flush, CallbackInfo ci) {
         PRTS_PREBUILT_NBT.remove();
+        PRTS_PREBUILT_QUEUE.remove();
+        PRTS_PREBUILT_CURSOR.remove();
+        PRTS_PREBUILT_QUEUED_KEYS.remove();
         if (!KernelSettings.chunkParallel() || !flush) {
             return;
         }
@@ -284,7 +348,29 @@ public abstract class PrtsChunkDurableSaveMixin {
     private CompoundTag prts$usePrebuiltChunkNbt(ServerLevel serverLevel, ChunkAccess chunk,
                                                  Operation<CompoundTag> original) {
         Map<Long, CompoundTag> prebuilt = PRTS_PREBUILT_NBT.get();
-        CompoundTag tag = prebuilt == null ? null : prebuilt.remove(chunk.getPos().toLong());
+        long key = chunk.getPos().toLong();
+        CompoundTag tag = prebuilt == null ? null : prebuilt.remove(key);
+        if (tag == null && prebuilt != null) {
+            LongOpenHashSet queuedKeys = PRTS_PREBUILT_QUEUED_KEYS.get();
+            List<ChunkAccess> queue = PRTS_PREBUILT_QUEUE.get();
+            int[] cursor = PRTS_PREBUILT_CURSOR.get();
+            if (queuedKeys != null && queuedKeys.contains(key)
+                && queue != null && cursor != null && cursor[0] < queue.size()) {
+                while (tag == null && cursor[0] < queue.size()) {
+                    if (prebuilt.size() >= PRTS_SAVE_WAVE_SIZE * 2) {
+                        prebuilt.clear();
+                    }
+                    int start = cursor[0];
+                    int end = Math.min(queue.size(), start + PRTS_SAVE_WAVE_SIZE);
+                    for (int i = start; i < end; i++) {
+                        queuedKeys.remove(queue.get(i).getPos().toLong());
+                    }
+                    this.prts$parallelEncodeBatch(queue.subList(start, end), prebuilt);
+                    cursor[0] = end;
+                    tag = prebuilt.remove(key);
+                }
+            }
+        }
         if (tag == null) {
             tag = original.call(serverLevel, chunk);
         }

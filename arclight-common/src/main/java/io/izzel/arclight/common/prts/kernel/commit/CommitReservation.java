@@ -197,9 +197,69 @@ public final class CommitReservation {
                                   String freezeLifecycleKey, long freezeGeneration, String cause) {
     }
 
-    /** The disposition a seat may carry at most once per lifecycle, freeze and seat place. */
-    private record DispositionSlot(String lifecycleKey, long resetEpoch, String worldId,
-                                   String domainId, long planSequence, int position) {
+    /** Bounded per-domain disposition table keeping at most the latest two plan sequences so old
+     * ticks never leak or disable fast uniform batch admission for subsequent plans. */
+    private static final class DomainDispositions {
+        long epoch = Long.MIN_VALUE;
+        String lifecycleKey = "";
+        long currentPlan = Long.MIN_VALUE;
+        it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<SeatDisposition> current;
+        long prevPlan = Long.MIN_VALUE;
+        it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<SeatDisposition> prev;
+
+        void resetIfStale(String key, long resetEpoch) {
+            if (epoch != resetEpoch || !lifecycleKey.equals(key)) {
+                lifecycleKey = key;
+                epoch = resetEpoch;
+                currentPlan = Long.MIN_VALUE;
+                current = null;
+                prevPlan = Long.MIN_VALUE;
+                prev = null;
+            }
+        }
+
+        SeatDisposition get(long planSeq, int pos) {
+            if (planSeq == currentPlan && current != null) {
+                return current.get(pos);
+            }
+            if (planSeq == prevPlan && prev != null) {
+                return prev.get(pos);
+            }
+            return null;
+        }
+
+        boolean hasForPlan(long planSeq) {
+            return (planSeq == currentPlan && current != null && !current.isEmpty())
+                || (planSeq == prevPlan && prev != null && !prev.isEmpty());
+        }
+
+        it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<SeatDisposition> mapForPlan(long planSeq) {
+            if (planSeq == currentPlan && current != null && !current.isEmpty()) {
+                return current;
+            }
+            if (planSeq == prevPlan && prev != null && !prev.isEmpty()) {
+                return prev;
+            }
+            return null;
+        }
+
+        void put(long planSeq, int pos, SeatDisposition disp) {
+            if (planSeq == currentPlan && current != null) {
+                current.put(pos, disp);
+                return;
+            }
+            if (planSeq == prevPlan && prev != null) {
+                prev.put(pos, disp);
+                return;
+            }
+            if (current != null) {
+                prevPlan = currentPlan;
+                prev = current;
+            }
+            currentPlan = planSeq;
+            current = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(16);
+            current.put(pos, disp);
+        }
     }
 
     public record DispositionResult(boolean disposed, boolean duplicate, String diagnostic) {
@@ -211,10 +271,27 @@ public final class CommitReservation {
 
     private long consumedPublished;
 
-    private final java.util.Map<DispositionSlot, SeatDisposition> seatDispositions =
-        new java.util.LinkedHashMap<>();
+    private final java.util.Map<String, DomainDispositions> seatDispositions = new HashMap<>(8);
     private long seatsDisposed;
     private long dispositionRefusals;
+
+    private static String domainDispKey(String worldId, String domainId) {
+        return worldId + '\0' + domainId;
+    }
+
+    private boolean hasDisposedForPlan(String worldId, String domainId, long planSeq) {
+        if (seatDispositions.isEmpty()) {
+            return false;
+        }
+        DomainDispositions bucket = seatDispositions.get(domainDispKey(worldId, domainId));
+        if (bucket == null) {
+            return false;
+        }
+        if (bucket.epoch != epochs.current() || !bucket.lifecycleKey.equals(controller().lifecycleKey())) {
+            return false;
+        }
+        return bucket.hasForPlan(planSeq);
+    }
 
     /** Count of seats whose real native terminal was recorded without an effect. */
     public long seatsDisposed() {
@@ -275,9 +352,12 @@ public final class CommitReservation {
                 return DispositionResult.refused("ticket-in-flight");
             }
         }
-        DispositionSlot slot = new DispositionSlot(controller().lifecycleKey(), epochs.current(),
-            worldId, domainId, planSequence, position);
-        SeatDisposition held = seatDispositions.get(slot);
+        String lKey = controller().lifecycleKey();
+        long curEpoch = epochs.current();
+        DomainDispositions bucket = seatDispositions.computeIfAbsent(
+            domainDispKey(worldId, domainId), k -> new DomainDispositions());
+        bucket.resetIfStale(lKey, curEpoch);
+        SeatDisposition held = bucket.get(planSequence, position);
         String cause = nativeCause == null ? "" : nativeCause;
         if (held != null) {
             if (held.nodeKey().equals(entry.nodeKey()) && held.instanceId() == entry.instanceId()
@@ -290,7 +370,7 @@ public final class CommitReservation {
             dispositionRefusals++;
             return DispositionResult.refused("seat-disposition-conflict");
         }
-        seatDispositions.put(slot, new SeatDisposition(worldId, domainId, planSequence, position,
+        bucket.put(planSequence, position, new SeatDisposition(worldId, domainId, planSequence, position,
             entry.nodeKey(), entry.instanceId(), entry.worldEpoch(),
             declarations.freeze().lifecycleKey(), declarations.freeze().generation(), cause));
         accountSeat(declarations, worldId, domainId, planSequence, position);
@@ -303,10 +383,13 @@ public final class CommitReservation {
         if (seatDispositions.isEmpty() || declarations == null || entry == null || entry.seat() == null) {
             return false;
         }
-        DispositionSlot slot = new DispositionSlot(controller().lifecycleKey(), epochs.current(),
-            entry.seat().worldId(), entry.seat().domainId(), entry.seat().planSequence(),
-            entry.seat().position());
-        SeatDisposition held = seatDispositions.get(slot);
+        FrozenDeclarations.Seat seat = entry.seat();
+        DomainDispositions bucket = seatDispositions.get(domainDispKey(seat.worldId(), seat.domainId()));
+        if (bucket == null || bucket.epoch != epochs.current()
+            || !bucket.lifecycleKey.equals(controller().lifecycleKey())) {
+            return false;
+        }
+        SeatDisposition held = bucket.get(seat.planSequence(), seat.position());
         return held != null && held.nodeKey().equals(entry.nodeKey())
             && held.instanceId() == entry.instanceId() && held.worldEpoch() == entry.worldEpoch()
             && held.freezeLifecycleKey().equals(declarations.freeze().lifecycleKey())
@@ -499,7 +582,7 @@ public final class CommitReservation {
         int count = requests.size();
         if (count <= 1 || outTickets == null || outTickets.length < count
             || Thread.currentThread() != ownerThread || closed
-            || store.halted() || !seatDispositions.isEmpty()) {
+            || store.halted()) {
             return false;
         }
         IdentityWitness.Source source = log.identitySource();
@@ -512,6 +595,17 @@ public final class CommitReservation {
             || first.worldId().isEmpty() || first.domainId().isEmpty()
             || first.nodeKey() == null || first.nodeKey().isEmpty() || first.kind() == null) {
             return false;
+        }
+        DomainDispositions dd = seatDispositions.isEmpty() ? null
+            : seatDispositions.get(domainDispKey(first.worldId(), first.domainId()));
+        it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<SeatDisposition> disposedMap = null;
+        if (dd != null) {
+            dd.resetIfStale(controller.lifecycleKey(), epochs.current());
+            it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<SeatDisposition> candidate =
+                dd.mapForPlan(first.planSequence());
+            if (candidate != null && !candidate.isEmpty()) {
+                disposedMap = candidate;
+            }
         }
         CommitNamespaces.Namespace liveCtrl = controller();
         CommitNamespaces.Namespace reqCtrl = first.controller();
@@ -583,7 +677,7 @@ public final class CommitReservation {
                 return false;
             }
             int pos = req.position();
-            if (pos <= prevPos) {
+            if (pos <= prevPos || (disposedMap != null && disposedMap.containsKey(pos))) {
                 return false;
             }
             if (pos != firstPos + i) {
@@ -753,7 +847,10 @@ public final class CommitReservation {
         }
         int[] valid = new int[count];
         int validCount = 0;
-        boolean hasDisposed = !seatDispositions.isEmpty();
+        CommitTicket.ReserveRequest headReq = count > 0 ? requests.get(0) : null;
+        boolean hasDisposed = headReq != null && headReq.worldId() != null && headReq.domainId() != null
+            ? hasDisposedForPlan(headReq.worldId(), headReq.domainId(), headReq.planSequence())
+            : !seatDispositions.isEmpty();
         boolean batchHalted = store.halted();
         CommitNamespaces.Namespace batchCtrl = controller();
         boolean batchHasAnyRange = count > 1 && !batchHalted && log.identitySource().hasAnyRange();
@@ -1811,7 +1908,7 @@ public final class CommitReservation {
             this.planSequence = planSequence;
             boolean hasStored = log.hasStoredSeatsForPlan(worldId, domainId, planSequence);
             boolean hasTickets = !ticketSlots.isEmpty();
-            boolean hasDisposed = !seatDispositions.isEmpty();
+            boolean hasDisposed = hasDisposedForPlan(worldId, domainId, planSequence);
             FrozenDeclarations.Entry[] fast = declarations.contiguousEntries(worldId, domainId,
                 planSequence);
             if (fast != null) {
@@ -1875,7 +1972,9 @@ public final class CommitReservation {
         }
 
         private boolean accountsNow(int index) {
-            return accountsNow(index, true, !ticketSlots.isEmpty(), !seatDispositions.isEmpty());
+            FrozenDeclarations.Seat seat = entries[index].seat();
+            return accountsNow(index, true, !ticketSlots.isEmpty(),
+                hasDisposedForPlan(seat.worldId(), seat.domainId(), seat.planSequence()));
         }
 
         private boolean accountsNow(int index, boolean checkStored, boolean checkTickets,

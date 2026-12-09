@@ -442,6 +442,10 @@ public final class OwnerBodyLease {
                 }
                 return false;
             }
+            if (entity instanceof net.minecraft.world.entity.player.Player) {
+                write.run();
+                return true;
+            }
             if (io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.enabled()
                 && entity.level() instanceof ServerLevel level) {
                 String world = level.dimension().location().toString();

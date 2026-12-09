@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentInt2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.util.AbortableIterationConsumer;
 import net.minecraft.world.level.entity.EntityAccess;
@@ -45,6 +46,12 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
     private final ConcurrentHashMap<UUID, T> prts$byUuid = new ConcurrentHashMap<>();
 
     @Unique
+    private final ArrayList<T> prts$denseList = new ArrayList<>(1024);
+
+    @Unique
+    private final Int2IntOpenHashMap prts$denseIndex = new Int2IntOpenHashMap(1024);
+
+    @Unique
     private volatile List<T> prts$cachedAll;
 
     /** @author PRTS @reason Snapshot values under lock before invoking caller consumer. */
@@ -74,7 +81,9 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
         synchronized (this) {
             cached = this.prts$cachedAll;
             if (cached == null) {
-                cached = List.copyOf(this.byId.values());
+                @SuppressWarnings("unchecked")
+                T[] arr = (T[]) this.prts$denseList.toArray(new EntityAccess[0]);
+                cached = java.util.Collections.unmodifiableList(java.util.Arrays.asList(arr));
                 this.prts$cachedAll = cached;
             }
             return cached;
@@ -89,10 +98,18 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
             LOGGER.warn("Duplicate entity UUID {}: {}", uuid, entity);
             return;
         }
+        int id = entity.getId();
         this.byUuid.put(uuid, entity);
-        this.byId.put(entity.getId(), entity);
+        this.byId.put(id, entity);
         this.prts$byUuid.put(uuid, entity);
-        this.prts$byId.put(entity.getId(), entity);
+        this.prts$byId.put(id, entity);
+        int existingIdx = this.prts$denseIndex.getOrDefault(id, -1);
+        if (existingIdx >= 0) {
+            this.prts$denseList.set(existingIdx, entity);
+        } else {
+            this.prts$denseIndex.put(id, this.prts$denseList.size());
+            this.prts$denseList.add(entity);
+        }
         this.prts$cachedAll = null;
     }
 
@@ -105,6 +122,15 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
         this.byId.remove(id);
         this.prts$byUuid.remove(uuid);
         this.prts$byId.remove(id);
+        if (this.prts$denseIndex.containsKey(id)) {
+            int idx = this.prts$denseIndex.remove(id);
+            int lastIdx = this.prts$denseList.size() - 1;
+            T last = this.prts$denseList.remove(lastIdx);
+            if (idx < lastIdx) {
+                this.prts$denseList.set(idx, last);
+                this.prts$denseIndex.put(last.getId(), idx);
+            }
+        }
         this.prts$cachedAll = null;
     }
 

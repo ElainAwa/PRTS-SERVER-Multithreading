@@ -434,9 +434,9 @@ final class NativeParallelWriteWave {
         boolean faulted = false;
         WorkerPool.GenericHandle primaryHandle = null;
         int readyWrite = 0;
-        int beginBatch = 256;
-        int firstBatch = 256;
-        int finishBatchCap = 512;
+        int beginBatch = 2048;
+        int firstBatch = 512;
+        int finishBatchCap = 1024;
         int pumped = 0;
         int cursor = 0;
         List<OwnerControlledExecution> finishBatch = new ArrayList<>(finishBatchCap);
@@ -615,23 +615,6 @@ final class NativeParallelWriteWave {
                 OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
                 ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
-                // Interleave settling already-completed prefix rows with subsequent begins so live
-                // ticket/slot maps stay L2-resident and the post-wave serial tail shrinks.
-                if (cursor < batchEnd && doneFlags.get(cursor) != 0) {
-                    int drained = drainReadyPrefix(cursor, batchEnd, records, doneFlags, seats,
-                        finishBatch, finishPumps, finishBatchCap);
-                    if (drained > 0) {
-                        if (!finishBatch.isEmpty()) {
-                            if (!settleFinishBatch(finishBatch, finishPumps)) {
-                                faulted = true;
-                            }
-                            pumped += finishBatch.size();
-                            finishBatch.clear();
-                            finishPumps.clear();
-                        }
-                        cursor += drained;
-                    }
-                }
                 batchStart = batchEnd;
             }
         } finally {
@@ -682,7 +665,7 @@ final class NativeParallelWriteWave {
             if (spinStart == 0L) {
                 spinStart = now;
                 Thread.onSpinWait();
-            } else if (now - spinStart < 300_000L) {
+            } else if (now - spinStart < 80_000L) {
                 Thread.onSpinWait();
             } else {
                 java.util.concurrent.locks.LockSupport.parkNanos(25_000L);

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.chunk.light;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -39,6 +41,10 @@ public final class LightConvergenceGate {
 
     private final Map<SectionKey, LightSectionRevision> sections = new LinkedHashMap<>();
     private final Map<SectionKey, LightSectionRevision> heightmaps = new LinkedHashMap<>();
+    private final Long2ObjectOpenHashMap<List<SectionKey>> sectionKeysByPos =
+        new Long2ObjectOpenHashMap<>(256);
+    private final Long2ObjectOpenHashMap<List<SectionKey>> heightmapKeysByPos =
+        new Long2ObjectOpenHashMap<>(64);
     private final Map<Long, Long> holderGenerations = new LinkedHashMap<>();
     private final Set<Long> unloaded = new LinkedHashSet<>();
     private long invalidated;
@@ -53,9 +59,23 @@ public final class LightConvergenceGate {
     public synchronized LightSectionRevision revision(SectionKey key,
                                                       LightSectionRevision.Kind kind) {
         Objects.requireNonNull(key, "key");
-        Map<SectionKey, LightSectionRevision> map =
-            kind == LightSectionRevision.Kind.LIGHT ? sections : heightmaps;
-        return map.computeIfAbsent(key, created -> new LightSectionRevision(kind));
+        boolean isLight = kind == LightSectionRevision.Kind.LIGHT;
+        Map<SectionKey, LightSectionRevision> map = isLight ? sections : heightmaps;
+        LightSectionRevision existing = map.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        LightSectionRevision created = new LightSectionRevision(kind);
+        map.put(key, created);
+        Long2ObjectOpenHashMap<List<SectionKey>> byPos =
+            isLight ? sectionKeysByPos : heightmapKeysByPos;
+        List<SectionKey> bucket = byPos.get(key.sectionPos());
+        if (bucket == null) {
+            bucket = new ArrayList<>(1);
+            byPos.put(key.sectionPos(), bucket);
+        }
+        bucket.add(key);
+        return created;
     }
 
     /** Raises one section's dirt; the holder generation stays the section key's own. */
@@ -69,19 +89,44 @@ public final class LightConvergenceGate {
      * including the sections of the adjacent chunks, and never clears their dirt.
      */
     public synchronized int boundaryInflow(long sectionPos, long inflowVersion) {
+        int x = (int) (sectionPos & 0x3FFFFFL);
+        int z = (int) ((sectionPos >> 22) & 0x3FFFFFL);
+        long xBits = sectionPos & 0x3FFFFFL;
+        long zBits = ((sectionPos >> 22) & 0x3FFFFFL) << 22;
+        long y = sectionPos & ~0x3FFFFFL & ~(0x3FFFFFL << 22);
         int affected = 0;
-        for (long neighbour : neighbours(sectionPos)) {
-            for (Map<SectionKey, LightSectionRevision> map : List.of(sections, heightmaps)) {
-                for (Map.Entry<SectionKey, LightSectionRevision> held : map.entrySet()) {
-                    if (held.getKey().sectionPos() == neighbour) {
-                        held.getValue().noteBoundaryInflow(inflowVersion);
-                        affected++;
-                    }
+        affected += markNeighbourInflow(sectionPos, inflowVersion);
+        affected += markNeighbourInflow(((long) (x + 1) & 0x3FFFFFL) | zBits | y, inflowVersion);
+        affected += markNeighbourInflow(((long) (x - 1) & 0x3FFFFFL) | zBits | y, inflowVersion);
+        affected += markNeighbourInflow(xBits | (((long) (z + 1) & 0x3FFFFFL) << 22) | y, inflowVersion);
+        affected += markNeighbourInflow(xBits | (((long) (z - 1) & 0x3FFFFFL) << 22) | y, inflowVersion);
+        if (affected > 0) {
+            invalidated++;
+        }
+        return affected;
+    }
+
+    private int markNeighbourInflow(long neighbour, long inflowVersion) {
+        int affected = 0;
+        List<SectionKey> lightKeys = sectionKeysByPos.get(neighbour);
+        if (lightKeys != null) {
+            for (int i = 0, n = lightKeys.size(); i < n; i++) {
+                LightSectionRevision rev = sections.get(lightKeys.get(i));
+                if (rev != null) {
+                    rev.noteBoundaryInflow(inflowVersion);
+                    affected++;
                 }
             }
         }
-        if (affected > 0) {
-            invalidated++;
+        List<SectionKey> hmKeys = heightmapKeysByPos.get(neighbour);
+        if (hmKeys != null) {
+            for (int i = 0, n = hmKeys.size(); i < n; i++) {
+                LightSectionRevision rev = heightmaps.get(hmKeys.get(i));
+                if (rev != null) {
+                    rev.noteBoundaryInflow(inflowVersion);
+                    affected++;
+                }
+            }
         }
         return affected;
     }
@@ -141,17 +186,45 @@ public final class LightConvergenceGate {
         }
         holderGenerations.put(sectionPos, holderGen);
         unloaded.remove(sectionPos);
-        sections.keySet().removeIf(key -> key.sectionPos() == sectionPos
-            && key.holderGen() < holderGen);
-        heightmaps.keySet().removeIf(key -> key.sectionPos() == sectionPos
-            && key.holderGen() < holderGen);
+        evictOlderThan(sectionPos, holderGen, sections, sectionKeysByPos);
+        evictOlderThan(sectionPos, holderGen, heightmaps, heightmapKeysByPos);
     }
 
     /** Marks one chunk unloaded; every later solve of it is refused instead of completed. */
     public synchronized void unload(long sectionPos) {
         unloaded.add(sectionPos);
-        sections.keySet().removeIf(key -> key.sectionPos() == sectionPos);
-        heightmaps.keySet().removeIf(key -> key.sectionPos() == sectionPos);
+        evictAll(sectionPos, sections, sectionKeysByPos);
+        evictAll(sectionPos, heightmaps, heightmapKeysByPos);
+    }
+
+    private static void evictOlderThan(long sectionPos, long holderGen,
+                                       Map<SectionKey, LightSectionRevision> map,
+                                       Long2ObjectOpenHashMap<List<SectionKey>> byPos) {
+        List<SectionKey> bucket = byPos.get(sectionPos);
+        if (bucket == null) {
+            return;
+        }
+        for (int i = bucket.size() - 1; i >= 0; i--) {
+            SectionKey k = bucket.get(i);
+            if (k.holderGen() < holderGen) {
+                map.remove(k);
+                bucket.remove(i);
+            }
+        }
+        if (bucket.isEmpty()) {
+            byPos.remove(sectionPos);
+        }
+    }
+
+    private static void evictAll(long sectionPos, Map<SectionKey, LightSectionRevision> map,
+                                 Long2ObjectOpenHashMap<List<SectionKey>> byPos) {
+        List<SectionKey> bucket = byPos.remove(sectionPos);
+        if (bucket == null) {
+            return;
+        }
+        for (int i = 0, n = bucket.size(); i < n; i++) {
+            map.remove(bucket.get(i));
+        }
     }
 
     public synchronized long invalidatedSections() {

@@ -240,6 +240,13 @@ public final class BlockEntityParallelRuntime {
     private BlockEntityParallelRuntime() {
     }
 
+    /** Evicts per-world device graph state when a dynamic world unloads. */
+    public static void evictWorld(ServerLevel level) {
+        if (level != null) {
+            WORLDS.remove(level.dimension().location().toString());
+        }
+    }
+
     /** Returns the active BE parallel scope on this thread, or null outside a parallel BE wave. */
     public static Scope current() {
         if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
@@ -419,31 +426,129 @@ public final class BlockEntityParallelRuntime {
         List<Entry> parallelEntries = new ArrayList<>(total);
         List<TickingBlockEntity> compatTickers = new ArrayList<>(16);
 
-        // Compact removed tickers in-place (preserving exact vanilla order)
+        // Classify tickers in parallel when large (>=256) so DistanceManager/EntityManager
+        // ticking-range checks scale across WorkerPool instead of blocking Server thread.
         int writeIdx = 0;
-        for (int i = 0; i < total; i++) {
-            TickingBlockEntity ticker = blockEntityTickers.get(i);
-            if (ticker.isRemoved()) {
-                continue;
+        if (total >= 256) {
+            TickingBlockEntity[] snap = blockEntityTickers.toArray(new TickingBlockEntity[total]);
+            var players = level.players();
+            int rawPlayers = players.size();
+            double[] playerX = new double[rawPlayers];
+            double[] playerY = new double[rawPlayers];
+            double[] playerZ = new double[rawPlayers];
+            int alivePlayers = 0;
+            for (int p = 0; p < rawPlayers; p++) {
+                var sp = players.get(p);
+                if (!sp.isSpectator() && sp.isAlive()) {
+                    playerX[alivePlayers] = sp.getX();
+                    playerY[alivePlayers] = sp.getY();
+                    playerZ[alivePlayers] = sp.getZ();
+                    alivePlayers++;
+                }
             }
-            blockEntityTickers.set(writeIdx++, ticker);
-            BlockPos pos = ticker.getPos();
-            if (!level.shouldTickBlocksAt(pos)) {
-                continue;
+            final int finalAlivePlayers = alivePlayers;
+            // 0 = removed, 1 = keep non-ticking/idle, 2 = compat ticking, 3 = parallel ticking
+            byte[] flags = new byte[total];
+            BlockEntity[] resolvedBes = new BlockEntity[total];
+            pool.parallelFor(total, 64, (from, to) -> {
+                long[] cacheKeys = new long[2048];
+                byte[] cacheState = new byte[2048];
+                for (int i = from; i < to; i++) {
+                    TickingBlockEntity ticker = snap[i];
+                    if (ticker == null || ticker.isRemoved()) {
+                        continue;
+                    }
+                    BlockPos pos = ticker.getPos();
+                    long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                    int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 2047;
+                    boolean ticking;
+                    if (cacheKeys[slot] == chunkKey && cacheState[slot] != 0) {
+                        ticking = cacheState[slot] == 1;
+                    } else {
+                        ticking = level.shouldTickBlocksAt(pos);
+                        cacheKeys[slot] = chunkKey;
+                        cacheState[slot] = (byte) (ticking ? 1 : 2);
+                    }
+                    if (!ticking) {
+                        flags[i] = 1;
+                        continue;
+                    }
+                    BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+                    if (be == null || be.isRemoved()) {
+                        flags[i] = 2;
+                    } else if (be.getClass() == net.minecraft.world.level.block.entity.SpawnerBlockEntity.class) {
+                        var spawner = ((net.minecraft.world.level.block.entity.SpawnerBlockEntity) be).getSpawner();
+                        if (spawner.getClass().getName().startsWith("net.minecraft.")
+                            && (Object) spawner instanceof io.izzel.arclight.common.bridge.core.world.level.BaseSpawnerBridge sb) {
+                            int range = sb.bridge$requiredPlayerRange();
+                            if (!hasNearbyAlivePlayerFast(pos, range, playerX, playerY, playerZ, finalAlivePlayers)) {
+                                flags[i] = 1;
+                                continue;
+                            }
+                        }
+                        flags[i] = 2;
+                    } else if (tierOf(be.getClass()) == Tier.COMPAT_MAIN) {
+                        flags[i] = 2;
+                    } else {
+                        resolvedBes[i] = be;
+                        flags[i] = 3;
+                    }
+                }
+            });
+            for (int i = 0; i < total; i++) {
+                byte f = flags[i];
+                if (f == 0) {
+                    continue;
+                }
+                TickingBlockEntity ticker = snap[i];
+                blockEntityTickers.set(writeIdx++, ticker);
+                if (f == 2) {
+                    compatTickers.add(ticker);
+                } else if (f == 3) {
+                    BlockPos pos = ticker.getPos();
+                    long posLong = pos.asLong();
+                    long netId = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
+                    parallelEntries.add(new Entry(ticker, resolvedBes[i], pos, posLong,
+                        state.currentGeneration(posLong), netId));
+                }
             }
-            BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-            if (be == null || be.isRemoved()) {
-                compatTickers.add(ticker);
-                continue;
-            }
-            Tier tier = tierOf(be.getClass());
-            if (tier == Tier.COMPAT_MAIN) {
-                compatTickers.add(ticker);
-            } else {
-                long posLong = pos.asLong();
-                long netId = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
-                parallelEntries.add(new Entry(ticker, be, pos, posLong,
-                    state.currentGeneration(posLong), netId));
+        } else {
+            long[] chunkCacheKeys = new long[256];
+            byte[] chunkCacheState = new byte[256];
+            for (int i = 0; i < total; i++) {
+                TickingBlockEntity ticker = blockEntityTickers.get(i);
+                if (ticker.isRemoved()) {
+                    continue;
+                }
+                blockEntityTickers.set(writeIdx++, ticker);
+                BlockPos pos = ticker.getPos();
+                long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 255;
+                boolean ticking;
+                if (chunkCacheKeys[slot] == chunkKey && chunkCacheState[slot] != 0) {
+                    ticking = chunkCacheState[slot] == 1;
+                } else {
+                    ticking = level.shouldTickBlocksAt(pos);
+                    chunkCacheKeys[slot] = chunkKey;
+                    chunkCacheState[slot] = (byte) (ticking ? 1 : 2);
+                }
+                if (!ticking) {
+                    continue;
+                }
+                BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+                if (be == null || be.isRemoved()) {
+                    compatTickers.add(ticker);
+                    continue;
+                }
+                Tier tier = tierOf(be.getClass());
+                if (tier == Tier.COMPAT_MAIN) {
+                    compatTickers.add(ticker);
+                } else {
+                    long posLong = pos.asLong();
+                    long netId = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
+                    parallelEntries.add(new Entry(ticker, be, pos, posLong,
+                        state.currentGeneration(posLong), netId));
+                }
             }
         }
         if (writeIdx < total) {
@@ -515,26 +620,35 @@ public final class BlockEntityParallelRuntime {
         List<TickingBlockEntity> retries = new ArrayList<>(4);
         String worldId = level.dimension().location().toString();
         AtomicInteger cursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(compCount);
+        CompletableFuture<Void> waveDone = new CompletableFuture<>();
         int workers = Math.min(pool.count(), compCount);
-        List<CompletableFuture<Void>> futures = new ArrayList<>(workers);
+        int submitted = 0;
         for (int w = 0; w < workers; w++) {
             WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
+                int doneLocal = 0;
                 int idx;
                 while ((idx = cursor.getAndAdd(1)) < compCount) {
                     runComponentOnWorker(level, worldId, state, components.get(idx), scopes[idx],
                         retries);
+                    doneLocal++;
+                }
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    waveDone.complete(null);
                 }
             }, NO_CANCEL);
             if (h != null) {
-                futures.add(h.future());
+                submitted++;
             }
         }
-        if (futures.isEmpty()) {
+        if (submitted == 0) {
             for (int i = 0, n = parallelEntries.size(); i < n; i++) {
                 parallelEntries.get(i).ticker().tick();
             }
         } else {
-            pumpHostUntilDone(futures);
+            if (!waveDone.isDone()) {
+                pumpHostUntilDone(waveDone);
+            }
             for (int i = 0; i < compCount; i++) {
                 scopes[i].flushOnServerThread();
             }
@@ -605,6 +719,37 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
+    private static boolean hasNearbyAlivePlayerFast(BlockPos pos, int range,
+                                                    double[] px, double[] py, double[] pz, int count) {
+        if (count == 0) {
+            return false;
+        }
+        if (range < 0) {
+            return true;
+        }
+        double x = pos.getX() + 0.5D;
+        double y = pos.getY() + 0.5D;
+        double z = pos.getZ() + 0.5D;
+        double rangeSq = (double) range * (double) range;
+        for (int i = 0; i < count; i++) {
+            double dx = px[i] - x;
+            double dx2 = dx * dx;
+            if (dx2 >= rangeSq) {
+                continue;
+            }
+            double dz = pz[i] - z;
+            double d2 = dx2 + dz * dz;
+            if (d2 >= rangeSq) {
+                continue;
+            }
+            double dy = py[i] - y;
+            if (d2 + dy * dy < rangeSq) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static WorldGraphState worldState(ServerLevel level) {
         String id = level.dimension().location().toString();
         return WORLDS.computeIfAbsent(id, WorldGraphState::new);
@@ -626,20 +771,22 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
-    private static void pumpHostUntilDone(List<CompletableFuture<Void>> futures) {
-        for (int i = 0, n = futures.size(); i < n; i++) {
-            CompletableFuture<Void> f = futures.get(i);
-            while (!f.isDone()) {
+    private static void pumpHostUntilDone(CompletableFuture<Void> waveDone) {
+        boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+        while (!waveDone.isDone()) {
+            if (primary) {
                 OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
-                if (!f.isDone()) {
-                    Thread.onSpinWait();
-                }
             }
-            f.join();
+            if (!waveDone.isDone()) {
+                Thread.onSpinWait();
+            }
         }
-        OwnerReadDemand.service();
-        OwnerHostEventDispatch.service();
+        waveDone.join();
+        if (primary) {
+            OwnerReadDemand.service();
+            OwnerHostEventDispatch.service();
+        }
     }
 
     private static Scope bind(Scope scope) {

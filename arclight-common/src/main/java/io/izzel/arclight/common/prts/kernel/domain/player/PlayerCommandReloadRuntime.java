@@ -81,6 +81,8 @@ public final class PlayerCommandReloadRuntime {
         ReloadVersionCoordinator.SwitchResult result = RELOAD_COORDINATOR.switchAtSafePoint(next);
         if (result.switched()) {
             RELOAD_COMMITTED.incrementAndGet();
+            io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime
+                .invalidateSpawnCostCache();
         }
         return result;
     }

@@ -1,10 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMaps;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.ticks.LevelChunkTicks;
 import net.minecraft.world.ticks.LevelTicks;
 import net.minecraft.world.ticks.ScheduledTick;
 import org.spongepowered.asm.mixin.Final;
@@ -20,11 +26,29 @@ import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.LongPredicate;
 
 /** Dispatches collected scheduled block and fluid ticks across spatially disjoint chunk islands
- * when parallel execution is enabled, and isolates in-wave schedule/query operations per island. */
+ * when parallel execution is enabled, backs off non-entity-ticking border containers in
+ * sortContainersToTick, and isolates in-wave schedule/query operations per island. */
 @Mixin(LevelTicks.class)
 public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRuntime.LevelTicksOwnerBridge {
+
+    @Shadow
+    @Final
+    private LongPredicate tickCheck;
+
+    @Shadow
+    @Final
+    private Long2ObjectMap<LevelChunkTicks<T>> allContainers;
+
+    @Shadow
+    @Final
+    private Long2LongMap nextTickForContainer;
+
+    @Shadow
+    @Final
+    private Queue<LevelChunkTicks<T>> containersToTick;
 
     @Shadow
     @Final
@@ -48,6 +72,42 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
     public void prts$bindOwner(ServerLevel level, boolean fluid) {
         this.prts$ownerLevel = level;
         this.prts$fluid = fluid;
+    }
+
+    @Inject(method = "sortContainersToTick(J)V", at = @At("HEAD"), cancellable = true)
+    private void prts$backoffInactiveContainers(long gameTime, CallbackInfo ci) {
+        if (!KernelSettings.entityParallel()) {
+            return;
+        }
+        ObjectIterator<Long2LongMap.Entry> it = Long2LongMaps.fastIterator(this.nextTickForContainer);
+        while (it.hasNext()) {
+            Long2LongMap.Entry entry = it.next();
+            long next = entry.getLongValue();
+            if (next > gameTime) {
+                continue;
+            }
+            long chunkPos = entry.getLongKey();
+            LevelChunkTicks<T> container = this.allContainers.get(chunkPos);
+            if (container == null) {
+                it.remove();
+                continue;
+            }
+            ScheduledTick<T> peek = container.peek();
+            if (peek == null) {
+                it.remove();
+                continue;
+            }
+            long trigger = peek.triggerTick();
+            if (trigger > gameTime) {
+                entry.setValue(trigger);
+            } else if (this.tickCheck.test(chunkPos)) {
+                this.containersToTick.add(container);
+            } else {
+                // Non-entity-ticking border chunk: recheck in 20 ticks instead of every tick.
+                entry.setValue(gameTime + 20L);
+            }
+        }
+        ci.cancel();
     }
 
     @Inject(method = "runCollectedTicks(Ljava/util/function/BiConsumer;)V",

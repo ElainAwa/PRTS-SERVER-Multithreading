@@ -32,13 +32,58 @@ import java.util.*;
  */
 public class ArclightCaptures {
 
+    private static final class WorkerSlot {
+        boolean isPrimaryEvent;
+        final Stack<BlockBreakEventContext> blockBreakEventStack = new Stack<>();
+        Entity damageEventEntity;
+        BlockPos damageEventBlock;
+        final Stack<ArclightDamageContainer> damageContainers = new Stack<>();
+        EntityPotionEffectEvent.Cause effectCause;
+        BlockPos spreadPos;
+        boolean playerInteractCancelled;
+        boolean captureBlockPopRes;
+        List<ItemEntity> extraDrops;
+    }
+
+    private static WorkerSlot workerSlotOrNull() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return (WorkerSlot) wt.arclightWorkerCaptures;
+        }
+        return null;
+    }
+
+    private static WorkerSlot workerSlotCreate() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            WorkerSlot slot = (WorkerSlot) wt.arclightWorkerCaptures;
+            if (slot == null) {
+                slot = new WorkerSlot();
+                wt.arclightWorkerCaptures = slot;
+            }
+            return slot;
+        }
+        return null;
+    }
+
+    private static boolean isWorkerThread() {
+        return Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread;
+    }
+
     private static Entity entityChangeBlock;
 
     public static void captureEntityChangeBlock(Entity entity) {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureEntityChangeBlock = entity;
+            return;
+        }
         entityChangeBlock = entity;
     }
 
     public static Entity getEntityChangeBlock() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            Entity e = (Entity) wt.captureEntityChangeBlock;
+            wt.captureEntityChangeBlock = null;
+            return e;
+        }
         try {
             return entityChangeBlock;
         } finally {
@@ -49,10 +94,16 @@ public class ArclightCaptures {
     private static boolean lastEntityChangeBlockResult;
 
     public static boolean getLastEntityChangeBlockResult() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return wt.captureLastEntityChangeBlockResult;
+        }
         return lastEntityChangeBlockResult;
     }
 
     public static boolean setLastEntityChangeBlockResult(boolean b) {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return wt.captureLastEntityChangeBlockResult = b;
+        }
         return lastEntityChangeBlockResult = b;
     }
 
@@ -69,18 +120,38 @@ public class ArclightCaptures {
     private static final Stack<BlockBreakEventContext> blockBreakEventStack = new Stack<>();
 
     public static void captureNextBlockBreakEventAsPrimaryEvent() {
-        // fix #674, some mod will implement their own "destroyBlock(...)"
-        // and its context cannot be tracked by Arclight directly.
-        // This is used to tell whether the event is fired by vanilla destroyBlock.
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.isPrimaryEvent = true;
+            return;
+        }
         isPrimaryEvent = true;
     }
 
     public static void captureBlockBreakPlayer(BlockBreakEvent event) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.blockBreakEventStack.push(new BlockBreakEventContext(event, slot.isPrimaryEvent));
+            slot.isPrimaryEvent = false;
+            return;
+        }
         blockBreakEventStack.push(new BlockBreakEventContext(event, isPrimaryEvent));
         isPrimaryEvent = false;
     }
 
     public static List<ItemEntity> getBlockDrops() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            if (!slot.blockBreakEventStack.empty()) {
+                return slot.blockBreakEventStack.peek().getBlockDrops();
+            } else if (slot.captureBlockPopRes) {
+                return Preconditions.checkNotNull(slot.extraDrops, "Not capturing drops!");
+            }
+            return null;
+        }
         if (!blockBreakEventStack.empty()) {
             return blockBreakEventStack.peek().getBlockDrops();
         } else if (captureBlockPopRes) {
@@ -91,6 +162,10 @@ public class ArclightCaptures {
     }
 
     public static boolean getBlockBreakDropItems() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            return slot == null || slot.blockBreakEventStack.empty() || slot.blockBreakEventStack.peek().isDropItems();
+        }
         if (!blockBreakEventStack.empty()) {
             return blockBreakEventStack.peek().isDropItems();
         }
@@ -98,19 +173,26 @@ public class ArclightCaptures {
     }
 
     public static BlockBreakEventContext popPrimaryBlockBreakEvent() {
-        if (!blockBreakEventStack.empty()) {
-            BlockBreakEventContext eventContext = blockBreakEventStack.pop();
+        Stack<BlockBreakEventContext> stack;
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            stack = slot.blockBreakEventStack;
+        } else {
+            stack = blockBreakEventStack;
+        }
+        if (!stack.empty()) {
+            BlockBreakEventContext eventContext = stack.pop();
 
-            // deal with unhandled secondary events
-            // should never happen, but just in case
             ArrayList<BlockBreakEventContext> unhandledEvents = new ArrayList<>();
-            while (!blockBreakEventStack.empty() && !eventContext.isPrimary()) {
+            while (!stack.empty() && !eventContext.isPrimary()) {
                 unhandledEvents.add(eventContext);
-                eventContext = blockBreakEventStack.pop();
+                eventContext = stack.pop();
             }
 
             if (!unhandledEvents.isEmpty()) {
-                // ArclightMod.LOGGER.warn("Unhandled secondary block break event");
                 eventContext.mergeAllDrops(unhandledEvents);
             }
 
@@ -121,18 +203,34 @@ public class ArclightCaptures {
     }
 
     public static BlockBreakEventContext popSecondaryBlockBreakEvent() {
-        if (!blockBreakEventStack.empty()) {
-            BlockBreakEventContext eventContext = blockBreakEventStack.peek();
+        Stack<BlockBreakEventContext> stack;
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            stack = slot.blockBreakEventStack;
+        } else {
+            stack = blockBreakEventStack;
+        }
+        if (!stack.empty()) {
+            BlockBreakEventContext eventContext = stack.peek();
             if (!eventContext.isPrimary()) {
-                return blockBreakEventStack.pop();
+                return stack.pop();
             }
         }
         return null;
     }
 
     public static void clearBlockBreakEventContexts() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot != null && !slot.blockBreakEventStack.empty()) {
+                slot.blockBreakEventStack.clear();
+            }
+            return;
+        }
         if (!blockBreakEventStack.empty()) {
-            // ArclightMod.LOGGER.warn("Unhandled block break event");
             blockBreakEventStack.clear();
         }
     }
@@ -196,10 +294,24 @@ public class ArclightCaptures {
     private static transient Entity damageEventEntity;
 
     public static void captureDamageEventEntity(Entity entity) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.damageEventEntity = entity;
+            return;
+        }
         damageEventEntity = entity;
     }
 
     public static Entity getDamageEventEntity() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            Entity e = slot.damageEventEntity;
+            slot.damageEventEntity = null;
+            return e;
+        }
         try {
             return damageEventEntity;
         } finally {
@@ -210,10 +322,24 @@ public class ArclightCaptures {
     private static transient BlockPos damageEventBlock;
 
     public static void captureDamageEventBlock(BlockPos blockState) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.damageEventBlock = blockState;
+            return;
+        }
         damageEventBlock = blockState;
     }
 
     public static BlockPos getDamageEventBlock() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            BlockPos p = slot.damageEventBlock;
+            slot.damageEventBlock = null;
+            return p;
+        }
         try {
             return damageEventBlock;
         } finally {
@@ -275,14 +401,30 @@ public class ArclightCaptures {
     private static Stack<ArclightDamageContainer> damageContainers = new Stack<>();
 
     public static void captureDamageContainer(ArclightDamageContainer container) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.damageContainers.push(container);
+            return;
+        }
         damageContainers.push(container);
     }
 
     public static ArclightDamageContainer getDamageContainer() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotCreate();
+            return slot.damageContainers.peek();
+        }
         return damageContainers.peek();
     }
 
     public static void popDamageContainer() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot != null) {
+                slot.damageContainers.pop();
+            }
+            return;
+        }
         damageContainers.pop();
     }
 
@@ -391,10 +533,24 @@ public class ArclightCaptures {
     private static EntityPotionEffectEvent.Cause effectCause;
 
     public static void captureEffectCause(EntityPotionEffectEvent.Cause cause) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.effectCause = cause;
+            return;
+        }
         effectCause = cause;
     }
 
     public static EntityPotionEffectEvent.Cause getEffectCause() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            EntityPotionEffectEvent.Cause c = slot.effectCause;
+            slot.effectCause = null;
+            return c;
+        }
         try {
             return effectCause;
         } finally {
@@ -405,24 +561,57 @@ public class ArclightCaptures {
     private static BlockPos spreadPos;
 
     public static BlockPos captureSpreadSource(BlockPos source) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            BlockPos old = slot.spreadPos;
+            slot.spreadPos = source.immutable();
+            return old;
+        }
         BlockPos old = spreadPos;
         spreadPos = source.immutable();
         return old;
     }
 
     public static BlockPos getSpreadPos() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            return slot == null ? null : slot.spreadPos;
+        }
         return spreadPos;
     }
 
     public static void resetSpreadSource(BlockPos old, BlockPos now) {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot != null && slot.spreadPos == now) {
+                slot.spreadPos = old;
+            }
+            return;
+        }
         if (spreadPos == now) spreadPos = old;
     }
 
     private static boolean playerInteractCancelled;
 
-    public static void cancelNextPlayerInteract() { playerInteractCancelled = true; }
+    public static void cancelNextPlayerInteract() {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.playerInteractCancelled = true;
+            return;
+        }
+        playerInteractCancelled = true;
+    }
 
     public static boolean shouldCancelPlayerInteract() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return false;
+            }
+            boolean v = slot.playerInteractCancelled;
+            slot.playerInteractCancelled = false;
+            return v;
+        }
         try {
             return playerInteractCancelled;
         } finally {
@@ -433,6 +622,11 @@ public class ArclightCaptures {
     private static boolean captureBlockPopRes = false;
 
     public static void captureBlockPopResForExtraDrops(boolean state) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.captureBlockPopRes = state;
+            return;
+        }
         captureBlockPopRes = state;
     }
 
@@ -445,10 +639,24 @@ public class ArclightCaptures {
      * @see io.izzel.arclight.common.mod.server.event.EntityEventHandler#monitorLivingDrops(LivingEntity, DamageSource, List, boolean)
      */
     public static void captureExtraDrops(List<ItemEntity> capturedDrops) {
+        WorkerSlot slot = workerSlotCreate();
+        if (slot != null) {
+            slot.extraDrops = capturedDrops;
+            return;
+        }
         extraDrops = capturedDrops;
     }
 
     public static List<ItemEntity> consumeExtraDrops() {
+        if (isWorkerThread()) {
+            WorkerSlot slot = workerSlotOrNull();
+            if (slot == null) {
+                return null;
+            }
+            List<ItemEntity> d = slot.extraDrops;
+            slot.extraDrops = null;
+            return d;
+        }
         try {
             return extraDrops;
         } finally {

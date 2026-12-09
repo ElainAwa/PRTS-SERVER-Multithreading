@@ -79,6 +79,14 @@ public final class NetworkPublishRuntime {
         return STORE.invalidateSession(identityOf(level, entity));
     }
 
+    /** Removes a permanently removed entity's snapshot and generation from the publish store. */
+    public static void evictRemovedEntity(ServerLevel level, Entity entity) {
+        if (!KernelSettings.entityParallel() || level == null || entity == null) {
+            return;
+        }
+        STORE.evict(identityOf(level, entity));
+    }
+
     /** Reads the last committed snapshot for one entity under a caller's session generation. */
     public static PublishStore.Read readCommitted(ServerLevel level, Entity entity, long readerGeneration) {
         return STORE.readCommitted(identityOf(level, entity), readerGeneration);

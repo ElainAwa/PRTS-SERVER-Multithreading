@@ -275,7 +275,7 @@ public final class KernelSettings {
                             boolean refuseUnregisteredWaits, boolean degradeActions,
                             boolean waitActions, boolean writePathGuard, boolean commitIntents,
                             boolean routeUnregisteredWrites, boolean entityParallel,
-                            boolean chunkParallel) {
+                            boolean chunkParallel, int waitBoundMs) {
     }
 
     private static volatile HotFlags hotFlagsCache;
@@ -303,7 +303,8 @@ public final class KernelSettings {
             feature(COMMIT_INTENTS),
             feature(ROUTE_UNREGISTERED_WRITES),
             feature(ENTITY_PARALLEL),
-            feature(CHUNK_PARALLEL));
+            feature(CHUNK_PARALLEL),
+            number(WAIT_BOUND_MS));
         hotFlagsCache = fresh;
         entityParallelLive = kernelOn && fresh.entityParallel;
         chunkParallelLive = kernelOn && fresh.chunkParallel;
@@ -450,7 +451,7 @@ public final class KernelSettings {
     }
 
     public static int waitBoundMs() {
-        return number(WAIT_BOUND_MS);
+        return hotFlags().waitBoundMs;
     }
 
     public static int retryBudget() {

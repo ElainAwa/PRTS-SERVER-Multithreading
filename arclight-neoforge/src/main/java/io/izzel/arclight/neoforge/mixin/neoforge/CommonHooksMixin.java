@@ -13,12 +13,20 @@ import net.neoforged.neoforge.event.entity.living.LivingDropsEvent;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.Collections;
 import java.util.List;
 
 @Mixin(CommonHooks.class)
 public abstract class CommonHooksMixin {
+
+    // Guard null drop lists passed into CommonHooks.handleBlockDrops from any dropResources overload.
+    @ModifyVariable(method = "handleBlockDrops", remap = false, at = @At("HEAD"), argsOnly = true)
+    private static List<ItemEntity> prts$guardNullHandleBlockDrops(List<ItemEntity> drops) {
+        return drops == null ? Collections.emptyList() : drops;
+    }
 
     @Inject(method = "onPlaceItemIntoWorld", remap = false, at = @At("HEAD"))
     private static void arclight$captureHand(UseOnContext context, CallbackInfoReturnable<InteractionResult> cir) {

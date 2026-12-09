@@ -13,6 +13,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
@@ -30,6 +31,8 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
         new AtomicReferenceArray<>(MAX_PAGES);
     private final ConcurrentHashMap<Integer, V> delegate = new ConcurrentHashMap<>();
     private final AtomicLong mutationVersion = new AtomicLong();
+    private final AtomicInteger maxPageIndex = new AtomicInteger(-1);
+    private volatile boolean hasOverflowKeys;
     private volatile Object[] valuesSnapshot;
 
     @Override
@@ -75,6 +78,11 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
             if (page != null) {
                 page.set(key & PAGE_MASK, value);
             }
+            if (value != null && pageIdx > maxPageIndex.get()) {
+                maxPageIndex.accumulateAndGet(pageIdx, Math::max);
+            }
+        } else if (value != null) {
+            hasOverflowKeys = true;
         }
         mutationVersion.incrementAndGet();
         valuesSnapshot = null;
@@ -107,13 +115,42 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
         valuesSnapshot = null;
     }
 
+    /** Returns a cached read-only snapshot array of current values, invalidated on mutation. */
+    public Object[] snapshotArray() {
+        return snapshotValues();
+    }
+
     private Object[] snapshotValues() {
         Object[] snap = valuesSnapshot;
         if (snap != null) {
             return snap;
         }
         long ver = mutationVersion.get();
-        Object[] built = delegate.values().toArray();
+        Object[] built;
+        if (!hasOverflowKeys) {
+            int maxPage = maxPageIndex.get();
+            int est = Math.max(16, delegate.size());
+            Object[] buf = new Object[est + 32];
+            int out = 0;
+            for (int p = 0; p <= maxPage; p++) {
+                AtomicReferenceArray<V> page = pages.get(p);
+                if (page == null) {
+                    continue;
+                }
+                for (int i = 0; i < PAGE_SIZE; i++) {
+                    V v = page.get(i);
+                    if (v != null) {
+                        if (out == buf.length) {
+                            buf = java.util.Arrays.copyOf(buf, buf.length << 1);
+                        }
+                        buf[out++] = v;
+                    }
+                }
+            }
+            built = out == buf.length ? buf : java.util.Arrays.copyOf(buf, out);
+        } else {
+            built = delegate.values().toArray();
+        }
         if (mutationVersion.get() == ver) {
             valuesSnapshot = built;
         }

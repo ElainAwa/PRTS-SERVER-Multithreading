@@ -289,6 +289,10 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     @Inject(method = "gameEvent", cancellable = true, at = @At("HEAD"))
     private void arclight$gameEventEvent(Holder<GameEvent> holder, Vec3 pos, GameEvent.Context context, CallbackInfo ci) {
+        // Skip GenericGameEvent allocation and host roundtrip when no plugin listener is registered.
+        if (GenericGameEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            return;
+        }
         var entity = context.sourceEntity();
         var i = holder.value().notificationRadius();
         boolean cancelled = io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch
@@ -384,18 +388,24 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     private final boolean[] prts$chunkRangeVal = new boolean[8192];
     private int prts$chunkRangeTickGen;
     private final java.util.ArrayList<Entity> prts$dueEntities = new java.util.ArrayList<>(64);
+    private boolean prts$regionBatchActive;
 
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.BEFORE,
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$freezeEntityDueWindow(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
-        // The independent entity-tick counter (armed only when the process asks for it) spans
-        // the host loop and the owner bodies of one level tick, so the calls it counts can be
-        // compared with the owner and host decisions of that same tick. A process without the
-        // observation property never opens the window and the counter stays inert.
+        this.prts$regionBatchActive = false;
         if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
             io.izzel.arclight.common.prts.support.PrtsHostTickCalls.beginTick();
         }
         if (!EntityDueCapture.armed()) {
+            return;
+        }
+        ServerLevel selfLevel = (ServerLevel) (Object) this;
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .hasPreparedWave(selfLevel)
+            || io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .canHandle(selfLevel, this.entityTickList)) {
+            this.prts$regionBatchActive = true;
             return;
         }
         try {
@@ -477,6 +487,15 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
                                               java.util.function.Consumer<Entity> action,
                                               Operation<Void> original) {
         ServerLevel level = (ServerLevel) (Object) this;
+        if (this.prts$regionBatchActive) {
+            if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                    .finishPreparedWave(level, action)
+                || io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                    .runEntityTickWave(level, list, this::shouldDiscardEntity, action)) {
+                return;
+            }
+        }
+        this.prts$regionBatchActive = false;
         Object token = ServerThreadOwnerPhase.beginFastDeferHostLoop(level);
         if (token == null) {
             original.call(list, action);
@@ -506,6 +525,10 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$closeOwnerPhase(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        if (this.prts$regionBatchActive) {
+            this.prts$regionBatchActive = false;
+            return;
+        }
         ServerLevel level = (ServerLevel) (Object) this;
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerAiStepPrefixProgram
             .finishLevelEntities(level, () -> {

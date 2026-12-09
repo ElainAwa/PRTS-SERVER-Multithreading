@@ -580,6 +580,7 @@ public final class KernelModule {
     private long earlyStartedAt;
     private long earlyFrozenTick = Long.MIN_VALUE;
     private List<String> earlyWorlds = List.of();
+    private final java.util.Set<String> earlyFrozenWorlds = new java.util.HashSet<>(4);
     private final ArrayDeque<PendingB3> pendingB3Tokens = new ArrayDeque<>();
     private long pendingB1Token = -1L;
     private String pendingB1World;
@@ -866,6 +867,7 @@ public final class KernelModule {
         }
         tickEarly = true;
         earlyFrozen = false;
+        earlyFrozenWorlds.clear();
         earlyWorlds = List.copyOf(worldIds);
         earlyStartedAt = beginTick(worldIds);
         return true;
@@ -873,7 +875,19 @@ public final class KernelModule {
 
     /** Freezes this tick's plan at the entity safe point, before any owner body of the tick runs. */
     public void freezeAtEntityPhase(long serverTick) {
-        if (!tickEarly || earlyFrozen || earlyFrozenTick == serverTick) {
+        freezeAtEntityPhase(serverTick, null);
+    }
+
+    /** Freezes this tick's plan for the entering world so multi-world entity phases each receive a fresh plan. */
+    public void freezeAtEntityPhase(long serverTick, String worldId) {
+        if (!tickEarly) {
+            return;
+        }
+        if (worldId != null && !worldId.isEmpty()) {
+            if (!earlyFrozenWorlds.add(worldId)) {
+                return;
+            }
+        } else if (earlyFrozen || earlyFrozenTick == serverTick) {
             return;
         }
         earlyFrozen = true;

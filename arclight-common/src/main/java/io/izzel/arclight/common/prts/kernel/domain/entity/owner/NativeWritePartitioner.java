@@ -31,12 +31,16 @@ final class NativeWritePartitioner {
     private static final int SPATIAL_STRIDE = 4;
     private static final long TAG_ITEM_CELL = 1L << 61;
     private static final long TAG_ORB_CELL = 2L << 61;
-    private static int[] reusableEntityOwners = new int[16384];
-    private static int[] reusableActorIds = new int[0];
-    private static int[] reusableTargetEntityIds = new int[0];
-    private static byte[] reusableTargetEntityCounts = new byte[0];
-    private static long[] reusableSpatialCellKeys = new long[0];
-    private static byte[] reusableSpatialCellCounts = new byte[0];
+    private static final class Scratch {
+        int[] entityOwners = new int[16384];
+        int[] actorIds = new int[0];
+        int[] targetEntityIds = new int[0];
+        byte[] targetEntityCounts = new byte[0];
+        long[] spatialCellKeys = new long[0];
+        byte[] spatialCellCounts = new byte[0];
+    }
+
+    private static final ThreadLocal<Scratch> THREAD_SCRATCH = ThreadLocal.withInitial(Scratch::new);
     private static final GenericCancel NO_CANCEL = new GenericCancel() {
         @Override
         public boolean cancelled() {
@@ -152,7 +156,7 @@ final class NativeWritePartitioner {
             parent[i] = i;
         }
         if (count >= PARALLEL_THRESHOLD && pool != null && pool.accepting() && pool.count() > 1) {
-            return partitionParallel(orderedSeats, parent, pool);
+            return partitionParallel(orderedSeats, null, null, count, parent, pool);
         }
         int[] waveLevels = new int[count];
         int[] actorIds = new int[count];
@@ -241,25 +245,41 @@ final class NativeWritePartitioner {
         return finishPartition(parent, waveLevels, maxWaveLevel, dag, count, actorIds);
     }
 
-    private static Partition partitionParallel(List<NativePumpRow> orderedSeats, int[] parent,
-                                               WorkerPool pool) {
-        int count = orderedSeats.size();
-        Object[][] extractedPois = new Object[count][];
-        if (reusableActorIds.length < count) {
-            reusableActorIds = new int[count];
-            reusableTargetEntityIds = new int[count * TARGET_STRIDE];
-            reusableTargetEntityCounts = new byte[count];
-            reusableSpatialCellKeys = new long[count * SPATIAL_STRIDE];
-            reusableSpatialCellCounts = new byte[count];
+    /** Partitions a dense array of live entities into K1/K2/K4/POI conflict components. */
+    static Partition partitionEntities(net.minecraft.server.level.ServerLevel level,
+                                       Entity[] entities, int count, WorkerPool pool) {
+        if (count == 0) {
+            return new Partition(EMPTY_INT, EMPTY_INT, EMPTY_INT, 0, EMPTY_INT, EMPTY_INT,
+                EMPTY_INT, EMPTY_INT, 0, 0);
         }
-        int[] actorIds = reusableActorIds;
-        int[] targetEntityIds = reusableTargetEntityIds;
-        byte[] targetEntityCounts = reusableTargetEntityCounts;
-        long[] spatialCellKeys = reusableSpatialCellKeys;
-        byte[] spatialCellCounts = reusableSpatialCellCounts;
+        int[] parent = new int[count];
+        for (int i = 0; i < count; i++) {
+            parent[i] = i;
+        }
+        return partitionParallel(null, level, entities, count, parent, pool);
+    }
+
+    private static Partition partitionParallel(List<NativePumpRow> orderedSeats,
+                                               net.minecraft.server.level.ServerLevel directLevel,
+                                               Entity[] directEntities, int count,
+                                               int[] parent, WorkerPool pool) {
+        Object[][] extractedPois = new Object[count][];
+        Scratch scratch = THREAD_SCRATCH.get();
+        if (scratch.actorIds.length < count) {
+            scratch.actorIds = new int[count];
+            scratch.targetEntityIds = new int[count * TARGET_STRIDE];
+            scratch.targetEntityCounts = new byte[count];
+            scratch.spatialCellKeys = new long[count * SPATIAL_STRIDE];
+            scratch.spatialCellCounts = new byte[count];
+        }
+        int[] actorIds = scratch.actorIds;
+        int[] targetEntityIds = scratch.targetEntityIds;
+        byte[] targetEntityCounts = scratch.targetEntityCounts;
+        long[] spatialCellKeys = scratch.spatialCellKeys;
+        byte[] spatialCellCounts = scratch.spatialCellCounts;
         java.util.Arrays.fill(targetEntityCounts, 0, count, (byte) 0);
         java.util.Arrays.fill(spatialCellCounts, 0, count, (byte) 0);
-        int maxSlots = Math.min(13, pool.count());
+        int maxSlots = Math.min(20, pool.count());
         boolean[] sliceHasEntityTargets = new boolean[maxSlots];
         int[] slicePoiCounts = new int[maxSlots];
         int[] sliceEntityTargetCounts = new int[maxSlots];
@@ -267,19 +287,23 @@ final class NativeWritePartitioner {
         int[] sliceMaxEntityIds = new int[maxSlots];
         java.util.Arrays.fill(sliceMaxEntityIds, -1);
         @SuppressWarnings("unchecked")
-        List<ServerThreadOwnerPhase.DeferredRow>[] sliceUnprepared = new List[maxSlots];
+        List<Entity>[] sliceUnprepared = new List[maxSlots];
         int slices = pool.parallelForIndexed(count, 256, maxSlots, (slot, from, to) ->
-            extractSlice(orderedSeats, extractedPois, actorIds, targetEntityIds,
-                targetEntityCounts, spatialCellKeys, spatialCellCounts, sliceHasEntityTargets,
-                slicePoiCounts, sliceEntityTargetCounts, sliceSpatialKeyCounts,
-                sliceMaxEntityIds, sliceUnprepared, slot, from, to));
-        for (int s = 0; s < slices; s++) {
-            List<ServerThreadOwnerPhase.DeferredRow> unprepared = sliceUnprepared[s];
-            if (unprepared != null) {
-                for (int u = 0; u < unprepared.size(); u++) {
-                    ServerThreadOwnerPhase.DeferredRow deferred = unprepared.get(u);
-                    if (deferred.level().getRandom() instanceof OwnerSharedRandomSource shared) {
-                        shared.prepareOwnerRow(deferred.level(), deferred.entity(), "entity");
+            extractSlice(orderedSeats, directLevel, directEntities, extractedPois, actorIds,
+                targetEntityIds, targetEntityCounts, spatialCellKeys, spatialCellCounts,
+                sliceHasEntityTargets, slicePoiCounts, sliceEntityTargetCounts,
+                sliceSpatialKeyCounts, sliceMaxEntityIds, sliceUnprepared, slot, from, to));
+        net.minecraft.server.level.ServerLevel prepLevel = directLevel != null ? directLevel
+            : (orderedSeats != null && !orderedSeats.isEmpty()
+                ? orderedSeats.get(0).deferredRow().level() : null);
+        OwnerSharedRandomSource sharedRng = prepLevel != null
+            && prepLevel.getRandom() instanceof OwnerSharedRandomSource s ? s : null;
+        if (sharedRng != null) {
+            for (int s = 0; s < slices; s++) {
+                List<Entity> unprepared = sliceUnprepared[s];
+                if (unprepared != null) {
+                    for (int u = 0, un = unprepared.size(); u < un; u++) {
+                        sharedRng.prepareOwnerRow(prepLevel, unprepared.get(u), "entity");
                     }
                 }
             }
@@ -316,12 +340,12 @@ final class NativeWritePartitioner {
         it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap entityOwnerOverflow = null;
         if (anyEntityTargets) {
             int denseLen = Math.min(DENSE_ENTITY_ID_LIMIT, Math.max(64, maxEntityId + 1));
-            if (reusableEntityOwners.length < denseLen) {
+            if (scratch.entityOwners.length < denseLen) {
                 int next = Math.min(DENSE_ENTITY_ID_LIMIT,
-                    Math.max(denseLen, reusableEntityOwners.length << 1));
-                reusableEntityOwners = new int[next];
+                    Math.max(denseLen, scratch.entityOwners.length << 1));
+                scratch.entityOwners = new int[next];
             }
-            entityOwners = reusableEntityOwners;
+            entityOwners = scratch.entityOwners;
             java.util.Arrays.fill(entityOwners, 0, denseLen, -1);
         }
         it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<Object> lastOwnerByPoi = null;
@@ -427,30 +451,44 @@ final class NativeWritePartitioner {
         return finishPartition(parent, waveLevels, maxWaveLevel, dag, count, actorIds);
     }
 
-    private static void extractSlice(List<NativePumpRow> orderedSeats, Object[][] extractedPois,
+    private static void extractSlice(List<NativePumpRow> orderedSeats,
+                                     net.minecraft.server.level.ServerLevel directLevel,
+                                     Entity[] directEntities, Object[][] extractedPois,
                                      int[] actorIds, int[] targetEntityIds,
                                      byte[] targetEntityCounts, long[] spatialCellKeys,
                                      byte[] spatialCellCounts, boolean[] sliceHasEntityTargets,
                                      int[] slicePoiCounts, int[] sliceEntityTargetCounts,
                                      int[] sliceSpatialKeyCounts, int[] sliceMaxEntityIds,
-                                     List<ServerThreadOwnerPhase.DeferredRow>[] sliceUnprepared,
+                                     List<Entity>[] sliceUnprepared,
                                      int sliceIndex, int from, int to) {
         int poiCount = 0;
         int entityTargetCount = 0;
         int spatialKeyCount = 0;
         int maxId = sliceMaxEntityIds[sliceIndex];
         boolean anyEntity = sliceHasEntityTargets[sliceIndex];
-        List<ServerThreadOwnerPhase.DeferredRow> unprepared = sliceUnprepared[sliceIndex];
+        List<Entity> unprepared = sliceUnprepared[sliceIndex];
+        net.minecraft.server.level.ServerLevel lvl = directLevel;
+        if (lvl == null && orderedSeats != null && from < to) {
+            lvl = orderedSeats.get(from).deferredRow().level();
+        }
+        OwnerSharedRandomSource shared = lvl != null
+            && lvl.getRandom() instanceof OwnerSharedRandomSource s ? s : null;
         for (int i = from; i < to; i++) {
-            ServerThreadOwnerPhase.DeferredRow deferred = orderedSeats.get(i).deferredRow();
-            Entity entity = deferred.entity();
-            Mob mob = deferred.mob();
-            if (deferred.level().getRandom() instanceof OwnerSharedRandomSource shared
-                && !shared.isEntityPrepared(entity)) {
+            Entity entity;
+            Mob mob;
+            if (directEntities != null) {
+                entity = directEntities[i];
+                mob = entity instanceof Mob m ? m : null;
+            } else {
+                ServerThreadOwnerPhase.DeferredRow deferred = orderedSeats.get(i).deferredRow();
+                entity = deferred.entity();
+                mob = deferred.mob();
+            }
+            if (shared != null && !shared.isEntityPrepared(entity)) {
                 if (unprepared == null) {
                     unprepared = new ArrayList<>(64);
                 }
-                unprepared.add(deferred);
+                unprepared.add(entity);
             }
             int selfId = entity.getId();
             actorIds[i] = selfId;

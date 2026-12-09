@@ -247,10 +247,11 @@ public final class DispatchPass {
         /** Upper bound of the derived worker count on the default path. */
         public static final int DERIVED_WORKER_CAP = 4;
 
-        /** Upper bound of the derived worker count while the entity scale path is on: each tick
-         * waits on a batch of per-row bodies, so four workers leave most of the pool idle time on
-         * the owner's wait. Eight was the measured peak; sixteen was slower. */
-        public static final int SCALE_DERIVED_WORKER_CAP = 8;
+        /** Upper bound of the derived worker count on the legacy owner-scale path. */
+        public static final int SCALE_DERIVED_WORKER_CAP = 16;
+
+        /** Derived worker cap for full entity-parallel execution across shared domain waves. */
+        public static final int PARALLEL_DERIVED_WORKER_CAP = 24;
 
         /** Upper bound an operator may declare for the worker count on the default path; the scale
          * path owns its own, wider bound. */
@@ -276,9 +277,11 @@ public final class DispatchPass {
                              int retryBudget) {
         }
 
-        /** Derives the worker count of a machine; the scale path keeps the wider bound. */
+        /** Derives the worker count of a machine; entity-parallel scales up to 24 workers on
+         * high-core hosts while preserving the historical owner-scale (16) and default (4) caps. */
         public static int derivedWorkerCount(int cores) {
-            int cap = OwnerScale.enabled() ? SCALE_DERIVED_WORKER_CAP : DERIVED_WORKER_CAP;
+            int cap = KernelSettings.entityParallel() ? PARALLEL_DERIVED_WORKER_CAP
+                : (OwnerScale.enabled() ? SCALE_DERIVED_WORKER_CAP : DERIVED_WORKER_CAP);
             return Math.max(1, Math.min(cap, cores - 1));
         }
 

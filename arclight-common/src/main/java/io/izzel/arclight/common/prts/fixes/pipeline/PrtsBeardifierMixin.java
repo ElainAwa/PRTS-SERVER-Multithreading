@@ -12,12 +12,12 @@ import net.minecraft.world.level.levelgen.structure.TerrainAdjustment;
 import net.minecraft.world.level.levelgen.structure.pools.JigsawJunction;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.ArrayList;
 
@@ -129,54 +129,86 @@ public abstract class PrtsBeardifierMixin {
         }
     }
 
-    @Inject(method = "compute", at = @At("HEAD"), cancellable = true, require = 1)
-    private void prts$fastCompute(DensityFunction.FunctionContext ctx, CallbackInfoReturnable<Double> cir) {
-        if (!KernelSettings.chunkParallelFast()) {
-            return;
-        }
-        int[] bounds = this.prts$rigidBounds;
-        if (bounds == null) {
-            return;
-        }
-        int rigidCount = this.prts$rigidCount;
-        int junctionCount = this.prts$junctionCount;
-        if (rigidCount == 0 && junctionCount == 0) {
-            cir.setReturnValue(0.0);
-            return;
-        }
+    /**
+     * @author prts
+     * @reason Avoid per-block Double boxing and CallbackInfoReturnable allocation in hot worldgen
+     *     density sampling while preserving exact vanilla Beardifier math.
+     */
+    @Overwrite
+    public double compute(DensityFunction.FunctionContext ctx) {
         int x = ctx.blockX();
         int y = ctx.blockY();
         int z = ctx.blockZ();
-        double sum = 0.0;
-        TerrainAdjustment[] adjustments = this.prts$rigidAdj;
-        for (int i = 0; i < rigidCount; i++) {
-            int base = i * 7;
-            int dx = Math.max(0, Math.max(bounds[base] - x, x - bounds[base + 1]));
-            int dz = Math.max(0, Math.max(bounds[base + 4] - z, z - bounds[base + 5]));
-            int groundY = bounds[base + 6];
+        int[] bounds = this.prts$rigidBounds;
+        if (KernelSettings.chunkParallelFast() && bounds != null) {
+            int rigidCount = this.prts$rigidCount;
+            int junctionCount = this.prts$junctionCount;
+            if (rigidCount == 0 && junctionCount == 0) {
+                return 0.0D;
+            }
+            double sum = 0.0D;
+            TerrainAdjustment[] adjustments = this.prts$rigidAdj;
+            for (int i = 0; i < rigidCount; i++) {
+                int base = i * 7;
+                int dx = Math.max(0, Math.max(bounds[base] - x, x - bounds[base + 1]));
+                int dz = Math.max(0, Math.max(bounds[base + 4] - z, z - bounds[base + 5]));
+                int groundY = bounds[base + 6];
+                int dyGround = y - groundY;
+                TerrainAdjustment adj = adjustments[i];
+                int dy = switch (adj) {
+                    case NONE -> 0;
+                    case BURY, BEARD_THIN -> dyGround;
+                    case BEARD_BOX -> Math.max(0, Math.max(groundY - y, y - bounds[base + 3]));
+                    case ENCAPSULATE -> Math.max(0, Math.max(bounds[base + 2] - y, y - bounds[base + 3]));
+                };
+                sum += switch (adj) {
+                    case NONE -> 0.0D;
+                    case BURY -> getBuryContribution(dx, (double) dy / 2.0D, dz);
+                    case BEARD_THIN, BEARD_BOX -> getBeardContribution(dx, dy, dz, dyGround) * 0.8D;
+                    case ENCAPSULATE -> getBuryContribution((double) dx / 2.0D, (double) dy / 2.0D, (double) dz / 2.0D) * 0.8D;
+                };
+            }
+            int[] junctions = this.prts$junctionCoords;
+            for (int i = 0; i < junctionCount; i++) {
+                int base = i * 3;
+                int dx = x - junctions[base];
+                int dy = y - junctions[base + 1];
+                int dz = z - junctions[base + 2];
+                sum += getBeardContribution(dx, dy, dz, dy) * 0.4D;
+            }
+            return sum;
+        }
+        double sum = 0.0D;
+        while (this.pieceIterator.hasNext()) {
+            Beardifier.Rigid rigid = this.pieceIterator.next();
+            BoundingBox box = rigid.box();
+            int groundY = box.minY() + rigid.groundLevelDelta();
+            int dx = Math.max(0, Math.max(box.minX() - x, x - box.maxX()));
+            int dz = Math.max(0, Math.max(box.minZ() - z, z - box.maxZ()));
             int dyGround = y - groundY;
-            TerrainAdjustment adj = adjustments[i];
+            TerrainAdjustment adj = rigid.terrainAdjustment();
             int dy = switch (adj) {
                 case NONE -> 0;
                 case BURY, BEARD_THIN -> dyGround;
-                case BEARD_BOX -> Math.max(0, Math.max(groundY - y, y - bounds[base + 3]));
-                case ENCAPSULATE -> Math.max(0, Math.max(bounds[base + 2] - y, y - bounds[base + 3]));
+                case BEARD_BOX -> Math.max(0, Math.max(groundY - y, y - box.maxY()));
+                case ENCAPSULATE -> Math.max(0, Math.max(box.minY() - y, y - box.maxY()));
             };
             sum += switch (adj) {
-                case NONE -> 0.0;
-                case BURY -> getBuryContribution(dx, (double) dy / 2.0, dz);
-                case BEARD_THIN, BEARD_BOX -> getBeardContribution(dx, dy, dz, dyGround) * 0.8;
-                case ENCAPSULATE -> getBuryContribution((double) dx / 2.0, (double) dy / 2.0, (double) dz / 2.0) * 0.8;
+                case NONE -> 0.0D;
+                case BURY -> getBuryContribution(dx, (double) dy / 2.0D, dz);
+                case BEARD_THIN, BEARD_BOX -> getBeardContribution(dx, dy, dz, dyGround) * 0.8D;
+                case ENCAPSULATE -> getBuryContribution((double) dx / 2.0D, (double) dy / 2.0D, (double) dz / 2.0D) * 0.8D;
             };
         }
-        int[] junctions = this.prts$junctionCoords;
-        for (int i = 0; i < junctionCount; i++) {
-            int base = i * 3;
-            int dx = x - junctions[base];
-            int dy = y - junctions[base + 1];
-            int dz = z - junctions[base + 2];
-            sum += getBeardContribution(dx, dy, dz, dy) * 0.4;
+        this.pieceIterator.back(Integer.MAX_VALUE);
+        while (this.junctionIterator.hasNext()) {
+            JigsawJunction j = this.junctionIterator.next();
+            int dx = x - j.getSourceX();
+            int dy = y - j.getSourceGroundY();
+            int dz = z - j.getSourceZ();
+            sum += getBeardContribution(dx, dy, dz, dy) * 0.4D;
         }
-        cir.setReturnValue(sum);
+        this.junctionIterator.back(Integer.MAX_VALUE);
+        return sum;
     }
 }

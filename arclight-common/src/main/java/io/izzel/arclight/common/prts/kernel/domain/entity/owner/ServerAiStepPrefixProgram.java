@@ -267,6 +267,10 @@ public final class ServerAiStepPrefixProgram {
 
     /** Whether one row can declare this prefix: a villager with empty selectors, or an explicitly
      * admitted cow whose selector block is covered by the same prefix stage. */
+    static boolean segmentAdmitted() {
+        return EntityUpdateSegmentPolicy.admitsWorker(SEGMENT);
+    }
+
     static boolean admits(Mob mob) {
         if (mob == null || mob.isNoAi()) {
             return false;
