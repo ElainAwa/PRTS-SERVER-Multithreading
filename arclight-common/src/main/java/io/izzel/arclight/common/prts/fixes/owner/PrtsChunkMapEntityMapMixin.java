@@ -79,9 +79,6 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
         throw new AssertionError();
     }
 
-    @Shadow
-    abstract boolean anyPlayerCloseEnoughForSpawning(ChunkPos pos);
-
     @Override
     public boolean prts$anyPlayerCloseForSpawning(ChunkPos pos) {
         return this.anyPlayerCloseEnoughForSpawning(pos);
@@ -611,6 +608,32 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             map.get(player.getId()), this.serverViewDistance);
     }
 
+    // Skip out-of-range unseen non-vehicle trackers in ChunkMap.move without CallbackInfo allocation.
+    @Redirect(method = "move", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/server/level/ChunkMap$TrackedEntity;updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V"))
+    private void prts$skipFarUnseenOnMove(ChunkMap.TrackedEntity tracker, ServerPlayer player) {
+        if (KernelSettings.entityOrChunkParallelFast()
+            && (Object) tracker instanceof SpatialTrackerGrid.TrackedEntityBridge bridge) {
+            Entity entity = bridge.prts$entity();
+            if (entity == player) {
+                return;
+            }
+            if (entity != null && !entity.isVehicle()) {
+                double dx = player.getX() - entity.getX();
+                double dz = player.getZ() - entity.getZ();
+                double maxRange = Math.min(entity.getType().clientTrackingRange() * 16,
+                    Math.max(2, this.serverViewDistance) * 16);
+                if (dx * dx + dz * dz > maxRange * maxRange) {
+                    java.util.Set<net.minecraft.server.network.ServerPlayerConnection> seen = bridge.prts$seenBy();
+                    if (seen.isEmpty() || !seen.contains(player.connection)) {
+                        return;
+                    }
+                }
+            }
+        }
+        tracker.updatePlayer(player);
+    }
+
     // Restrict self-tracker player updates on move to nearby/prior-cell/global players.
     @Redirect(method = "move", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ServerLevel;players()Ljava/util/List;"))
@@ -664,16 +687,21 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
         return true;
     }
 
-    // Zero-allocation spatial check for anyPlayerCloseEnoughForSpawning.
-    @Inject(method = "anyPlayerCloseEnoughForSpawning(Lnet/minecraft/world/level/ChunkPos;)Z",
-        at = @At("HEAD"), cancellable = true)
-    private void prts$fastAnyPlayerCloseForSpawning(ChunkPos chunkPos, CallbackInfoReturnable<Boolean> cir) {
-        if (!KernelSettings.entityOrChunkParallelFast()) {
-            return;
+    /** @author PRTS @reason Zero-allocation spatial lookup for anyPlayerCloseEnoughForSpawning without CallbackInfoReturnable or lambda capture. */
+    @org.spongepowered.asm.mixin.Overwrite
+    boolean anyPlayerCloseEnoughForSpawning(ChunkPos chunkPos) {
+        if (KernelSettings.entityOrChunkParallelFast()) {
+            return this.prts$trackerGrid.anyNearPlayerCloseForSpawning(chunkPos);
         }
-        cir.setReturnValue(this.prts$trackerGrid.anyNearPlayerMatching(
-            chunkPos.getMiddleBlockX(), chunkPos.getMiddleBlockZ(), 128,
-            player -> this.playerIsCloseEnoughForSpawning(player, chunkPos)));
+        if (!this.getDistanceManager().hasPlayersNearby(chunkPos.toLong())) {
+            return false;
+        }
+        for (ServerPlayer player : this.playerMap.getAllPlayers()) {
+            if (this.playerIsCloseEnoughForSpawning(player, chunkPos)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Direct spatial lookup for getPlayersCloseForSpawning without AbstractSet or empty-list allocations.

@@ -43,6 +43,25 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
     @Unique
     private final ConcurrentHashMap<ServerPlayer, Object> prts$concurrentPlayerCounts = new ConcurrentHashMap<>(512);
 
+    @Unique
+    private java.util.IdentityHashMap<ServerPlayer, Integer> prts$flatPlayerIdx;
+
+    @Unique
+    private java.util.concurrent.atomic.AtomicIntegerArray prts$flatCaps;
+
+    @Unique
+    private volatile boolean prts$fastCapsMode;
+
+    @Unique
+    private static final int PRTS$CAT_LEN = MobCategory.values().length;
+
+    @Override
+    public void prts$installFlatCaps(java.util.IdentityHashMap<ServerPlayer, Integer> idxMap, int[] flatCounts) {
+        this.prts$flatPlayerIdx = idxMap;
+        this.prts$flatCaps = new java.util.concurrent.atomic.AtomicIntegerArray(flatCounts);
+        this.prts$fastCapsMode = true;
+    }
+
     @Override
     public void prts$putPlayersNear(long chunkPosLong, List<ServerPlayer> players) {
         this.playersNearChunk.put(chunkPosLong, players);
@@ -91,6 +110,19 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
         if (players == null) {
             players = this.prts$concurrentNear.computeIfAbsent(key, () -> this.chunkMap.getPlayersCloseForSpawning(pos));
         }
+        if (this.prts$fastCapsMode) {
+            int ord = category.ordinal();
+            int max = category.getMaxInstancesPerChunk();
+            java.util.IdentityHashMap<ServerPlayer, Integer> idxMap = this.prts$flatPlayerIdx;
+            java.util.concurrent.atomic.AtomicIntegerArray caps = this.prts$flatCaps;
+            for (int i = 0, n = players.size(); i < n; i++) {
+                Integer pIdx = idxMap.get(players.get(i));
+                if (pIdx == null || caps.get(pIdx * PRTS$CAT_LEN + ord) < max) {
+                    return true;
+                }
+            }
+            return false;
+        }
         for (int i = 0, n = players.size(); i < n; i++) {
             Object mcObj = this.prts$concurrentPlayerCounts.get(players.get(i));
             if (mcObj == null
@@ -108,6 +140,18 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
         List<ServerPlayer> players = this.prts$concurrentNear.get(key);
         if (players == null) {
             players = this.prts$concurrentNear.computeIfAbsent(key, () -> this.chunkMap.getPlayersCloseForSpawning(pos));
+        }
+        if (this.prts$fastCapsMode) {
+            int ord = category.ordinal();
+            java.util.IdentityHashMap<ServerPlayer, Integer> idxMap = this.prts$flatPlayerIdx;
+            java.util.concurrent.atomic.AtomicIntegerArray caps = this.prts$flatCaps;
+            for (int i = 0, n = players.size(); i < n; i++) {
+                Integer pIdx = idxMap.get(players.get(i));
+                if (pIdx != null) {
+                    caps.incrementAndGet(pIdx * PRTS$CAT_LEN + ord);
+                }
+            }
+            return;
         }
         boolean anyMissing = false;
         for (int i = 0, n = players.size(); i < n; i++) {

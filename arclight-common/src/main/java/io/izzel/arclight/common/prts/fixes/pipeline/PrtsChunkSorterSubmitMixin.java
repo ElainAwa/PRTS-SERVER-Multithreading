@@ -3,6 +3,8 @@ package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.sites.ChunkPipelineWriteTap;
+import io.izzel.arclight.common.prts.kernel.sites.WriteTapContext;
 import io.izzel.arclight.common.prts.support.PrtsChunkSorterSubmit;
 import io.izzel.arclight.common.prts.support.PrtsPipelineBatches;
 import net.minecraft.server.level.ChunkTaskPriorityQueueSorter;
@@ -10,6 +12,7 @@ import net.minecraft.util.Unit;
 import net.minecraft.util.thread.ProcessorHandle;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -30,6 +33,10 @@ import java.util.function.IntSupplier;
 @Mixin(ChunkTaskPriorityQueueSorter.class)
 public abstract class PrtsChunkSorterSubmitMixin {
 
+    @Unique
+    private static final WriteTapContext PRTS$SORTER_CTX =
+        new WriteTapContext("", null, 0L, 0L, "chunk", "chunk.sorter.submit");
+
     @Shadow
     private <T> void submit(ProcessorHandle<T> processor,
                             Function<ProcessorHandle<Unit>, T> task, long chunkPos,
@@ -45,9 +52,7 @@ public abstract class PrtsChunkSorterSubmitMixin {
                                              ProcessorHandle<T> processor,
                                              Function<ProcessorHandle<Unit>, T> task,
                                              long chunkPos, IntSupplier level, boolean flush) {
-        if (!io.izzel.arclight.common.prts.kernel.sites.ChunkPipelineWriteTap.INSTANCE
-            .allows(new io.izzel.arclight.common.prts.kernel.sites.WriteTapContext(
-                "", null, 0L, 0L, "chunk", "chunk.sorter.submit"), null)) {
+        if (!ChunkPipelineWriteTap.INSTANCE.allows(PRTS$SORTER_CTX, null)) {
             return;
         }
         this.submit(processor, PrtsChunkSorterSubmit.wrap(sorter, processor, task, chunkPos),

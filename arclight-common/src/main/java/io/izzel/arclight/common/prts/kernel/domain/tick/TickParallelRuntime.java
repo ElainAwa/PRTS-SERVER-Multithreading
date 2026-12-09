@@ -193,6 +193,12 @@ public final class TickParallelRuntime {
             return this.localNeighborUpdater;
         }
 
+        boolean hasDeferred() {
+            return (this.deferredSchedules != null && !this.deferredSchedules.isEmpty())
+                || (this.deferredPostActions != null && !this.deferredPostActions.isEmpty())
+                || (this.deferredNavInvalidations != null && !this.deferredNavInvalidations.isEmpty());
+        }
+
         @SuppressWarnings({"unchecked", "rawtypes"})
         void flushOnServerThread() {
             if (this.deferredSchedules != null) {
@@ -499,6 +505,10 @@ public final class TickParallelRuntime {
         }
         alreadyRunThisTick.addAll(drained);
 
+        if (fluid && total >= 128) {
+            runColoredFluidTickWave(level, ownerTicks, drained, ticker, pool);
+            return true;
+        }
         int mergeRadius = fluid ? FLUID_ISLAND_MERGE_RADIUS : BLOCK_ISLAND_MERGE_RADIUS;
         List<Island<T>> islands = partitionIslands(drained, mergeRadius);
         List<ScheduledTick<T>> megaFluidTicks = null;
@@ -560,22 +570,46 @@ public final class TickParallelRuntime {
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
         int workers = primary ? Math.min(pool.count(), islandCount)
-            : Math.min(Math.min(12, pool.count() - 1), islandCount - 1);
+            : Math.min(Math.max(12, pool.count() - 3), islandCount - 1);
         int submitted = 0;
         for (int w = 0; w < workers; w++) {
             WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
+                WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+                boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+                boolean enteredPermit = !OwnerUnitPermit.authorized();
+                boolean enteredBody = !OwnerBodyMarker.active();
+                if (enteredPermit) {
+                    OwnerUnitPermit.enter(worldId);
+                    OwnerUnitPermit.bindLease("tick-wave:" + worldId);
+                }
+                if (enteredBody) {
+                    OwnerBodyMarker.enter();
+                }
+                if (wt != null) {
+                    wt.chunkDemandActive = true;
+                }
                 int doneLocal = 0;
                 try {
                     int idx;
                     while ((idx = cursor.getAndIncrement()) < islandCount) {
                         try {
-                            runIslandOnWorker(level, worldId, business, finalIslands.get(idx), scopes[idx],
+                            runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
                                 ticker, failures, idx);
                         } finally {
                             doneLocal++;
                         }
                     }
                 } finally {
+                    if (wt != null) {
+                        wt.chunkDemandActive = priorChunkDemand;
+                        wt.clearChunkCache();
+                    }
+                    if (enteredBody) {
+                        OwnerBodyMarker.exit();
+                    }
+                    if (enteredPermit) {
+                        OwnerUnitPermit.exit();
+                    }
                     if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
                         waveDone.complete(null);
                     }
@@ -586,15 +620,45 @@ public final class TickParallelRuntime {
             }
         }
         if (!primary) {
-            int doneLocal = 0;
-            int idx;
-            while ((idx = cursor.getAndIncrement()) < islandCount) {
-                runIslandOnWorker(level, worldId, business, finalIslands.get(idx), scopes[idx],
-                    ticker, failures, idx);
-                doneLocal++;
+            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+            boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+            boolean enteredPermit = !OwnerUnitPermit.authorized();
+            boolean enteredBody = !OwnerBodyMarker.active();
+            if (enteredPermit) {
+                OwnerUnitPermit.enter(worldId);
+                OwnerUnitPermit.bindLease("tick-wave:" + worldId);
             }
-            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                waveDone.complete(null);
+            if (enteredBody) {
+                OwnerBodyMarker.enter();
+            }
+            if (wt != null) {
+                wt.chunkDemandActive = true;
+            }
+            int doneLocal = 0;
+            try {
+                int idx;
+                while ((idx = cursor.getAndIncrement()) < islandCount) {
+                    try {
+                        runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
+                            ticker, failures, idx);
+                    } finally {
+                        doneLocal++;
+                    }
+                }
+            } finally {
+                if (wt != null) {
+                    wt.chunkDemandActive = priorChunkDemand;
+                    wt.clearChunkCache();
+                }
+                if (enteredBody) {
+                    OwnerBodyMarker.exit();
+                }
+                if (enteredPermit) {
+                    OwnerUnitPermit.exit();
+                }
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    waveDone.complete(null);
+                }
             }
         }
         if (submitted == 0 && primary) {
@@ -610,7 +674,9 @@ public final class TickParallelRuntime {
         }
 
         for (int i = 0; i < islandCount; i++) {
-            scopes[i].flushOnServerThread();
+            if (scopes[i].hasDeferred()) {
+                scopes[i].flushOnServerThread();
+            }
         }
         SCHEDULED_WAVES_PARALLEL.incrementAndGet();
         SCHEDULED_ISLANDS_EXECUTED.addAndGet(islandCount);
@@ -629,7 +695,7 @@ public final class TickParallelRuntime {
 
     /** Breaks giant fluid mega-islands into a 4-color 2x2 pass for chunk-interior ticks (local
      * x/z in [1,14], which only write their own chunk and read <=5 blocks so 2-chunk separation is
-     * strictly disjoint) plus a single disjoint-island wave for chunk-border ticks. */
+     * strictly disjoint) plus a 9-color 3x3 pass for chunk-border ticks. */
     @SuppressWarnings("unchecked")
     private static <T> void runColoredFluidTickWave(ServerLevel level, LevelTicks<T> ownerTicks,
                                                     List<ScheduledTick<T>> drained,
@@ -656,9 +722,9 @@ public final class TickParallelRuntime {
             int cz = z >> 4;
             long key = ChunkPos.asLong(cx, cz);
             int color = ((cx & 1) << 1) | (cz & 1);
-            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>> cmap = interiorMaps[color];
+            var cmap = interiorMaps[color];
             if (cmap == null) {
-                cmap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(32);
+                cmap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(64);
                 interiorMaps[color] = cmap;
             }
             List<ScheduledTick<T>> list = cmap.get(key);
@@ -668,132 +734,19 @@ public final class TickParallelRuntime {
             }
             list.add(t);
         }
-
         int totalIslands = runColorBucketGroup(level, ownerTicks, interiorMaps, ticker, pool);
         if (borderTicks != null && !borderTicks.isEmpty()) {
-            List<Island<T>> borderIslands = partitionIslands(borderTicks, FLUID_ISLAND_MERGE_RADIUS);
-            List<ScheduledTick<T>> megaBorder = null;
-            List<Island<T>> normalBorder = borderIslands;
-            if (borderTicks.size() >= 64) {
-                List<Island<T>> kept = null;
-                for (int i = 0, n = borderIslands.size(); i < n; i++) {
-                    Island<T> isl = borderIslands.get(i);
-                    if (isl.ticks.size() >= 64 && isl.ownedChunks.size() >= 4) {
-                        if (megaBorder == null) {
-                            megaBorder = new ArrayList<>(isl.ticks.size());
-                        }
-                        megaBorder.addAll(isl.ticks);
-                        if (kept == null) {
-                            kept = new ArrayList<>(n);
-                            for (int k = 0; k < i; k++) {
-                                kept.add(borderIslands.get(k));
-                            }
-                        }
-                    } else if (kept != null) {
-                        kept.add(isl);
-                    }
-                }
-                if (kept != null) {
-                    normalBorder = kept;
-                }
-            }
-            if (normalBorder.size() == 1) {
-                List<ScheduledTick<T>> single = normalBorder.get(0).ticks;
-                for (int i = 0, bn = single.size(); i < bn; i++) {
-                    ScheduledTick<T> t = single.get(i);
-                    ticker.accept(t.pos(), t.type());
-                }
-                totalIslands++;
-            } else if (normalBorder.size() > 1) {
-                int islandCount = normalBorder.size();
-                if (islandCount > 2) {
-                    normalBorder.sort((a, b) -> Integer.compare(b.ticks.size(), a.ticks.size()));
-                }
-                final List<Island<T>> finalBorder = normalBorder;
-                Scope[] scopes = new Scope[islandCount];
-                Throwable[] failures = new Throwable[islandCount];
-                for (int i = 0; i < islandCount; i++) {
-                    Island<T> isl = finalBorder.get(i);
-                    scopes[i] = new Scope(level, SharedBlockMutex.Owner.REDSTONE, isl.ownedChunks,
-                        ownerTicks, (List<ScheduledTick<?>>) (List<?>) isl.ticks);
-                }
-                String worldId = level.dimension().location().toString();
-                AtomicInteger cursor = new AtomicInteger(0);
-                AtomicInteger remaining = new AtomicInteger(islandCount);
-                CompletableFuture<Void> waveDone = new CompletableFuture<>();
-                boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
-                int workers = primary ? Math.min(pool.count(), islandCount)
-                    : Math.min(Math.min(12, pool.count() - 1), islandCount - 1);
-                int submitted = 0;
-                for (int w = 0; w < workers; w++) {
-                    WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
-                        int doneLocal = 0;
-                        try {
-                            int idx;
-                            while ((idx = cursor.getAndIncrement()) < islandCount) {
-                                try {
-                                    runIslandOnWorker(level, worldId, "fluid_tick", finalBorder.get(idx),
-                                        scopes[idx], ticker, failures, idx);
-                                } finally {
-                                    doneLocal++;
-                                }
-                            }
-                        } finally {
-                            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                                waveDone.complete(null);
-                            }
-                        }
-                    }, NO_CANCEL);
-                    if (h != null) {
-                        submitted++;
-                    }
-                }
-                if (!primary) {
-                    int doneLocal = 0;
-                    int idx;
-                    while ((idx = cursor.getAndIncrement()) < islandCount) {
-                        runIslandOnWorker(level, worldId, "fluid_tick", finalBorder.get(idx),
-                            scopes[idx], ticker, failures, idx);
-                        doneLocal++;
-                    }
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
-                    }
-                }
-                if (submitted == 0 && primary) {
-                    for (int i = 0; i < islandCount; i++) {
-                        List<ScheduledTick<T>> list = finalBorder.get(i).ticks;
-                        for (int j = 0, m = list.size(); j < m; j++) {
-                            ScheduledTick<T> t = list.get(j);
-                            ticker.accept(t.pos(), t.type());
-                        }
-                    }
-                } else {
-                    if (!waveDone.isDone()) {
-                        pumpHostUntilDone(waveDone);
-                    }
-                    for (int i = 0; i < islandCount; i++) {
-                        scopes[i].flushOnServerThread();
-                    }
-                    for (int i = 0; i < islandCount; i++) {
-                        if (failures[i] != null) {
-                            rethrow(failures[i]);
-                        }
-                    }
-                }
-                totalIslands += islandCount;
-            }
-            if (megaBorder != null && !megaBorder.isEmpty()) {
+            if (borderTicks.size() >= 16) {
                 it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] borderMaps =
                     new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap[RANDOM_TICK_COLORS];
-                for (int i = 0, mn = megaBorder.size(); i < mn; i++) {
-                    ScheduledTick<T> t = megaBorder.get(i);
+                for (int i = 0, mn = borderTicks.size(); i < mn; i++) {
+                    ScheduledTick<T> t = borderTicks.get(i);
                     int cx = t.pos().getX() >> 4;
                     int cz = t.pos().getZ() >> 4;
                     int color = Math.floorMod(cx, 3) * 3 + Math.floorMod(cz, 3);
                     var cmap = borderMaps[color];
                     if (cmap == null) {
-                        cmap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(16);
+                        cmap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(32);
                         borderMaps[color] = cmap;
                     }
                     long key = ChunkPos.asLong(cx, cz);
@@ -805,6 +758,12 @@ public final class TickParallelRuntime {
                     list.add(t);
                 }
                 totalIslands += runColorBucketGroup(level, ownerTicks, borderMaps, ticker, pool);
+            } else {
+                for (int i = 0, bn = borderTicks.size(); i < bn; i++) {
+                    ScheduledTick<T> t = borderTicks.get(i);
+                    ticker.accept(t.pos(), t.type());
+                }
+                totalIslands++;
             }
         }
         SCHEDULED_WAVES_PARALLEL.incrementAndGet();
@@ -838,7 +797,9 @@ public final class TickParallelRuntime {
             Scope[] scopes = new Scope[chunkCount];
             Throwable[] failures = new Throwable[chunkCount];
             int idx = 0;
-            for (var entry : cmap.long2ObjectEntrySet()) {
+            var fit = it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterator(cmap);
+            while (fit.hasNext()) {
+                var entry = fit.next();
                 long ck = entry.getLongKey();
                 List<ScheduledTick<T>> ticks = entry.getValue();
                 passIslands[idx] = new Island<>(idx, ticks, null, ck);
@@ -858,22 +819,46 @@ public final class TickParallelRuntime {
             CompletableFuture<Void> waveDone = new CompletableFuture<>();
             boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
             int workers = primary ? Math.min(pool.count(), chunkCount)
-                : Math.min(Math.min(12, pool.count() - 1), chunkCount - 1);
+                : Math.min(Math.max(12, pool.count() - 3), chunkCount - 1);
             int submitted = 0;
             for (int w = 0; w < workers; w++) {
-                WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
+                WorkerPool.GenericHandle h = pool.submitHighPriorityGeneric(ignored -> {
+                    WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+                    boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+                    boolean enteredPermit = !OwnerUnitPermit.authorized();
+                    boolean enteredBody = !OwnerBodyMarker.active();
+                    if (enteredPermit) {
+                        OwnerUnitPermit.enter(worldId);
+                        OwnerUnitPermit.bindLease("fluid-color:" + worldId);
+                    }
+                    if (enteredBody) {
+                        OwnerBodyMarker.enter();
+                    }
+                    if (wt != null) {
+                        wt.chunkDemandActive = true;
+                    }
                     int doneLocal = 0;
                     try {
                         int slot;
                         while ((slot = cursor.getAndIncrement()) < chunkCount) {
                             try {
-                                runIslandOnWorker(level, worldId, "fluid_tick", passIslands[slot],
+                                runIslandBody(level, "fluid_tick", passIslands[slot],
                                     scopes[slot], ticker, failures, slot);
                             } finally {
                                 doneLocal++;
                             }
                         }
                     } finally {
+                        if (wt != null) {
+                            wt.chunkDemandActive = priorChunkDemand;
+                            wt.clearChunkCache();
+                        }
+                        if (enteredBody) {
+                            OwnerBodyMarker.exit();
+                        }
+                        if (enteredPermit) {
+                            OwnerUnitPermit.exit();
+                        }
                         if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
                             waveDone.complete(null);
                         }
@@ -884,15 +869,45 @@ public final class TickParallelRuntime {
                 }
             }
             if (!primary) {
-                int doneLocal = 0;
-                int slot;
-                while ((slot = cursor.getAndIncrement()) < chunkCount) {
-                    runIslandOnWorker(level, worldId, "fluid_tick", passIslands[slot],
-                        scopes[slot], ticker, failures, slot);
-                    doneLocal++;
+                WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+                boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+                boolean enteredPermit = !OwnerUnitPermit.authorized();
+                boolean enteredBody = !OwnerBodyMarker.active();
+                if (enteredPermit) {
+                    OwnerUnitPermit.enter(worldId);
+                    OwnerUnitPermit.bindLease("fluid-color:" + worldId);
                 }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
+                if (enteredBody) {
+                    OwnerBodyMarker.enter();
+                }
+                if (wt != null) {
+                    wt.chunkDemandActive = true;
+                }
+                int doneLocal = 0;
+                try {
+                    int slot;
+                    while ((slot = cursor.getAndIncrement()) < chunkCount) {
+                        try {
+                            runIslandBody(level, "fluid_tick", passIslands[slot],
+                                scopes[slot], ticker, failures, slot);
+                        } finally {
+                            doneLocal++;
+                        }
+                    }
+                } finally {
+                    if (wt != null) {
+                        wt.chunkDemandActive = priorChunkDemand;
+                        wt.clearChunkCache();
+                    }
+                    if (enteredBody) {
+                        OwnerBodyMarker.exit();
+                    }
+                    if (enteredPermit) {
+                        OwnerUnitPermit.exit();
+                    }
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        waveDone.complete(null);
+                    }
                 }
             }
             if (submitted == 0 && primary) {
@@ -908,7 +923,9 @@ public final class TickParallelRuntime {
                     pumpHostUntilDone(waveDone);
                 }
                 for (int i = 0; i < chunkCount; i++) {
-                    scopes[i].flushOnServerThread();
+                    if (scopes[i].hasDeferred()) {
+                        scopes[i].flushOnServerThread();
+                    }
                 }
                 for (int i = 0; i < chunkCount; i++) {
                     if (failures[i] != null) {
@@ -921,25 +938,11 @@ public final class TickParallelRuntime {
         return totalIslands;
     }
 
-    private static <T> void runIslandOnWorker(ServerLevel level, String worldId, String business,
-                                              Island<T> island, Scope scope,
-                                              BiConsumer<BlockPos, T> ticker,
-                                              Throwable[] failures, int index) {
-        WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+    private static <T> void runIslandBody(ServerLevel level, String business,
+                                          Island<T> island, Scope scope,
+                                          BiConsumer<BlockPos, T> ticker,
+                                          Throwable[] failures, int index) {
         Scope priorScope = bind(scope);
-        boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
-        boolean enteredPermit = !OwnerUnitPermit.authorized();
-        boolean enteredBody = !OwnerBodyMarker.active();
-        if (enteredPermit) {
-            OwnerUnitPermit.enter(worldId);
-            OwnerUnitPermit.bindLease("tick-island:" + island.id);
-        }
-        if (enteredBody) {
-            OwnerBodyMarker.enter();
-        }
-        if (wt != null) {
-            wt.chunkDemandActive = true;
-        }
         OwnerRandomContext.enter(level, business, island.seedKey);
         try {
             List<ScheduledTick<T>> list = island.ticks;
@@ -952,16 +955,6 @@ public final class TickParallelRuntime {
             failures[index] = thrown;
         } finally {
             OwnerRandomContext.exit();
-            if (wt != null) {
-                wt.chunkDemandActive = priorChunkDemand;
-                wt.clearChunkCache();
-            }
-            if (enteredBody) {
-                OwnerBodyMarker.exit();
-            }
-            if (enteredPermit) {
-                OwnerUnitPermit.exit();
-            }
             unbind(priorScope);
         }
     }

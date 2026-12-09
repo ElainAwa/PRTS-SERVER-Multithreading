@@ -821,7 +821,7 @@ public final class PlayerRegionParallelRuntime {
         int step = count >= 64 ? 4 : 1;
         int slices = (count + step - 1) / step;
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
-        int cap = primary ? pool.count() : Math.min(12, Math.max(1, pool.count() - 1));
+        int cap = primary ? pool.count() : Math.max(12, Math.max(1, pool.count() - 3));
         int workers = Math.min(slices, Math.max(1, cap));
         java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
         java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(slices);

@@ -345,7 +345,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
     /** Ends one body: every start closes its own state, an exception path included. */
     public void runEnd(TrackedTask task) {
         if (running.get() == task) {
-            running.remove();
+            running.set(null);
         }
         if (!accepts(task)) {
             return;
@@ -581,7 +581,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
             forming.clear();
             reports.clear();
             current.clear();
-            running.remove();
+            running.set(null);
             trackedCount.set(0L);
             currentPlan = 0L;
             planKnown = false;

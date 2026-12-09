@@ -258,7 +258,8 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (dirty.size() < 2) {
             return;
         }
-        int firstBatch = Math.min(dirty.size(), PRTS_SAVE_WAVE_SIZE);
+        int waveCap = queueSize > 2000 ? PRTS_SAVE_WAVE_SIZE : 24;
+        int firstBatch = Math.min(dirty.size(), waveCap);
         Map<Long, CompoundTag> cache = existing;
         if (cache == null) {
             cache = new HashMap<>(firstBatch * 2);

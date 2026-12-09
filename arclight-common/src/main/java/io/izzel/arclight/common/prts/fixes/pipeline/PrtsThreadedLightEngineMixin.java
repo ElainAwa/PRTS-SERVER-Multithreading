@@ -77,7 +77,7 @@ public abstract class PrtsThreadedLightEngineMixin extends LevelLightEngine {
 
     @Inject(method = "checkBlock", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$enqueuePackedBlockUpdate(BlockPos pos, CallbackInfo ci) {
-        if (!KernelSettings.chunkParallel()) {
+        if (!KernelSettings.chunkParallelFast()) {
             return;
         }
         String worldId = this.prts$worldId();
@@ -95,7 +95,7 @@ public abstract class PrtsThreadedLightEngineMixin extends LevelLightEngine {
 
     @Inject(method = "tryScheduleUpdate", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$scheduleForPackedDirtyBlocks(CallbackInfo ci) {
-        if (!KernelSettings.chunkParallel()) {
+        if (!KernelSettings.chunkParallelFast()) {
             return;
         }
         if (!LightParallelRuntime.instance().hasPendingDirty(this.prts$worldId())) {
@@ -116,7 +116,7 @@ public abstract class PrtsThreadedLightEngineMixin extends LevelLightEngine {
             target = "Lnet/minecraft/world/level/lighting/LevelLightEngine;runLightUpdates()I"),
         require = 1)
     private void prts$drainPackedDirtyBlocksBeforeSolve(CallbackInfo ci) {
-        if (!KernelSettings.chunkParallel()) {
+        if (!KernelSettings.chunkParallelFast()) {
             return;
         }
         LightParallelRuntime.DrainBatch batch = LightParallelRuntime.instance()
@@ -150,7 +150,7 @@ public abstract class PrtsThreadedLightEngineMixin extends LevelLightEngine {
 
     @Inject(method = "updateChunkStatus", at = @At("HEAD"), require = 1)
     private void prts$rejectStaleLightOnUnload(ChunkPos pos, CallbackInfo ci) {
-        if (!KernelSettings.chunkParallel()) {
+        if (!KernelSettings.chunkParallelFast()) {
             return;
         }
         long packed = pos.toLong();

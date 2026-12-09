@@ -4,6 +4,30 @@ package io.izzel.arclight.common.prts.kernel.domain.chunk.stage;
 /** Bit-identical pure-math kernels for vanilla world-generation hotspots. */
 public final class WorldgenFastMath {
 
+    /** Reusable mutable {@link net.minecraft.world.level.levelgen.DensityFunction.FunctionContext}
+     * for single-threaded chunk generation loops to avoid per-sample context allocations. */
+    public static final class MutablePointContext
+            implements net.minecraft.world.level.levelgen.DensityFunction.FunctionContext {
+        public int x;
+        public int y;
+        public int z;
+
+        @Override
+        public int blockX() {
+            return this.x;
+        }
+
+        @Override
+        public int blockY() {
+            return this.y;
+        }
+
+        @Override
+        public int blockZ() {
+            return this.z;
+        }
+    }
+
     private static final double SHIFT_UP_EPSILON = 1.0E-7F;
 
     private WorldgenFastMath() {

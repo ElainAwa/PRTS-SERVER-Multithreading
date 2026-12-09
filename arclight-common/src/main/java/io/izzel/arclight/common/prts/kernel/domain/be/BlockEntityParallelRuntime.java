@@ -421,7 +421,7 @@ public final class BlockEntityParallelRuntime {
         }
 
         WorldGraphState state = worldState(level);
-        Map<Long, Long> deviceComponents = state.components();
+        Map<Long, Long> deviceComponents = null;
 
         List<Entry> parallelEntries = new ArrayList<>(total);
         List<TickingBlockEntity> compatTickers = new ArrayList<>(16);
@@ -505,6 +505,9 @@ public final class BlockEntityParallelRuntime {
                 if (f == 2) {
                     compatTickers.add(ticker);
                 } else if (f == 3) {
+                    if (deviceComponents == null) {
+                        deviceComponents = state.components();
+                    }
                     BlockPos pos = ticker.getPos();
                     long posLong = pos.asLong();
                     long netId = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
@@ -544,6 +547,9 @@ public final class BlockEntityParallelRuntime {
                 if (tier == Tier.COMPAT_MAIN) {
                     compatTickers.add(ticker);
                 } else {
+                    if (deviceComponents == null) {
+                        deviceComponents = state.components();
+                    }
                     long posLong = pos.asLong();
                     long netId = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
                     parallelEntries.add(new Entry(ticker, be, pos, posLong,

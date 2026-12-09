@@ -200,6 +200,15 @@ public final class RegionEntityBatchRuntime {
         return true;
     }
 
+    private static final class ClassifyCache {
+        final long[] keys = new long[4096];
+        final int[] gens = new int[4096];
+        final byte[] states = new byte[4096];
+    }
+
+    private static final ThreadLocal<ClassifyCache> CLASSIFY_CACHE = ThreadLocal.withInitial(ClassifyCache::new);
+    private static final AtomicInteger CLASSIFY_GEN = new AtomicInteger(1);
+
     private static PreparedWave buildAndRunParallel(ServerLevel level, EntityTickList tickList,
                                                     Predicate<Entity> shouldDiscard,
                                                     int serverTick, boolean onHostThread) {
@@ -233,22 +242,21 @@ public final class RegionEntityBatchRuntime {
         // 0 = skip / handled inline inactive, 1 = parallel eligible, 2 = serial on Server thread,
         // 3 = parallel eligible + reset Mob.noActionTime=0 on worker (fast checkDespawn)
         byte[] decision = new byte[total];
-        int maxSlots = Math.min(20, pool.count());
+        int maxSlots = Math.min(24, pool.count());
         int[] parallelCounts = new int[maxSlots];
         int[] serialCounts = new int[maxSlots];
         int[] inactiveParallelCounts = new int[maxSlots];
-        long[][] slotCacheKeys = new long[maxSlots][];
-        byte[][] slotCacheState = new byte[maxSlots][];
+        int gen = CLASSIFY_GEN.incrementAndGet();
+        if (gen == 0) {
+            gen = CLASSIFY_GEN.incrementAndGet();
+        }
+        final int waveGen = gen;
 
         int usedSlots = pool.parallelForIndexed(total, 256, maxSlots, (slot, from, to) -> {
-            long[] cacheKeys = slotCacheKeys[slot];
-            byte[] cacheState = slotCacheState[slot];
-            if (cacheKeys == null) {
-                cacheKeys = new long[4096];
-                cacheState = new byte[4096];
-                slotCacheKeys[slot] = cacheKeys;
-                slotCacheState[slot] = cacheState;
-            }
+            ClassifyCache cc = CLASSIFY_CACHE.get();
+            long[] cacheKeys = cc.keys;
+            int[] cacheGens = cc.gens;
+            byte[] cacheState = cc.states;
             int pCnt = 0;
             int sCnt = 0;
             int iCnt = 0;
@@ -268,11 +276,12 @@ public final class RegionEntityBatchRuntime {
                 long ck = e.chunkPosition().toLong();
                 int idx = (int) ((ck * 0x9E3779B97F4A7C15L) >>> 52);
                 boolean inRange;
-                if (cacheKeys[idx] == ck && cacheState[idx] != 0) {
+                if (cacheGens[idx] == waveGen && cacheKeys[idx] == ck) {
                     inRange = cacheState[idx] == 1;
                 } else {
                     inRange = distanceManager.inEntityTickingRange(ck);
                     cacheKeys[idx] = ck;
+                    cacheGens[idx] = waveGen;
                     cacheState[idx] = (byte) (inRange ? 1 : 2);
                 }
                 if (!inRange) {

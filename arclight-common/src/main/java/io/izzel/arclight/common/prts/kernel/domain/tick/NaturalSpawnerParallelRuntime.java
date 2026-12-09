@@ -10,7 +10,7 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
@@ -71,6 +71,10 @@ public final class NaturalSpawnerParallelRuntime {
         boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos);
 
         void prts$addMobParallel(ChunkPos pos, MobCategory category);
+
+        default void prts$installFlatCaps(java.util.IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> idxMap,
+                                          int[] flatCounts) {
+        }
     }
 
     /** Bridge on LocalMobCapCalculator.MobCounts for zero-boxing primitive delta additions and lock-free reads. */
@@ -109,7 +113,7 @@ public final class NaturalSpawnerParallelRuntime {
     private static final AtomicLong PARALLEL_WAVES = new AtomicLong();
     private static final AtomicLong CHUNKS_PROBED_PARALLEL = new AtomicLong();
     private static final AtomicLong DEFERRED_SPAWNS_COMMITTED = new AtomicLong();
-    private static final WeakHashMap<Registry<Biome>, Set<EntityType<?>>> SPAWN_COST_TYPES =
+    private static final WeakHashMap<Object, Set<EntityType<?>>> SPAWN_COST_TYPES =
         new WeakHashMap<>();
 
     /** Invalidates cached biome spawn-cost sets at a /reload safe point. */
@@ -123,22 +127,45 @@ public final class NaturalSpawnerParallelRuntime {
         if (level == null) {
             return null;
         }
-        Registry<Biome> biomes = level.registryAccess().registryOrThrow(Registries.BIOME);
+        var biomeSource = level.getChunkSource().getGenerator().getBiomeSource();
+        Object cacheKey = biomeSource != null ? biomeSource
+            : level.registryAccess().registryOrThrow(Registries.BIOME);
         synchronized (SPAWN_COST_TYPES) {
-            Set<EntityType<?>> cached = SPAWN_COST_TYPES.get(biomes);
+            Set<EntityType<?>> cached = SPAWN_COST_TYPES.get(cacheKey);
             if (cached != null) {
                 return cached;
             }
             Set<EntityType<?>> types = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (Biome biome : biomes) {
-                MobSpawnSettings settings = biome.getMobSettings();
-                for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
-                    if (settings.getMobSpawnCost(type) != null) {
-                        types.add(type);
+            boolean scannedSource = false;
+            if (biomeSource != null) {
+                var possible = biomeSource.possibleBiomes();
+                if (possible != null && !possible.isEmpty()) {
+                    scannedSource = true;
+                    for (var holder : possible) {
+                        if (holder == null || !holder.isBound()) {
+                            continue;
+                        }
+                        MobSpawnSettings settings = holder.value().getMobSettings();
+                        for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+                            if (settings.getMobSpawnCost(type) != null) {
+                                types.add(type);
+                            }
+                        }
                     }
                 }
             }
-            SPAWN_COST_TYPES.put(biomes, types);
+            if (!scannedSource) {
+                Registry<Biome> biomes = level.registryAccess().registryOrThrow(Registries.BIOME);
+                for (Biome biome : biomes) {
+                    MobSpawnSettings settings = biome.getMobSettings();
+                    for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+                        if (settings.getMobSpawnCost(type) != null) {
+                            types.add(type);
+                        }
+                    }
+                }
+            }
+            SPAWN_COST_TYPES.put(cacheKey, types);
             return types;
         }
     }
@@ -185,9 +212,30 @@ public final class NaturalSpawnerParallelRuntime {
         if (!((Object) state instanceof SpawnStateBridge bridge)) {
             return null;
         }
+        boolean fastParallelCaps = (Object) calculator instanceof LocalMobCapBridge
+            && (Object) level.getChunkSource().chunkMap instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid.SpatialTrackerBridge;
+        LocalMobCapBridge fastCapBridge = fastParallelCaps ? (LocalMobCapBridge) (Object) calculator : null;
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid fastGrid = fastParallelCaps
+            ? ((io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid.SpatialTrackerBridge)
+                (Object) level.getChunkSource().chunkMap).prts$trackerGrid()
+            : null;
+        IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> flatPlayerIdx = null;
+        int flatCapLen = 0;
+        if (fastCapBridge != null && fastGrid != null) {
+            List<net.minecraft.server.level.ServerPlayer> players = level.players();
+            int pCount = players.size();
+            flatPlayerIdx = new IdentityHashMap<>(Math.max(16, pCount * 2));
+            for (int p = 0; p < pCount; p++) {
+                flatPlayerIdx.put(players.get(p), p);
+            }
+            flatCapLen = pCount * MOB_CATEGORIES.length;
+        } else {
+            fastParallelCaps = false;
+        }
         Set<EntityType<?>> spawnCostTypes = spawnCostTypesFor(level);
+        boolean anySpawnCost = spawnCostTypes == null || !spawnCostTypes.isEmpty();
         int catLen = MOB_CATEGORIES.length;
-        int maxSlots = Math.min(20, pool.count());
+        int maxSlots = Math.min(24, pool.count());
         int[][] slotCats = new int[maxSlots][catLen];
         long[][] slotCkKeys = new long[maxSlots][];
         Object[][] slotCkVals = new Object[maxSlots][];
@@ -201,8 +249,8 @@ public final class NaturalSpawnerParallelRuntime {
             long[] ckKeys = slotCkKeys[slot];
             Object[] ckVals = slotCkVals[slot];
             if (ckKeys == null) {
-                ckKeys = new long[256];
-                ckVals = new Object[256];
+                ckKeys = new long[2048];
+                ckVals = new Object[2048];
                 slotCkKeys[slot] = ckKeys;
                 slotCkVals[slot] = ckVals;
             }
@@ -238,7 +286,7 @@ public final class NaturalSpawnerParallelRuntime {
                 if (chunkKey == lastChunkKey) {
                     cached = lastChunkObj;
                 } else {
-                    int idx = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 255;
+                    int idx = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 2047;
                     if (ckKeys[idx] == chunkKey && ckVals[idx] != null) {
                         cached = ckVals[idx];
                     } else {
@@ -254,7 +302,7 @@ public final class NaturalSpawnerParallelRuntime {
                 if (cached == CHUNK_MISS) {
                     continue;
                 }
-                if (spawnCostTypes == null || spawnCostTypes.contains(entityType)) {
+                if (anySpawnCost && (spawnCostTypes == null || spawnCostTypes.contains(entityType))) {
                     LevelChunk chunk = (LevelChunk) cached;
                     Biome biome = chunk.getNoiseBiome(
                         QuartPos.fromBlock(blockPos.getX()),
@@ -288,6 +336,63 @@ public final class NaturalSpawnerParallelRuntime {
 
         Object2IntOpenHashMap<MobCategory> mobCounts = bridge.prts$mobCategoryCounts();
         PotentialCalculator potential = bridge.prts$spawnPotential();
+        if (fastParallelCaps) {
+            final IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> pIdxMap = flatPlayerIdx;
+            final io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid grid = fastGrid;
+            final int totalFlat = flatCapLen;
+            int[][] slotPlayerCaps = new int[usedSlots][];
+            if (totalFlat > 0) {
+                pool.parallelFor(usedSlots, 1, (sFrom, sTo) -> {
+                    for (int s = sFrom; s < sTo; s++) {
+                        Long2ObjectOpenHashMap<int[]> cm = slotChunkMobs[s];
+                        if (cm == null || cm.isEmpty()) {
+                            continue;
+                        }
+                        int[] localCaps = new int[totalFlat];
+                        slotPlayerCaps[s] = localCaps;
+                        var it = Long2ObjectMaps.fastIterator(cm);
+                        while (it.hasNext()) {
+                            var entry = it.next();
+                            int[] counts = entry.getValue();
+                            grid.forEachNearPlayerCloseForSpawning(entry.getLongKey(), sp -> {
+                                Integer pIdx = pIdxMap.get(sp);
+                                if (pIdx != null) {
+                                    int base = pIdx * catLen;
+                                    for (int c = 0; c < catLen; c++) {
+                                        localCaps[base + c] += counts[c];
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+            int[] mergedCaps = new int[totalFlat];
+            for (int s = 0; s < usedSlots; s++) {
+                int[] localCaps = slotPlayerCaps[s];
+                if (localCaps != null) {
+                    for (int i = 0; i < totalFlat; i++) {
+                        mergedCaps[i] += localCaps[i];
+                    }
+                }
+                int[] cats = slotCats[s];
+                for (int c = 0; c < catLen; c++) {
+                    if (cats[c] > 0) {
+                        mobCounts.addTo(MOB_CATEGORIES[c], cats[c]);
+                    }
+                }
+                List<ChargeSample> charges = slotCharges[s];
+                if (charges != null) {
+                    for (int i = 0, n = charges.size(); i < n; i++) {
+                        ChargeSample sample = charges.get(i);
+                        potential.addCharge(sample.pos(), sample.charge());
+                    }
+                }
+            }
+            fastCapBridge.prts$installFlatCaps(flatPlayerIdx, mergedCaps);
+            bridge.prts$prepareParallelReads(spawnCostTypes);
+            return state;
+        }
         Long2ObjectOpenHashMap<int[]> mergedChunkMobs = new Long2ObjectOpenHashMap<>(4096);
         for (int s = 0; s < usedSlots; s++) {
             int[] cats = slotCats[s];
@@ -305,7 +410,9 @@ public final class NaturalSpawnerParallelRuntime {
             }
             Long2ObjectOpenHashMap<int[]> cm = slotChunkMobs[s];
             if (cm != null && !cm.isEmpty()) {
-                for (Long2ObjectMap.Entry<int[]> entry : cm.long2ObjectEntrySet()) {
+                var it = Long2ObjectMaps.fastIterator(cm);
+                while (it.hasNext()) {
+                    var entry = it.next();
                     long ck = entry.getLongKey();
                     int[] src = entry.getValue();
                     int[] dst = mergedChunkMobs.get(ck);
@@ -327,7 +434,9 @@ public final class NaturalSpawnerParallelRuntime {
                 long[] chunkKeys = new long[mCount];
                 int[][] chunkCounts = new int[mCount][];
                 int idx = 0;
-                for (Long2ObjectMap.Entry<int[]> entry : mergedChunkMobs.long2ObjectEntrySet()) {
+                var mit = Long2ObjectMaps.fastIterator(mergedChunkMobs);
+                while (mit.hasNext()) {
+                    var entry = mit.next();
                     chunkKeys[idx] = entry.getLongKey();
                     chunkCounts[idx] = entry.getValue();
                     idx++;
@@ -347,7 +456,9 @@ public final class NaturalSpawnerParallelRuntime {
                     capBridge.prts$addMobsBatch(chunkKeys[i], near, chunkCounts[i], MOB_CATEGORIES);
                 }
             } else {
-                for (Long2ObjectMap.Entry<int[]> entry : mergedChunkMobs.long2ObjectEntrySet()) {
+                var mit = Long2ObjectMaps.fastIterator(mergedChunkMobs);
+                while (mit.hasNext()) {
+                    var entry = mit.next();
                     ChunkPos cp = new ChunkPos(entry.getLongKey());
                     int[] counts = entry.getValue();
                     for (int c = 0; c < catLen; c++) {

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
@@ -76,7 +78,7 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
 
     @Inject(method = "sortContainersToTick(J)V", at = @At("HEAD"), cancellable = true)
     private void prts$backoffInactiveContainers(long gameTime, CallbackInfo ci) {
-        if (!KernelSettings.entityParallel()) {
+        if (!KernelSettings.entityParallelFast()) {
             return;
         }
         ObjectIterator<Long2LongMap.Entry> it = Long2LongMaps.fastIterator(this.nextTickForContainer);
@@ -124,41 +126,40 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
         }
     }
 
-    @Inject(method = "schedule(Lnet/minecraft/world/ticks/ScheduledTick;)V",
-        at = @At("HEAD"), cancellable = true)
+    @WrapMethod(method = "schedule(Lnet/minecraft/world/ticks/ScheduledTick;)V")
     @SuppressWarnings("unchecked")
-    private void prts$deferInWaveSchedule(ScheduledTick<T> tick, CallbackInfo ci) {
+    private void prts$deferInWaveSchedule(ScheduledTick<T> tick, Operation<Void> original) {
         TickParallelRuntime.Scope scope = TickParallelRuntime.current();
         if (scope != null) {
             scope.deferSchedule((LevelTicks<T>) (Object) this, tick);
-            ci.cancel();
             return;
         }
         BlockEntityParallelRuntime.Scope beScope = BlockEntityParallelRuntime.current();
         if (beScope != null) {
             LevelTicks<T> self = (LevelTicks<T>) (Object) this;
             beScope.deferPostAction(() -> self.schedule(tick));
-            ci.cancel();
+            return;
         }
+        original.call(tick);
     }
 
-    @Inject(method = "hasScheduledTick(Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Z",
-        at = @At("HEAD"), cancellable = true)
+    @WrapMethod(method = "hasScheduledTick(Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Z")
     @SuppressWarnings("unchecked")
-    private void prts$checkDeferredSchedule(BlockPos pos, T type, CallbackInfoReturnable<Boolean> cir) {
+    private boolean prts$checkDeferredSchedule(BlockPos pos, T type, Operation<Boolean> original) {
         TickParallelRuntime.Scope scope = TickParallelRuntime.current();
         if (scope != null && scope.hasDeferredSchedule((LevelTicks<T>) (Object) this, pos, type)) {
-            cir.setReturnValue(true);
+            return true;
         }
+        return original.call(pos, type);
     }
 
-    @Inject(method = "willTickThisTick(Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Z",
-        at = @At("HEAD"), cancellable = true)
+    @WrapMethod(method = "willTickThisTick(Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Z")
     @SuppressWarnings("unchecked")
-    private void prts$checkInWaveRemaining(BlockPos pos, T type, CallbackInfoReturnable<Boolean> cir) {
+    private boolean prts$checkInWaveRemaining(BlockPos pos, T type, Operation<Boolean> original) {
         TickParallelRuntime.Scope scope = TickParallelRuntime.current();
         if (scope != null) {
-            cir.setReturnValue(scope.willTickRemaining((LevelTicks<T>) (Object) this, pos, type));
+            return scope.willTickRemaining((LevelTicks<T>) (Object) this, pos, type);
         }
+        return original.call(pos, type);
     }
 }

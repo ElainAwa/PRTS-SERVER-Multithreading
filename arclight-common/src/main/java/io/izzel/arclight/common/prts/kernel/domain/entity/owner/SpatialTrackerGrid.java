@@ -518,6 +518,86 @@ public final class SpatialTrackerGrid {
         return nearest;
     }
 
+    /** Zero-allocation callback for every non-spectator player within spawning range (< 128 blocks)
+     * of the packed chunk coordinate, matching vanilla ChunkMap.playerIsCloseEnoughForSpawning. */
+    public void forEachNearPlayerCloseForSpawning(long chunkPosLong, java.util.function.Consumer<ServerPlayer> action) {
+        int midX = (net.minecraft.world.level.ChunkPos.getX(chunkPosLong) << 4) + 8;
+        int midZ = (net.minecraft.world.level.ChunkPos.getZ(chunkPosLong) << 4) + 8;
+        double mx = midX;
+        double mz = midZ;
+        int r = playerCellRadiusForBlocks(128);
+        int cx = midX >> PLAYER_CELL_SHIFT;
+        int cz = midZ >> PLAYER_CELL_SHIFT;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                CopyOnWriteArrayList<ServerPlayer> bucket =
+                    playerCells.get(mixCell(cx + dx, cz + dz));
+                if (bucket == null) {
+                    continue;
+                }
+                for (ServerPlayer player : bucket) {
+                    if (!player.isSpectator()) {
+                        double pdx = mx - player.getX();
+                        double pdz = mz - player.getZ();
+                        if (pdx * pdx + pdz * pdz < 16384.0D) {
+                            action.accept(player);
+                        }
+                    }
+                }
+            }
+        }
+        if (!globalPlayers.isEmpty()) {
+            for (ServerPlayer player : globalPlayers) {
+                if (!player.isSpectator()) {
+                    double pdx = mx - player.getX();
+                    double pdz = mz - player.getZ();
+                    if (pdx * pdx + pdz * pdz < 16384.0D) {
+                        action.accept(player);
+                    }
+                }
+            }
+        }
+    }
+
+    /** Zero-allocation check matching vanilla ChunkMap.playerIsCloseEnoughForSpawning (< 128 blocks). */
+    public boolean anyNearPlayerCloseForSpawning(net.minecraft.world.level.ChunkPos chunkPos) {
+        double midX = chunkPos.getMiddleBlockX();
+        double midZ = chunkPos.getMiddleBlockZ();
+        int r = playerCellRadiusForBlocks(128);
+        int cx = chunkPos.getMiddleBlockX() >> PLAYER_CELL_SHIFT;
+        int cz = chunkPos.getMiddleBlockZ() >> PLAYER_CELL_SHIFT;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                CopyOnWriteArrayList<ServerPlayer> bucket =
+                    playerCells.get(mixCell(cx + dx, cz + dz));
+                if (bucket == null) {
+                    continue;
+                }
+                for (ServerPlayer player : bucket) {
+                    if (!player.isSpectator()) {
+                        double pdx = midX - player.getX();
+                        double pdz = midZ - player.getZ();
+                        if (pdx * pdx + pdz * pdz < 16384.0D) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!globalPlayers.isEmpty()) {
+            for (ServerPlayer player : globalPlayers) {
+                if (!player.isSpectator()) {
+                    double pdx = midX - player.getX();
+                    double pdz = midZ - player.getZ();
+                    if (pdx * pdx + pdz * pdz < 16384.0D) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     /** Zero-allocation check for any alive non-spectator player within distance blocks. */
     public boolean hasNearbyAlivePlayer(double x, double y, double z, double distance) {
         int r = playerCellRadiusForBlocks((int) Math.ceil(Math.max(1.0D, distance)));

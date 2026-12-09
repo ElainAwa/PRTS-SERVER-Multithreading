@@ -146,6 +146,27 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
     private java.util.concurrent.CompletableFuture<Void> prts$pendingTrackerFuture;
 
     @Unique
+    private java.util.concurrent.CompletableFuture<Void> prts$pendingFastLoopFuture;
+
+    @Unique
+    private ChunkHolder[] prts$preFastLoopHolders;
+
+    @Unique
+    private LevelChunk[] prts$preSpawnChunks;
+
+    @Unique
+    private LevelChunk[] prts$preRandChunks;
+
+    @Unique
+    private void prts$joinPendingFastLoop() {
+        java.util.concurrent.CompletableFuture<Void> f = this.prts$pendingFastLoopFuture;
+        if (f != null) {
+            this.prts$pendingFastLoopFuture = null;
+            f.join();
+        }
+    }
+
+    @Unique
     private void prts$joinPendingTracker() {
         java.util.concurrent.CompletableFuture<Void> f = this.prts$pendingTrackerFuture;
         if (f != null) {
@@ -211,6 +232,21 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         }
     }
 
+    // Bound per-tick chunk unload processing while running so unload bursts never cause
+    // multi-millisecond tick spikes; during shutdown isRunning() is false so full drain completes.
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;Z)V", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/server/level/ChunkMap;tick(Ljava/util/function/BooleanSupplier;)V"))
+    private void prts$boundChunkUnloadBudget(ChunkMap map, java.util.function.BooleanSupplier hasTime,
+                                             Operation<Void> original) {
+        java.util.function.BooleanSupplier effective = hasTime;
+        MinecraftServer srv = this.level.getServer();
+        if (KernelSettings.entityParallelFast() && srv != null && srv.isRunning()) {
+            long deadline = System.nanoTime() + 1_500_000L;
+            effective = () -> hasTime.getAsBoolean() && System.nanoTime() < deadline;
+        }
+        original.call(map, effective);
+    }
+
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;Z)V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ChunkMap;tick()V"))
     private void prts$skipAlreadyTickedChunkMap(ChunkMap map, Operation<Void> original) {
@@ -229,7 +265,8 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
             && this.level.tickRateManager().runsNormally()
             && !this.level.isDebug()
             && (Object) map instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
-            ChunkHolder[] cachedRaw = bridge.prts$tickingHoldersArray();
+            ChunkHolder[] cachedRaw = this.prts$preFastLoopHolders != null
+                ? this.prts$preFastLoopHolders : bridge.prts$tickingHoldersArray();
             io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
                 io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
             if (cachedRaw != null && cachedRaw.length >= 512
@@ -269,6 +306,10 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         this.prts$fastTickChunksActive = false;
         this.prts$fastTickHolders = null;
         this.prts$broadcastHolders = null;
+        this.prts$pendingFastLoopFuture = null;
+        this.prts$preFastLoopHolders = null;
+        this.prts$preSpawnChunks = null;
+        this.prts$preRandChunks = null;
         this.prts$inhabitedDelta = this.level.getGameTime() - this.lastInhabitedUpdate;
         MinecraftServer server = this.level.getServer();
         if (server != null && KernelSettings.entityParallel()
@@ -289,11 +330,79 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
             int spawningChunkCount, Iterable<Entity> entities,
             NaturalSpawner.ChunkGetter chunkGetter, LocalMobCapCalculator calculator,
             Operation<NaturalSpawner.SpawnState> original) {
-        try {
-            if (!KernelSettings.entityOrChunkParallelFast()) {
-                return original.call(spawningChunkCount, entities, chunkGetter, calculator);
-            }
+        if (!KernelSettings.entityOrChunkParallelFast()) {
+            return original.call(spawningChunkCount, entities, chunkGetter, calculator);
+        }
             if (KernelSettings.entityParallel() && entities instanceof List<Entity> list && list.size() >= 256) {
+                // Launch the read-mostly ticking-holder scan asynchronously so it overlaps with
+                // NaturalSpawner.createStateParallel before customSpawners enqueues batches.
+                if (this.level.tickRateManager().runsNormally()
+                    && !this.level.isDebug()
+                    && (Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge stBridge) {
+                    ChunkHolder[] holders = stBridge.prts$tickingHoldersArray();
+                    io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
+                        io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
+                    if (holders != null && holders.length >= 512
+                        && pool != null && pool.accepting() && pool.count() >= 4) {
+                        int total = holders.length;
+                        ServerLevel lvl = this.level;
+                        net.minecraft.server.level.DistanceManager dm = this.distanceManager;
+                        net.minecraft.world.level.border.WorldBorder border = lvl.getWorldBorder();
+                        boolean doMobSpawning = lvl.getGameRules().getBoolean(net.minecraft.world.level.GameRules.RULE_DOMOBSPAWNING)
+                            && !lvl.players().isEmpty();
+                        boolean trySpawn = doMobSpawning && (this.spawnEnemies || this.spawnFriendlies);
+                        int randomTickSpeed = lvl.getGameRules().getInt(net.minecraft.world.level.GameRules.RULE_RANDOMTICKING);
+                        long inhabitedDelta = this.prts$inhabitedDelta;
+                        LevelChunk[] spawnChunks = trySpawn ? new LevelChunk[total] : null;
+                        LevelChunk[] randChunks = randomTickSpeed > 0 ? new LevelChunk[total] : null;
+                        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> forcedTickets = prts$forcedTicketsOf(dm);
+                        io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle h =
+                            pool.submitGeneric(ignored -> pool.parallelFor(total, 256, (from, to) -> {
+                                for (int i = from; i < to; i++) {
+                                    ChunkHolder holder = holders[i];
+                                    if (holder == null) {
+                                        continue;
+                                    }
+                                    LevelChunk lc = holder.getTickingChunk();
+                                    if (lc == null) {
+                                        continue;
+                                    }
+                                    ChunkPos cp = lc.getPos();
+                                    long key = cp.toLong();
+                                    boolean forced = forcedTickets != null
+                                        && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
+                                    boolean canTick = (stBridge.prts$anyPlayerCloseForSpawning(cp)
+                                        && lvl.isNaturalSpawningAllowed(cp)) || forced;
+                                    if (!canTick) {
+                                        continue;
+                                    }
+                                    lc.incrementInhabitedTime(inhabitedDelta);
+                                    if (spawnChunks != null && border.isWithinBounds(cp)) {
+                                        spawnChunks[i] = lc;
+                                    }
+                                    if (randChunks != null && dm.inBlockTickingRange(key)) {
+                                        randChunks[i] = lc;
+                                    }
+                                }
+                            }), new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
+                                @Override
+                                public boolean cancelled() {
+                                    return false;
+                                }
+
+                                @Override
+                                public boolean cancel() {
+                                    return false;
+                                }
+                            });
+                        if (h != null) {
+                            this.prts$preFastLoopHolders = holders;
+                            this.prts$preSpawnChunks = spawnChunks;
+                            this.prts$preRandChunks = randChunks;
+                            this.prts$pendingFastLoopFuture = h.future();
+                        }
+                    }
+                }
                 PrtsChunkMapAccessor accessor = (PrtsChunkMapAccessor) this.chunkMap;
                 NaturalSpawner.SpawnState parallel = NaturalSpawnerParallelRuntime.createStateParallel(
                     this.level,
@@ -339,10 +448,6 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                 }
             };
             return original.call(spawningChunkCount, entities, cached, calculator);
-        } finally {
-            // Pending async fluid wave joins at the end of prts$iterateLiveTickingHolders so it
-            // overlaps with DistanceManager, NaturalSpawner.createState, and holder filtering.
-        }
     }
 
     @WrapOperation(method = "tickChunks()V", at = @At(value = "INVOKE",
@@ -391,14 +496,56 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                 boolean spawnPassives = ticksPerAnimal != 0L && worldGameTime % ticksPerAnimal == 0L;
                 long inhabitedDelta = this.prts$inhabitedDelta;
 
-                LevelChunk[] spawnChunks = trySpawn ? new LevelChunk[total] : null;
-                LevelChunk[] randChunks = randomTickSpeed > 0 ? new LevelChunk[total] : null;
-                it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> forcedTickets = prts$forcedTicketsOf(dm);
-                io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
-                    io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
-                if (pool != null && pool.accepting() && pool.count() >= 2) {
-                    pool.parallelFor(total, 128, (from, to) -> {
-                        for (int i = from; i < to; i++) {
+                LevelChunk[] spawnChunks;
+                LevelChunk[] randChunks;
+                if (this.prts$pendingFastLoopFuture != null && this.prts$preFastLoopHolders == holders) {
+                    this.prts$joinPendingFastLoop();
+                    spawnChunks = trySpawn ? this.prts$preSpawnChunks : null;
+                    randChunks = randomTickSpeed > 0 ? this.prts$preRandChunks : null;
+                    this.prts$preFastLoopHolders = null;
+                    this.prts$preSpawnChunks = null;
+                    this.prts$preRandChunks = null;
+                } else {
+                    this.prts$joinPendingFastLoop();
+                    this.prts$preFastLoopHolders = null;
+                    this.prts$preSpawnChunks = null;
+                    this.prts$preRandChunks = null;
+                    spawnChunks = trySpawn ? new LevelChunk[total] : null;
+                    randChunks = randomTickSpeed > 0 ? new LevelChunk[total] : null;
+                    it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> forcedTickets = prts$forcedTicketsOf(dm);
+                    io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
+                        io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
+                    if (pool != null && pool.accepting() && pool.count() >= 2) {
+                        pool.parallelFor(total, 128, (from, to) -> {
+                            for (int i = from; i < to; i++) {
+                                ChunkHolder holder = holders[i];
+                                if (holder == null) {
+                                    continue;
+                                }
+                                LevelChunk lc = holder.getTickingChunk();
+                                if (lc == null) {
+                                    continue;
+                                }
+                                ChunkPos cp = lc.getPos();
+                                long key = cp.toLong();
+                                boolean forced = forcedTickets != null
+                                    && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
+                                boolean canTick = (bridge.prts$anyPlayerCloseForSpawning(cp)
+                                    && lvl.isNaturalSpawningAllowed(cp)) || forced;
+                                if (!canTick) {
+                                    continue;
+                                }
+                                lc.incrementInhabitedTime(inhabitedDelta);
+                                if (spawnChunks != null && border.isWithinBounds(cp)) {
+                                    spawnChunks[i] = lc;
+                                }
+                                if (randChunks != null && dm.inBlockTickingRange(key)) {
+                                    randChunks[i] = lc;
+                                }
+                            }
+                        });
+                    } else {
+                        for (int i = 0; i < total; i++) {
                             ChunkHolder holder = holders[i];
                             if (holder == null) {
                                 continue;
@@ -411,48 +558,18 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                             long key = cp.toLong();
                             boolean forced = forcedTickets != null
                                 && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                            boolean canTick = (bridge.prts$anyPlayerCloseForSpawning(cp)
-                                && lvl.isNaturalSpawningAllowed(cp)) || forced;
-                            if (!canTick) {
-                                continue;
-                            }
-                            lc.incrementInhabitedTime(inhabitedDelta);
-                            if (spawnChunks != null && border.isWithinBounds(cp)) {
-                                spawnChunks[i] = lc;
-                            }
-                            if (randChunks != null && dm.inBlockTickingRange(key)) {
-                                randChunks[i] = lc;
-                            }
-                        }
-                    });
-                } else {
-                    for (int i = 0; i < total; i++) {
-                        ChunkHolder holder = holders[i];
-                        if (holder == null) {
-                            continue;
-                        }
-                        LevelChunk lc = holder.getTickingChunk();
-                        if (lc == null) {
-                            continue;
-                        }
-                        ChunkPos cp = lc.getPos();
-                        long key = cp.toLong();
-                        boolean forced = forcedTickets != null
-                            && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                        if ((bridge.prts$anyPlayerCloseForSpawning(cp) && lvl.isNaturalSpawningAllowed(cp))
-                            || forced) {
-                            lc.incrementInhabitedTime(inhabitedDelta);
-                            if (spawnChunks != null && border.isWithinBounds(cp)) {
-                                spawnChunks[i] = lc;
-                            }
-                            if (randChunks != null && dm.inBlockTickingRange(key)) {
-                                randChunks[i] = lc;
+                            if ((bridge.prts$anyPlayerCloseForSpawning(cp) && lvl.isNaturalSpawningAllowed(cp))
+                                || forced) {
+                                lc.incrementInhabitedTime(inhabitedDelta);
+                                if (spawnChunks != null && border.isWithinBounds(cp)) {
+                                    spawnChunks[i] = lc;
+                                }
+                                if (randChunks != null && dm.inBlockTickingRange(key)) {
+                                    randChunks[i] = lc;
+                                }
                             }
                         }
                     }
-                }
-                if ((Object) lvl instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
-                    wb.prts$joinPendingFluid();
                 }
                 if (spawnChunks != null) {
                     int offset = Math.floorMod((int) (worldGameTime * 2654435761L), total);
@@ -484,6 +601,9 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
             TickParallelRuntime.PreparedRandomBatch randPrep =
                 TickParallelRuntime.startRandomTickSamplingAsync(this.level);
             NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
+            if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
+                wb.prts$joinPendingFluid();
+            }
             if (randPrep != null) {
                 TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
             } else {
@@ -577,6 +697,10 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         this.prts$unverifiedDirtyChunks = null;
         this.prts$fastTickChunksActive = false;
         this.prts$fastTickHolders = null;
+        this.prts$joinPendingFastLoop();
+        this.prts$preFastLoopHolders = null;
+        this.prts$preSpawnChunks = null;
+        this.prts$preRandChunks = null;
         this.prts$flushDirtyBroadcasts();
         if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
             wb.prts$joinPendingFluid();

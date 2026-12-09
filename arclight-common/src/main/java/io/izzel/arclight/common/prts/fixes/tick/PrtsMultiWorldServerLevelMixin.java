@@ -145,14 +145,11 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         }
         f.join();
         this.prts$asyncFluidActive = false;
-        if (!this.prts$pendingFluidActions.isEmpty()) {
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
-                Runnable r;
-                while ((r = this.prts$pendingFluidActions.poll()) != null) {
-                    r.run();
-                }
-                return null;
-            });
+        if (onHost && !this.prts$pendingFluidActions.isEmpty()) {
+            Runnable r;
+            while ((r = this.prts$pendingFluidActions.poll()) != null) {
+                r.run();
+            }
         }
         Throwable fail = this.prts$pendingFluidFailure;
         if (fail != null) {
@@ -249,7 +246,7 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
                 this.prts$pendingFluidFailure = null;
                 this.prts$asyncFluidActive = true;
                 io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle fh =
-                    pool.submitGeneric(ignored -> {
+                    pool.submitHighPriorityGeneric(ignored -> {
                         io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt =
                             Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread t
                                 ? t : null;
@@ -334,6 +331,12 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
     @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("HEAD"))
     private void prts$awaitMultiWorldCoreBeforeTick(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
         MultiWorldTickRuntime.awaitWorldIfActive((ServerLevel) (Object) this);
+        if (!this.prts$pendingFluidActions.isEmpty()) {
+            Runnable r;
+            while ((r = this.prts$pendingFluidActions.poll()) != null) {
+                r.run();
+            }
+        }
     }
 
     @Redirect(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",

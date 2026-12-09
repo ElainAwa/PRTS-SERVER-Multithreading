@@ -51,6 +51,80 @@ public abstract class PrtsPlayerChunkSenderMixin {
     @Final
     private LongSet pendingChunks;
 
+    @Shadow
+    @Final
+    private boolean memoryConnection;
+
+    @Shadow
+    private float batchQuota;
+
+    /**
+     * @author PRTS
+     * @reason Replace boxed Java Streams and Guava Comparators.least in collectChunksToSend with a
+     *     primitive chessboard-distance scan when parallel execution is enabled.
+     */
+    @org.spongepowered.asm.mixin.Overwrite
+    private List<LevelChunk> collectChunksToSend(ChunkMap chunkMap, ChunkPos center) {
+        int limit = net.minecraft.util.Mth.floor(this.batchQuota);
+        int size = this.pendingChunks.size();
+        if (size == 0 || limit <= 0) {
+            return List.of();
+        }
+        List<LevelChunk> result;
+        if (this.memoryConnection || size <= limit) {
+            result = new ArrayList<>(size);
+            var it = this.pendingChunks.iterator();
+            while (it.hasNext()) {
+                LevelChunk lc = chunkMap.getChunkToSend(it.nextLong());
+                if (lc != null) {
+                    result.add(lc);
+                }
+            }
+            if (result.size() > 1) {
+                result.sort((a, b) -> Integer.compare(
+                    center.distanceSquared(a.getPos()), center.distanceSquared(b.getPos())));
+            }
+        } else {
+            long[] keys = new long[size];
+            int[] dists = new int[size];
+            int n = 0;
+            var it = this.pendingChunks.iterator();
+            while (it.hasNext()) {
+                long packed = it.nextLong();
+                keys[n] = packed;
+                dists[n] = center.distanceSquared(packed);
+                n++;
+            }
+            int take = Math.min(limit, n);
+            result = new ArrayList<>(take);
+            for (int i = 0; i < take; i++) {
+                int best = i;
+                int bestD = dists[i];
+                for (int j = i + 1; j < n; j++) {
+                    if (dists[j] < bestD) {
+                        best = j;
+                        bestD = dists[j];
+                    }
+                }
+                if (best != i) {
+                    long tk = keys[i];
+                    keys[i] = keys[best];
+                    keys[best] = tk;
+                    dists[best] = dists[i];
+                    dists[i] = bestD;
+                }
+                LevelChunk lc = chunkMap.getChunkToSend(keys[i]);
+                if (lc != null) {
+                    result.add(lc);
+                }
+            }
+        }
+        for (int i = 0, rn = result.size(); i < rn; i++) {
+            this.pendingChunks.remove(result.get(i).getPos().toLong());
+        }
+        return result;
+    }
+
     @Unique
     private static final ThreadLocal<Map<Long, ClientboundLevelChunkWithLightPacket>> PRTS_PREBUILT =
         new ThreadLocal<>();

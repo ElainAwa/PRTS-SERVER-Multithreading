@@ -174,6 +174,7 @@ public final class WorkerPool {
     private final DispatchReadings readings;
     private final ArenaLedger arena;
     private final Map<String, LinkedBlockingQueue<Item>> shards = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<Item> highPriorityQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Item> genericQueue = new ConcurrentLinkedQueue<>();
     private final Semaphore signals = new Semaphore(0);
     private final AtomicInteger inFlight = new AtomicInteger();
@@ -334,7 +335,7 @@ public final class WorkerPool {
         }
         int chunk = Math.max(minChunk, (count + 47) / 48);
         int chunks = (count + chunk - 1) / chunk;
-        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? 12 : 24;
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Math.max(12, count() - 3) : 24;
         int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
         if (workers <= 0 || !accepting()) {
             task.run(0, count);
@@ -406,7 +407,8 @@ public final class WorkerPool {
         }
         int chunk = Math.max(minChunk, (count + 47) / 48);
         int chunks = (count + chunk - 1) / chunk;
-        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Math.min(12, maxSlots - 1) : (maxSlots - 1);
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread
+            ? Math.min(Math.max(12, count() - 3), maxSlots - 1) : (maxSlots - 1);
         int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
         if (workers <= 0 || !accepting()) {
             task.run(0, 0, count);
@@ -577,6 +579,34 @@ public final class WorkerPool {
             }
             future.get(timeout, unit);
         }
+    }
+
+    /** Submits a critical-path generic job polled ahead of normal generic tasks. */
+    public GenericHandle submitHighPriorityGeneric(GenericJob job, GenericCancel token) {
+        if (job == null || token == null || !accepting.get() || active.get() <= 0) {
+            return null;
+        }
+        if (inFlight.incrementAndGet() > spec.queueCap()) {
+            inFlight.decrementAndGet();
+            return null;
+        }
+        tokens.add(token);
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        Item item = genericItem(job, token, null, future);
+        drainLock.readLock().lock();
+        try {
+            if (!accepting.get()) {
+                inFlight.decrementAndGet();
+                tokens.remove(token);
+                return null;
+            }
+            highPriorityQueue.offer(item);
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.readLock().unlock();
+        }
+        return new GenericHandle(future, token);
     }
 
     /** Submits a generic job into the same pool/threads and the same backpressure budget. */
@@ -810,6 +840,11 @@ public final class WorkerPool {
     private Item poll() {
         drainLock.readLock().lock();
         try {
+            Item urgent = highPriorityQueue.poll();
+            if (urgent != null) {
+                running.incrementAndGet();
+                return urgent;
+            }
             Item generic = genericQueue.poll();
             if (generic != null) {
                 running.incrementAndGet();
@@ -986,6 +1021,9 @@ public final class WorkerPool {
         List<Item> drained = new ArrayList<>();
         drainLock.writeLock().lock();
         try {
+            for (Item queued; (queued = highPriorityQueue.poll()) != null; ) {
+                drained.add(queued);
+            }
             for (Item queued; (queued = genericQueue.poll()) != null; ) {
                 drained.add(queued);
             }
