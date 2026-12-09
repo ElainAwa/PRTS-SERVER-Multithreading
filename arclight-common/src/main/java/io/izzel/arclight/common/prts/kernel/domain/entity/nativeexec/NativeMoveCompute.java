@@ -12,9 +12,11 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.List;
 
-/** The vanilla collision equation over a frozen read: the same collider collection and the same
- * axis order as Entity.collideBoundingBox, with the live Level replaced by the host-built
- * CollisionGetter. No simplified stand-in and no second physics model is introduced. */
+/** The {@code Entity.collideBoundingBox} stage over a frozen read: the same collider collection and
+ * the same axis order, with the live Level replaced by the host-built CollisionGetter. It does not
+ * reproduce the {@code Entity.collide} maxUpStep step-up branch that follows that stage, so a value
+ * from here matches the native algorithm only at maxUpStep zero or through the extracted original
+ * branch; it is not a whole {@code Entity.collide}. */
 public final class NativeMoveCompute {
 
     private NativeMoveCompute() {

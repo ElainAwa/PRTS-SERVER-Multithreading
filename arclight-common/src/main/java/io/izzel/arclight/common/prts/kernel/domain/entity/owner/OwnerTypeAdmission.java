@@ -2,17 +2,25 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.npc.Villager;
 
-/** Which entity types the owner phase may take over. Villagers are the only type admitted today;
- * the predicate is the single place a later type slice extends, so selection and body admission
- * cannot drift apart. */
+/** Delegates owner-phase type admission to {@link EntityAdmissionPolicy}. */
 public final class OwnerTypeAdmission {
+
+    public static final String COW_PROPERTY = "arclight.prts.ownerCow";
+    public static final String SHEEP_PROPERTY = "arclight.prts.ownerSheep";
 
     private OwnerTypeAdmission() {
     }
 
+    public static boolean cowEnabled() {
+        return EntityAdmissionPolicy.tier1Enabled() || Boolean.getBoolean(COW_PROPERTY);
+    }
+
+    public static boolean sheepEnabled() {
+        return EntityAdmissionPolicy.tier1Enabled() || Boolean.getBoolean(SHEEP_PROPERTY);
+    }
+
     public static boolean admits(Entity entity) {
-        return entity instanceof Villager;
+        return EntityAdmissionPolicy.admits(entity);
     }
 }

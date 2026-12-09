@@ -7,25 +7,28 @@ import io.izzel.arclight.common.prts.support.EntityEligibility;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.animal.Cow;
+import net.minecraft.world.entity.animal.Sheep;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.schedule.Activity;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.commit.CommitTicket;
+import io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.decision.EventChainAdmission;
-import io.izzel.arclight.common.prts.kernel.domain.entity.CancelToken;
 import io.izzel.arclight.common.prts.kernel.config.OwnerScale;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
-import io.izzel.arclight.common.prts.kernel.generic.ExecutionCohort;
-import io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor;
-import io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration;
-import io.izzel.arclight.common.prts.kernel.jobs.JobGraph;
 import io.izzel.arclight.common.prts.kernel.jobs.WorkAccount;
-import io.izzel.arclight.common.prts.kernel.shares.ShareClass;
 import net.minecraft.server.MinecraftServer;
 
+import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -50,6 +53,8 @@ public final class ServerThreadOwnerPhase {
     public static final String TRACE_PROPERTY = "arclight.prts.ownerPhaseTrace";
     private static final Map<String, LevelPhase> PENDING = new LinkedHashMap<>();
     private static volatile boolean phaseActive;
+    private static volatile ServerLevel activeSingleLevel;
+    private static volatile LevelPhase activeSinglePhase;
     private static long totalSelected;
     private static long totalExecuted;
     private static long totalFallback;
@@ -59,22 +64,79 @@ public final class ServerThreadOwnerPhase {
     public static final String BATCH_PROPERTY = "arclight.prts.ownerBatch";
     public static final String BATCH_PARALLEL_PROPERTY = "arclight.prts.ownerBatchParallel";
     private static final java.util.Set<EntityUpdateSegmentPolicy.Segment> DECLARED_SEGMENTS =
-        java.util.Set.of(EntityUpdateSegmentPolicy.Segment.MOB_TICK_TAIL,
-            EntityUpdateSegmentPolicy.Segment.SERVER_AI_STEP_PREFIX);
+        EntityUpdateSegmentPolicy.workerSegments();
     record DeferredRow(LevelPhase phase, ServerLevel level, Mob mob,
-                               net.minecraft.world.entity.Entity entity, long hostStep) {
+                               net.minecraft.world.entity.Entity entity, long hostStep,
+                               boolean rest, OwnerControlledWrite.Admission admission,
+                               RowIdentity identity) {
+        DeferredRow(LevelPhase phase, ServerLevel level, Mob mob,
+                    net.minecraft.world.entity.Entity entity, long hostStep) {
+            this(phase, level, mob, entity, hostStep, false, null, null);
+        }
+
+        DeferredRow(LevelPhase phase, ServerLevel level, Mob mob,
+                    net.minecraft.world.entity.Entity entity, long hostStep, boolean rest) {
+            this(phase, level, mob, entity, hostStep, rest, null, null);
+        }
+
+        DeferredRow(LevelPhase phase, ServerLevel level, Mob mob,
+                    net.minecraft.world.entity.Entity entity, long hostStep, boolean rest,
+                    OwnerControlledWrite.Admission admission) {
+            this(phase, level, mob, entity, hostStep, rest, admission, null);
+        }
+
         /** Temporary view for the Villager-only behaviour still wired to the common row. */
         Villager villagerView() {
             return (Villager) mob;
         }
+
+        boolean villagerRow() {
+            return mob instanceof Villager;
+        }
+
+        boolean passiveRow() {
+            return mob instanceof Cow || mob instanceof Sheep;
+        }
+
+        boolean mobRow() {
+            return mob != null;
+        }
     }
     private static final List<DeferredRow> DEFERRED = new ArrayList<>();
-    private static final Set<Integer> DEFERRED_IDS = new HashSet<>();
+    private static final FastEntityIdSet DEFERRED_IDS = new FastEntityIdSet(1024);
+    private static int highWaterEntityId = 1024;
+    private static final ArrayList<io.izzel.arclight.common.prts.kernel.commit.CommitTicket>
+        REUSED_FINISH_TICKETS = new ArrayList<>(1024);
+    private static final ArrayList<io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Outcome>
+        REUSED_FINISH_OUTCOMES = new ArrayList<>(1024);
+    private static boolean finishListsInUse;
+    private static final java.util.Map<DeferredRow, OwnerControlledWrite.Admission> ROW_ADMISSION_MAP =
+        new java.util.AbstractMap<>() {
+            @Override
+            public OwnerControlledWrite.Admission get(Object key) {
+                return key instanceof DeferredRow r ? r.admission() : null;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return key instanceof DeferredRow r && r.admission() != null;
+            }
+
+            @Override
+            public java.util.Set<Entry<DeferredRow, OwnerControlledWrite.Admission>> entrySet() {
+                return java.util.Set.of();
+            }
+        };
     /** Bodies whose batch returned before the body stopped: the next batch must not start while one
      * of them may still touch shared state. The references are kept until the future settles. */
     private static final List<WorkerPool.GenericHandle> IN_FLIGHT =
         new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> postReplay;
+    private static volatile java.util.function.BooleanSupplier soloPostCheck;
+    private static volatile java.util.function.IntConsumer soloPostBatchRecorder;
+    private static volatile java.util.function.BooleanSupplier soloPreCheck;
+    private static volatile java.util.function.IntConsumer soloPreBatchRecorder;
+    private static final Map<String, LevelPhase> REUSABLE_PHASES = new LinkedHashMap<>();
 
     private ServerThreadOwnerPhase() {
     }
@@ -90,15 +152,260 @@ public final class ServerThreadOwnerPhase {
      * from, its uuid and object generation, and the update tick it is being handed for. A short id
      * never stands for this identity. */
     record RowIdentity(String worldId, long worldEpoch, long uuidHigh, long uuidLow,
-                       long generation, int updateTick) {
+                       long generation, int updateTick,
+                       io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.Entry genEntry) {
+        RowIdentity(String worldId, long worldEpoch, long uuidHigh, long uuidLow,
+                    long generation, int updateTick) {
+            this(worldId, worldEpoch, uuidHigh, uuidLow, generation, updateTick, null);
+        }
+    }
+
+    /** Dense bit-backed entity-id set with IntOpenHashSet spillover for negative or very large ids. */
+    private static final class FastEntityIdSet {
+        private static final int BIT_LIMIT = 262144;
+        private long[] words;
+        private IntOpenHashSet overflow;
+
+        FastEntityIdSet(int expected) {
+            int initWords = Math.min(BIT_LIMIT >>> 6, Math.max(16, (expected + 63) >>> 6));
+            this.words = new long[initWords];
+        }
+
+        boolean add(int id) {
+            if (id >= 0 && id < BIT_LIMIT) {
+                int w = id >>> 6;
+                if (w >= words.length) {
+                    int next = Math.min(BIT_LIMIT >>> 6, Math.max(w + 1, words.length << 1));
+                    words = java.util.Arrays.copyOf(words, next);
+                }
+                long bit = 1L << id;
+                long prev = words[w];
+                if ((prev & bit) != 0L) {
+                    return false;
+                }
+                words[w] = prev | bit;
+                return true;
+            }
+            if (overflow == null) {
+                overflow = new IntOpenHashSet(16);
+            }
+            return overflow.add(id);
+        }
+
+        boolean contains(int id) {
+            if (id >= 0 && id < BIT_LIMIT) {
+                int w = id >>> 6;
+                return w < words.length && (words[w] & (1L << id)) != 0L;
+            }
+            return overflow != null && overflow.contains(id);
+        }
+
+        void clear() {
+            java.util.Arrays.fill(words, 0L);
+            if (overflow != null && !overflow.isEmpty()) {
+                overflow.clear();
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface IntObjectConsumer<V> {
+        void accept(int key, V value);
+    }
+
+    /** Dense array-backed entity-id map with Int2ObjectOpenHashMap spillover for negative or huge ids. */
+    static final class FastEntityIdMap<V> {
+        private static final int ARRAY_LIMIT = 262144;
+        private static final Object REMOVED = new Object();
+        private Object[] dense;
+        private int[] activeIds;
+        private int activeCount;
+        private Int2ObjectOpenHashMap<V> overflow;
+        private int size;
+
+        FastEntityIdMap(int expected) {
+            int init = Math.min(ARRAY_LIMIT, Math.max(64, Integer.highestOneBit(Math.max(16, expected - 1)) << 1));
+            this.dense = new Object[init];
+            this.activeIds = new int[Math.max(64, Math.min(4096, expected))];
+        }
+
+        @SuppressWarnings("unchecked")
+        V get(int id) {
+            if (id >= 0 && id < ARRAY_LIMIT) {
+                if (id >= dense.length) {
+                    return null;
+                }
+                Object v = dense[id];
+                return v == REMOVED ? null : (V) v;
+            }
+            return overflow == null ? null : overflow.get(id);
+        }
+
+        @SuppressWarnings("unchecked")
+        V put(int id, V value) {
+            if (id >= 0 && id < ARRAY_LIMIT) {
+                if (id >= dense.length) {
+                    int next = Math.min(ARRAY_LIMIT, Math.max(id + 1, dense.length << 1));
+                    dense = java.util.Arrays.copyOf(dense, next);
+                    if (next > highWaterEntityId) {
+                        highWaterEntityId = next;
+                    }
+                }
+                Object rawPrev = dense[id];
+                V prev = rawPrev == REMOVED ? null : (V) rawPrev;
+                if (rawPrev == null && value != null) {
+                    if (activeCount == activeIds.length) {
+                        activeIds = java.util.Arrays.copyOf(activeIds, activeIds.length << 1);
+                    }
+                    activeIds[activeCount++] = id;
+                }
+                dense[id] = value == null ? (rawPrev == null ? null : REMOVED) : value;
+                if (prev == null && value != null) {
+                    size++;
+                } else if (prev != null && value == null) {
+                    size--;
+                }
+                return prev;
+            }
+            if (overflow == null) {
+                overflow = new Int2ObjectOpenHashMap<>(16);
+            }
+            V prev = overflow.put(id, value);
+            if (prev == null && value != null) {
+                size++;
+            } else if (prev != null && value == null) {
+                size--;
+            }
+            return prev;
+        }
+
+        @SuppressWarnings("unchecked")
+        V remove(int id) {
+            if (id >= 0 && id < ARRAY_LIMIT) {
+                if (id >= dense.length) {
+                    return null;
+                }
+                Object rawPrev = dense[id];
+                if (rawPrev != null && rawPrev != REMOVED) {
+                    dense[id] = REMOVED;
+                    size--;
+                    return (V) rawPrev;
+                }
+                return null;
+            }
+            if (overflow == null) {
+                return null;
+            }
+            V prev = overflow.remove(id);
+            if (prev != null) {
+                size--;
+            }
+            return prev;
+        }
+
+        int size() {
+            return size;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        void clear() {
+            for (int i = 0; i < activeCount; i++) {
+                dense[activeIds[i]] = null;
+            }
+            activeCount = 0;
+            size = 0;
+            if (overflow != null && !overflow.isEmpty()) {
+                overflow.clear();
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        void forEach(IntObjectConsumer<V> consumer) {
+            if (size == 0) {
+                return;
+            }
+            for (int i = 0; i < activeCount; i++) {
+                int id = activeIds[i];
+                Object v = dense[id];
+                if (v != null && v != REMOVED) {
+                    consumer.accept(id, (V) v);
+                }
+            }
+            if (overflow != null && !overflow.isEmpty()) {
+                for (Int2ObjectMap.Entry<V> e : overflow.int2ObjectEntrySet()) {
+                    consumer.accept(e.getIntKey(), e.getValue());
+                }
+            }
+        }
+    }
+
+    /** Dense array-backed entity-id long map with Int2LongOpenHashMap spillover. */
+    static final class FastEntityIdLongMap {
+        private static final int ARRAY_LIMIT = 262144;
+        private long[] dense;
+        private int[] activeIds;
+        private int activeCount;
+        private Int2LongOpenHashMap overflow;
+
+        FastEntityIdLongMap(int expected) {
+            int init = Math.min(ARRAY_LIMIT, Math.max(64, Integer.highestOneBit(Math.max(16, expected - 1)) << 1));
+            this.dense = new long[init];
+            this.activeIds = new int[Math.max(64, Math.min(4096, expected))];
+        }
+
+        void put(int id, long value) {
+            if (id >= 0 && id < ARRAY_LIMIT) {
+                if (id >= dense.length) {
+                    int next = Math.min(ARRAY_LIMIT, Math.max(id + 1, dense.length << 1));
+                    dense = java.util.Arrays.copyOf(dense, next);
+                    if (next > highWaterEntityId) {
+                        highWaterEntityId = next;
+                    }
+                }
+                if (dense[id] == 0L && value != 0L) {
+                    if (activeCount == activeIds.length) {
+                        activeIds = java.util.Arrays.copyOf(activeIds, activeIds.length << 1);
+                    }
+                    activeIds[activeCount++] = id;
+                }
+                dense[id] = value;
+                return;
+            }
+            if (overflow == null) {
+                overflow = new Int2LongOpenHashMap(16);
+            }
+            overflow.put(id, value);
+        }
+
+        void clear() {
+            for (int i = 0; i < activeCount; i++) {
+                dense[activeIds[i]] = 0L;
+            }
+            activeCount = 0;
+            if (overflow != null && !overflow.isEmpty()) {
+                overflow.clear();
+            }
+        }
+
+        long getOrDefault(int id, long fallback) {
+            if (id >= 0 && id < ARRAY_LIMIT) {
+                return id < dense.length ? dense[id] : fallback;
+            }
+            return overflow == null ? fallback : overflow.getOrDefault(id, fallback);
+        }
     }
 
     static final class LevelPhase {
 
         ServerLevel level;
-        final Map<Integer, Villager> rows = new LinkedHashMap<>();
-        final Map<Integer, Long> hostSteps = new LinkedHashMap<>();
-        final Map<Integer, Slice> slice = new LinkedHashMap<>();
+        io.izzel.arclight.common.prts.kernel.plan.TickPlan frozenPlan;
+        io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations frozenDeclarations;
+        final FastEntityIdMap<net.minecraft.world.entity.Entity> rows;
+        final FastEntityIdLongMap hostSteps;
+        final FastEntityIdMap<Slice> slice;
         int walkSelected;
         int walkExecuted;
         int preSeen;
@@ -110,41 +417,292 @@ public final class ServerThreadOwnerPhase {
         int leftPreCanceled;
         int leftNoPre;
         int leftBodySkipped;
-        final java.util.Set<Integer> preSeenRows = new java.util.HashSet<>();
-        final java.util.Set<Integer> preCanceledRows = new java.util.HashSet<>();
-        final java.util.Set<Integer> inactiveRows = new java.util.HashSet<>();
-        final java.util.Set<Integer> expectedPostRows = new java.util.HashSet<>();
-        final java.util.Set<Integer> postSeenRows = new java.util.HashSet<>();
+        final FastEntityIdSet preSeenRows;
+        final IntOpenHashSet preCanceledRows = new IntOpenHashSet(16);
+        final IntOpenHashSet inactiveRows = new IntOpenHashSet(16);
+        final FastEntityIdSet expectedPostRows;
+        final FastEntityIdSet postSeenRows;
+        final FastEntityIdSet preAdmittedControlled;
+        final FastEntityIdSet preAdmittedChecked;
         int selected;
         int executed;
         int fallback;
         int compat;
         int terminal;
-        final java.util.Map<Integer, String> nativeSkips = new java.util.HashMap<>();
-        final java.util.Map<Integer, RowIdentity> identities = new java.util.HashMap<>();
+        final Int2ObjectOpenHashMap<String> nativeSkips = new Int2ObjectOpenHashMap<>(16);
+        final FastEntityIdMap<RowIdentity> identities;
+        final FastEntityIdMap<OwnerControlledWrite.Admission> preparedAdmissions;
+        /** The early read component of this level tick, started at the pre-tick freeze; null keeps
+         * the legacy path for this tick. */
+        NativeEntityPump.Component component;
+        OwnerControlledWrite.PrepareContext prepareContext;
         int truncated;
         long skipsAtStart;
         long tick;
+        boolean batchEnabled;
+        boolean activationCheck;
+
+        LevelPhase() {
+            this(64);
+        }
+
+        LevelPhase(int expectedRows) {
+            int cap = Math.min(262144, Math.max(16, Math.max(expectedRows, highWaterEntityId)));
+            this.rows = new FastEntityIdMap<>(cap);
+            this.hostSteps = new FastEntityIdLongMap(cap);
+            this.slice = new FastEntityIdMap<>(cap);
+            this.preSeenRows = new FastEntityIdSet(cap);
+            this.expectedPostRows = new FastEntityIdSet(cap);
+            this.postSeenRows = new FastEntityIdSet(cap);
+            this.preAdmittedControlled = new FastEntityIdSet(cap);
+            this.preAdmittedChecked = new FastEntityIdSet(cap);
+            this.identities = new FastEntityIdMap<>(cap);
+            this.preparedAdmissions = new FastEntityIdMap<>(cap);
+        }
+
+        void reset() {
+            this.level = null;
+            this.frozenPlan = null;
+            this.frozenDeclarations = null;
+            this.rows.clear();
+            this.hostSteps.clear();
+            this.slice.clear();
+            this.walkSelected = 0;
+            this.walkExecuted = 0;
+            this.preSeen = 0;
+            this.expectedPost = 0;
+            this.postSeen = 0;
+            this.postDuplicate = 0;
+            this.leftGone = 0;
+            this.leftInactive = 0;
+            this.leftPreCanceled = 0;
+            this.leftNoPre = 0;
+            this.leftBodySkipped = 0;
+            this.preSeenRows.clear();
+            if (!this.preCanceledRows.isEmpty()) {
+                this.preCanceledRows.clear();
+            }
+            if (!this.inactiveRows.isEmpty()) {
+                this.inactiveRows.clear();
+            }
+            this.expectedPostRows.clear();
+            this.postSeenRows.clear();
+            this.preAdmittedControlled.clear();
+            this.preAdmittedChecked.clear();
+            this.selected = 0;
+            this.executed = 0;
+            this.fallback = 0;
+            this.compat = 0;
+            this.terminal = 0;
+            if (!this.nativeSkips.isEmpty()) {
+                this.nativeSkips.clear();
+            }
+            this.identities.clear();
+            this.preparedAdmissions.clear();
+            this.component = null;
+            this.prepareContext = null;
+            this.truncated = 0;
+            this.skipsAtStart = 0L;
+            this.tick = 0L;
+            this.batchEnabled = false;
+        }
+    }
+
+    private static LevelPhase borrowPhase(String dimension, int expectedRows) {
+        LevelPhase reused = REUSABLE_PHASES.remove(dimension);
+        if (reused != null) {
+            reused.reset();
+            return reused;
+        }
+        return new LevelPhase(expectedRows);
+    }
+
+    private static java.util.List<net.minecraft.world.entity.Entity> capturedDueEntities;
+
+    /** Clears the transient live due-entity reference after enter finishes. */
+    public static void clearCapturedDueEntities() {
+        capturedDueEntities = null;
+    }
+
+    /** Exposes the cached snapshot array of EntityTickList for parallel due-window capture. */
+    public interface EntityTickListSnapshot {
+        net.minecraft.world.entity.Entity[] prts$snapshotArray();
+    }
+
+    /** Filters and captures due entities directly from a snapshot array in one parallel pass. */
+    public static boolean captureDueSnapshotParallel(
+            net.minecraft.world.entity.Entity[] snapshot,
+            java.util.function.Predicate<net.minecraft.world.entity.Entity> shouldDiscard,
+            java.util.function.Predicate<net.minecraft.world.entity.Entity> isFrozen,
+            java.util.function.LongPredicate inEntityTickingRange,
+            java.util.ArrayList<net.minecraft.world.entity.Entity> dueOut) {
+        int count = snapshot.length;
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (count < 512 || pool == null || !pool.accepting() || pool.count() <= 1) {
+            return false;
+        }
+        boolean ownershipLive = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+            .EntityTickOwnership.live();
+        EntityDueWindow.Row[] built = new EntityDueWindow.Row[count];
+        net.minecraft.world.entity.Entity[] kept = new net.minecraft.world.entity.Entity[count];
+        int maxSlots = Math.min(13, pool.count());
+        int[] sliceCounts = new int[maxSlots];
+        io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[] censuses =
+            new io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[maxSlots];
+        int usedSlots = pool.parallelForIndexed(count, 256, maxSlots, (slot, from, to) -> {
+            io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus sliceCensus =
+                censuses[slot];
+            if (sliceCensus == null) {
+                sliceCensus =
+                    new io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus();
+                censuses[slot] = sliceCensus;
+            }
+            long[] cacheKeys = new long[256];
+            byte[] cacheState = new byte[256];
+            Class<?>[] cc = new Class<?>[2];
+            String[] nc = new String[2];
+            int localKept = 0;
+            for (int i = from; i < to; i++) {
+                net.minecraft.world.entity.Entity entity = snapshot[i];
+                if (entity == null || entity.isRemoved() || shouldDiscard.test(entity)
+                    || isFrozen.test(entity)) {
+                    continue;
+                }
+                long chunkLong = entity.chunkPosition().toLong();
+                int cx = (int) chunkLong;
+                int cz = (int) (chunkLong >>> 32);
+                int idx = (cx & 15) | ((cz & 15) << 4);
+                boolean inRange;
+                byte st = cacheState[idx];
+                if (st != 0 && cacheKeys[idx] == chunkLong) {
+                    inRange = st == 1;
+                } else {
+                    inRange = inEntityTickingRange.test(chunkLong);
+                    cacheKeys[idx] = chunkLong;
+                    cacheState[idx] = (byte) (inRange ? 1 : 2);
+                }
+                if (inRange) {
+                    kept[i] = entity;
+                    built[i] = EntityDueCapture.buildRow(entity, sliceCensus, ownershipLive, cc, nc);
+                    localKept++;
+                }
+            }
+            sliceCounts[slot] += localKept;
+        });
+        int totalKept = 0;
+        for (int s = 0; s < usedSlots; s++) {
+            totalKept += sliceCounts[s];
+            if (censuses[s] != null) {
+                censuses[s].flush();
+            }
+        }
+        dueOut.clear();
+        dueOut.ensureCapacity(totalKept);
+        if (totalKept == count) {
+            for (int i = 0; i < count; i++) {
+                dueOut.add(kept[i]);
+            }
+            capturedDueEntities = dueOut;
+            EntityDueCapture.appendRows(built, count);
+            return true;
+        }
+        EntityDueWindow.Row[] compact = new EntityDueWindow.Row[totalKept];
+        int out = 0;
+        for (int i = 0; i < count; i++) {
+            net.minecraft.world.entity.Entity e = kept[i];
+            if (e != null) {
+                dueOut.add(e);
+                compact[out++] = built[i];
+            }
+        }
+        capturedDueEntities = dueOut;
+        EntityDueCapture.appendRows(compact, out);
+        return true;
+    }
+
+    /** Captures a level's due entities into EntityDueCapture, fanning out across the worker pool for large tick lists. */
+    public static void captureDueEntities(java.util.List<net.minecraft.world.entity.Entity> entities) {
+        capturedDueEntities = entities;
+        int count = entities.size();
+        if (count == 0) {
+            return;
+        }
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (count < 512 || pool == null || !pool.accepting() || pool.count() <= 1) {
+            for (int i = 0; i < count; i++) {
+                EntityDueCapture.row(entities.get(i));
+            }
+            return;
+        }
+        boolean ownershipLive = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+            .EntityTickOwnership.live();
+        EntityDueWindow.Row[] built = new EntityDueWindow.Row[count];
+        int maxSlots = Math.min(13, pool.count());
+        io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[] censuses =
+            new io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[maxSlots];
+        int usedSlots = pool.parallelForIndexed(count, 256, maxSlots, (slot, from, to) -> {
+            io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus sliceCensus =
+                censuses[slot];
+            if (sliceCensus == null) {
+                sliceCensus =
+                    new io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus();
+                censuses[slot] = sliceCensus;
+            }
+            Class<?>[] cc = new Class<?>[2];
+            String[] nc = new String[2];
+            for (int i = from; i < to; i++) {
+                built[i] = EntityDueCapture.buildRow(entities.get(i), sliceCensus,
+                    ownershipLive, cc, nc);
+            }
+        });
+        for (int s = 0; s < usedSlots; s++) {
+            if (censuses[s] != null) {
+                censuses[s].flush();
+            }
+        }
+        EntityDueCapture.appendRows(built, count);
     }
 
     /** Marks due rows of this level; only this level's outstanding set is cleared. */
     public static void enter(ServerLevel level, EntityDueCapture.Window window) {
+        java.util.List<net.minecraft.world.entity.Entity> dueEntities = capturedDueEntities;
+        capturedDueEntities = null;
         if (!EntityRowOwnershipWindow.enabled() || level == null || window == null) {
             return;
         }
+        if (!OwnerFullGate.fullEnabled(
+            io.izzel.arclight.common.prts.kernel.KernelModule.instance()
+                .ownerSyncListeners().admission())) {
+            return;
+        }
         long planStartedAt = System.nanoTime();
-        String dimension = level.dimension().location().toString();
-        LevelPhase phase = new LevelPhase();
+        String dimension = dimensionKey(level);
+        EntityDueWindow.World targetWorld = findTargetWorld(window, dimension);
+        int expectedRows = targetWorld == null ? 0 : targetWorld.rows().size();
+        LevelPhase phase = borrowPhase(dimension, expectedRows);
         phase.level = level;
         phase.tick = level.getServer().getTickCount();
         phase.skipsAtStart = RestOwnerWiring.skips();
-        List<Villager> selected = select(level, window, dimension, phase);
+        io.izzel.arclight.common.prts.kernel.KernelModule module =
+            io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        long worldEpoch = module.guard().worldEpochs().epochOf(dimension);
+        List<net.minecraft.world.entity.Entity> selected = select(level, targetWorld, dimension,
+            worldEpoch, phase, dueEntities);
         // Only rows that will be deferred into the controlled batch are declared: a declared seat
         // that never starts would hold the pair's order and block every later controlled row.
-        java.util.List<Villager> declared = new java.util.ArrayList<>(selected.size());
-        for (Villager candidate : selected) {
-            if (batchEnabled() && phase.slice.get(candidate.getId()) == Slice.WALK) {
-                declared.add(candidate);
+        List<net.minecraft.world.entity.Entity> declared = new ArrayList<>(selected.size());
+        boolean batchOn = batchEnabled();
+        phase.batchEnabled = batchOn;
+        if (batchOn) {
+            boolean restSlice = OwnerZoneAdmission.restSlice();
+            for (net.minecraft.world.entity.Entity candidate : selected) {
+                int id = candidate.getId();
+                Slice candidateSlice = phase.slice.get(id);
+                if ((candidateSlice == Slice.WALK || (candidateSlice == Slice.REST && restSlice))
+                    && (phase.preAdmittedControlled.contains(id)
+                        || (!phase.preAdmittedChecked.contains(id) && admitsControlledBody(candidate)))) {
+                    declared.add(candidate);
+                }
             }
         }
         // Safe point: the host's due window is frozen and every check above read live state; the one
@@ -156,32 +714,18 @@ public final class ServerThreadOwnerPhase {
             OwnerScale.armSeats(declared.size());
         }
         io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.arm(level, window, declared);
-        io.izzel.arclight.common.prts.kernel.KernelModule.instance()
-            .freezeAtEntityPhase(phase.tick);
+        module.freezeAtEntityPhase(phase.tick, declared.isEmpty() ? null : dimension);
+        phase.frozenPlan = module.plans().latest();
+        phase.frozenDeclarations = module.declarations();
+        phase.prepareContext = declared.isEmpty() ? null : OwnerControlledWrite.prepareContext(level);
+        if (phase.prepareContext != null && !declared.isEmpty()) {
+            OwnerControlledWrite.prepareBatchParallel(phase.prepareContext, declared,
+                phase.identities, SharedRuntime.shared().pool(), phase.preparedAdmissions);
+        }
         io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
             .noteOwnerPlanNanos(System.nanoTime() - planStartedAt);
         phase.selected = selected.size();
         lastSelected = selected.size();
-        io.izzel.arclight.common.prts.kernel.KernelModule module =
-            io.izzel.arclight.common.prts.kernel.KernelModule.instance();
-        long worldEpoch = module.guard().worldEpochs().epochOf(dimension);
-        for (Villager villager : selected) {
-            phase.rows.put(villager.getId(), villager);
-            phase.identities.put(villager.getId(), new RowIdentity(dimension, worldEpoch,
-                villager.getUUID().getMostSignificantBits(),
-                villager.getUUID().getLeastSignificantBits(),
-                io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.shared()
-                    .generationOf(dimension, villager.getUUID().getMostSignificantBits(),
-                        villager.getUUID().getLeastSignificantBits()),
-                villager.tickCount));
-        }
-        for (EntityDueWindow.World world : window.worlds()) {
-            for (EntityDueWindow.Row row : world.rows()) {
-                if (phase.rows.containsKey(row.entityId())) {
-                    phase.hostSteps.put(row.entityId(), row.hostStep());
-                }
-            }
-        }
         if (trace() && (!selected.isEmpty() || levelIdRows(window, dimension) > 0)) {
             System.out.println("[PRTS] owner-phase selected=" + selected.size()
                 + " pending=" + phase.rows.size() + " reasons="
@@ -192,29 +736,145 @@ public final class ServerThreadOwnerPhase {
                 + " total=" + selected.size());
         }
         PENDING.put(dimension, phase);
+        if (PENDING.size() == 1) {
+            activeSingleLevel = level;
+            activeSinglePhase = phase;
+        } else {
+            activeSingleLevel = null;
+            activeSinglePhase = null;
+        }
         phaseActive = true;
     }
 
-    /** Whether this entity is selected and still pending in the current level tick. */
-    public static boolean hasPending(net.minecraft.world.entity.Entity entity) {
-        if (!phaseActive || !EntityRowOwnershipWindow.enabled() || entity == null) {
+    private static OwnerControlledWrite.PrepareContext currentPrepareContext(
+            LevelPhase phase, ServerLevel level) {
+        OwnerControlledWrite.PrepareContext cached = phase.prepareContext;
+        if (OwnerControlledWrite.contextCurrent(cached)) {
+            return cached;
+        }
+        cached = OwnerControlledWrite.prepareContext(level);
+        phase.prepareContext = cached;
+        return cached;
+    }
+
+    private static boolean admitsControlledBody(Mob mob) {
+        return EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS)
+            && OwnerTypeAdmission.admits(mob) && ServerAiStepPrefixProgram.admits(mob);
+    }
+
+    private static boolean admitsControlledBody(net.minecraft.world.entity.Entity entity) {
+        if (entity instanceof Mob mob) {
+            return admitsControlledBody(mob);
+        }
+        return entity != null && EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS)
+            && OwnerTypeAdmission.admits(entity) && ServerAiStepPrefixProgram.admitsEntity(entity);
+    }
+
+    /** Refuses host entry while an older obligation owns this exact actor and accounts for any new frozen seat. */
+    public static boolean skipRetainedHostEntry(ServerLevel level, net.minecraft.world.entity.Entity entity) {
+        if (!EntityRowOwnershipWindow.enabled() || entity == null || entity.level() != level) {
             return false;
         }
-        LevelPhase phase = PENDING.get(entity.level().dimension().location().toString());
+        LevelPhase phase = PENDING.get(dimensionKey(level));
+        if (!ownedByOldComponent(entity, phase)) {
+            return false;
+        }
+        if (phase != null && sameLogicalRow(phase, phase.rows.get(entity.getId()), entity)) {
+            noteNativeSkip(level, entity, "old-obligation");
+            traceHostSkip(phase, entity);
+        }
+        return true;
+    }
+
+    /**
+     * Whether an older, still-unsettled component owns this object, so the host must skip it even
+     * when this tick's phase does not select it. The identity is the exact incarnation + uuid +
+     * object generation; the current tick's own component is not treated as "old".
+     */
+    static boolean ownedByOldComponent(net.minecraft.world.entity.Entity entity, LevelPhase phase) {
+        var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (entity == null || module == null) {
+            return false;
+        }
+        if (!NativeEntityPump.hasPendingComponents() && !NativeEntityPump.hasRetainedObligations()
+            && !module.owners().hasAnyIsolated()) {
+            return false;
+        }
+        // Always take the live object identity: a reused short id must never inherit an older
+        // phase's uuid/generation and wrongly block the new object.
+        String worldId = dimensionKey(entity.level());
+        long worldEpoch = module.guard().worldEpochs().epochOf(worldId);
+        java.util.UUID uuid = entity.getUUID();
+        long uuidHigh = uuid.getMostSignificantBits();
+        long uuidLow = uuid.getLeastSignificantBits();
+        long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
+            .shared().generationOf(worldId, uuid);
+        if (worldEpoch <= 0L || generation <= 0L) {
+            return false;
+        }
+        if (actorIsolated(module.owners(), worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
+            return true;
+        }
+        if (!NativeEntityPump.owns(worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
+            return false;
+        }
+        // The current tick's component managing this exact object is the normal deferral, not an
+        // old debt; the check is by object identity, not the live tick count.
+        return phase == null || phase.component == null
+            || !phase.component.manages(worldId, worldEpoch, uuidHigh, uuidLow, generation);
+    }
+
+    static boolean actorIsolated(
+            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry, String worldId,
+            long worldEpoch, long uuidHigh, long uuidLow, long generation) {
+        String domain = "entity-state:" + uuidHigh + ":" + uuidLow + ":" + generation;
+        synchronized (registry) {
+            return registry.isIsolated(worldId, domain)
+                && registry.lookup(worldId, io.izzel.arclight.common.prts.kernel.auth.WriteLevel.OBJECT, domain)
+                    .filter(token -> token.worldEpoch() == worldEpoch).isPresent();
+        }
+    }
+
+    /** Whether this tick's component holds this exact live object's read right. */
+    static boolean managedByCurrentComponent(net.minecraft.world.entity.Entity entity,
+                                             LevelPhase phase) {
+        if (entity == null || phase == null || phase.component == null) {
+            return false;
+        }
+        String worldId = dimensionKey(entity.level());
+        long worldEpoch = io.izzel.arclight.common.prts.kernel.KernelModule.instance()
+            .guard().worldEpochs().epochOf(worldId);
+        return phase.component.manages(worldId, worldEpoch,
+            entity.getUUID().getMostSignificantBits(),
+            entity.getUUID().getLeastSignificantBits(),
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.shared()
+                .generationOf(worldId, entity.getUUID().getMostSignificantBits(),
+                    entity.getUUID().getLeastSignificantBits()));
+    }
+
+    /** Whether this entity is selected and still pending in the current level tick, or still owed by
+     * an older unsettled component. */
+    public static boolean hasPending(net.minecraft.world.entity.Entity entity) {
+        if (entity == null || !phaseActive) {
+            return false;
+        }
+        LevelPhase phase = phaseOf(entity);
+        if (ownedByOldComponent(entity, phase)) {
+            return true;
+        }
         if (phase == null) {
             return false;
         }
-        Object row = phase.rows.get(entity.getId());
-        if (!(row instanceof Villager selected) || !(entity.level() instanceof ServerLevel level)) {
+        net.minecraft.world.entity.Entity selected = phase.rows.get(entity.getId());
+        if (selected == null) {
             return false;
         }
-        return sameLogicalRow(level, selected, entity);
-
+        return sameLogicalRow(phase, selected, entity);
     }
 
     /** Runs a pending owner body at the original host tick call site; false means host may tick. */
     public static boolean runPendingAtBody(net.minecraft.world.entity.Entity entity) {
-        if (!EntityRowOwnershipWindow.enabled() || entity == null) {
+        if (entity == null || !phaseActive) {
             return false;
         }
         long entryStartedAt = System.nanoTime();
@@ -227,46 +887,127 @@ public final class ServerThreadOwnerPhase {
     }
 
     private static boolean runPendingAtBody0(net.minecraft.world.entity.Entity entity) {
-        LevelPhase phase = PENDING.get(entity.level().dimension().location().toString());
-        if (phase == null || !(phase.rows.get(entity.getId()) instanceof Villager selected)
-            || !sameLogicalRow((ServerLevel) entity.level(), selected, entity)) {
+        LevelPhase phase = phaseOf(entity);
+        if (ownedByOldComponent(entity, phase)) {
+            // An older unsettled component still owns this actor's read right: the host must not run
+            // its update again. Close this tick's seat no-effect and skip; no new body runs here
+            // (the Pre event already fired before the body call and was observed there).
+            if (phase != null && phase.rows.get(entity.getId()) != null) {
+                closeCompatSeat(entity, "old-obligation", true);
+                phase.rows.remove(entity.getId());
+                phase.slice.remove(entity.getId());
+                phase.compat++;
+            }
+            return true;
+        }
+        net.minecraft.world.entity.Entity selected = phase == null ? null : phase.rows.get(entity.getId());
+        if (selected == null || !sameLogicalRow((ServerLevel) entity.level(), selected, entity)) {
             return false;
         }
-        Villager villager = phase.rows.remove(entity.getId());
-        Slice slice = phase.slice.remove(entity.getId());
+        Mob selectedMob = selected instanceof Mob m ? m : null;
+        if (managedByCurrentComponent(entity, phase)) {
+            // This tick's component holds the actor's read right: the host must never tick it. When
+            // the real admission is not available (Pre-cancel, inactive, changed chain, refused
+            // grant) the seat is closed no-effect here instead of falling through to a host tick
+            // that would race the read lease.
+            Slice managedSlice = phase.slice.get(entity.getId());
+            boolean managedRest = managedSlice == Slice.REST && OwnerZoneAdmission.restSlice()
+                && selected instanceof Villager;
+            boolean managedDeclared = batchEnabled()
+                && (managedSlice == Slice.WALK || managedRest);
+            boolean managedCancelled = phase.preCanceledRows.contains(entity.getId())
+                || phase.inactiveRows.contains(entity.getId())
+                || phase.nativeSkips.containsKey(entity.getId());
+            OwnerControlledWrite.Admission managedAdmission = null;
+            if (!managedCancelled
+                && EventChainAdmission.rowAdmissible(io.izzel.arclight.common.prts.kernel
+                    .KernelModule.instance().ownerSyncListeners().admission())
+                && admitsControlledBody(selected)
+                && (managedSlice == Slice.WALK || managedRest)) {
+                managedAdmission = OwnerControlledWrite.prepare(
+                    currentPrepareContext(phase, (ServerLevel) entity.level()), entity);
+            }
+            phase.rows.remove(entity.getId());
+            phase.slice.remove(entity.getId());
+            if (managedAdmission == null) {
+                if (managedCancelled) {
+                    // Genuine Pre-cancel / inactive / discard: no body, no effect, no fault.
+                    closeCompatSeat(entity, "component-cancelled", managedDeclared);
+                    return true;
+                }
+                // Prepared metadata only: no actor read and no worker was started (reads begin at
+                // the tail after Pre), so a real-Pre-consumed row without an admission safely runs
+                // its original host tick once. Close its declared seat no-effect first.
+                closeCompatSeat(entity, "component-compat", managedDeclared);
+                phase.compat++;
+                return false;
+            }
+            DEFERRED.add(new DeferredRow(phase, (ServerLevel) entity.level(), selectedMob, entity,
+                phase.hostSteps.getOrDefault(entity.getId(), 0L), managedRest, managedAdmission));
+            DEFERRED_IDS.add(entity.getId());
+            StageCounters.note("ownerBatchRowDeferred");
+            return true;
+        }
+        net.minecraft.world.entity.Entity rowEntity = phase.rows.get(entity.getId());
+        Mob mob = rowEntity instanceof Mob m ? m : null;
+        Slice slice = phase.slice.get(entity.getId());
         if (slice == null) {
+            phase.rows.remove(entity.getId());
+            phase.slice.remove(entity.getId());
             phase.fallback++;
             io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
                 .beginLegacyPoiFallback(entity);
             noteExpectedPost(entity);
             return false;
         }
-        if (!EventChainAdmission.rowAdmissible()) {
+        boolean restRow = slice == Slice.REST && OwnerZoneAdmission.restSlice()
+            && mob instanceof Villager;
+        boolean declared = phase.batchEnabled && (slice == Slice.WALK || restRow);
+        if (!EventChainAdmission.rowAdmissible(
+            io.izzel.arclight.common.prts.kernel.KernelModule.instance()
+                .ownerSyncListeners().admission())) {
             // A row whose update can raise a plugin event with listeners stays on the host: that
             // decision has to be taken before any owner effect, and an owner thread cannot dispatch
             // a listener chain. This is the existing compat bucket, not a new refusal code.
+            closeCompatSeat(entity, "event-chain", declared);
+            phase.rows.remove(entity.getId());
+            phase.slice.remove(entity.getId());
             phase.compat++;
             return false;
         }
-        if (slice != Slice.WALK || !EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS)
-            || !ServerAiStepPrefixProgram.admits(villager)) {
+        boolean villagerRow = mob instanceof Villager;
+        if ((slice != Slice.WALK && !restRow) || !admitsControlledBody(rowEntity)) {
             // Every segment this row will declare (mob tick tail and server-ai-step prefix) must be
             // allowed, and the villager selectors must be empty; other rows keep the host tick in the
             // existing compat bucket.
+            closeCompatSeat(entity, "segment", declared);
+            phase.rows.remove(entity.getId());
+            phase.slice.remove(entity.getId());
             phase.compat++;
             return false;
         }
-        if (batchEnabled() && slice == Slice.WALK) {
+        if (phase.batchEnabled && (slice == Slice.WALK || restRow)) {
+            OwnerControlledWrite.PrepareContext liveCtx =
+                currentPrepareContext(phase, (ServerLevel) entity.level());
             OwnerControlledWrite.Admission admission =
-                OwnerControlledWrite.prepare((ServerLevel) entity.level(), entity);
+                liveCtx == phase.prepareContext ? phase.preparedAdmissions.get(entity.getId()) : null;
+            if (admission == null && liveCtx != null) {
+                admission = OwnerControlledWrite.prepare(liveCtx, entity);
+            }
             if (admission == null) {
                 // Not admitted: the host keeps the original call at this very site, before any owner
                 // effect. This is a compat row of this tick, not a re-run after a deferred body.
+                closeCompatSeat(entity, "admission", true);
+                phase.rows.remove(entity.getId());
+                phase.slice.remove(entity.getId());
                 phase.compat++;
                 return false;
             }
-            DeferredRow row = new DeferredRow(phase, (ServerLevel) entity.level(), villager, entity,
-                phase.hostSteps.getOrDefault(entity.getId(), 0L));
+            DeferredRow row = new DeferredRow(phase, (ServerLevel) entity.level(), mob, entity,
+                phase.hostSteps.getOrDefault(entity.getId(), 0L), restRow, admission,
+                phase.identities.get(entity.getId()));
+            phase.rows.remove(entity.getId());
+            phase.slice.remove(entity.getId());
             DEFERRED.add(row);
             DEFERRED_IDS.add(entity.getId());
             StageCounters.note("ownerBatchRowDeferred");
@@ -277,23 +1018,42 @@ public final class ServerThreadOwnerPhase {
             // The chain is ready, so an owner body that has no reservation would be a native effect
             // the chain never judged. This row was not admitted into the controlled batch: keep the
             // original host call at this site instead of running a second kind of owner body.
+            phase.rows.remove(entity.getId());
+            phase.slice.remove(entity.getId());
             phase.compat++;
             return false;
         }
+        phase.rows.remove(entity.getId());
+        phase.slice.remove(entity.getId());
         long ownerScope = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
-            .EntityTickOwnership.beginOwnerBodyScope(entity);
+            .EntityTickOwnership.beginOwnerBodyScope(entity, poiIdentity(phase, entity));
         boolean fallbackHost = false;
         EntityUpdateProgramContext.begin(programIdentity(phase, entity));
         try {
-            boolean executed = slice == Slice.WALK
-                ? RealEntityOwnerBody.runWalkOnServer((ServerLevel) entity.level(), villager)
-                : RealEntityOwnerBody.runRestedOnServer((ServerLevel) entity.level(), villager);
+            boolean executed;
+            if (slice == Slice.WALK) {
+                if (villagerRow) {
+                    executed = RealEntityOwnerBody.runWalkOnServer((ServerLevel) entity.level(), (Villager) mob);
+                } else if (mob != null) {
+                    executed = RealEntityOwnerBody.runMobOnServer((ServerLevel) entity.level(), mob);
+                } else {
+                    executed = RealEntityOwnerBody.runEntityOnServer((ServerLevel) entity.level(), entity);
+                }
+            } else {
+                if (!villagerRow) {
+                    phase.compat++;
+                    return false;
+                }
+                executed = RealEntityOwnerBody.runRestedOnServer((ServerLevel) entity.level(),
+                    (Villager) mob);
+            }
             if (executed) {
                 phase.executed++;
                 if (slice == Slice.WALK) {
                     phase.walkExecuted++;
                 }
                 RestOwnerWiring.noteSkip();
+                traceHostSkip(phase, entity);
                 io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
                     .noteOwnerBodyExecuted(entity);
                 noteExpectedPost(entity);
@@ -306,6 +1066,7 @@ public final class ServerThreadOwnerPhase {
         } catch (Throwable failure) {
             phase.terminal++;
             RestOwnerWiring.noteSkip();
+            traceHostSkip(phase, entity);
             io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
                 .noteOwnerBodyExecuted(entity);
             throw failure;
@@ -320,6 +1081,29 @@ public final class ServerThreadOwnerPhase {
                     .beginLegacyPoiFallback(entity);
             }
         }
+    }
+
+    /** The one body of a deferred row, dispatched on the explicit slice and type branch. */
+    static boolean runWalkBody(DeferredRow row) {
+        if (row.rest()) {
+            return RealEntityOwnerBody.runRestedOnServer(row.level(), row.villagerView());
+        }
+        if (row.villagerRow()) {
+            return RealEntityOwnerBody.runWalkOnServer(row.level(), row.villagerView());
+        }
+        return row.mobRow()
+            ? RealEntityOwnerBody.runMobOnServer(row.level(), row.mob())
+            : RealEntityOwnerBody.runEntityOnServer(row.level(), row.entity());
+    }
+
+    /** The pre/post effect snapshot of a deferred row; non-villager entities capture shared fields. */
+    static EntityEffectPayload.Snapshot captureRow(DeferredRow row) {
+        if (row.villagerRow()) {
+            return EntityEffectPayload.capture(row.villagerView());
+        }
+        return row.mobRow()
+            ? EntityEffectPayload.captureShared(row.mob())
+            : EntityEffectPayload.captureEntity(row.entity());
     }
 
     private static void dumpOwnerStacks() {
@@ -337,14 +1121,16 @@ public final class ServerThreadOwnerPhase {
         });
     }
 
-    /** Whether the opt-in batch deferral is declared; off in every shipped build. */
+    /** Whether the opt-in batch deferral is active via property or {@code entity-parallel}. */
     public static boolean batchEnabled() {
-        return Boolean.getBoolean(BATCH_PROPERTY);
+        return Boolean.getBoolean(BATCH_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Whether deferred bodies may overlap on several workers; off keeps one body in flight. */
     private static boolean parallelBatches() {
-        return Boolean.getBoolean(BATCH_PARALLEL_PROPERTY);
+        return Boolean.getBoolean(BATCH_PARALLEL_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Whether this row's body was deferred to the end of the level pass. */
@@ -357,29 +1143,186 @@ public final class ServerThreadOwnerPhase {
         postReplay = replay;
     }
 
-    private static void runDeferredBody(DeferredRow row, int slot, boolean[] executed) {
-        StageCounters.note("ownerBatchBody");
-        OwnerUnitPermit.enter(row.level().dimension().location().toString());
-        OwnerBodyLease lease = OwnerBodyLease.acquire(row.level(), row.entity(),
-            row.phase().tick, row.hostStep());
-        long scope = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
-            .EntityTickOwnership.beginOwnerBodyScope(row.entity());
-        try {
-            executed[slot] = RealEntityOwnerBody.runWalkOnServer(row.level(), row.villagerView());
-        } finally {
-            if (lease != null) {
-                lease.release();
-            }
-            io.izzel.arclight.common.prts.kernel.domain.entity.ownership
-                .EntityTickOwnership.endOwnerBodyScope(scope);
-            OwnerUnitPermit.exit();
+    /** Optional solo-listener batch post hook allowing batch counter aggregation when no external
+     * EntityTickEvent.Post listener is registered. */
+    public static void setPostReplayBatch(java.util.function.BooleanSupplier isSolo,
+                                          java.util.function.IntConsumer recordBatch) {
+        soloPostCheck = isSolo;
+        soloPostBatchRecorder = recordBatch;
+    }
+
+    /** Optional solo-listener batch Pre hook allowing host-loop fast deferral when no external
+     * EntityTickEvent.Pre listener is registered. */
+    public static void setPreBatch(java.util.function.BooleanSupplier isSolo,
+                                   java.util.function.IntConsumer recordBatch) {
+        soloPreCheck = isSolo;
+        soloPreBatchRecorder = recordBatch;
+    }
+
+    /** Opens a fast host-loop defer session for this level when PRTS is the sole Pre listener,
+     * no retained components or isolated actors exist, and no activation/observation hooks need
+     * per-entity wrapper entry. Returns null when the vanilla host loop must run directly. */
+    /** Whether the current tick and world satisfy all safety gates for region-batched entity
+     * execution (sole Pre listener, full owner gate enabled, no isolated/retained obligations,
+     * no diagnostic trace or ownership capture active). */
+    static boolean isFastRegionBatchSafe(ServerLevel level) {
+        if (level == null || level.getClass() != ServerLevel.class
+            || level.tickRateManager().isFrozen()
+            || !EntityRowOwnershipWindow.enabled()
+            || !batchEnabled()
+            || io.izzel.arclight.common.prts.kernel.commit.UpdateIdentityTrace.on()
+            || io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership.live()
+            || io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
+            return false;
+        }
+        if (NativeEntityPump.hasPendingComponents() || NativeEntityPump.hasRetainedObligations()) {
+            return false;
+        }
+        var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (module == null || module.owners().hasAnyIsolated()
+            || !OwnerFullGate.fullEnabled(module.ownerSyncListeners().admission())
+            || !io.izzel.arclight.common.prts.kernel.decision.EventChainAdmission.rowAdmissible(
+                module.ownerSyncListeners().admission())) {
+            return false;
+        }
+        java.util.function.BooleanSupplier preCheck = soloPreCheck;
+        return preCheck != null && preCheck.getAsBoolean();
+    }
+
+    static boolean areRegionBatchSegmentsAdmitted() {
+        return EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS)
+            && ServerAiStepPrefixProgram.segmentAdmitted();
+    }
+
+    static boolean admitsRegionBatchEntity(net.minecraft.world.entity.Entity entity) {
+        return admitsControlledBody(entity);
+    }
+
+    static void recordRegionBatchPreCount(int count) {
+        java.util.function.IntConsumer recorder = soloPreBatchRecorder;
+        if (recorder != null && count > 0) {
+            recorder.accept(count);
         }
     }
 
-    private static String rowKey(DeferredRow row, int index) {
-        return "entity-state:" + row.entity().getUUID().getMostSignificantBits() + ":"
-            + row.entity().getUUID().getLeastSignificantBits() + ":" + row.phase().tick
-            + ":" + index;
+    public static Object beginFastDeferHostLoop(ServerLevel level) {
+        if (!phaseActive || level == null) {
+            return null;
+        }
+        LevelPhase phase = activeSingleLevel == level ? activeSinglePhase
+            : PENDING.get(dimensionKey(level));
+        if (phase == null || !phase.batchEnabled || phase.prepareContext == null
+            || phase.component != null || phase.rows.isEmpty()) {
+            return null;
+        }
+        if (NativeEntityPump.hasPendingComponents() || NativeEntityPump.hasRetainedObligations()) {
+            return null;
+        }
+        var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (module == null || module.owners().hasAnyIsolated()
+            || !EventChainAdmission.rowAdmissible(module.ownerSyncListeners().admission())) {
+            return null;
+        }
+        java.util.function.BooleanSupplier preCheck = soloPreCheck;
+        if (preCheck == null || soloPreBatchRecorder == null || !preCheck.getAsBoolean()) {
+            return null;
+        }
+        if (!OwnerControlledWrite.contextCurrent(phase.prepareContext)) {
+            return null;
+        }
+        if (level.tickRateManager().isFrozen()) {
+            return null;
+        }
+        if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED
+            || UpdateIdentityTrace.on()
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.selfTimers()
+            || io.izzel.arclight.common.prts.support.PrtsEntityRescope.timed()
+            || io.izzel.arclight.common.prts.support.PrtsEntityCapability.timed()
+            || io.izzel.arclight.common.prts.kernel.AiSensorCounters.enabled()) {
+            return null;
+        }
+        return phase;
+    }
+
+    /** Fast-defers one pre-admitted entity from the host EntityTickList loop, preserving despawn,
+     * oldPos/tickCount advancement, and preSeen accounting. Returns false for any row that must
+     * run the vanilla host loop consumer instead. */
+    public static boolean tryFastDeferHostTick(Object token, net.minecraft.world.entity.Entity entity) {
+        if (entity == null || entity.isRemoved() || entity.isPassenger()) {
+            return false;
+        }
+        if (entity.isVehicle() && (!EntityAdmissionPolicy.tier3Enabled() || hasCompatPassenger(entity))) {
+            return false;
+        }
+        LevelPhase phase = (LevelPhase) token;
+        int id = entity.getId();
+        net.minecraft.world.entity.Entity rowEntity = phase.rows.get(id);
+        if (rowEntity != entity || entity.level() != phase.level) {
+            return false;
+        }
+        Mob mob = entity instanceof Mob m ? m : null;
+        Slice slice = phase.slice.get(id);
+        boolean restRow = slice == Slice.REST && OwnerZoneAdmission.restSlice()
+            && mob instanceof Villager;
+        if (slice != Slice.WALK && !restRow) {
+            return false;
+        }
+        if (!phase.preAdmittedControlled.contains(id)) {
+            return false;
+        }
+        OwnerControlledWrite.Admission admission = phase.preparedAdmissions.get(id);
+        if (admission == null) {
+            return false;
+        }
+        RowIdentity identity = phase.identities.get(id);
+        if (identity == null || entity.tickCount != identity.updateTick()) {
+            return false;
+        }
+        // preAdmittedControlled rows already passed hostWouldRunFullBody(ActivationRange.checkIfActive)
+        // in captureDueSnapshotParallel on this same tick.
+        entity.checkDespawn();
+        if (entity.isRemoved()) {
+            return false;
+        }
+        entity.setOldPosAndRot();
+        entity.tickCount++;
+        if (phase.preSeenRows.add(id)) {
+            phase.preSeen++;
+        }
+        phase.rows.remove(id);
+        phase.slice.remove(id);
+        DEFERRED.add(new DeferredRow(phase, phase.level, mob, entity,
+            phase.hostSteps.getOrDefault(id, 0L), restRow, admission, identity));
+        DEFERRED_IDS.add(id);
+        return true;
+    }
+
+    /** Records aggregated Pre and entry timing counters after a fast-defer host loop completes. */
+    public static void finishFastDeferHostLoop(Object token, int fastCount, long startedAtNanos) {
+        if (fastCount <= 0) {
+            return;
+        }
+        java.util.function.IntConsumer recorder = soloPreBatchRecorder;
+        if (recorder != null) {
+            recorder.accept(fastCount);
+        }
+        StageCounters.add("ownerBatchRowDeferred", fastCount);
+        io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+            .noteOwnerEntryNanos(System.nanoTime() - startedAtNanos);
+    }
+
+    /** The POI identity of one selected row, captured on the server thread. A row without a
+     * frozen identity stays unbound and may only observe; it never holds across ticks. */
+    static io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership.PoiIdentity
+    poiIdentity(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
+        RowIdentity identity = phase == null ? null : phase.identities.get(entity.getId());
+        if (identity == null) {
+            return io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+                .EntityTickOwnership.PoiIdentity.unbound();
+        }
+        return new io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+            .EntityTickOwnership.PoiIdentity(identity.generation(), identity.updateTick(),
+                identity.updateTick() + 1L);
     }
 
     /** One begun row whose body is on a worker: the persistent record and the deadline its owner
@@ -401,6 +1344,7 @@ public final class ServerThreadOwnerPhase {
         }
         OwnerControlledExecution record = slot.record();
         MinecraftServer server = row.level().getServer();
+        boolean answered = false;
         try {
             while (!record.handle.future().isDone() && System.nanoTime() < slot.deadlineNanos()) {
                 OwnerReadDemand.service();
@@ -408,11 +1352,16 @@ public final class ServerThreadOwnerPhase {
                 drainHostQueue(server);
                 Thread.yield();
             }
+            answered = record.handle.future().isDone();
         } finally {
             OwnerControlledExecution.doneWaiting();
-            record.endOwnerWait();
+            if (answered) {
+                record.endOwnerWait();
+            } else {
+                record.handOverOwnerWait();
+            }
         }
-        if (!record.handle.future().isDone()) {
+        if (!answered) {
             record.witness.cancel();
             row.phase().terminal++;
             throw new IllegalStateException(
@@ -421,11 +1370,11 @@ public final class ServerThreadOwnerPhase {
         return completeControlledExecution(record, replay);
     }
 
-    /** Takes the reservation, the start and the worker dispatch of one row and returns its record;
-     * null means the row was refused before any effect and already counted. The owner thread owns
-     * every terminal of a returned record until it hands the record to
-     * {@link #completeControlledExecution}: the late-completion path must not write it first, or a
-     * body window could write a later seat's line before an earlier one. */
+    /** Takes the reservation and the start of one row and dispatches its body; null means the row
+     * was refused before any effect and already counted. The owner thread owns every terminal of a
+     * returned record until it hands the record to {@link #completeControlledExecution}: the
+     * late-completion path must not write it first, or a body window could write a later seat's line
+     * before an earlier one. */
     private static WindowSlot beginControlledRow(SharedRuntime runtime, DeferredRow row,
                                                  OwnerControlledWrite.Admission admission,
                                                  WorkAccount account) {
@@ -436,14 +1385,85 @@ public final class ServerThreadOwnerPhase {
             controller.beginControl(admission.request());
         long controlNanos = System.nanoTime() - controlStartedAt;
         if (!begin.admitted()) {
-            if (begin.code() == io.izzel.arclight.common.prts.kernel.codes.RejectCode
-                .QUEUE_CAP_EXCEEDED) {
-                OwnerScale.noteRefusedCapacity();
-            }
-            notePreEffectRefusal(row);
+            noteBeginRefusal(row, begin);
             return null;
         }
-        io.izzel.arclight.common.prts.kernel.commit.CommitTicket ticket = begin.ticket();
+        return dispatchControlledRow(runtime, row, admission, begin.ticket(), controlNanos, account);
+    }
+
+    /** Begins one fill of the window: the run is reserved together and every admitted row is
+     * dispatched on its own, so a body starts as soon as its seat is begun. The list carries null
+     * entries for the rows refused before any effect, in row order. */
+    private static List<WindowSlot> beginControlledRows(SharedRuntime runtime, List<DeferredRow> rows,
+                                                        Map<DeferredRow, OwnerControlledWrite.Admission> admissions,
+                                                        WorkAccount account, int begin, int end) {
+        List<io.izzel.arclight.common.prts.kernel.commit.CommitTicket.ReserveRequest> requests =
+            new ArrayList<>(end - begin);
+        for (int index = begin; index < end; index++) {
+            DeferredRow row = rows.get(index);
+            StageCounters.note("ownerBatchBody");
+            requests.add(admissions.get(row).request());
+        }
+        io.izzel.arclight.common.prts.kernel.commit.CommitController controller =
+            admissions.get(rows.get(begin)).controller();
+        long controlStartedAt = System.nanoTime();
+        boolean sameController = true;
+        for (int index = begin + 1; index < end; index++) {
+            if (admissions.get(rows.get(index)).controller() != controller) {
+                sameController = false;
+                break;
+            }
+        }
+        List<io.izzel.arclight.common.prts.kernel.commit.CommitController.BeginResult> begins;
+        if (sameController) {
+            begins = controller.beginControlBatch(requests);
+        } else {
+            begins = new ArrayList<>(end - begin);
+            for (int index = begin; index < end; index++) {
+                OwnerControlledWrite.Admission admission = admissions.get(rows.get(index));
+                begins.add(admission.controller().beginControl(admission.request()));
+            }
+        }
+        long controlNanos = System.nanoTime() - controlStartedAt;
+        List<WindowSlot> slots = new ArrayList<>(end - begin);
+        for (int index = begin; index < end; index++) {
+            DeferredRow row = rows.get(index);
+            OwnerControlledWrite.Admission admission = admissions.get(row);
+            io.izzel.arclight.common.prts.kernel.commit.CommitController.BeginResult result =
+                begins.get(index - begin);
+            if (!result.admitted()) {
+                noteBeginRefusal(row, result);
+                slots.add(null);
+                continue;
+            }
+            slots.add(dispatchControlledRow(runtime, row, admission, result.ticket(),
+                index == begin ? controlNanos : 0L, account));
+        }
+        return slots;
+    }
+
+    static void noteBeginRefusal(DeferredRow row,
+            io.izzel.arclight.common.prts.kernel.commit.CommitController.BeginResult begin) {
+        if (trace()) {
+            System.out.println("[PRTS] controlled-begin-refused code=" + begin.code()
+                + " diag=" + begin.diagnostic());
+        }
+        if (begin.code() == io.izzel.arclight.common.prts.kernel.codes.RejectCode
+            .QUEUE_CAP_EXCEEDED) {
+            OwnerScale.noteRefusedCapacity();
+        }
+        notePreEffectRefusal(row);
+    }
+
+    /** Takes the worker dispatch of one begun row; null means the row was refused before any effect
+     * and already counted. The owner thread owns every terminal of a returned record until it hands
+     * the record to {@link #completeControlledExecution}. */
+    private static WindowSlot dispatchControlledRow(SharedRuntime runtime, DeferredRow row,
+                                                    OwnerControlledWrite.Admission admission,
+                                                    io.izzel.arclight.common.prts.kernel.commit.CommitTicket ticket,
+                                                    long controlNanos, WorkAccount account) {
+        io.izzel.arclight.common.prts.kernel.commit.CommitController controller =
+            admission.controller();
         WorkerPool pool = runtime.pool();
         if (pool == null || !pool.accepting()) {
             abandonPreEffect(ticket, controller, "pool-unavailable");
@@ -451,26 +1471,29 @@ public final class ServerThreadOwnerPhase {
             return null;
         }
         OwnerControlledExecution record = new OwnerControlledExecution(row, admission, ticket);
-        String worldId = row.level().dimension().location().toString();
+        // The coordinator pre-binds the prefix collector to this ticket's exact effect slot before
+        // the body runs; the body then only grows that slot through the store's own monitor.
+        record.bindPoiCapacity();
+        String worldId = dimensionKey(row.level());
         String bodyKey = "entity-control:" + ticket.ticketId() + ":body";
         long bodyId = 1L;
-        io.izzel.arclight.common.prts.kernel.jobs.JobGraph graph =
-            new io.izzel.arclight.common.prts.kernel.jobs.JobGraph(1L, 0L, 0L,
-                List.of(new io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node(bodyId,
-                    bodyKey, bodyId, worldId, bodyKey, 0, List.of(), List.of(), 0, "", "",
-                    List.of(), List.of(), List.of(),
-                    io.izzel.arclight.common.prts.kernel.shares.ShareClass.ENTITY,
-                    io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.SiteClass.PARALLEL,
-                    0, 1, false, 0)),
-                List.of(bodyId), List.of(bodyId), List.of(), 1, 0);
-        Map<String, Runnable> bodies = new java.util.LinkedHashMap<>();
-        bodies.put(bodyKey, () -> runControlledWorkerBody(record));
+        io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node node =
+            new io.izzel.arclight.common.prts.kernel.jobs.JobGraph.Node(bodyId,
+                bodyKey, bodyId, worldId, bodyKey, 0, List.of(), List.of(), 0, "", "",
+                List.of(), List.of(), List.of(),
+                io.izzel.arclight.common.prts.kernel.shares.ShareClass.ENTITY,
+                io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration.SiteClass.PARALLEL,
+                0, 1, false, ticket.position(), row.phase().tick);
         OwnerControlledExecution.waiting(record);
         long dispatchStartedAt = System.nanoTime();
-        io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor.Execution execution;
+        WorkerPool.GenericHandle handle;
         try {
-            execution = new io.izzel.arclight.common.prts.kernel.generic.GenericJobExecutor(
-                pool, null, null, account).executeCohort(graph, bodies);
+            var executor = runtime.executor();
+            if (executor == null) {
+                throw new IllegalStateException("the shared owner executor is unavailable");
+            }
+            handle = executor.executeSingle(node, row.phase().tick,
+                ticket.planSequence(), () -> runControlledWorkerBody(record));
         } catch (RuntimeException | Error rejected) {
             OwnerControlledExecution.doneWaiting();
             record.endOwnerWait();
@@ -484,8 +1507,7 @@ public final class ServerThreadOwnerPhase {
             return null;
         }
         long dispatchNanos = System.nanoTime() - dispatchStartedAt;
-        record.cohort = execution.cohort();
-        record.handle = execution.cohort().handle(bodyKey);
+        record.handle = handle;
         if (record.handle == null) {
             OwnerControlledExecution.doneWaiting();
             record.endOwnerWait();
@@ -495,6 +1517,7 @@ public final class ServerThreadOwnerPhase {
             return null;
         }
         OwnerControlledExecution.register(record);
+        traceTicket(row, ticket);
         long deadline = System.nanoTime()
             + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
         return new WindowSlot(record, row, deadline, controlNanos, dispatchNanos);
@@ -517,13 +1540,14 @@ public final class ServerThreadOwnerPhase {
         // thread first so the workers only read the table while they run.
         for (DeferredRow row : rows) {
             if (row.level().getRandom() instanceof OwnerSharedRandomSource shared) {
-                shared.prepareOwnerRow(row.level(), row.mob(), "entity");
+                shared.prepareOwnerRow(row.level(), row.entity(), "entity");
             }
         }
         LevelPhase phase = rows.get(0).phase();
         int executedBefore = phase.executed;
         MinecraftServer server = rows.get(0).level().getServer();
         java.util.ArrayDeque<WindowSlot> inFlight = new java.util.ArrayDeque<>(window);
+        List<OwnerControlledExecution> finishBatch = new ArrayList<>();
         long pumpNanos = 0L;
         long readPumpNanos = 0L;
         long eventPumpNanos = 0L;
@@ -540,79 +1564,131 @@ public final class ServerThreadOwnerPhase {
         int parallelBodies = 0;
         int parallelWaits = 0;
         boolean faulted = false;
-        while (finished < count) {
-            while (begun < count && inFlight.size() < window) {
-                DeferredRow row = rows.get(begun);
-                StageCounters.note("ownerBatchBody");
-                long beginStartedAt = System.nanoTime();
-                WindowSlot slot = beginControlledRow(runtime, row, admissions.get(row), account);
-                beginNanos += System.nanoTime() - beginStartedAt;
-                if (slot != null) {
-                    controlNanos += slot.controlNanos();
-                    dispatchNanos += slot.dispatchNanos();
+        int batchGroup = Math.min(64, Math.max(1, window));
+        int finishBatchCap = Math.min(64, Math.max(32, window));
+        try {
+            while (finished < count) {
+                int room = window - inFlight.size();
+                int group = Math.min(room, batchGroup);
+                boolean fill = begun < count && room > 0 && (group >= batchGroup
+                    || inFlight.isEmpty() || begun + group >= count);
+                if (fill) {
+                    int end = Math.min(count, begun + Math.max(1, group));
+                    long beginStartedAt = System.nanoTime();
+                    List<WindowSlot> slots = beginControlledRows(runtime, rows, admissions, account,
+                        begun, end);
+                    beginNanos += System.nanoTime() - beginStartedAt;
+                    for (WindowSlot slot : slots) {
+                        if (slot == null) {
+                            faulted = true;
+                            continue;
+                        }
+                        controlNanos += slot.controlNanos();
+                        dispatchNanos += slot.dispatchNanos();
+                        // The window owns this terminal from here: a worker that ends after its batch
+                        // left must not write it, because only the seat order may write one.
+                        OwnerControlledExecution.doneWaiting();
+                        if (!inFlight.isEmpty()) {
+                            parallelBodies++;
+                        }
+                        inFlight.addLast(slot);
+                    }
+                    begun = end;
                 }
-                begun++;
-                if (slot == null) {
-                    faulted = true;
+                WindowSlot head = inFlight.peekFirst();
+                if (head == null) {
+                    if (begun >= count) {
+                        // Every row was refused before any effect: there is no terminal left to write.
+                        break;
+                    }
                     continue;
                 }
-                // The window owns this terminal from here: a worker that ends after its batch left
-                // must not write it, because only the seat order may write one.
-                OwnerControlledExecution.doneWaiting();
-                if (!inFlight.isEmpty()) {
-                    parallelBodies++;
+                OwnerControlledExecution record = head.record();
+                long waitStartedAt = System.nanoTime();
+                while (!record.handle.future().isDone()) {
+                    // Keep workers fed if a slow head leaves room in the window before blocking on it.
+                    int waitRoom = window - inFlight.size();
+                    if (begun < count && waitRoom > 0
+                        && (waitRoom >= batchGroup || begun + waitRoom >= count)) {
+                        int waitEnd = Math.min(count, begun + Math.min(waitRoom, batchGroup));
+                        long refillStart = System.nanoTime();
+                        List<WindowSlot> refillSlots = beginControlledRows(runtime, rows, admissions,
+                            account, begun, waitEnd);
+                        long refillElapsed = System.nanoTime() - refillStart;
+                        beginNanos += refillElapsed;
+                        waitStartedAt += refillElapsed;
+                        for (WindowSlot slot : refillSlots) {
+                            if (slot == null) {
+                                faulted = true;
+                                continue;
+                            }
+                            controlNanos += slot.controlNanos();
+                            dispatchNanos += slot.dispatchNanos();
+                            OwnerControlledExecution.doneWaiting();
+                            parallelBodies++;
+                            inFlight.addLast(slot);
+                        }
+                        begun = waitEnd;
+                        continue;
+                    }
+                    long pumpStartedAt = System.nanoTime();
+                    long readStartedAt = System.nanoTime();
+                    readServed += OwnerReadDemand.service() ? 1L : 0L;
+                    readCalls++;
+                    long readEndedAt = System.nanoTime();
+                    OwnerHostEventDispatch.service();
+                    long eventEndedAt = System.nanoTime();
+                    drainHostQueue(server);
+                    long drainEndedAt = System.nanoTime();
+                    readPumpNanos += readEndedAt - readStartedAt;
+                    eventPumpNanos += eventEndedAt - readEndedAt;
+                    drainPumpNanos += drainEndedAt - eventEndedAt;
+                    pumpNanos += drainEndedAt - pumpStartedAt;
+                    parallelWaits++;
+                    if (System.nanoTime() > head.deadlineNanos()) {
+                        record.witness.cancel();
+                        head.row().phase().terminal++;
+                        throw new IllegalStateException(
+                            "controlled entity write did not answer before its deadline");
+                    }
+                    Thread.yield();
                 }
-                inFlight.addLast(slot);
-            }
-            WindowSlot head = inFlight.peekFirst();
-            if (head == null) {
-                if (begun >= count) {
-                    // Every row was refused before any effect: there is no terminal left to write.
-                    break;
+                waitNanos += System.nanoTime() - waitStartedAt;
+                // Drain every consecutive completed head in seat order into one batch settlement.
+                while (finishBatch.size() < finishBatchCap) {
+                    WindowSlot ready = inFlight.peekFirst();
+                    if (ready == null || !ready.record().handle.future().isDone()) {
+                        break;
+                    }
+                    inFlight.removeFirst();
+                    finishBatch.add(ready.record());
                 }
-                continue;
-            }
-            OwnerControlledExecution record = head.record();
-            long waitStartedAt = System.nanoTime();
-            while (!record.handle.future().isDone()) {
-                long pumpStartedAt = System.nanoTime();
-                long readStartedAt = System.nanoTime();
-                readServed += OwnerReadDemand.service() ? 1L : 0L;
-                readCalls++;
-                long readEndedAt = System.nanoTime();
-                OwnerHostEventDispatch.service();
-                long eventEndedAt = System.nanoTime();
-                drainHostQueue(server);
-                long drainEndedAt = System.nanoTime();
-                readPumpNanos += readEndedAt - readStartedAt;
-                eventPumpNanos += eventEndedAt - readEndedAt;
-                drainPumpNanos += drainEndedAt - eventEndedAt;
-                pumpNanos += drainEndedAt - pumpStartedAt;
-                parallelWaits++;
-                if (System.nanoTime() > head.deadlineNanos()) {
-                    record.witness.cancel();
-                    head.row().phase().terminal++;
-                    throw new IllegalStateException(
-                        "controlled entity write did not answer before its deadline");
+                long finishStartedAt = System.nanoTime();
+                if (finishBatch.size() == 1) {
+                    if (!completeControlledExecution(finishBatch.get(0), true)) {
+                        faulted = true;
+                    }
+                } else {
+                    if (!completeControlledExecutionBatch(finishBatch, true)) {
+                        faulted = true;
+                    }
                 }
-                Thread.yield();
+                finishNanos += System.nanoTime() - finishStartedAt;
+                finished += finishBatch.size();
+                finishBatch.clear();
             }
-            waitNanos += System.nanoTime() - waitStartedAt;
-            inFlight.removeFirst();
-            long finishStartedAt = System.nanoTime();
-            if (!completeControlledExecution(record, true)) {
-                faulted = true;
-            }
-            finishNanos += System.nanoTime() - finishStartedAt;
-            finished++;
+        } finally {
+            OwnerControlledExecution.handOverPending(rows);
         }
-        System.out.println(OwnerScale.evidence(count, phase.selected,
-            phase.executed - executedBefore, phase.compat, window, begun, parallelBodies,
-            parallelWaits, pumpNanos, beginNanos, controlNanos, dispatchNanos, waitNanos,
-            finishNanos, System.nanoTime() - startedAt));
-        System.out.println("[PRTS] owner-pump readNanos=" + readPumpNanos + " eventNanos="
-            + eventPumpNanos + " drainNanos=" + drainPumpNanos + " readCalls=" + readCalls
-            + " readServed=" + readServed);
+        if (trace()) {
+            System.out.println(OwnerScale.evidence(count, phase.selected,
+                phase.executed - executedBefore, phase.compat, window, begun, parallelBodies,
+                parallelWaits, pumpNanos, beginNanos, controlNanos, dispatchNanos, waitNanos,
+                finishNanos, System.nanoTime() - startedAt));
+            System.out.println("[PRTS] owner-pump readNanos=" + readPumpNanos + " eventNanos="
+                + eventPumpNanos + " drainNanos=" + drainPumpNanos + " readCalls=" + readCalls
+                + " readServed=" + readServed);
+        }
         return faulted;
     }
 
@@ -628,6 +1704,8 @@ public final class ServerThreadOwnerPhase {
         if (row != null) {
             row.phase().terminal++;
             RestOwnerWiring.noteSkip();
+            traceHostSkip(row.phase(), row.entity());
+            disposeSeat(row.level(), row.entity(), "terminal");
         }
         return false;
     }
@@ -641,15 +1719,65 @@ public final class ServerThreadOwnerPhase {
         long commitStartedAt = System.nanoTime();
         try {
             return completeControlledExecution0(record, replay);
+        } catch (RuntimeException | Error failure) {
+            if (record.cleanupFailure != failure) {
+                record.cleanupFailure = firstFailure(record.cleanupFailure, failure);
+            }
+            // A settlement that failed after the body may have written leaves the publication
+            // right in place: keep it as an isolation, never silently drop it.
+            isolatePublishingRight(record, failure);
+            throw failure;
         } finally {
             io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
                 .noteOwnerCommitNanos(System.nanoTime() - commitStartedAt);
         }
     }
 
+    /** Transfers the ordinary row's retained publication right into an explicit isolation after a
+     * failed settlement. Native rows settle their own lease, so only an owner-settled row moves. */
+    private static void isolatePublishingRight(OwnerControlledExecution record, Throwable failure) {
+        if (record == null || !record.ownerSettlesPublishing) {
+            return;
+        }
+        record.ownerSettlesPublishing = false;
+        OwnerBodyLease lease = record.publishingLease;
+        record.publishingLease = null;
+        if (lease == null) {
+            return;
+        }
+        record.retainedLease = lease;
+        try {
+            lease.isolate();
+        } catch (RuntimeException | Error isolationFailure) {
+            if (isolationFailure != failure) {
+                failure.addSuppressed(isolationFailure);
+            }
+        }
+    }
+
+    private static void bindReplay(OwnerControlledExecution record) {
+        OwnerBodyLease lease = record.publishingLease;
+        if (lease != null) {
+            lease.bindForReplay();
+        }
+    }
+
+    private static void unbindReplay(OwnerControlledExecution record) {
+        OwnerBodyLease lease = record.publishingLease;
+        if (lease != null) {
+            lease.unbindForReplay();
+        }
+    }
+
     private static boolean completeControlledExecution0(OwnerControlledExecution record, boolean replay) {
-        if (record == null || record.stage == OwnerControlledExecution.Stage.OWNER_DONE
-            || record.stage == OwnerControlledExecution.Stage.ABANDONED) {
+        if (record == null || record.stage == OwnerControlledExecution.Stage.ABANDONED) {
+            return true;
+        }
+        if (record.stage == OwnerControlledExecution.Stage.OWNER_DONE) {
+            if (record.cleanupFailure != null) {
+                throw new IllegalStateException("controlled entity publication remains unresolved",
+                    record.cleanupFailure);
+            }
             return true;
         }
         io.izzel.arclight.common.prts.kernel.commit.CommitController controller = record.controller();
@@ -660,6 +1788,17 @@ public final class ServerThreadOwnerPhase {
             if (!record.witness.effectPossible() && cleanupFailure == null) {
                 if (controller.abandonControl(record.ticket, "body-not-entered")) {
                     record.stage = OwnerControlledExecution.Stage.ABANDONED;
+                    // The body never took its effect, so its retained right is released here; a
+                    // refused release must not hide the native cause that ended the body.
+                    try {
+                        record.settlePublishing();
+                    } catch (RuntimeException | Error settleFailure) {
+                        if (nativeFailure != null) {
+                            nativeFailure.addSuppressed(settleFailure);
+                        } else {
+                            throw settleFailure;
+                        }
+                    }
                     OwnerControlledExecution.retire(record);
                     if (nativeFailure instanceof RuntimeException runtimeFailure) {
                         throw runtimeFailure;
@@ -686,7 +1825,6 @@ public final class ServerThreadOwnerPhase {
         }
         if (result.admitted()) {
             record.stage = OwnerControlledExecution.Stage.OWNER_DONE;
-            OwnerControlledExecution.retire(record);
         }
         if (result.admitted()
             && (result.terminal() == io.izzel.arclight.common.prts.kernel.commit.CommitTicket
@@ -699,10 +1837,21 @@ public final class ServerThreadOwnerPhase {
             if (record.row != null) {
                 record.row.phase().terminal++;
                 RestOwnerWiring.noteSkip();
+                traceHostSkip(record.row.phase(), record.row.entity());
             }
-            controller.consumePublished(record.ticket);
+            if (nativeFailure != null) {
+                logTerminalFault(record, result.terminal(), nativeFailure);
+            }
+            if (record.retainedLease == null) {
+                if (!controller.consumePublished(record.ticket)) {
+                    throw new IllegalStateException("controlled entity effect could not enter the published archive");
+                }
+            }
             EntityEffectPayload.dump(record.ticket.effectRef(),
                 record.row == null ? -1L : record.row.phase().tick, record.effectRow);
+            record.sideEffects = null;
+            record.settlePublishing();
+            OwnerControlledExecution.retire(record);
             return false;
         }
         if (nativeFailure != null) {
@@ -720,13 +1869,536 @@ public final class ServerThreadOwnerPhase {
             throw new IllegalStateException("controlled entity write refused: "
                 + result.code() + " " + result.diagnostic());
         }
-        if (replay) {
-            replayDeferredRow(record.row);
+        if (record.retainedLease != null) {
+            throw new IllegalStateException("an isolated owner domain cannot publish a clean update");
         }
-        controller.consumePublished(record.ticket);
+        flushSideEffects(record);
+        if (replay) {
+            // The worker thread already detached its scope; bind the exact retained credential so
+            // the host Post's native setters borrow this token instead of minting a new right.
+            bindReplay(record);
+            try {
+                replayDeferredRow(record.row);
+            } finally {
+                unbindReplay(record);
+            }
+        }
+        if (!controller.consumePublished(record.ticket)) {
+            throw new IllegalStateException("controlled entity effect could not enter the published archive");
+        }
         EntityEffectPayload.dump(record.ticket.effectRef(),
             record.row == null ? -1L : record.row.phase().tick, record.effectRow);
+        // The effect is now archived; only here is the publication right released.
+        record.settlePublishing();
+        OwnerControlledExecution.retire(record);
         return true;
+    }
+
+    private static void flushSideEffects(OwnerControlledExecution record) {
+        OwnerWorkerSideEffects fx = record.sideEffects;
+        if (fx != null) {
+            record.sideEffects = null;
+            fx.flushOnServerThread();
+        }
+    }
+
+    private static void logTerminalFault(OwnerControlledExecution record,
+                                         io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Terminal terminal,
+                                         Throwable failure) {
+        StackTraceElement[] frames = failure.getStackTrace();
+        StringBuilder top = new StringBuilder();
+        int limit = Math.min(8, frames.length);
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) {
+                top.append(" <- ");
+            }
+            top.append(frames[i].getClassName()).append('#').append(frames[i].getMethodName())
+                .append(':').append(frames[i].getLineNumber());
+        }
+        String entity = record.row == null || record.row.entity() == null
+            ? "none" : record.row.entity().getClass().getSimpleName() + "#" + record.row.entity().getId();
+        System.out.println("[PRTS] owner-terminal-fault terminal=" + terminal + " entity=" + entity
+            + " isolated=" + (record.retainedLease != null) + " cause=" + failure.getClass().getName()
+            + ": " + failure.getMessage() + " at=" + top);
+    }
+
+    /** Writes the terminals of one clean run in seat order with one controller call. A run with any
+     * unfinished, failing or abandoned row falls back to the one-row path, so fault semantics do not
+     * change with the batch. */
+    static boolean completeControlledExecutionBatch(
+            List<OwnerControlledExecution> records, boolean replay) {
+        int count = records.size();
+        if (count == 0) {
+            return true;
+        }
+        io.izzel.arclight.common.prts.kernel.commit.CommitController controller =
+            records.get(0).controller();
+        long commitStartedAt = System.nanoTime();
+        java.util.function.BooleanSupplier soloCheck = soloPostCheck;
+        java.util.function.IntConsumer soloRecorder = soloPostBatchRecorder;
+        boolean soloPostFast = replay && postReplay != null && soloCheck != null
+            && soloRecorder != null
+            && !io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED
+            && soloCheck.getAsBoolean();
+        boolean poiEnabled = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+            .EntityTickOwnership.poiEnabled();
+        boolean traceOn = UpdateIdentityTrace.on();
+        boolean dumpOn = EntityEffectPayload.dumpEnabled();
+        boolean allPublishedOutcome = count > 1;
+        boolean allNoPortal = soloPostFast && !poiEnabled && !traceOn && !dumpOn;
+        boolean borrowedLists = false;
+        ArrayList<io.izzel.arclight.common.prts.kernel.commit.CommitTicket> finishTickets = null;
+        ArrayList<io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Outcome> finishOutcomes = null;
+        if (allPublishedOutcome) {
+            if (!finishListsInUse) {
+                finishListsInUse = true;
+                borrowedLists = true;
+                finishTickets = REUSED_FINISH_TICKETS;
+                finishOutcomes = REUSED_FINISH_OUTCOMES;
+                finishTickets.clear();
+                finishOutcomes.clear();
+                finishTickets.ensureCapacity(count);
+                finishOutcomes.ensureCapacity(count);
+            } else {
+                finishTickets = new ArrayList<>(count);
+                finishOutcomes = new ArrayList<>(count);
+            }
+        }
+        try {
+            for (int i = 0; i < count; i++) {
+                OwnerControlledExecution record = records.get(i);
+                io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Outcome out = record.outcome;
+                if (record.controller() != controller || out == null
+                    || record.bodyFailure != null || record.cleanupFailure != null
+                    || record.stage == OwnerControlledExecution.Stage.OWNER_DONE
+                    || record.stage == OwnerControlledExecution.Stage.ABANDONED) {
+                    boolean answered = true;
+                    Throwable rowFailure = null;
+                    for (int r = 0; r < count; r++) {
+                        try {
+                            if (!completeControlledExecution(records.get(r), replay)) {
+                                answered = false;
+                            }
+                        } catch (RuntimeException | Error failure) {
+                            if (rowFailure == null) {
+                                rowFailure = failure;
+                            } else if (rowFailure != failure) {
+                                rowFailure.addSuppressed(failure);
+                            }
+                            answered = false;
+                        }
+                    }
+                    if (rowFailure instanceof RuntimeException runtimeFailure) {
+                        throw runtimeFailure;
+                    }
+                    if (rowFailure instanceof Error errorFailure) {
+                        throw errorFailure;
+                    }
+                    return answered;
+                }
+                if (allPublishedOutcome) {
+                    if (out.terminal()
+                        != io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Terminal.PUBLISHED) {
+                        allPublishedOutcome = false;
+                    } else {
+                        if (allNoPortal) {
+                            boolean portal = record.entityClass != null
+                                ? record.hasPortal : record.row.entity().portalProcess != null;
+                            if (portal) {
+                                allNoPortal = false;
+                            }
+                        }
+                        finishTickets.add(record.ticket);
+                        finishOutcomes.add(out);
+                    }
+                }
+            }
+            boolean canFuseConsume = allPublishedOutcome && allNoPortal;
+            boolean fastAllPublished = allPublishedOutcome
+                && controller.finishControlBatchPublished(finishTickets, finishOutcomes,
+                    canFuseConsume);
+            List<io.izzel.arclight.common.prts.kernel.commit.CommitController.SubmitResult> results = null;
+            if (!fastAllPublished) {
+                canFuseConsume = false;
+                List<io.izzel.arclight.common.prts.kernel.commit.CommitController.Finish> finishes =
+                    new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    OwnerControlledExecution record = records.get(i);
+                    finishes.add(new io.izzel.arclight.common.prts.kernel.commit.CommitController.Finish(
+                        record.ticket, record.outcome));
+                }
+                results = controller.finishControlBatch(finishes);
+            }
+            io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+                .noteOwnerCommitNanos(System.nanoTime() - commitStartedAt);
+            boolean answered = true;
+            Throwable settlementFailure = null;
+            int replayedCount = 0;
+            Class<?> lastSkippedClass = null;
+            int lastSkippedCount = 0;
+            if (fastAllPublished && canFuseConsume) {
+                LevelPhase firstPhase = records.get(0).row.phase();
+                FastEntityIdSet expSet = firstPhase.expectedPostRows;
+                FastEntityIdSet seenSet = firstPhase.postSeenRows;
+                int firstPhaseReplayed = 0;
+                int firstPhaseSeen = 0;
+                int firstPhaseDup = 0;
+                boolean anySettleFailure = false;
+                for (int index = 0; index < count; index++) {
+                    OwnerControlledExecution record = records.get(index);
+                    record.stage = OwnerControlledExecution.Stage.OWNER_DONE;
+                    DeferredRow row = record.row;
+                    Class<?> entityClass = record.entityClass;
+                    int id;
+                    if (entityClass != null) {
+                        id = record.entityId;
+                    } else {
+                        net.minecraft.world.entity.Entity entity = row.entity();
+                        id = entity.getId();
+                        entityClass = entity.getClass();
+                    }
+                    if (row.phase() == firstPhase) {
+                        expSet.add(id);
+                        if (seenSet.add(id)) {
+                            firstPhaseSeen++;
+                        } else {
+                            firstPhaseDup++;
+                        }
+                        firstPhaseReplayed++;
+                    } else {
+                        LevelPhase other = row.phase();
+                        other.executed++;
+                        other.walkExecuted++;
+                        other.expectedPostRows.add(id);
+                        if (other.postSeenRows.add(id)) {
+                            other.postSeen++;
+                        } else {
+                            other.postDuplicate++;
+                        }
+                    }
+                    if (entityClass == lastSkippedClass) {
+                        lastSkippedCount++;
+                    } else {
+                        if (lastSkippedCount > 0) {
+                            io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+                                .TakeoverWhitelist.noteOwnerSkippedBatch(
+                                    lastSkippedClass, lastSkippedCount);
+                        }
+                        lastSkippedClass = entityClass;
+                        lastSkippedCount = 1;
+                    }
+                    if (record.ownerSettlesPublishing) {
+                        try {
+                            flushSideEffects(record);
+                            record.settlePublishing();
+                        } catch (RuntimeException | Error failure) {
+                            anySettleFailure = true;
+                            if (record.cleanupFailure != failure) {
+                                record.cleanupFailure = firstFailure(record.cleanupFailure, failure);
+                            }
+                            isolatePublishingRight(record, failure);
+                            if (settlementFailure == null) {
+                                settlementFailure = failure;
+                            } else if (settlementFailure != failure) {
+                                settlementFailure.addSuppressed(failure);
+                            }
+                            answered = false;
+                        }
+                    }
+                }
+                if (firstPhaseReplayed > 0) {
+                    firstPhase.executed += firstPhaseReplayed;
+                    firstPhase.walkExecuted += firstPhaseReplayed;
+                    firstPhase.postSeen += firstPhaseSeen;
+                    firstPhase.postDuplicate += firstPhaseDup;
+                }
+                if (lastSkippedCount > 0) {
+                    io.izzel.arclight.common.prts.kernel.domain.entity.ownership.TakeoverWhitelist
+                        .noteOwnerSkippedBatch(lastSkippedClass, lastSkippedCount);
+                }
+                soloRecorder.accept(count);
+                RestOwnerWiring.noteSkips(count);
+                io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+                    .noteOwnerSkips(count);
+                if (!anySettleFailure) {
+                    OwnerControlledExecution.retireBatch(records);
+                } else {
+                    for (int i = 0; i < count; i++) {
+                        OwnerControlledExecution.retire(records.get(i));
+                    }
+                }
+                if (settlementFailure instanceof RuntimeException runtimeFailure) {
+                    throw runtimeFailure;
+                }
+                if (settlementFailure instanceof Error errorFailure) {
+                    throw errorFailure;
+                }
+                return answered;
+            }
+            List<OwnerControlledExecution> toConsumeRecords;
+            List<io.izzel.arclight.common.prts.kernel.commit.CommitTicket> toConsumeTickets;
+            if (fastAllPublished && soloPostFast && !poiEnabled && !traceOn) {
+            LevelPhase firstPhase = records.get(0).row.phase();
+            FastEntityIdSet expSet = firstPhase.expectedPostRows;
+            FastEntityIdSet seenSet = firstPhase.postSeenRows;
+            int firstPhaseReplayed = 0;
+            int firstPhaseSeen = 0;
+            int firstPhaseDup = 0;
+            boolean anyPortalOrError = false;
+            for (int index = 0; index < count; index++) {
+                OwnerControlledExecution record = records.get(index);
+                record.stage = OwnerControlledExecution.Stage.OWNER_DONE;
+                DeferredRow row = record.row;
+                net.minecraft.world.entity.Entity entity = row.entity();
+                if (entity.portalProcess != null) {
+                    anyPortalOrError = true;
+                    break;
+                }
+                int id = entity.getId();
+                if (row.phase() == firstPhase) {
+                    expSet.add(id);
+                    if (seenSet.add(id)) {
+                        firstPhaseSeen++;
+                    } else {
+                        firstPhaseDup++;
+                    }
+                    firstPhaseReplayed++;
+                } else {
+                    LevelPhase other = row.phase();
+                    other.executed++;
+                    other.walkExecuted++;
+                    other.expectedPostRows.add(id);
+                    if (other.postSeenRows.add(id)) {
+                        other.postSeen++;
+                    } else {
+                        other.postDuplicate++;
+                    }
+                }
+                replayedCount++;
+                flushSideEffects(record);
+                Class<?> entityClass = entity.getClass();
+                if (entityClass == lastSkippedClass) {
+                    lastSkippedCount++;
+                } else {
+                    if (lastSkippedCount > 0) {
+                        io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+                            .TakeoverWhitelist.noteOwnerSkippedBatch(
+                                lastSkippedClass, lastSkippedCount);
+                    }
+                    lastSkippedClass = entityClass;
+                    lastSkippedCount = 1;
+                }
+            }
+            if (firstPhaseReplayed > 0) {
+                firstPhase.executed += firstPhaseReplayed;
+                firstPhase.walkExecuted += firstPhaseReplayed;
+                firstPhase.postSeen += firstPhaseSeen;
+                firstPhase.postDuplicate += firstPhaseDup;
+            }
+            if (!anyPortalOrError) {
+                toConsumeRecords = records;
+                toConsumeTickets = finishTickets;
+            } else {
+                toConsumeRecords = new ArrayList<>(count);
+                toConsumeTickets = new ArrayList<>(count);
+                for (int i = 0; i < replayedCount; i++) {
+                    OwnerControlledExecution doneRec = records.get(i);
+                    toConsumeRecords.add(doneRec);
+                    toConsumeTickets.add(doneRec.ticket);
+                }
+                for (int index = replayedCount; index < count; index++) {
+                    OwnerControlledExecution record = records.get(index);
+                    try {
+                        record.stage = OwnerControlledExecution.Stage.OWNER_DONE;
+                        boolean hasPortal = record.row.entity().portalProcess != null;
+                        if (hasPortal) {
+                            bindReplay(record);
+                        }
+                        try {
+                            replayDeferredRowSoloFast(record.row, false, hasPortal, false);
+                            replayedCount++;
+                            Class<?> entityClass = record.row.entity().getClass();
+                            if (entityClass == lastSkippedClass) {
+                                lastSkippedCount++;
+                            } else {
+                                if (lastSkippedCount > 0) {
+                                    io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+                                        .TakeoverWhitelist.noteOwnerSkippedBatch(
+                                            lastSkippedClass, lastSkippedCount);
+                                }
+                                lastSkippedClass = entityClass;
+                                lastSkippedCount = 1;
+                            }
+                        } finally {
+                            if (hasPortal) {
+                                unbindReplay(record);
+                            }
+                        }
+                        toConsumeRecords.add(record);
+                        toConsumeTickets.add(record.ticket);
+                    } catch (RuntimeException | Error failure) {
+                        if (record.cleanupFailure != failure) {
+                            record.cleanupFailure = firstFailure(record.cleanupFailure, failure);
+                        }
+                        isolatePublishingRight(record, failure);
+                        if (settlementFailure == null) {
+                            settlementFailure = failure;
+                        } else if (settlementFailure != failure) {
+                            settlementFailure.addSuppressed(failure);
+                        }
+                        answered = false;
+                    }
+                }
+            }
+        } else {
+        toConsumeRecords = new ArrayList<>(count);
+        toConsumeTickets = new ArrayList<>(count);
+        for (int index = 0; index < count; index++) {
+            OwnerControlledExecution record = records.get(index);
+            // One record's settlement failure must not strand the later terminals: every record is
+            // still archived/isolated and retired, and the first failure travels out afterwards.
+            try {
+                if (fastAllPublished) {
+                    record.stage = OwnerControlledExecution.Stage.OWNER_DONE;
+                } else {
+                    io.izzel.arclight.common.prts.kernel.commit.CommitController.SubmitResult result =
+                        results.get(index);
+                    if (result.admitted()) {
+                        record.stage = OwnerControlledExecution.Stage.OWNER_DONE;
+                    }
+                    if (result.admitted() && (result.terminal()
+                        == io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Terminal.FAILED
+                        || result.terminal()
+                        == io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Terminal.PARTIAL)) {
+                        if (record.row != null) {
+                            record.row.phase().terminal++;
+                            RestOwnerWiring.noteSkip();
+                            traceHostSkip(record.row.phase(), record.row.entity());
+                        }
+                        toConsumeRecords.add(record);
+                        toConsumeTickets.add(record.ticket);
+                        record.sideEffects = null;
+                        answered = false;
+                        continue;
+                    }
+                    if (!result.admitted() || result.terminal()
+                        != io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Terminal.PUBLISHED) {
+                        throw new IllegalStateException("controlled entity write refused: "
+                            + result.code() + " " + result.diagnostic());
+                    }
+                }
+                flushSideEffects(record);
+                if (replay) {
+                    boolean hasPortal = record.row.entity().portalProcess != null;
+                    boolean skipBind = soloPostFast && !hasPortal;
+                    if (!skipBind) {
+                        bindReplay(record);
+                    }
+                    try {
+                        if (soloPostFast) {
+                            replayDeferredRowSoloFast(record.row, poiEnabled, hasPortal, traceOn);
+                        } else {
+                            replayDeferredRow(record.row, true);
+                        }
+                        replayedCount++;
+                        Class<?> entityClass = record.row.entity().getClass();
+                        if (entityClass == lastSkippedClass) {
+                            lastSkippedCount++;
+                        } else {
+                            if (lastSkippedCount > 0) {
+                                io.izzel.arclight.common.prts.kernel.domain.entity.ownership
+                                    .TakeoverWhitelist.noteOwnerSkippedBatch(
+                                        lastSkippedClass, lastSkippedCount);
+                            }
+                            lastSkippedClass = entityClass;
+                            lastSkippedCount = 1;
+                        }
+                    } finally {
+                        if (!skipBind) {
+                            unbindReplay(record);
+                        }
+                    }
+                }
+                toConsumeRecords.add(record);
+                toConsumeTickets.add(record.ticket);
+            } catch (RuntimeException | Error failure) {
+                if (record.cleanupFailure != failure) {
+                    record.cleanupFailure = firstFailure(record.cleanupFailure, failure);
+                }
+                isolatePublishingRight(record, failure);
+                if (settlementFailure == null) {
+                    settlementFailure = failure;
+                } else if (settlementFailure != failure) {
+                    settlementFailure.addSuppressed(failure);
+                }
+                answered = false;
+            }
+        }
+        }
+        if (lastSkippedCount > 0) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.ownership.TakeoverWhitelist
+                .noteOwnerSkippedBatch(lastSkippedClass, lastSkippedCount);
+        }
+        if (replayedCount > 0) {
+            if (soloPostFast) {
+                soloRecorder.accept(replayedCount);
+            }
+            RestOwnerWiring.noteSkips(replayedCount);
+            io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+                .noteOwnerSkips(replayedCount);
+        }
+        if (!toConsumeTickets.isEmpty()) {
+            boolean[] consumed = controller.consumePublishedBatch(toConsumeTickets);
+            int consumeLen = toConsumeRecords.size();
+            boolean anyFailure = false;
+            for (int i = 0; i < consumeLen; i++) {
+                OwnerControlledExecution record = toConsumeRecords.get(i);
+                try {
+                    if (!consumed[i]) {
+                        throw new IllegalStateException(
+                            "controlled entity effect could not enter the published archive");
+                    }
+                    if (dumpOn) {
+                        EntityEffectPayload.dump(record.ticket.effectRef(),
+                            record.row == null ? -1L : record.row.phase().tick, record.effectRow);
+                    }
+                    record.settlePublishing();
+                } catch (RuntimeException | Error failure) {
+                    anyFailure = true;
+                    if (record.cleanupFailure != failure) {
+                        record.cleanupFailure = firstFailure(record.cleanupFailure, failure);
+                    }
+                    isolatePublishingRight(record, failure);
+                    if (settlementFailure == null) {
+                        settlementFailure = failure;
+                    } else if (settlementFailure != failure) {
+                        settlementFailure.addSuppressed(failure);
+                    }
+                    answered = false;
+                }
+            }
+            if (!anyFailure) {
+                OwnerControlledExecution.retireBatch(toConsumeRecords);
+            } else {
+                for (int i = 0; i < consumeLen; i++) {
+                    OwnerControlledExecution.retire(toConsumeRecords.get(i));
+                }
+            }
+        }
+        if (settlementFailure instanceof RuntimeException runtimeFailure) {
+            throw runtimeFailure;
+        }
+        if (settlementFailure instanceof Error errorFailure) {
+            throw errorFailure;
+        }
+        return answered;
+        } finally {
+            if (borrowedLists) {
+                REUSED_FINISH_TICKETS.clear();
+                REUSED_FINISH_OUTCOMES.clear();
+                finishListsInUse = false;
+            }
+        }
     }
 
     private static Throwable firstFailure(Throwable body, Throwable cleanup) {
@@ -750,10 +2422,8 @@ public final class ServerThreadOwnerPhase {
             "entity-tick", rows, 0, cause);
     }
 
-    /** The permitted worker segment: ticket identity is checked before the first write, the real
-     * body's effect witness is set immediately before the action, and every acquired permit/lease/
-     * scope is released in reverse order with cleanup failures attached instead of hiding the
-     * native cause. It never reports a terminal; the owner record does that. */
+    /** Runs a ticketed body and retains its object right when an effect or cleanup leaves unknown
+     * state. Thread-local scopes always exit; the owner records the result after worker completion. */
     private static void runControlledWorkerBody(OwnerControlledExecution record) {
         OwnerBodyMarker.enter();
         try {
@@ -767,6 +2437,10 @@ public final class ServerThreadOwnerPhase {
         record.stage = OwnerControlledExecution.Stage.BODY_RUNNING;
         DeferredRow row = record.row;
         try {
+            if (record.witness.cancelled()) {
+                throw new java.util.concurrent.CancellationException(
+                    "controlled body cancelled before entry");
+            }
             io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations.Entry entry =
                 record.admission.entry();
             if (!record.ticket.batch().worldId().equals(entry.seat().worldId())
@@ -776,14 +2450,15 @@ public final class ServerThreadOwnerPhase {
                     != record.admission.published().effectRef()) {
                 throw new IllegalStateException("a worker ticket does not match its declaration");
             }
-            OwnerUnitPermit.enter(row.level().dimension().location().toString());
+            OwnerUnitPermit.enter(dimensionKey(row.level()));
         } catch (Throwable failure) {
             record.bodyFailure = failure;
             record.stage = OwnerControlledExecution.Stage.BODY_RETURNED;
-            OwnerHostEventDispatch.postOnHost(
-                () -> ServerThreadOwnerPhase.completeLateControlled(record));
+            record.scheduleLateCompletion();
             return;
         }
+        EntityEffectPayload.PoiCapacityPrefixes.Collector priorPoi =
+            EntityEffectPayload.PoiCapacityPrefixes.activate(record.poiCapacity);
         try {
             EntityUpdateProgramContext.begin(programIdentity(row.phase(), row.entity()));
             OwnerBodyLease lease = null;
@@ -792,24 +2467,28 @@ public final class ServerThreadOwnerPhase {
             Throwable cleanup = null;
             try {
                 lease = OwnerBodyLease.acquire(row.level(), row.entity(), row.phase().tick,
-                    row.hostStep());
+                    row.hostStep(), record.admission.entry().nodeKey());
                 scope = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
-                    .EntityTickOwnership.beginOwnerBodyScope(row.entity());
+                    .EntityTickOwnership.beginOwnerBodyScope(row.entity(),
+                        poiIdentity(row.phase(), row.entity()));
                 scopeStarted = true;
                 record.stage = OwnerControlledExecution.Stage.EFFECT_ENTERED;
                 record.witness.markEffectPossible();
-                OwnerRandomContext.enter(row.level(), row.mob(), "entity");
-                EntityEffectPayload.Snapshot before = EntityEffectPayload.capture(row.villagerView());
+                OwnerRandomContext.enter(row.level(), row.entity(), "entity");
+                OwnerWorkerSideEffects priorFx = OwnerWorkerSideEffects.bind(row.entity(), null);
+                EntityEffectPayload.Snapshot before = captureRow(row);
                 boolean executed;
                 try {
-                    executed = RealEntityOwnerBody.runWalkOnServer(row.level(), row.villagerView());
+                    executed = runWalkBody(row);
                 } finally {
+                    record.sideEffects = OwnerWorkerSideEffects.unbind(priorFx);
                     OwnerRandomContext.exit();
                 }
                 String result = executed ? "PUBLISHED" : "FAILED";
                 String changed = EntityEffectPayload.changedValues(before,
-                    EntityEffectPayload.capture(row.villagerView()));
-                record.effectRow = EntityEffectPayload.row(row.entity().getUUID(), result, changed);
+                    captureRow(row));
+                record.effectRow = EntityEffectPayload.row(row.entity().getUUID(), result, changed,
+                    record.poiTokens());
                 record.outcome = executed
                     ? new io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Outcome(
                         io.izzel.arclight.common.prts.kernel.commit.CommitTicket.Terminal.PUBLISHED,
@@ -821,7 +2500,7 @@ public final class ServerThreadOwnerPhase {
                 record.bodyFailure = failure;
                 if (record.effectRow == null) {
                     record.effectRow = EntityEffectPayload.row(row.entity().getUUID(), "PARTIAL",
-                        "unverified");
+                        "unverified", record.poiTokens());
                 }
             } finally {
                 OwnerBodyLease heldLease = lease;
@@ -830,13 +2509,30 @@ public final class ServerThreadOwnerPhase {
                 cleanup = OwnerControlledWorkerScope.closeSteps(null,
                     heldScopeStarted ? () -> io.izzel.arclight.common.prts.kernel.domain.entity
                         .ownership.EntityTickOwnership.endOwnerBodyScope(heldScope) : null,
-                    heldLease == null ? null : heldLease::release,
                     OwnerUnitPermit::exit);
+                boolean retain = record.witness.effectPossible()
+                    && (record.bodyFailure != null || cleanup != null);
+                cleanup = OwnerControlledWorkerScope.closeSteps(cleanup,
+                    heldLease == null ? null : () -> {
+                        if (retain) {
+                            record.retainedLease = heldLease;
+                            heldLease.isolate();
+                        } else {
+                            // A clean body keeps its installed right across the owner terminal, the
+                            // host replay and the archive. The worker only detaches its thread scope;
+                            // the owner releases it once the effect is archived, so a sweep, reset or
+                            // world incarnation change cannot invalidate an in-flight publication.
+                            record.publishingLease = heldLease;
+                            record.ownerSettlesPublishing = true;
+                            heldLease.detach();
+                        }
+                    });
                 if (cleanup != null) {
                     record.cleanupFailure = cleanup;
                 }
             }
         } finally {
+            EntityEffectPayload.PoiCapacityPrefixes.restore(priorPoi);
             EntityUpdateProgramContext.end();
             record.stage = OwnerControlledExecution.Stage.BODY_RETURNED;
             if (!record.ownerWaiting) {
@@ -844,8 +2540,7 @@ public final class ServerThreadOwnerPhase {
                 // transferred through the host. While the owner still waits, its own completion
                 // writes the terminal in seat order, so a per-body host callback would only make
                 // every worker park on the host for nothing.
-                OwnerHostEventDispatch.postOnHost(
-                    () -> ServerThreadOwnerPhase.completeLateControlled(record));
+                record.scheduleLateCompletion();
             }
         }
     }
@@ -861,101 +2556,91 @@ public final class ServerThreadOwnerPhase {
         if (record.ownerWaiting) {
             return;
         }
-        try {
-            completeControlledExecution(record, false);
-        } catch (Throwable ignored) {
-            // The terminal is recorded; a late caller has no host frame to propagate the body cause.
+        List<OwnerControlledExecution> records = OwnerControlledExecution.pendingInOrder(record);
+        if (records.isEmpty()) {
+            records = List.of(record);
+        }
+        for (OwnerControlledExecution pending : records) {
+            if (pending.settledIsolation()) {
+                continue;
+            }
+            if ((pending.retainedLease != null || pending.cleanupFailure != null)
+                && pending.stage == OwnerControlledExecution.Stage.OWNER_DONE) {
+                break;
+            }
+            if (pending.ownerWaiting || (pending.handle != null && !pending.handle.future().isDone())
+                || (pending.handle == null && pending.outcome == null && pending.bodyFailure == null
+                && pending.stage != OwnerControlledExecution.Stage.BODY_RETURNED
+                && pending.stage != OwnerControlledExecution.Stage.OWNER_DONE
+                && pending.stage != OwnerControlledExecution.Stage.ABANDONED)) {
+                break;
+            }
+            try {
+                completeControlledExecution(pending, false);
+            } catch (Throwable failure) {
+                if (pending.stage != OwnerControlledExecution.Stage.OWNER_DONE
+                    && pending.stage != OwnerControlledExecution.Stage.ABANDONED) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static void replayDeferredRowSoloFast(DeferredRow row, boolean poiEnabled,
+                                                  boolean hasPortal, boolean traceOn) {
+        LevelPhase phase = row.phase();
+        net.minecraft.world.entity.Entity entity = row.entity();
+        phase.executed++;
+        phase.walkExecuted++;
+        if (traceOn) {
+            traceHostSkip(phase, entity);
+        }
+        int id = entity.getId();
+        phase.expectedPostRows.add(id);
+        StageCounters.note("ownerBatchPortal");
+        if (hasPortal) {
+            ((EntityBridge) entity).bridge$postTick();
+        }
+        StageCounters.note("ownerBatchPost");
+        if (!phase.postSeenRows.add(id)) {
+            phase.postDuplicate++;
+            if (traceOn) {
+                UpdateIdentityTrace.line("post", identityOf(phase, entity), "post=duplicate");
+            }
+        } else {
+            phase.postSeen++;
+            if (traceOn) {
+                UpdateIdentityTrace.line("post", identityOf(phase, entity), "post=seen");
+            }
+        }
+        if (poiEnabled) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+                .endLegacyPoiScope();
         }
     }
 
     private static void replayDeferredRow(DeferredRow row) {
+        replayDeferredRow(row, false);
+    }
+
+    private static void replayDeferredRow(DeferredRow row, boolean batchedCounters) {
         row.phase().executed++;
         row.phase().walkExecuted++;
-        RestOwnerWiring.noteSkip();
-        io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
-            .noteOwnerBodyExecuted(row.entity());
-        noteExpectedPost(row.entity());
+        if (!batchedCounters) {
+            RestOwnerWiring.noteSkip();
+        }
+        traceHostSkip(row.phase(), row.entity());
+        if (!batchedCounters) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.ownership.EntityTickOwnership
+                .noteOwnerBodyExecuted(row.entity());
+        }
+        noteExpectedPost(row.phase(), row.entity());
         StageCounters.note("ownerBatchPortal");
         ((EntityBridge) row.entity()).bridge$postTick();
         java.util.function.Consumer<net.minecraft.world.entity.Entity> replay = postReplay;
         if (replay != null) {
             StageCounters.note("ownerBatchPost");
             replay.accept(row.entity());
-        }
-    }
-
-    /** Submits one batch as a real frozen job graph through the generic executor. Every row is two
-     * nodes: its owner body and the post/publish step that depends on it. A serial batch chains the
-     * rows through their successors, so the graph itself is the serial strategy and the host keeps
-     * servicing its demand channels instead of blocking in a per-node future. */
-    private static ExecutionCohort submitCohort(SharedRuntime runtime, List<DeferredRow> rows,
-                                                WorkerPool.GenericHandle[] handles,
-                                                boolean[] executed, boolean serial,
-                                                WorkAccount account) {
-        int count = rows.size();
-        List<JobGraph.Node> nodes = new ArrayList<>(count * 2);
-        List<Long> order = new ArrayList<>(count * 2);
-        List<Long> ready = new ArrayList<>();
-        Map<String, Runnable> bodies = new LinkedHashMap<>();
-        String previousPost = null;
-        for (int index = 0; index < count; index++) {
-            DeferredRow row = rows.get(index);
-            String key = rowKey(row, index);
-            String bodyKey = key + ":body";
-            String postKey = key + ":post";
-            long bodyId = index * 2L + 1L;
-            long postId = bodyId + 1L;
-            List<String> bodyPredecessors = serial && previousPost != null
-                ? List.of(previousPost) : List.of();
-            List<Long> bodySuccessors = List.of(postId);
-            nodes.add(new JobGraph.Node(bodyId, bodyKey, bodyId,
-                row.level().dimension().location().toString(), key, 0,
-                bodyPredecessors, bodySuccessors, 0, "", "", List.of(), List.of(), List.of(),
-                ShareClass.ENTITY, JobDeclaration.SiteClass.PARALLEL, 0, 1, false, index * 2));
-            long postPredecessor = bodyId;
-            nodes.add(new JobGraph.Node(postId, postKey, postId,
-                row.level().dimension().location().toString(), key, 0,
-                List.of(bodyKey), List.of(), 0, "", "", List.of(), List.of(), List.of(),
-                ShareClass.ENTITY, JobDeclaration.SiteClass.PARALLEL, 0, 1, false, index * 2 + 1));
-            order.add(bodyId);
-            order.add(postId);
-            if (bodyPredecessors.isEmpty()) {
-                ready.add(bodyId);
-            }
-            final int slot = index;
-            bodies.put(bodyKey, () -> runDeferredBody(row, slot, executed));
-            bodies.put(postKey, () -> io.izzel.arclight.common.prts.kernel.domain.entity.owner
-                .OwnerHostEventDispatch.postOnHost(() -> replayDeferredRow(row)));
-            previousPost = postKey;
-        }
-        JobGraph graph = new JobGraph(1L, 0L, 0L, nodes, order, ready,
-            List.of(), count * 2, 0);
-        GenericJobExecutor executor = new GenericJobExecutor(runtime.pool(), null, null, account);
-        GenericJobExecutor.Execution execution = executor.executeCohort(graph, bodies);
-        ExecutionCohort cohort = execution.cohort();
-        for (int index = 0; index < count; index++) {
-            handles[index] = cohort.handle(rowKey(rows.get(index), index) + ":post");
-        }
-        return cohort;
-    }
-
-    private static void awaitOwner(WorkerPool.GenericHandle[] handles, int count,
-                                   MinecraftServer server, long deadline) {
-        while (true) {
-            boolean unsettled = false;
-            for (int index = 0; index < count; index++) {
-                if (handles[index] != null && !handles[index].future().isDone()) {
-                    unsettled = true;
-                    break;
-                }
-            }
-            if (!unsettled || System.nanoTime() > deadline) {
-                return;
-            }
-            OwnerReadDemand.service();
-            OwnerHostEventDispatch.service();
-            drainHostQueue(server);
-            Thread.yield();
         }
     }
 
@@ -974,11 +2659,20 @@ public final class ServerThreadOwnerPhase {
         ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
     }
 
+    /** Drains only Arclight's synchronous worker Waitable queue while a parallel entity wave is in
+     * flight, leaving server.pollTask() (RCON/console commands such as save-all or stop) until the
+     * wave settles so commands never re-enter against prts$saveFence. */
+    public static void drainWorkerSupportQueue(MinecraftServer server) {
+        if (server != null) {
+            ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
+        }
+    }
+
     private static boolean awaitInFlight(MinecraftServer server, long deadline) {
         if (OwnerControlledExecution.waitingOnThisThread()) {
             return false;
         }
-        while ((!IN_FLIGHT.isEmpty() || OwnerControlledExecution.anyPending())
+        while ((!IN_FLIGHT.isEmpty() || OwnerControlledExecution.blocksNextBatch())
             && System.nanoTime() < deadline) {
             OwnerReadDemand.service();
             OwnerHostEventDispatch.service();
@@ -989,35 +2683,61 @@ public final class ServerThreadOwnerPhase {
             }
         }
         IN_FLIGHT.removeIf(handle -> handle.future().isDone());
-        return IN_FLIGHT.isEmpty() && !OwnerControlledExecution.anyPending();
+        return IN_FLIGHT.isEmpty() && !OwnerControlledExecution.blocksNextBatch();
+    }
+
+    /** Whether native reads or owner settlements still prevent shared runtime teardown. */
+    public static boolean hasPendingNativeComponents() {
+        return OwnerControlledExecution.anyPending() || NativeEntityPump.hasPendingComponents()
+            || NativeEntityPump.hasRetainedObligations();
     }
 
     /** Waits for bodies a batch left in flight before the server stops and services their demand
      * channels; false while any of them is still running at the deadline. */
     public static boolean awaitInFlightOnStop(long waitMs) {
+        NativeEntityPump.prepareStop();
         if (OwnerControlledExecution.waitingOnThisThread()) {
             return false;
         }
         long deadline = System.nanoTime()
             + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMs);
-        while ((!IN_FLIGHT.isEmpty() || OwnerControlledExecution.anyPending())
-            && System.nanoTime() < deadline) {
+        while ((!IN_FLIGHT.isEmpty() || OwnerControlledExecution.anyPending()
+                || NativeEntityPump.hasPendingComponents())
+            && !OwnerControlledExecution.hasIsolatedFault() && System.nanoTime() < deadline) {
             OwnerReadDemand.service();
             OwnerHostEventDispatch.service();
+            NativeEntityPump.servicePending(null);
             IN_FLIGHT.removeIf(handle -> handle.future().isDone());
             if (!IN_FLIGHT.isEmpty()) {
                 Thread.yield();
             }
         }
         IN_FLIGHT.removeIf(handle -> handle.future().isDone());
-        return IN_FLIGHT.isEmpty() && !OwnerControlledExecution.anyPending();
+        return IN_FLIGHT.isEmpty() && !OwnerControlledExecution.anyPending()
+            && !NativeEntityPump.hasPendingComponents()
+            && !NativeEntityPump.hasRetainedObligations();
     }
 
     /** Runs every deferred walk row, parks the host once on them, then replays the host Post/portal
      * for each row that really executed. A failure is terminal: no replay and no host fallback after
      * the body was admitted. */
     public static void finishDeferred() {
-        if (DEFERRED.isEmpty()) {
+        finishDeferred(null);
+    }
+
+    /** The level-aware tail: an async component of this level is drained without the legacy fence;
+     * every other mode keeps the unchanged blocking tail. */
+    public static void finishDeferred(ServerLevel level) {
+        LevelPhase levelPhase = level == null ? null : PENDING.get(dimensionKey(level));
+        NativeEntityPump.Component component = levelPhase == null ? null : levelPhase.component;
+        boolean async = component != null
+            && io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase.mode()
+                == io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
+                    .Mode.PARALLEL;
+        if (DEFERRED.isEmpty() && !async) {
+            // A component started in an earlier tick can still owe its owner completion; service it
+            // so the early return does not strand it across ticks.
+            NativeEntityPump.servicePending(levelPhase == null ? null : levelPhase.level.getServer());
             return;
         }
         List<DeferredRow> rows = new ArrayList<>(DEFERRED);
@@ -1027,10 +2747,15 @@ public final class ServerThreadOwnerPhase {
         if (runtime.pool() == null && !runtime.open()) {
             throw new IllegalStateException("owner batch pool is unavailable");
         }
-        if (!OwnerBodyLease.enabled()
-            || !Boolean.getBoolean(OwnerBodyLease.AUTHORITY_PROPERTY)) {
+        if (!OwnerBodyLease.enabled() || !OwnerBodyLease.authorityEnabled()) {
             throw new IllegalStateException(
                 "owner batch needs the admitted lease and the authority decision");
+        }
+        if (async) {
+            MinecraftServer asyncServer = !rows.isEmpty() ? rows.get(0).level().getServer()
+                : (levelPhase == null ? null : levelPhase.level.getServer());
+            finishAsync(component, rows, asyncServer);
+            return;
         }
         int count = rows.size();
         StageCounters.note("ownerBatchDeferred");
@@ -1052,7 +2777,7 @@ public final class ServerThreadOwnerPhase {
             + ":" + count;
         String batchUnit = WorkAccount.unitId(batchKey, 0L);
         if (!account.offer(new WorkAccount.Unit(batchUnit, batchKey,
-            rows.get(0).level().dimension().location().toString(), batchKey))) {
+            dimensionKey(rows.get(0).level()), batchKey))) {
             throw new IllegalStateException("owner batch unit was refused");
         }
         account.markReady(batchUnit);
@@ -1061,7 +2786,7 @@ public final class ServerThreadOwnerPhase {
         // start while its record still owns the ticket. Late completions are delivered on the host
         // queue, so the owner drains that queue before refusing the batch.
         OwnerHostEventDispatch.service();
-        if (OwnerControlledExecution.anyPending()) {
+        if (OwnerControlledExecution.blocksNextBatch()) {
             throw new IllegalStateException(
                 "a previous controlled body still owns its terminal");
         }
@@ -1071,21 +2796,115 @@ public final class ServerThreadOwnerPhase {
         disposeNativeCancelledRows(rows);
         io.izzel.arclight.common.prts.kernel.wiring.OwnerNativeCommitBinding binding =
             io.izzel.arclight.common.prts.kernel.wiring.OwnerNativeCommitBinding.instance();
-        java.util.List<DeferredRow> controlled = new java.util.ArrayList<>(rows);
-        java.util.Map<DeferredRow, OwnerControlledWrite.Admission> admissions =
-            new java.util.IdentityHashMap<>();
-        for (DeferredRow row : controlled) {
-            OwnerControlledWrite.Admission admission =
-                OwnerControlledWrite.prepare(row.level(), row.entity());
-            if (admission == null) {
-                throw new IllegalStateException("owner row lost its frozen admission");
+        int rowCount = rows.size();
+        java.util.List<DeferredRow> controlled = null;
+        java.util.Map<DeferredRow, OwnerControlledWrite.Admission> admissions = ROW_ADMISSION_MAP;
+        ServerLevel contextLevel = null;
+        OwnerControlledWrite.PrepareContext prepareContext = null;
+        boolean contextStillCurrent = false;
+        if (rowCount > 0) {
+            DeferredRow firstRow = rows.get(0);
+            LevelPhase firstPhase = firstRow.phase();
+            OwnerControlledWrite.PrepareContext firstCtx =
+                firstPhase == null ? null : firstPhase.prepareContext;
+            if (firstCtx != null && OwnerControlledWrite.contextCurrent(firstCtx)) {
+                DeferredRow[] directSeats = new DeferredRow[rowCount];
+                boolean directOk = true;
+                for (int i = 0; i < rowCount; i++) {
+                    DeferredRow row = rows.get(i);
+                    OwnerControlledWrite.Admission adm = row.admission();
+                    if (row.level() != firstRow.level() || adm == null) {
+                        directOk = false;
+                        break;
+                    }
+                    int seat = adm.entry().seat().position();
+                    if (seat < 0 || seat >= rowCount || directSeats[seat] != null) {
+                        directOk = false;
+                        break;
+                    }
+                    directSeats[seat] = row;
+                }
+                if (directOk) {
+                    controlled = java.util.Arrays.asList(directSeats);
+                }
             }
-            admissions.put(row, admission);
         }
-        // The controller starts a place only after every earlier place of the same pair ended: the
-        // frozen plan's own seat order is the order the side effects have to take.
-        controlled.sort(java.util.Comparator.comparingInt(
-            row -> admissions.get(row).entry().seat().position()));
+        if (controlled == null) {
+            controlled = new java.util.ArrayList<>(rowCount);
+            boolean alreadySorted = true;
+            int prevSeat = Integer.MIN_VALUE;
+            int maxSeat = -1;
+            for (int i = 0; i < rowCount; i++) {
+                DeferredRow row = rows.get(i);
+                if (row.level() != contextLevel) {
+                    contextLevel = row.level();
+                    OwnerControlledWrite.PrepareContext phaseContext =
+                        row.phase() == null ? null : row.phase().prepareContext;
+                    if (phaseContext != null && OwnerControlledWrite.contextCurrent(phaseContext)) {
+                        prepareContext = phaseContext;
+                        contextStillCurrent = true;
+                    } else {
+                        prepareContext = OwnerControlledWrite.prepareContext(contextLevel);
+                        contextStillCurrent = false;
+                    }
+                }
+                OwnerControlledWrite.Admission admission =
+                    (contextStillCurrent && row.admission() != null)
+                        ? row.admission()
+                        : OwnerControlledWrite.prepare(prepareContext, row.entity());
+                if (admission == null) {
+                    throw new IllegalStateException("owner row lost its frozen admission");
+                }
+                DeferredRow bound = row.admission() == admission ? row
+                    : new DeferredRow(row.phase(), row.level(), row.mob(), row.entity(), row.hostStep(),
+                        row.rest(), admission, row.identity());
+                controlled.add(bound);
+                int seat = admission.entry().seat().position();
+                if (seat < prevSeat) {
+                    alreadySorted = false;
+                }
+                if (seat > maxSeat) {
+                    maxSeat = seat;
+                }
+                prevSeat = seat;
+            }
+            // The controller starts a place only after every earlier place of the same pair ended: the
+            // frozen plan's own seat order is the order the side effects have to take.
+            if (!alreadySorted) {
+                int n = controlled.size();
+                boolean placed = false;
+                if (maxSeat >= 0 && maxSeat < n * 2) {
+                    DeferredRow[] bySeat = new DeferredRow[maxSeat + 1];
+                    boolean collision = false;
+                    for (int i = 0; i < n; i++) {
+                        DeferredRow r = controlled.get(i);
+                        int s = r.admission().entry().seat().position();
+                        if (s < 0 || bySeat[s] != null) {
+                            collision = true;
+                            break;
+                        }
+                        bySeat[s] = r;
+                    }
+                    if (!collision) {
+                        if (maxSeat == n - 1) {
+                            controlled = java.util.Arrays.asList(bySeat);
+                        } else {
+                            controlled.clear();
+                            for (int s = 0; s <= maxSeat; s++) {
+                                if (bySeat[s] != null) {
+                                    controlled.add(bySeat[s]);
+                                }
+                            }
+                        }
+                        placed = true;
+                    }
+                }
+                if (!placed) {
+                    controlled.sort(java.util.Comparator.comparingInt(
+                        row -> row.admission().entry().seat().position()));
+                }
+            }
+        }
         boolean faulted = false;
         try {
             if (io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
@@ -1093,7 +2912,30 @@ public final class ServerThreadOwnerPhase {
                 // The native slice keeps the same seats and the same tickets: each row's read node
                 // ran in the wave and its whole body is applied on this thread in seat order. A row
                 // without a staged search, or with a refused one, still runs its body here.
-                faulted = NativeEntityPump.run(runtime, controlled, admissions);
+                NativeEntityPump.Outcome outcome =
+                    NativeEntityPump.run(runtime, controlled, admissions);
+                if (outcome == NativeEntityPump.Outcome.PENDING) {
+                    boolean waiting = account.markWaitResult(batchUnit);
+                    ServerAiStepPrefixProgram.onLevelWriterSettled(rows.getFirst().level(), failure ->
+                        account.close(batchUnit, failure == null && waiting ? WorkAccount.Outcome.DONE
+                            : WorkAccount.Outcome.PARTIAL_FAULT,
+                            failure == null && waiting ? "batch-published" : "batch-terminal"));
+                    if (!waiting) throw new IllegalStateException("the native batch did not enter wait result");
+                    return;
+                }
+                if (outcome == NativeEntityPump.Outcome.FALLBACK) {
+                    // The refused wave handed nothing: the same rows run their original bodies
+                    // once, in seat order, through the existing controlled entry.
+                    for (DeferredRow row : controlled) {
+                        OwnerControlledWrite.Admission admission = admissions.get(row);
+                        StageCounters.note("ownerBatchBody");
+                        if (!runControlledWorkerRow(runtime, row, admission, account, true)) {
+                            faulted = true;
+                        }
+                    }
+                } else {
+                    faulted = outcome == NativeEntityPump.Outcome.FAULTED;
+                }
             } else if (OwnerScale.enabled()) {
                 // Opt-in: the same seats and tickets, begun in seat order and finished in seat order,
                 // with a bounded window of bodies on the pool between the two.
@@ -1116,12 +2958,133 @@ public final class ServerThreadOwnerPhase {
     }
 
 
+    /**
+     * The async tail: dispose host-ended seats, prepare the real admission for each surviving row,
+     * and drain the component's ready owner stages. It bypasses the legacy in-flight fence and the
+     * global pending check (each world keeps its own component); a row that lost its admission is
+     * closed without effect so a later seat is never blocked. It never fabricates a batch account:
+     * the shared executor's per-node units carry the real logical update ordinal.
+     */
+    private static void finishAsync(NativeEntityPump.Component component, List<DeferredRow> rows,
+                                    MinecraftServer server) {
+        OwnerHostEventDispatch.service();
+        disposeNativeCancelledRows(rows);
+        java.util.List<DeferredRow> controlled = new java.util.ArrayList<>(rows.size());
+        java.util.Map<DeferredRow, OwnerControlledWrite.Admission> admissions = ROW_ADMISSION_MAP;
+        ServerLevel asyncContextLevel = null;
+        OwnerControlledWrite.PrepareContext asyncPrepareContext = null;
+        boolean asyncContextCurrent = false;
+        boolean asyncAlreadySorted = true;
+        int asyncPrevSeat = Integer.MIN_VALUE;
+        int asyncMaxSeat = -1;
+        for (int i = 0, rowCount = rows.size(); i < rowCount; i++) {
+            DeferredRow row = rows.get(i);
+            if (row.level() != asyncContextLevel) {
+                asyncContextLevel = row.level();
+                OwnerControlledWrite.PrepareContext phaseContext =
+                    row.phase() == null ? null : row.phase().prepareContext;
+                if (phaseContext != null && OwnerControlledWrite.contextCurrent(phaseContext)) {
+                    asyncPrepareContext = phaseContext;
+                    asyncContextCurrent = true;
+                } else {
+                    asyncPrepareContext = OwnerControlledWrite.prepareContext(asyncContextLevel);
+                    asyncContextCurrent = false;
+                }
+            }
+            OwnerControlledWrite.Admission admission =
+                (asyncContextCurrent && row.admission() != null)
+                    ? row.admission()
+                    : OwnerControlledWrite.prepare(asyncPrepareContext, row.entity());
+            if (admission == null) {
+                component.retainUnadmitted(row);
+            } else {
+                DeferredRow bound = row.admission() == admission ? row
+                    : new DeferredRow(row.phase(), row.level(), row.mob(), row.entity(),
+                        row.hostStep(), row.rest(), admission);
+                controlled.add(bound);
+                int seat = admission.entry().seat().position();
+                if (seat < asyncPrevSeat) {
+                    asyncAlreadySorted = false;
+                }
+                if (seat > asyncMaxSeat) {
+                    asyncMaxSeat = seat;
+                }
+                asyncPrevSeat = seat;
+            }
+        }
+        if (!asyncAlreadySorted) {
+            int n = controlled.size();
+            boolean placed = false;
+            if (asyncMaxSeat >= 0 && asyncMaxSeat < n * 2) {
+                DeferredRow[] bySeat = new DeferredRow[asyncMaxSeat + 1];
+                boolean collision = false;
+                for (int i = 0; i < n; i++) {
+                    DeferredRow r = controlled.get(i);
+                    int s = r.admission().entry().seat().position();
+                    if (s < 0 || bySeat[s] != null) {
+                        collision = true;
+                        break;
+                    }
+                    bySeat[s] = r;
+                }
+                if (!collision) {
+                    controlled.clear();
+                    for (int s = 0; s <= asyncMaxSeat; s++) {
+                        if (bySeat[s] != null) {
+                            controlled.add(bySeat[s]);
+                        }
+                    }
+                    placed = true;
+                }
+            }
+            if (!placed) {
+                controlled.sort(java.util.Comparator.comparingInt(
+                    row -> row.admission().entry().seat().position()));
+            }
+        }
+        // Every Pre of this tick has now run (the host loop is over). Start the real reads only now,
+        // against the stable post-Pre state, and drive the async graph without waiting.
+        var frozenPlan = io.izzel.arclight.common.prts.kernel.KernelModule.instance()
+            .plans().planOf(component.planSequence);
+        NativeEntityPump.StartStatus start = NativeEntityPump.beginReads(component,
+            SharedRuntime.shared(), frozenPlan, controlled, admissions);
+        if (start == NativeEntityPump.StartStatus.NOT_STARTED) {
+            // These rows were already host-skipped, so their real due body never ran: their business
+            // is still owed even though no effect exists. Close each declared seat no-effect (no
+            // ticket began) AND retain the row as real debt on the fault-retained component, so the
+            // original identity stays host-skipped until explicitly resolved. Do not call this
+            // "nothing owed".
+            for (DeferredRow row : controlled) {
+                component.retainUnadmitted(row);
+                disposeSeat(row.level(), row.entity(), "component-start-failed");
+            }
+            NativeEntityPump.retainFaulted(component);
+            return;
+        }
+        if (start == NativeEntityPump.StartStatus.PARTIAL_START_FAILURE) {
+            // The executor may already hold nodes. beginReads retained the owed rows, registered the
+            // component and armed its physical-exit fault settle; its barrier/consume refuse under
+            // fault, so no world effect runs. Nothing more to drive here.
+            return;
+        }
+        // The component's own deadline is the phase's start + 50ms; the tail never resets it.
+        NativeEntityPump.ComponentStatus status =
+            NativeEntityPump.finishComponent(component, controlled, admissions);
+        if (status == NativeEntityPump.ComponentStatus.PENDING && component.overdue) {
+            // A row whose ticket never began holds no effect; its declared seat must close no-effect
+            // so the next tick's prefix log is not blocked by this tick's overdue window.
+            for (DeferredRow row : component.unstarted()) {
+                disposeSeat(row.level(), row.entity(), "overdue");
+            }
+        }
+    }
+
     /** The identity one owner body binds for its program segments. */
     static EntityUpdateProgramContext.Identity programIdentity(LevelPhase phase,
                                                                net.minecraft.world.entity.Entity entity) {
         RowIdentity row = phase.identities.get(entity.getId());
         String worldId = row == null
-            ? entity.level().dimension().location().toString() : row.worldId();
+            ? dimensionKey(entity.level()) : row.worldId();
         long generation = row == null ? 0L : row.generation();
         return new EntityUpdateProgramContext.Identity(worldId, entity.getId(), phase.tick,
             generation);
@@ -1137,6 +3100,65 @@ public final class ServerThreadOwnerPhase {
         }
     }
 
+    /** The frozen row identity captured at the pre-tick freeze, or null when this entity is not
+     * a frozen row of the open phase. */
+    static RowIdentity frozenIdentity(net.minecraft.world.entity.Entity entity) {
+        if (entity == null) {
+            return null;
+        }
+        LevelPhase phase = PENDING.get(dimensionKey(entity.level()));
+        return phase == null ? null : phase.identities.get(entity.getId());
+    }
+
+    /** The identity one update line carries: world, entity uuid, object generation, update tick. */
+    private static String identityOf(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
+        if (phase == null || entity == null) {
+            return "";
+        }
+        RowIdentity row = phase.identities.get(entity.getId());
+        if (row == null) {
+            return dimensionKey(entity.level()) + "|" + entity.getUUID() + "|0|" + phase.tick;
+        }
+        return row.worldId() + "|" + entity.getUUID() + "|" + row.generation() + "|" + row.updateTick();
+    }
+
+    static void traceTicket(DeferredRow row, CommitTicket ticket) {
+        if (UpdateIdentityTrace.on()) {
+            UpdateIdentityTrace.line("ticket", identityOf(row.phase(), row.entity()),
+                "ticket=" + ticket.ticketId(), "plan=" + ticket.planSequence(),
+                "seat=" + ticket.position(), "effectRef=" + ticket.effectRef());
+        }
+    }
+
+    private static void traceHostSkip(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
+        if (!UpdateIdentityTrace.on() || phase == null || entity == null) {
+            return;
+        }
+        UpdateIdentityTrace.line("host-skip", identityOf(phase, entity), "hostExecuted=0", "hostSkip=1");
+    }
+
+    /** Records the real host entry of a tracked row: 1 when the host ran its own tick, 0 when the
+     * pending owner body took the call instead. The pending map is consulted after the active phase,
+     * because the host loop can reach a deferred row after that phase stopped reading as active. */
+    public static void traceHostEntry(net.minecraft.world.entity.Entity entity, boolean hostRan) {
+        if (!UpdateIdentityTrace.on() || entity == null) {
+            return;
+        }
+        LevelPhase phase = phaseOf(entity);
+        if (phase == null) {
+            phase = PENDING.get(dimensionKey(entity.level()));
+        }
+        if (phase == null || phase.rows.get(entity.getId()) != entity) {
+            if (!hostRan) {
+                UpdateIdentityTrace.line("host-entry", "", "hostExecuted=0",
+                    "entity=" + entity.getUUID(), "tick=" + entity.tickCount);
+            }
+            return;
+        }
+        UpdateIdentityTrace.line("host-entry", identityOf(phase, entity),
+            "hostExecuted=" + (hostRan ? 1 : 0));
+    }
+
     /** Observes the final Pre verdict at the wrapper's real consumption point. */
     public static void observePreVerdict(net.minecraft.world.entity.Entity entity, boolean canceled) {
         if (!phaseActive || entity == null) {
@@ -1147,6 +3169,10 @@ public final class ServerThreadOwnerPhase {
             return;
         }
         notePreSeen(entity);
+        if (UpdateIdentityTrace.on()) {
+            UpdateIdentityTrace.line("pre", identityOf(phase, entity),
+                "pre=" + (canceled ? "cancel" : "pass"), "tick=" + phase.tick);
+        }
         if (canceled) {
             notePreCanceled(entity);
         }
@@ -1163,15 +3189,18 @@ public final class ServerThreadOwnerPhase {
     /** Records an activation-range inactive skip of a pending row. */
     public static void noteInactive(net.minecraft.world.entity.Entity entity) {
         LevelPhase phase = phaseOf(entity);
-        if (phase != null && phase.rows.get(entity.getId()) instanceof Villager selected
-            && sameLogicalRow(phase, selected, entity)) {
+        if (phase != null && phase.rows.get(entity.getId()) != null
+            && sameLogicalRow(phase, phase.rows.get(entity.getId()), entity)) {
             phase.inactiveRows.add(entity.getId());
         }
     }
 
     /** Records that a body at the call site successfully entered the host Post boundary. */
     public static void noteExpectedPost(net.minecraft.world.entity.Entity entity) {
-        LevelPhase phase = phaseOf(entity);
+        noteExpectedPost(phaseOf(entity), entity);
+    }
+
+    private static void noteExpectedPost(LevelPhase phase, net.minecraft.world.entity.Entity entity) {
         if (phase != null && phase.expectedPostRows.add(entity.getId())) {
             phase.expectedPost++;
         }
@@ -1185,22 +3214,50 @@ public final class ServerThreadOwnerPhase {
         }
         if (!phase.postSeenRows.add(entity.getId())) {
             phase.postDuplicate++;
+            if (UpdateIdentityTrace.on()) {
+                UpdateIdentityTrace.line("post", identityOf(phase, entity), "post=duplicate");
+            }
         } else {
             phase.postSeen++;
+            if (UpdateIdentityTrace.on()) {
+                UpdateIdentityTrace.line("post", identityOf(phase, entity), "post=seen");
+            }
         }
     }
 
+    /** The last level and its dimension key: the phase lookups and the logical-row checks of one
+     * row all name the same level, and the key is only the level's dimension. The pair is immutable
+     * and replaced whole, so a reader never sees a level paired with another level's key. */
+    private static volatile LevelDimension lastLevelDimension;
+
+    private record LevelDimension(net.minecraft.world.level.Level level, String key) {
+    }
+
+    private static String dimensionKey(net.minecraft.world.level.Level level) {
+        LevelDimension last = lastLevelDimension;
+        if (last != null && last.level() == level) {
+            return last.key();
+        }
+        String key = level.dimension().location().toString();
+        lastLevelDimension = new LevelDimension(level, key);
+        return key;
+    }
+
     private static LevelPhase phaseOf(net.minecraft.world.entity.Entity entity) {
-        if (!phaseActive || !EntityRowOwnershipWindow.enabled() || entity == null) {
+        if (!phaseActive || entity == null) {
             return null;
         }
-        return PENDING.get(entity.level().dimension().location().toString());
+        ServerLevel single = activeSingleLevel;
+        if (single != null && entity.level() == single) {
+            return activeSinglePhase;
+        }
+        return PENDING.get(dimensionKey(entity.level()));
     }
 
     /** Whether the passed entity is the same logical update this phase selected: world incarnation,
      * UUID, object generation and the tick count read when the due window froze. A reused short id
      * never inherits the row. */
-    static boolean sameLogicalRow(LevelPhase phase, Villager selected,
+    static boolean sameLogicalRow(LevelPhase phase, net.minecraft.world.entity.Entity selected,
                                   net.minecraft.world.entity.Entity entity) {
         if (phase == null || selected == null || entity == null
             || !OwnerTypeAdmission.admits(entity)) {
@@ -1210,9 +3267,10 @@ public final class ServerThreadOwnerPhase {
         if (identity == null) {
             return false;
         }
-        String worldId = phase.level.dimension().location().toString();
+        String worldId = dimensionKey(phase.level);
         if (!identity.worldId().equals(worldId)
-            || !identity.worldId().equals(entity.level().dimension().location().toString())) {
+            || (entity.level() != phase.level
+                && !identity.worldId().equals(dimensionKey(entity.level())))) {
             return false;
         }
         io.izzel.arclight.common.prts.kernel.KernelModule module =
@@ -1224,10 +3282,14 @@ public final class ServerThreadOwnerPhase {
             || entity.getUUID().getLeastSignificantBits() != identity.uuidLow()) {
             return false;
         }
-        long generation = io.izzel.arclight.common.prts.kernel.domain.entity
-            .EntityObjectGenerations.shared().generationOf(worldId,
-                entity.getUUID().getMostSignificantBits(),
-                entity.getUUID().getLeastSignificantBits());
+        io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.Entry genEntry =
+            identity.genEntry();
+        if (genEntry == null) {
+            genEntry = io.izzel.arclight.common.prts.kernel.domain.entity
+                .EntityObjectGenerations.shared().entryForEntity(worldId, entity.getId(),
+                    entity.getUUID());
+        }
+        long generation = genEntry == null ? 0L : genEntry.generation();
         if (generation != identity.generation()) {
             return false;
         }
@@ -1237,10 +3299,10 @@ public final class ServerThreadOwnerPhase {
             || entity.tickCount == identity.updateTick() + 1;
     }
 
-    static boolean sameLogicalRow(ServerLevel level, Villager selected,
+    static boolean sameLogicalRow(ServerLevel level, net.minecraft.world.entity.Entity selected,
                                   net.minecraft.world.entity.Entity entity) {
         LevelPhase phase = level == null ? null
-            : PENDING.get(level.dimension().location().toString());
+            : PENDING.get(dimensionKey(level));
         return sameLogicalRow(phase, selected, entity);
     }
 
@@ -1252,64 +3314,179 @@ public final class ServerThreadOwnerPhase {
         if (!EntityRowOwnershipWindow.enabled() || level == null || entity == null) {
             return;
         }
-        LevelPhase phase = PENDING.get(level.dimension().location().toString());
+        LevelPhase phase = PENDING.get(dimensionKey(level));
         if (phase == null) {
+            if (trace()) {
+                System.out.println("[PRTS] native-skip no-phase entity=" + entity.getId()
+                    + " cause=" + cause);
+            }
             return;
         }
-        Villager selected = phase.rows.get(entity.getId());
-        if (!sameLogicalRow(level, selected, entity)) {
+        net.minecraft.world.entity.Entity selected = phase.rows.get(entity.getId());
+        if (!sameSeatOwner(phase, dimensionKey(level), selected, entity)) {
+            if (trace()) {
+                System.out.println("[PRTS] native-skip no-row entity=" + entity.getId()
+                    + " selected=" + (selected != null) + " cause=" + cause);
+            }
             return;
         }
         phase.nativeSkips.put(entity.getId(), cause);
+        boolean disposed = disposeSeat(level, entity, "native-" + cause);
+        if (trace()) {
+            System.out.println("[PRTS] native-skip entity=" + entity.getId() + " cause=" + cause
+                + " disposed=" + disposed);
+        }
+    }
+
+    /** Closes the declared seat of a compat row before the host runs its original tick: the compat
+     * row was declared in the frozen plan but has no ticket, so its seat would otherwise block every
+     * later seat. Only a row that was actually declared is disposed. */
+    private static void closeCompatSeat(net.minecraft.world.entity.Entity entity, String cause,
+                                        boolean declared) {
+        if (!declared || !(entity.level() instanceof ServerLevel level)) {
+            return;
+        }
+        noteNativeSkip(level, entity, "compat-" + cause);
+    }
+
+    /** Whether this entity owns the frozen seat recorded under its id in {@code phase}, including
+     * non-Mob admitted entities and entities that changed dimension or admission state mid-tick. */
+    private static boolean sameSeatOwner(LevelPhase phase, String worldId,
+                                         net.minecraft.world.entity.Entity selected,
+                                         net.minecraft.world.entity.Entity entity) {
+        if (phase == null || entity == null || worldId == null) {
+            return false;
+        }
+        RowIdentity identity = phase.identities.get(entity.getId());
+        if (identity == null || !identity.worldId().equals(worldId)) {
+            return false;
+        }
+        io.izzel.arclight.common.prts.kernel.KernelModule module =
+            io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (module.guard().worldEpochs().epochOf(worldId) != identity.worldEpoch()) {
+            return false;
+        }
+        if (entity.getUUID().getMostSignificantBits() != identity.uuidHigh()
+            || entity.getUUID().getLeastSignificantBits() != identity.uuidLow()) {
+            return false;
+        }
+        if (selected != null && selected != entity) {
+            return false;
+        }
+        if (entity.level() == phase.level) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.Entry genEntry =
+                identity.genEntry();
+            if (genEntry == null) {
+                genEntry = io.izzel.arclight.common.prts.kernel.domain.entity
+                    .EntityObjectGenerations.shared().entryForEntity(worldId, entity.getId(),
+                        entity.getUUID());
+            }
+            long generation = genEntry == null ? 0L : genEntry.generation();
+            if (generation != identity.generation()) {
+                return false;
+            }
+        } else if (selected != entity) {
+            return false;
+        }
+        return entity.tickCount == identity.updateTick()
+            || entity.tickCount == identity.updateTick() + 1;
+    }
+
+    /** Disposes the frozen seat of one row that ended before its owner body: the plan's place must
+     * not stay open, or every later seat waits on it. */
+    private static boolean disposeSeat(ServerLevel level, net.minecraft.world.entity.Entity entity,
+                                       String cause) {
+        if (level == null || entity == null) {
+            return false;
+        }
         io.izzel.arclight.common.prts.kernel.KernelModule module =
             io.izzel.arclight.common.prts.kernel.KernelModule.instance();
         io.izzel.arclight.common.prts.kernel.commit.CommitController controller =
             module.commitController();
         if (controller == null || !controller.executable()) {
-            return;
-        }
-        io.izzel.arclight.common.prts.kernel.plan.TickPlan plan = module.plans().latest();
-        io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations declarations =
-            module.declarations();
-        if (plan == null || declarations == null) {
-            return;
-        }
-        String worldId = level.dimension().location().toString();
-        long uuidHigh = entity.getUUID().getMostSignificantBits();
-        long uuidLow = entity.getUUID().getLeastSignificantBits();
-        long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
-            .shared().generationOf(worldId, uuidHigh, uuidLow);
-        String nodeKey = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
-            .ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":" + generation;
-        int position = -1;
-        for (io.izzel.arclight.common.prts.kernel.plan.TickPlan.CommitStep step
-            : plan.commitOrder()) {
-            if (step.worldId().equals(worldId) && step.domainId().equals("entity")
-                && step.nodeKey().equals(nodeKey)) {
-                position = step.position();
-                break;
+            if (trace()) {
+                System.out.println("[PRTS] dispose-seat no-controller cause=" + cause);
             }
+            return false;
         }
+        String worldId = dimensionKey(level);
+        LevelPhase phase = PENDING.get(worldId);
+        if (!sameSeatOwner(phase, worldId, null, entity)) {
+            return false;
+        }
+        var plan = phase.frozenPlan;
+        var declarations = phase.frozenDeclarations;
+        if (plan == null || declarations == null || declarations.planSequence() != plan.planSequence()) {
+            return false;
+        }
+        RowIdentity identity = phase.identities.get(entity.getId());
+        String nodeKey = io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations.ENTITY_STATE_PREFIX + identity.uuidHigh() + ":"
+            + identity.uuidLow() + ":" + identity.generation();
+        var plans = module.plans();
+        var exact = plans.resolveIn(plan.planSequence(), plans.lifecycle(), worldId, "entity", nodeKey);
+        int position = exact == null ? -1 : exact.position();
         if (position < 0) {
-            return;
+            if (trace()) {
+                System.out.println("[PRTS] dispose-seat no-position entity=" + entity.getId()
+                    + " plan=" + plan.planSequence() + " node=" + nodeKey + " cause=" + cause);
+            }
+            return false;
         }
         io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations.Entry entry =
             declarations.entryAt(new io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
                 .Seat(worldId, "entity", plan.planSequence(), position));
-        if (entry == null
+        if (entry == null || !entry.nodeKey().equals(nodeKey)
+            || entry.worldEpoch() != identity.worldEpoch()
             || entry.kind() != io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations
                 .TargetKind.ENTITY) {
-            return;
+            if (trace()) {
+                System.out.println("[PRTS] dispose-seat no-entry entity=" + entity.getId()
+                    + " plan=" + plan.planSequence() + " position=" + position + " cause=" + cause);
+            }
+            return false;
         }
-        controller.reservations().disposeNoEffect(declarations, entry, "native-" + cause);
+        var result = controller.disposeNoEffect(declarations, entry, cause);
+        if (trace()) {
+            System.out.println("[PRTS] dispose-seat plan=" + plan.planSequence() + " position="
+                + position + " cause=" + cause + " disposed=" + result.disposed()
+                + " duplicate=" + result.duplicate() + " diag=" + result.diagnostic());
+        }
+        return result.disposed();
     }
 
     /** Closes the seat of a declared row the host ended without an owner body, using only the
      * native state of this same level pass; a still-live row stays open. */
     private static void disposeNativeCancelledRows(java.util.List<DeferredRow> controlled) {
-        java.util.Set<Integer> started = new java.util.HashSet<>();
-        for (DeferredRow row : controlled) {
-            started.add(row.entity().getId());
+        int totalRows = 0;
+        boolean anyNativeSkips = false;
+        for (LevelPhase phase : PENDING.values()) {
+            if (phase.level != null) {
+                totalRows += phase.rows.size();
+                if (!phase.nativeSkips.isEmpty()) {
+                    anyNativeSkips = true;
+                }
+            }
+        }
+        if (totalRows == 0 && !anyNativeSkips) {
+            return;
+        }
+        if (!anyNativeSkips && totalRows == controlled.size()) {
+            boolean allInPending = true;
+            for (int i = 0, n = controlled.size(); i < n; i++) {
+                DeferredRow row = controlled.get(i);
+                if (row.phase() == null || row.phase().rows.get(row.entity().getId()) == null) {
+                    allInPending = false;
+                    break;
+                }
+            }
+            if (allInPending) {
+                return;
+            }
+        }
+        it.unimi.dsi.fastutil.ints.IntOpenHashSet started =
+            new it.unimi.dsi.fastutil.ints.IntOpenHashSet(Math.max(16, controlled.size() * 2));
+        for (int i = 0; i < controlled.size(); i++) {
+            started.add(controlled.get(i).entity().getId());
         }
         for (java.util.Map.Entry<String, LevelPhase> levelEntry : PENDING.entrySet()) {
             LevelPhase phase = levelEntry.getValue();
@@ -1317,31 +3494,37 @@ public final class ServerThreadOwnerPhase {
             if (level == null) {
                 continue;
             }
-            for (java.util.Map.Entry<Integer, Villager> entry : phase.rows.entrySet()) {
-                if (started.contains(entry.getKey())) {
-                    continue;
+            phase.rows.forEach((entityId, entity) -> {
+                if (started.contains(entityId) || entity == null) {
+                    return;
                 }
-                Villager villager = entry.getValue();
-                if (villager == null) {
-                    continue;
-                }
-                String cause = null;
-                if (phase.nativeSkips.containsKey(entry.getKey())) {
-                    cause = phase.nativeSkips.get(entry.getKey());
-                } else if (phase.inactiveRows.contains(entry.getKey())) {
+                String cause;
+                if (phase.nativeSkips.containsKey(entityId)) {
+                    cause = phase.nativeSkips.get(entityId);
+                } else if (phase.inactiveRows.contains(entityId)) {
                     // The activation branch at the original tick entry ended this pass before the
                     // body: only the controlled full body is known to be skipped, not the whole
                     // update or its other native obligations.
                     cause = "inactive-tick";
-                } else if (phase.preCanceledRows.contains(entry.getKey())) {
+                } else if (phase.preCanceledRows.contains(entityId)) {
                     cause = "pre-cancelled";
-                } else if (villager.isRemoved() || !villager.isAlive()) {
+                } else if (entity.isRemoved() || !entity.isAlive()) {
                     cause = "removed";
+                } else if (entity.isPassenger()) {
+                    cause = "passenger";
+                } else if (entity.level() != level) {
+                    cause = "level-changed";
+                } else if (level.tickRateManager().isEntityFrozen(entity)) {
+                    cause = "frozen";
+                } else if (!level.isPositionEntityTicking(entity.blockPosition())) {
+                    cause = "out-of-range";
+                } else {
+                    // The host EntityTickList pass already finished without deferring this row;
+                    // close its declared seat no-effect so later seats never stall behind it.
+                    cause = "host-skipped";
                 }
-                if (cause != null) {
-                    noteNativeSkip(level, villager, cause);
-                }
-            }
+                noteNativeSkip(level, entity, cause);
+            });
         }
     }
 
@@ -1362,36 +3545,49 @@ public final class ServerThreadOwnerPhase {
         if (level == null) {
             return;
         }
-        LevelPhase phase = PENDING.remove(level.dimension().location().toString());
-        phaseActive = !PENDING.isEmpty();
+        String dimKey = dimensionKey(level);
+        LevelPhase phase = PENDING.remove(dimKey);
+        if (PENDING.isEmpty()) {
+            activeSingleLevel = null;
+            activeSinglePhase = null;
+            phaseActive = false;
+        } else if (PENDING.size() == 1) {
+            LevelPhase remaining = PENDING.values().iterator().next();
+            activeSingleLevel = remaining.level;
+            activeSinglePhase = remaining;
+            phaseActive = true;
+        } else {
+            activeSingleLevel = null;
+            activeSinglePhase = null;
+            phaseActive = true;
+        }
         if (phase == null) {
             return;
         }
         long hostSkips = RestOwnerWiring.skips();
         long delta = hostSkips - phase.skipsAtStart;
-        int leftGone = 0;
-        int leftInactive = 0;
-        int leftPreCanceled = 0;
-        int leftNoPre = 0;
-        int leftBodySkipped = 0;
-        for (java.util.Map.Entry<Integer, Villager> entry : phase.rows.entrySet()) {
-            Villager villager = entry.getValue();
-            int id = entry.getKey();
+        int[] leftBuckets = new int[5];
+        phase.rows.forEach((id, villager) -> {
             // Actual reached boundaries take precedence over removal/activation guesses.
             if (phase.preCanceledRows.contains(id)) {
-                leftPreCanceled++;
+                leftBuckets[2]++;
             } else if (phase.preSeenRows.contains(id)) {
-                leftBodySkipped++;
+                leftBuckets[4]++;
             } else if ("removed".equals(phase.nativeSkips.get(id))
                 || villager == null || villager.isRemoved() || !villager.isAlive()) {
-                leftGone++;
+                leftBuckets[0]++;
             } else if (phase.nativeSkips.containsKey(id)
                 || phase.inactiveRows.contains(id)) {
-                leftInactive++;
+                leftBuckets[1]++;
             } else {
-                leftNoPre++;
+                leftBuckets[3]++;
             }
-        }
+        });
+        int leftGone = leftBuckets[0];
+        int leftInactive = leftBuckets[1];
+        int leftPreCanceled = leftBuckets[2];
+        int leftNoPre = leftBuckets[3];
+        int leftBodySkipped = leftBuckets[4];
         int left = leftGone + leftInactive + leftPreCanceled + leftNoPre + leftBodySkipped;
         totalSelected += phase.selected;
         totalExecuted += phase.executed;
@@ -1408,6 +3604,11 @@ public final class ServerThreadOwnerPhase {
             + " postDuplicate=" + phase.postDuplicate
             + " hostSkipsDelta=" + delta + " hostSkipsTotal=" + hostSkips;
         if (!trace()) {
+            if (phase.component == null && !NativeEntityPump.hasPendingComponents()
+                && !NativeEntityPump.hasRetainedObligations()) {
+                phase.reset();
+                REUSABLE_PHASES.put(dimKey, phase);
+            }
             return;
         }
         boolean equation = equations(phase.selected, phase.executed, phase.fallback,
@@ -1481,6 +3682,56 @@ public final class ServerThreadOwnerPhase {
 
     /** The host/body guard shared by the walking slice and the wider due-row selection. The pure
      * form is package-visible so the selection rules stay testable without a live level. */
+    private static net.minecraft.world.entity.Entity admitWalkCandidate(
+            net.minecraft.world.entity.Entity entity) {
+        if (!OwnerTypeAdmission.admits(entity)) {
+            return null;
+        }
+        if (entity instanceof Villager villager) {
+            return admitsFullBody(villager) ? villager : null;
+        }
+        if (entity instanceof Mob mob) {
+            return admitsPassive(mob) ? mob : null;
+        }
+        return admitsNonMob(entity) ? entity : null;
+    }
+
+    private static boolean admitsPassive(Mob mob) {
+        if (mob instanceof net.minecraft.world.entity.monster.Creeper creeper
+            && creeper.getSwellDir() > 0) {
+            return false;
+        }
+        if (EntityAdmissionPolicy.tier2Enabled()) {
+            return mob.isAlive() && !mob.isRemoved() && !mob.isNoAi() && !mob.isPassenger()
+                && !hasCompatPassenger(mob);
+        }
+        return mob.isAlive() && !mob.isRemoved() && !mob.isNoAi() && !mob.isPassenger()
+            && !hasCompatPassenger(mob)
+            && mob.getPose() != Pose.SLEEPING
+            && (mob.getBrain() == null || !mob.getBrain().isActive(Activity.REST));
+    }
+
+    private static boolean admitsNonMob(net.minecraft.world.entity.Entity entity) {
+        if (entity instanceof net.minecraft.world.entity.item.PrimedTnt tnt && tnt.getFuse() <= 1) {
+            return false;
+        }
+        return !entity.isRemoved() && !entity.isPassenger() && !hasCompatPassenger(entity);
+    }
+
+    static boolean hasCompatPassenger(net.minecraft.world.entity.Entity root) {
+        if (root == null || !root.isVehicle()) {
+            return false;
+        }
+        for (net.minecraft.world.entity.Entity passenger : root.getPassengers()) {
+            EntityAdmissionPolicy.Tier tier = EntityAdmissionPolicy.classify(passenger);
+            if (tier.isCompat() || !EntityAdmissionPolicy.tierAdmitted(tier)
+                || hasCompatPassenger(passenger)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static boolean admitsFullBody(boolean alive, boolean removed, boolean noAi, boolean passenger,
                                   boolean hostWouldRun, boolean sleeping, boolean rest,
                                   boolean panic, boolean hurt) {
@@ -1507,72 +3758,165 @@ public final class ServerThreadOwnerPhase {
         return org.spigotmc.ActivationRange.checkIfActive(entity);
     }
 
-    private static List<Villager> select(ServerLevel level, EntityDueCapture.Window window,
-                                         String levelId, LevelPhase phase) {
-        // The historical constant guards the selection list; the scale path follows the real due rows
-        // up to its own seat bound so a larger level is not silently cut at the old guard.
-        int rowCap = OwnerScale.rowCap(MAX_ROWS, levelIdRows(window, levelId));
-        List<Villager> selected = new ArrayList<>();
-        for (EntityDueWindow.Row row : selectRows(window, levelId)) {
-            net.minecraft.world.entity.Entity entity = level.getEntity(row.entityId());
-            if (!OwnerTypeAdmission.admits(entity)
-                || !(entity instanceof Villager villager) || !villager.isAlive()
-                || villager.isRemoved() || villager.isNoAi()
-                || !hostWouldRunFullBody(entity)
-                || villager.getPose() != Pose.SLEEPING
-                || !villager.getBrain().isActive(Activity.REST)) {
-                continue;
-            }
-            if (selected.size() < rowCap) {
-                selected.add(villager);
-                phase.slice.put(villager.getId(), Slice.REST);
-            } else {
-                phase.truncated++;
-                if (OwnerScale.enabled()) {
-                    OwnerScale.noteTruncated();
-                }
+    private static EntityDueWindow.World findTargetWorld(EntityDueCapture.Window window,
+                                                         String levelId) {
+        for (EntityDueWindow.World world : window.worlds()) {
+            if (levelId.equals(world.worldId())) {
+                return world;
             }
         }
-        if (OwnerZoneAdmission.walkSlice()) {
-            for (EntityDueWindow.Row row : selectRowsWalk(window, levelId)) {
-                net.minecraft.world.entity.Entity entity = level.getEntity(row.entityId());
-                if (!OwnerTypeAdmission.admits(entity)
-                    || !(entity instanceof Villager villager) || !admitsFullBody(villager)) {
-                    continue;
-                }
-                if (selected.size() < rowCap) {
-                    selected.add(villager);
-                    phase.slice.put(villager.getId(), Slice.WALK);
-                    phase.walkSelected++;
-                } else {
-                    phase.truncated++;
-                    if (OwnerScale.enabled()) {
-                        OwnerScale.noteTruncated();
+        return null;
+    }
+
+    private static final int PARALLEL_SELECT_MIN = 256;
+    private static final io.izzel.arclight.common.prts.kernel.generic.GenericCancel SELECT_CANCEL =
+        new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
+            @Override public boolean cancelled() { return false; }
+            @Override public boolean cancel() { return false; }
+            @Override public void markEffectPossible() { }
+            @Override public boolean effectPossible() { return false; }
+        };
+
+    private static List<net.minecraft.world.entity.Entity> select(
+            ServerLevel level, EntityDueWindow.World targetWorld,
+            String levelId, long worldEpoch, LevelPhase phase,
+            java.util.List<net.minecraft.world.entity.Entity> dueEntities) {
+        if (targetWorld == null || targetWorld.rows().isEmpty()) {
+            return new ArrayList<>(0);
+        }
+        List<EntityDueWindow.Row> worldRows = targetWorld.rows();
+        int rowCount = worldRows.size();
+        int rowCap = OwnerScale.rowCap(MAX_ROWS, rowCount);
+        boolean walkEnabled = OwnerZoneAdmission.walkSlice();
+        boolean activationCheck = io.izzel.arclight.i18n.ArclightConfig.spec().getOptimization()
+            .useActivationAndTrackingRange();
+        phase.activationCheck = activationCheck;
+        boolean tier1 = EntityAdmissionPolicy.tier1Enabled();
+        boolean tier2 = EntityAdmissionPolicy.tier2Enabled();
+        boolean tier3 = EntityAdmissionPolicy.tier3Enabled();
+        io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations =
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations.shared();
+        WorkerPool pool = SharedRuntime.shared().pool();
+        boolean parallel = rowCount >= PARALLEL_SELECT_MIN && pool != null && pool.accepting()
+            && pool.count() > 1;
+        net.minecraft.world.entity.Entity[] matchedEntity =
+            new net.minecraft.world.entity.Entity[rowCount];
+        byte[] matchedKind = new byte[rowCount];
+        boolean[] matchedControlled = new boolean[rowCount];
+        long[] matchedHostStep = new long[rowCount];
+        RowIdentity[] matchedIdentity = new RowIdentity[rowCount];
+        boolean ownerEnabled = EntityRowOwnershipWindow.enabled();
+        boolean segmentsAdmitted = EntityUpdateSegmentPolicy.admitsWorker(DECLARED_SEGMENTS);
+        boolean reuseLiveDue = dueEntities != null && !dueEntities.isEmpty();
+        java.util.concurrent.atomic.AtomicBoolean anyRest = new java.util.concurrent.atomic.AtomicBoolean(false);
+        if (parallel) {
+            if (ownerEnabled) {
+                if (reuseLiveDue) {
+                    boolean aligned = dueEntities.size() == rowCount
+                        && dueEntities.get(0) != null
+                        && dueEntities.get(0).getId() == worldRows.get(0).entityId()
+                        && dueEntities.get(rowCount - 1) != null
+                        && dueEntities.get(rowCount - 1).getId() == worldRows.get(rowCount - 1).entityId();
+                    FastEntityIdMap<net.minecraft.world.entity.Entity> dueById = null;
+                    if (!aligned) {
+                        dueById = new FastEntityIdMap<>(dueEntities.size());
+                        for (int i = 0, n = dueEntities.size(); i < n; i++) {
+                            net.minecraft.world.entity.Entity e = dueEntities.get(i);
+                            if (e != null) {
+                                dueById.put(e.getId(), e);
+                            }
+                        }
                     }
+                    final FastEntityIdMap<net.minecraft.world.entity.Entity> lookup = dueById;
+                    java.util.concurrent.atomic.AtomicBoolean anyMismatch =
+                        new java.util.concurrent.atomic.AtomicBoolean(false);
+                    pool.parallelFor(rowCount, 256, (start, end) ->
+                        classifyLiveDueRange(dueEntities, lookup, worldRows, levelId, worldEpoch,
+                            walkEnabled, activationCheck, tier1, tier2, tier3, segmentsAdmitted,
+                            generations, matchedEntity, matchedKind, matchedControlled,
+                            matchedHostStep, matchedIdentity, anyRest, anyMismatch, start, end));
+                    if (anyMismatch.get()) {
+                        for (int i = 0; i < rowCount; i++) {
+                            if (matchedKind[i] != 0) {
+                                continue;
+                            }
+                            EntityDueWindow.Row row = worldRows.get(i);
+                            if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
+                                continue;
+                            }
+                            net.minecraft.world.entity.Entity candidate = lookup != null
+                                ? lookup.get(row.entityId())
+                                : (i < dueEntities.size() ? dueEntities.get(i) : null);
+                            if (candidate != null && candidate.getId() == row.entityId()
+                                && candidate.tickCount == row.tickCount()) {
+                                continue;
+                            }
+                            classifySelectRange(level, worldRows, levelId, worldEpoch, walkEnabled,
+                                tier1, tier2, tier3, true, segmentsAdmitted, generations,
+                                matchedEntity, matchedKind, matchedControlled, matchedHostStep,
+                                matchedIdentity, anyRest, i, i + 1);
+                            if (matchedKind[i] != 0 && activationCheck
+                                && !org.spigotmc.ActivationRange.checkIfActive(matchedEntity[i])) {
+                                matchedKind[i] = 0;
+                                matchedEntity[i] = null;
+                            }
+                        }
+                    }
+                } else {
+                    net.minecraft.world.entity.Entity[] resolved =
+                        new net.minecraft.world.entity.Entity[rowCount];
+                    for (int i = 0; i < rowCount; i++) {
+                        EntityDueWindow.Row row = worldRows.get(i);
+                        if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
+                            continue;
+                        }
+                        resolved[i] = resolveDueEntity(level, row);
+                    }
+                    pool.parallelFor(rowCount, 256, (start, end) ->
+                        classifyResolvedRange(resolved, worldRows, levelId, worldEpoch, walkEnabled,
+                            tier1, tier2, tier3, segmentsAdmitted, generations, matchedEntity,
+                            matchedKind, matchedControlled, matchedHostStep, matchedIdentity,
+                            anyRest, start, end));
                 }
             }
+        } else {
+            classifySelectRange(level, worldRows, levelId, worldEpoch, walkEnabled,
+                tier1, tier2, tier3, ownerEnabled, segmentsAdmitted, generations, matchedEntity,
+                matchedKind, matchedControlled, matchedHostStep, matchedIdentity, anyRest, 0, rowCount);
         }
-        if (OwnerZoneAdmission.walkSlice()) {
-            // The walking slice above only names the rows the due predicate classed as AI. A row
-            // the host would still tick in full (for example an idle/callback row) can use the same
-            // body and commit path; keep it on the WALK batch and let the existing segment/event
-            // gates turn an ineligible row into a compat row rather than a second host tick.
-            for (EntityDueWindow.Row row : selectRowsAll(window, levelId)) {
-                if (phase.slice.containsKey(row.entityId())) {
+        List<net.minecraft.world.entity.Entity> selected =
+            new ArrayList<>(Math.min(rowCap, rowCount));
+        boolean scaleOn = OwnerScale.enabled();
+        int firstPass = anyRest.get() ? 1 : 2;
+        boolean activeCheckedInWorker = parallel && ownerEnabled && reuseLiveDue;
+        for (int pass = firstPass; pass <= 2; pass++) {
+            Slice targetSlice = pass == 1 ? Slice.REST : Slice.WALK;
+            for (int i = 0; i < rowCount; i++) {
+                if (matchedKind[i] != pass) {
                     continue;
                 }
-                net.minecraft.world.entity.Entity entity = level.getEntity(row.entityId());
-                if (!OwnerTypeAdmission.admits(entity)
-                    || !(entity instanceof Villager villager) || !admitsFullBody(villager)) {
+                net.minecraft.world.entity.Entity entity = matchedEntity[i];
+                if (activationCheck && !activeCheckedInWorker
+                    && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
                     continue;
                 }
                 if (selected.size() < rowCap) {
-                    selected.add(villager);
-                    phase.slice.put(villager.getId(), Slice.WALK);
-                    phase.walkSelected++;
+                    int id = entity.getId();
+                    selected.add(entity);
+                    phase.rows.put(id, entity);
+                    phase.hostSteps.put(id, matchedHostStep[i]);
+                    phase.slice.put(id, targetSlice);
+                    phase.preAdmittedChecked.add(id);
+                    if (matchedControlled[i]) {
+                        phase.preAdmittedControlled.add(id);
+                    }
+                    phase.identities.put(id, matchedIdentity[i]);
+                    if (pass == 2) {
+                        phase.walkSelected++;
+                    }
                 } else {
                     phase.truncated++;
-                    if (OwnerScale.enabled()) {
+                    if (scaleOn) {
                         OwnerScale.noteTruncated();
                     }
                 }
@@ -1584,23 +3928,202 @@ public final class ServerThreadOwnerPhase {
         return selected;
     }
 
-    /** Every due Villager row of one level, including rows the AI predicate did not admit. */
-    static List<EntityDueWindow.Row> selectRowsAll(EntityDueCapture.Window window, String levelId) {
-        List<EntityDueWindow.Row> rows = new ArrayList<>();
-        if (window == null || levelId == null) {
-            return rows;
+    private static byte classifyEntityKind(net.minecraft.world.entity.Entity entity,
+                                           boolean walkEnabled, boolean tier1, boolean tier2,
+                                           boolean tier3) {
+        if (entity == null || entity.isRemoved()) {
+            return 0;
         }
-        for (EntityDueWindow.World world : window.worlds()) {
-            if (!levelId.equals(world.worldId())) {
+        EntityAdmissionPolicy.Tier tier = EntityAdmissionPolicy.classify(entity);
+        if (tier.isCompat()) {
+            EntityAdmissionPolicy.noteCompat(tier);
+            return 0;
+        }
+        if (entity instanceof Villager villager) {
+            if (!villager.isAlive() || villager.isNoAi()) {
+                return 0;
+            }
+            if (tier2 && walkEnabled && !villager.isPassenger() && !hasCompatPassenger(villager)) {
+                return 2;
+            }
+            boolean sleeping = villager.getPose() == Pose.SLEEPING;
+            boolean rest = villager.getBrain().isActive(Activity.REST);
+            if (sleeping && rest) {
+                return 1;
+            }
+            if (walkEnabled && !sleeping && !rest && !villager.isPassenger()
+                && villager.hurtTime == 0 && !villager.getBrain().isActive(Activity.PANIC)) {
+                return 2;
+            }
+            return 0;
+        }
+        if (entity instanceof Mob mob) {
+            boolean admitted = (tier == EntityAdmissionPolicy.Tier.TIER1_PASSIVE_BRAIN && tier1)
+                || (tier == EntityAdmissionPolicy.Tier.TIER2_COMBAT_MOB && tier2);
+            if (walkEnabled && admitted && admitsPassive(mob)) {
+                return 2;
+            }
+            return 0;
+        }
+        if (walkEnabled && tier == EntityAdmissionPolicy.Tier.TIER3_NON_MOB_ENTITY && tier3
+            && admitsNonMob(entity)) {
+            return 2;
+        }
+        return 0;
+    }
+
+    private static void classifyLiveDueRange(
+            java.util.List<net.minecraft.world.entity.Entity> dueEntities,
+            FastEntityIdMap<net.minecraft.world.entity.Entity> dueById,
+            List<EntityDueWindow.Row> worldRows, String levelId, long worldEpoch,
+            boolean walkEnabled, boolean activationCheck, boolean tier1, boolean tier2,
+            boolean tier3, boolean segmentsAdmitted,
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
+            net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
+            boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
+            java.util.concurrent.atomic.AtomicBoolean anyRest,
+            java.util.concurrent.atomic.AtomicBoolean anyMismatch, int start, int end) {
+        boolean localRest = false;
+        boolean localMismatch = false;
+        int dueSize = dueEntities.size();
+        for (int i = start; i < end; i++) {
+            EntityDueWindow.Row row = worldRows.get(i);
+            if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
+                if (row != null && row.reason() == EntityEligibility.Reason.PLAYER) {
+                    EntityAdmissionPolicy.noteCompat(EntityAdmissionPolicy.Tier.COMPAT_PLAYER);
+                } else if (row != null && row.reason() == EntityEligibility.Reason.THIRD_PARTY) {
+                    EntityAdmissionPolicy.noteCompat(EntityAdmissionPolicy.Tier.COMPAT_MODDED);
+                }
                 continue;
             }
-            for (EntityDueWindow.Row row : world.rows()) {
-                // The live entity type is the authority: callback rows can arrive without a class
-                // tag, and the old tag filter would silently skip them before the body guard.
-                rows.add(row);
+            net.minecraft.world.entity.Entity entity = dueById != null
+                ? dueById.get(row.entityId())
+                : (i < dueSize ? dueEntities.get(i) : null);
+            if (entity == null || entity.getId() != row.entityId()
+                || entity.tickCount != row.tickCount()) {
+                localMismatch = true;
+                continue;
             }
+            byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
+            if (kind == 0) {
+                continue;
+            }
+            if (activationCheck && !org.spigotmc.ActivationRange.checkIfActive(entity)) {
+                continue;
+            }
+            if (kind == 1) {
+                localRest = true;
+            }
+            matchedEntity[i] = entity;
+            matchedKind[i] = kind;
+            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(entity);
+            matchedHostStep[i] = row.hostStep();
+            java.util.UUID uuid = entity.getUUID();
+            var genEntry = generations.observeEntry(levelId, worldEpoch, entity.getId(), uuid);
+            long generation = genEntry == null ? 0L : genEntry.generation();
+            matchedIdentity[i] = new RowIdentity(levelId, worldEpoch,
+                uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
+                generation, entity.tickCount, genEntry);
         }
-        return rows;
+        if (localRest) {
+            anyRest.set(true);
+        }
+        if (localMismatch) {
+            anyMismatch.set(true);
+        }
+    }
+
+    private static void classifyResolvedRange(
+            net.minecraft.world.entity.Entity[] resolved, List<EntityDueWindow.Row> worldRows,
+            String levelId, long worldEpoch, boolean walkEnabled, boolean tier1,
+            boolean tier2, boolean tier3, boolean segmentsAdmitted,
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
+            net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
+            boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
+            java.util.concurrent.atomic.AtomicBoolean anyRest, int start, int end) {
+        boolean localRest = false;
+        for (int i = start; i < end; i++) {
+            net.minecraft.world.entity.Entity entity = resolved[i];
+            byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
+            if (kind == 0) {
+                continue;
+            }
+            if (kind == 1) {
+                localRest = true;
+            }
+            matchedEntity[i] = entity;
+            matchedKind[i] = kind;
+            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(entity);
+            matchedHostStep[i] = worldRows.get(i).hostStep();
+            java.util.UUID uuid = entity.getUUID();
+            var genEntry = generations.observeEntry(levelId, worldEpoch, entity.getId(), uuid);
+            long generation = genEntry == null ? 0L : genEntry.generation();
+            matchedIdentity[i] = new RowIdentity(levelId, worldEpoch,
+                uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
+                generation, entity.tickCount, genEntry);
+        }
+        if (localRest) {
+            anyRest.set(true);
+        }
+    }
+
+    private static void classifySelectRange(
+            ServerLevel level, List<EntityDueWindow.Row> worldRows, String levelId,
+            long worldEpoch, boolean walkEnabled, boolean tier1, boolean tier2, boolean tier3,
+            boolean ownerEnabled, boolean segmentsAdmitted,
+            io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations generations,
+            net.minecraft.world.entity.Entity[] matchedEntity, byte[] matchedKind,
+            boolean[] matchedControlled, long[] matchedHostStep, RowIdentity[] matchedIdentity,
+            java.util.concurrent.atomic.AtomicBoolean anyRest, int start, int end) {
+        if (!ownerEnabled) {
+            return;
+        }
+        boolean localRest = false;
+        for (int i = start; i < end; i++) {
+            EntityDueWindow.Row row = worldRows.get(i);
+            if (!OwnerZoneAdmission.admitsEntityRow(row, tier3)) {
+                continue;
+            }
+            net.minecraft.world.entity.Entity entity = resolveDueEntity(level, row);
+            byte kind = classifyEntityKind(entity, walkEnabled, tier1, tier2, tier3);
+            if (kind == 0) {
+                continue;
+            }
+            if (kind == 1) {
+                localRest = true;
+            }
+            matchedEntity[i] = entity;
+            matchedKind[i] = kind;
+            matchedControlled[i] = segmentsAdmitted && admitsControlledBody(entity);
+            matchedHostStep[i] = row.hostStep();
+            java.util.UUID uuid = entity.getUUID();
+            var genEntry = generations.observeEntry(levelId, worldEpoch, entity.getId(), uuid);
+            long generation = genEntry == null ? 0L : genEntry.generation();
+            matchedIdentity[i] = new RowIdentity(levelId, worldEpoch,
+                uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(),
+                generation, entity.tickCount, genEntry);
+        }
+        if (localRest) {
+            anyRest.set(true);
+        }
+    }
+
+    private static net.minecraft.world.entity.Entity resolveDueEntity(ServerLevel level,
+                                                                      EntityDueWindow.Row row) {
+        var entity = level.getEntity(row.entityId());
+        if (entity == null) {
+            return null;
+        }
+        var uuid = entity.getUUID();
+        return uuid.getMostSignificantBits() == row.uuidHigh()
+            && uuid.getLeastSignificantBits() == row.uuidLow() && entity.tickCount == row.tickCount()
+            ? entity : null;
+    }
+
+    /** The walking slice names villagers and the exact passive types (cow, sheep). */
+    private static boolean isWalkTypeTag(String tag) {
+        return tag != null && (tag.endsWith("Villager") || Cow.class.getName().equals(tag)
+            || Sheep.class.getName().equals(tag));
     }
 
     /** Pure walking-row selector; live pose/passenger checks happen in select. */
@@ -1615,8 +4138,7 @@ public final class ServerThreadOwnerPhase {
                 continue;
             }
             for (EntityDueWindow.Row row : world.rows()) {
-                if (OwnerZoneAdmission.admitsWalk(row) && row.classTag() != null
-                    && row.classTag().endsWith("Villager")) {
+                if (OwnerZoneAdmission.admitsWalk(row) && isWalkTypeTag(row.classTag())) {
                     rows.add(row);
                 }
             }
@@ -1661,6 +4183,71 @@ public final class ServerThreadOwnerPhase {
         if (io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
             .enabled()) {
             NativeEntityPump.stopSummary();
+        }
+    }
+
+    /**
+     * The owner boundary the point-of-interest wiring calls to keep a record's capacity prefix on the
+     * same terminal row. The coordinator binds the collector to the ticket's exact effect slot before
+     * the body runs; a call with no bound body is a harmless no-op. Neither call waits on a lane or a
+     * future: a reserving call only enters the store's short synchronized capacity monitor.
+     */
+    public static final class PoiCapacityBridge {
+
+        private PoiCapacityBridge() {
+        }
+
+        /** Reserves the bounded suffix room one mutation needs before its effect. A host path with no
+         * owner body gets {@link Reservation#NOOP}; a null answer means the owner body had no capacity
+         * for the mutation, so it must not run its effect. */
+        public static Reservation preReserve(String worldId, long worldIncarnation, long blockPos,
+                                             long generation) {
+            return EntityEffectPayload.PoiCapacityPrefixes.preReserve(worldId, worldIncarnation,
+                blockPos, generation);
+        }
+
+        /** Records the capacity state one mutation really reached for its handle. False means a no-op
+         * handle, a handle of another body, or an already-used handle. */
+        public static boolean record(Reservation reservation, long knownRevision, int lastFreeTickets,
+                                     boolean capacityKnown) {
+            return EntityEffectPayload.PoiCapacityPrefixes.record(reservation, knownRevision,
+                lastFreeTickets, capacityKnown);
+        }
+
+        /** The one-time handle a mutation holds from preReserve to record. It is opaque to the caller:
+         * it binds the body collector, the per-execution sequence id and the exact record identity,
+         * and only the collector that minted it may fill it. {@link #NOOP} is the singleton a host path
+         * with no owner body gets; a null handle from preReserve means no capacity. */
+        public static final class Reservation {
+
+            static final Reservation NOOP = new Reservation(null, 0L, "", 0L, 0L, 0L);
+            final Object owner;
+            final long sequence;
+            final String worldId;
+            final long worldIncarnation;
+            final long blockPos;
+            final long generation;
+            boolean used;
+
+            Reservation(Object owner, long sequence, String worldId, long worldIncarnation,
+                        long blockPos, long generation) {
+                this.owner = owner;
+                this.sequence = sequence;
+                this.worldId = worldId;
+                this.worldIncarnation = worldIncarnation;
+                this.blockPos = blockPos;
+                this.generation = generation;
+            }
+
+            /** Whether this is the no-op handle of a host path with no owner body. */
+            public boolean noop() {
+                return this == NOOP;
+            }
+
+            /** The per-execution reservation id; zero for the no-op handle. */
+            public long sequence() {
+                return sequence;
+            }
         }
     }
 

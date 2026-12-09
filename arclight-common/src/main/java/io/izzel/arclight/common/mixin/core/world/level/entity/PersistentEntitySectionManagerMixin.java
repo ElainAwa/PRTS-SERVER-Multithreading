@@ -19,6 +19,7 @@ import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.bukkit.event.entity.EntityRemoveEvent;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.gen.Accessor;
@@ -30,6 +31,9 @@ import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -41,7 +45,17 @@ public abstract class PersistentEntitySectionManagerMixin<T extends EntityAccess
     @Shadow @Final private EntityPersistentStorage<T> permanentStorage;
     @Shadow @Final EntitySectionStorage<T> sectionStorage;
     @Shadow @Final private Long2ObjectMap<PersistentEntitySectionManager.ChunkLoadStatus> chunkLoadStatuses;
+    @Shadow @Final @Mutable Set<UUID> knownUuids;
     // @formatter:on
+
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void prts$concurrentKnownUuids(CallbackInfo ci) {
+        Set<UUID> concurrent = ConcurrentHashMap.newKeySet();
+        if (this.knownUuids != null && !this.knownUuids.isEmpty()) {
+            concurrent.addAll(this.knownUuids);
+        }
+        this.knownUuids = concurrent;
+    }
 
     public void close(boolean save) throws IOException {
         if (save) {

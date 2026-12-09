@@ -376,6 +376,14 @@ public final class WriteControlledSlots {
         return enabled;
     }
 
+    /** The world a judged level belongs to, read from the same source a claimed write is judged
+     * against: the block-write resource identity is anchored to that world and to the real
+     * coordinate, never to a write-path key. Empty while the level is not a live, unambiguous world.
+     * Package-private: it is the guard's read of the same source, not part of the claim table's API. */
+    String worldOf(Object levelRef) {
+        return levelRef == null ? "" : source.worldOf(levelRef);
+    }
+
     /** Names the retained declarations a write may lazy-seat before it is judged. */
     public void lazySeat(LazySeat seated) {
         lazySeat = seated == null ? (level, domain, position, tick) -> 0 : seated;

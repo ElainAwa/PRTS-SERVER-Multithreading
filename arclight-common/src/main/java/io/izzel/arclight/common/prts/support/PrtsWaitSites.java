@@ -92,11 +92,23 @@ public final class PrtsWaitSites {
         return tap;
     }
 
+    private static long[] openSlots() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            long[] slots = wt.waitSiteOpen;
+            if (slots == null) {
+                slots = new long[SITE_IDS.length];
+                wt.waitSiteOpen = slots;
+            }
+            return slots;
+        }
+        return OPEN.get();
+    }
+
     public static void begin(int siteIndex) {
         if (tap == null || siteIndex < 0 || siteIndex >= SITE_IDS.length) {
             return;
         }
-        OPEN.get()[siteIndex] = System.nanoTime();
+        openSlots()[siteIndex] = System.nanoTime();
     }
 
     public static void end(int siteIndex) {
@@ -110,7 +122,7 @@ public final class PrtsWaitSites {
         if (watcher == null || siteIndex < 0 || siteIndex >= SITE_IDS.length) {
             return;
         }
-        long[] open = OPEN.get();
+        long[] open = openSlots();
         long startedAt = open[siteIndex];
         if (startedAt == 0L) {
             return;

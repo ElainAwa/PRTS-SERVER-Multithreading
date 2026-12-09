@@ -68,8 +68,29 @@ public final class WriteVersionSlots {
         if (worldId == null || domainId == null) {
             return NOT_CARRIED;
         }
-        Long version = slots.get(new OwnershipDomain(worldId, level, domainId));
-        return version == null ? NOT_CARRIED : version;
+        return peek(new OwnershipDomain(worldId, level, domainId));
+    }
+
+    private record CachedSlot(OwnershipDomain domain, long version) {
+    }
+
+    private volatile CachedSlot lastPeek;
+
+    /** Peeks the slot of an already-constructed domain key without allocating a new key. */
+    public long peek(OwnershipDomain domain) {
+        if (domain == null) {
+            return NOT_CARRIED;
+        }
+        CachedSlot cached = lastPeek;
+        if (cached != null && (cached.domain() == domain || cached.domain().equals(domain))) {
+            return cached.version();
+        }
+        Long version = slots.get(domain);
+        if (version == null) {
+            return NOT_CARRIED;
+        }
+        lastPeek = new CachedSlot(domain, version);
+        return version;
     }
 
     /** Grants the slot of one declared write domain. The first grant mints a value, a later one
@@ -78,7 +99,14 @@ public final class WriteVersionSlots {
         if (!enabled || worldId == null || domainId == null) {
             return NOT_CARRIED;
         }
-        OwnershipDomain domain = new OwnershipDomain(worldId, level, domainId);
+        return grant(new OwnershipDomain(worldId, level, domainId));
+    }
+
+    /** Grants the slot of an already-constructed domain key without allocating a new key. */
+    public long grant(OwnershipDomain domain) {
+        if (!enabled || domain == null || domain.worldId() == null || domain.domainId() == null) {
+            return NOT_CARRIED;
+        }
         Long existing = slots.get(domain);
         if (existing != null) {
             return existing;
@@ -109,16 +137,22 @@ public final class WriteVersionSlots {
     /** Retires the version one slot carries and hands out a fresh one in its place, so a write that
      * was frozen against the old value is left behind. */
     public long advance(String worldId, WriteLevel level, String domainId) {
-        if (!enabled || worldId == null || domainId == null) {
+        return advanceBy(worldId, level, domainId, 1);
+    }
+
+    /** Advances one slot's version by {@code count} monotonic steps in a single map update. */
+    public long advanceBy(String worldId, WriteLevel level, String domainId, int count) {
+        if (!enabled || worldId == null || domainId == null || count <= 0) {
             return NOT_CARRIED;
         }
         OwnershipDomain domain = new OwnershipDomain(worldId, level, domainId);
         if (!slots.containsKey(domain)) {
             return NOT_CARRIED;
         }
-        long minted = nextVersion.getAndIncrement();
+        long minted = nextVersion.getAndAdd(count) + (count - 1L);
         slots.put(domain, minted);
-        advanced.incrementAndGet();
+        lastPeek = null;
+        advanced.addAndGet(count);
         return minted;
     }
 
@@ -152,6 +186,7 @@ public final class WriteVersionSlots {
     public void reset() {
         reclaimed.addAndGet(slots.size());
         slots.clear();
+        lastPeek = null;
         worlds.clear();
         planGrants.reset();
     }
@@ -193,6 +228,7 @@ public final class WriteVersionSlots {
         }
         for (OwnershipDomain domain : owned) {
             if (slots.remove(domain) != null) {
+                lastPeek = null;
                 advanced.incrementAndGet();
                 reclaimed.incrementAndGet();
             }

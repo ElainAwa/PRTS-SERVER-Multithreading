@@ -17,7 +17,8 @@ public final class NativePathStage {
         public static final Hit NONE = new Hit(false, null, false);
     }
 
-    private record Staged(NativePathRequest request, Path path, boolean ordinary) {
+    private record Staged(NativePathRequest request, Path path, boolean ordinary,
+                          NativePathTerrain.Coverage terrain) {
     }
 
     private static final ThreadLocal<Staged> CURRENT = new ThreadLocal<>();
@@ -48,7 +49,15 @@ public final class NativePathStage {
         if (request == null) {
             throw new IllegalArgumentException("a staged search needs its frozen request");
         }
-        CURRENT.set(new Staged(request, path, ordinary));
+        CURRENT.set(new Staged(request, path, ordinary, null));
+    }
+
+    /** Binds a production search with the exact terrain checkpoint its computation read. */
+    public static void bind(NativePathRequest request, Path path, boolean ordinary,
+                            NativePathTerrain.Coverage terrain) {
+        Objects.requireNonNull(request, "request");
+        CURRENT.set(new Staged(request, path, ordinary,
+            Objects.requireNonNull(terrain, "terrain")));
     }
 
     public static void unbind() {
@@ -93,6 +102,10 @@ public final class NativePathStage {
     public static Hit take(NativePathRequest.Live live) {
         Staged staged = CURRENT.get();
         if (staged == null) {
+            return Hit.NONE;
+        }
+        if (staged.terrain() != null && !staged.terrain().stillValid()) {
+            CURRENT.remove();
             return Hit.NONE;
         }
         if (!staged.request().matches(live)) {

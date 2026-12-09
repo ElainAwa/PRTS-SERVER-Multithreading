@@ -6,6 +6,9 @@ import net.minecraft.world.entity.LivingEntity;
 /** The callable phases of the transformed LivingEntity update, exposed so the same seat can run
  * phase A, open its read wave, then run phase B and the host tail in the original order. */
 public interface LivingEntityAiStepStages {
+    /** Invokes the original virtual server AI method. */
+    void prts$invokeServerAi();
+
 
     /** Runs the prefix phase up to the jump profiler section, including its entry selector. */
     void prts$aiStepPhaseA(int entry);

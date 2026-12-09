@@ -58,8 +58,19 @@ public final class WriteAuthority {
             return WriteVerdict.deny(RejectCode.PLAN_CLOCK_READ, ConflictClass.REJECT,
                 RejectTrigger.PLAN_WALL_CLOCK_READ.description());
         }
+        if (owners.isIsolated(attempt.worldId(), attempt.domainId())) {
+            // The actual revision of an isolated domain is unknown, so neither a read nor a write
+            // may be served against it; the right is retained for the holder that must resolve it.
+            return WriteVerdict.deny(RejectCode.VERSION_MISMATCH, ConflictClass.REJECT,
+                "the domain is isolated after a partial effect: its actual revision is unknown");
+        }
         if (attempt.op() == WriteOp.READ) {
             return WriteVerdict.grant("a read takes no write right");
+        }
+        if (owners.hasReaders(new OwnerRegistry.OwnershipDomain(attempt.worldId(),
+            attempt.level(), attempt.domainId()))) {
+            return WriteVerdict.deny(RejectCode.WRITE_DENIED_NOT_OWNER, ConflictClass.REJECT,
+                "active resource readers exclude this write");
         }
         if (attempt.holderKind() == HolderKind.KERNEL) {
             return WriteVerdict.grant("the kernel holder writes its own domain");

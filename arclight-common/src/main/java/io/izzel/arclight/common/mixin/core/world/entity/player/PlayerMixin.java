@@ -404,6 +404,11 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
     private void arclight$exhaustEvent(float amount) throws Throwable {
         EntityExhaustionEvent.ExhaustionReason reason = arclight$exhaustReason == null ? EntityExhaustionEvent.ExhaustionReason.UNKNOWN : arclight$exhaustReason;
         arclight$exhaustReason = null;
+        // Skip EntityExhaustionEvent allocation when no plugin listener is registered.
+        if (EntityExhaustionEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            DecorationOps.blackhole().invoke(amount);
+            return;
+        }
         EntityExhaustionEvent event = CraftEventFactory.callPlayerExhaustionEvent((net.minecraft.world.entity.player.Player) (Object) this, reason, amount);
         if (event.isCancelled()) {
             DecorationOps.cancel().invoke();

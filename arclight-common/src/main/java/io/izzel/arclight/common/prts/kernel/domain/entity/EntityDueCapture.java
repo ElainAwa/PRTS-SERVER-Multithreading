@@ -28,7 +28,14 @@ public final class EntityDueCapture {
     private static final SharedDueWindow SHARED = new SharedDueWindow();
     private static long windowTick = Long.MIN_VALUE;
     private static final List<EntityDueWindow.World> WORLDS = new ArrayList<>();
+    private static final PrtsEntityCapability.BatchCensus BATCH_CENSUS =
+        new PrtsEntityCapability.BatchCensus();
+    private static Class<?> lastEntityClass;
+    private static String lastEntityClassName;
+    private static Class<?> prevEntityClass;
+    private static String prevEntityClassName;
     private static List<EntityDueWindow.Row> rows;
+    private static int lastRowCount = 16;
     private static String worldId;
     private static int loaded;
     private static boolean captured;
@@ -44,7 +51,8 @@ public final class EntityDueCapture {
      */
     public static boolean armed() {
         return armed(KernelSettings.enabled(), KernelSettings.dispatchParallel(),
-            KernelSettings.jobGraph(), Boolean.getBoolean("arclight.prts.entityRowOwner"));
+            KernelSettings.jobGraph(),
+            Boolean.getBoolean("arclight.prts.entityRowOwner") || KernelSettings.entityParallel());
     }
 
     static boolean armed(boolean kernelEnabled, boolean dispatchParallel, boolean jobGraph,
@@ -63,7 +71,7 @@ public final class EntityDueCapture {
         }
         worldId = levelId;
         loaded = loadedTotal;
-        rows = new ArrayList<>();
+        rows = new ArrayList<>(Math.max(Math.max(16, loadedTotal), lastRowCount));
     }
 
     /** Freezes one row of the tick list; called once per identity the host will iterate. */
@@ -80,21 +88,84 @@ public final class EntityDueCapture {
                 PrtsEntityCapability.playerRow();
                 return;
             }
-            EntityEligibility.Reason reason = PrtsEntityCapability.census(entity);
+            EntityEligibility.Reason reason = BATCH_CENSUS.record(entity);
             Vec3 motion = entity.getDeltaMovement();
             // Only a living entity carries a body rotation; the visual-rotation accessor on other
             // entities reports yaw, so those rows keep the unfrozen sentinel instead of a borrowed
             // value.
             double yBodyRot = entity instanceof LivingEntity
                 ? entity.getVisualRotationYInDegrees() : Double.NaN;
+            Class<?> entityClass = entity.getClass();
+            String className;
+            if (entityClass == lastEntityClass) {
+                className = lastEntityClassName;
+            } else if (entityClass == prevEntityClass) {
+                className = prevEntityClassName;
+            } else {
+                className = entityClass.getName();
+                prevEntityClass = lastEntityClass;
+                prevEntityClassName = lastEntityClassName;
+                lastEntityClass = entityClass;
+                lastEntityClassName = className;
+            }
             rows.add(new EntityDueWindow.Row(entity.getId(),
                 entity.getUUID().getMostSignificantBits(),
                 entity.getUUID().getLeastSignificantBits(), entity.tickCount,
                 entity.isPassenger(), entity.isRemoved(), entity.getX(), entity.getY(),
                 entity.getZ(), entity.getYRot(), entity.getXRot(), motion.x, motion.y, motion.z,
-                DispatchSnapshot.hostStep(entity), reason, entity.getClass().getName(), yBodyRot));
+                DispatchSnapshot.hostStep(entity), reason, className, yBodyRot));
         } catch (Throwable failure) {
             fail(failure);
+        }
+    }
+
+    /** Builds one due row without touching shared mutable capture state, for parallel slice capture. */
+    public static EntityDueWindow.Row buildRow(Entity entity,
+                                               PrtsEntityCapability.BatchCensus census,
+                                               boolean ownershipLive,
+                                               Class<?>[] classCache, String[] nameCache) {
+        if (ownershipLive && EntityTickOwnership.claimedForDispatch(entity.getId())) {
+            return null;
+        }
+        if (entity instanceof Player) {
+            PrtsEntityCapability.playerRow();
+            return null;
+        }
+        EntityEligibility.Reason reason = census.record(entity);
+        Vec3 motion = entity.getDeltaMovement();
+        double yBodyRot = entity instanceof LivingEntity
+            ? entity.getVisualRotationYInDegrees() : Double.NaN;
+        Class<?> entityClass = entity.getClass();
+        String className;
+        if (entityClass == classCache[0]) {
+            className = nameCache[0];
+        } else if (entityClass == classCache[1]) {
+            className = nameCache[1];
+        } else {
+            className = entityClass.getName();
+            classCache[1] = classCache[0];
+            nameCache[1] = nameCache[0];
+            classCache[0] = entityClass;
+            nameCache[0] = className;
+        }
+        return new EntityDueWindow.Row(entity.getId(),
+            entity.getUUID().getMostSignificantBits(),
+            entity.getUUID().getLeastSignificantBits(), entity.tickCount,
+            entity.isPassenger(), entity.isRemoved(), entity.getX(), entity.getY(),
+            entity.getZ(), entity.getYRot(), entity.getXRot(), motion.x, motion.y, motion.z,
+            DispatchSnapshot.hostStep(entity), reason, className, yBodyRot);
+    }
+
+    /** Appends prebuilt due rows from parallel worker slices in exact original entity order. */
+    public static void appendRows(EntityDueWindow.Row[] built, int count) {
+        if (rows == null || built == null) {
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            EntityDueWindow.Row r = built[i];
+            if (r != null) {
+                rows.add(r);
+            }
         }
     }
 
@@ -103,6 +174,10 @@ public final class EntityDueCapture {
         if (rows == null) {
             return;
         }
+        BATCH_CENSUS.flush();
+        if (rows.size() > lastRowCount) {
+            lastRowCount = rows.size();
+        }
         WORLDS.add(new EntityDueWindow.World(worldId, loaded, rows));
         rows = null;
         captured = true;
@@ -110,6 +185,7 @@ public final class EntityDueCapture {
 
     /** Marks the freeze of this server tick failed; the window of a partial level is not used. */
     public static void fail(Throwable failure) {
+        BATCH_CENSUS.flush();
         failed = true;
         rows = null;
     }

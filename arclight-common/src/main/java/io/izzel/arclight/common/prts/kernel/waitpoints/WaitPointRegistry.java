@@ -191,11 +191,18 @@ public final class WaitPointRegistry {
         }
         sites.noteObserved(span.siteId());
         long waitMs = Math.max(0L, span.waitMs());
-        maxWaitMsThisTick.accumulateAndGet(waitMs, Math::max);
+        if (waitMs > maxWaitMsThisTick.get()) {
+            maxWaitMsThisTick.accumulateAndGet(waitMs, Math::max);
+        }
         AtomicLong max = observedMax.computeIfAbsent(key, ignored -> new AtomicLong());
-        long current = max.accumulateAndGet(waitMs, Math::max);
+        long current = max.get();
+        if (waitMs > current) {
+            current = max.accumulateAndGet(waitMs, Math::max);
+        }
         observations.increment();
-        SelfTimers.noteWait(span.worldId(), span.siteId(), wpId, waitMs * 1_000_000L);
+        if (waitMs > 0L) {
+            SelfTimers.noteWait(span.worldId(), span.siteId(), wpId, waitMs * 1_000_000L);
+        }
         boolean overrun = waitMs > boundMs.getAsInt();
         if (overrun) {
             waitOverruns.increment();
@@ -208,6 +215,33 @@ public final class WaitPointRegistry {
             convergence.noteReached(entry.wpId(), entry.timeoutAction(), entry.degradeTo());
         }
         return new WaitObservation(current, overrun, wouldConverge, entry, rejection);
+    }
+
+    /** Zero-allocation hot-path observation for a pre-registered wait site when no progress payload
+     * is carried; keeps exact counters, max tracking, overrun, and convergence semantics. */
+    public void observeRegisteredFast(WaitPointEntry entry, String siteId, String worldId, long waitMs) {
+        sites.noteObserved(siteId);
+        observations.increment();
+        if (waitMs <= 0L) {
+            return;
+        }
+        String key = entry.wpId();
+        if (waitMs > maxWaitMsThisTick.get()) {
+            maxWaitMsThisTick.accumulateAndGet(waitMs, Math::max);
+        }
+        AtomicLong max = observedMax.computeIfAbsent(key, ignored -> new AtomicLong());
+        if (waitMs > max.get()) {
+            max.accumulateAndGet(waitMs, Math::max);
+        }
+        SelfTimers.noteWait(worldId == null ? "" : worldId, siteId, key, waitMs * 1_000_000L);
+        if (waitMs > boundMs.getAsInt()) {
+            waitOverruns.increment();
+            overrunThisTick = true;
+            overrunsByRow.computeIfAbsent(key, ignored -> new LongAdder()).increment();
+            if (SiteInventory.FORCED_MATERIALIZATION.equals(entry.timeoutAction())) {
+                convergence.noteReached(key, entry.timeoutAction(), entry.degradeTo());
+            }
+        }
     }
 
     /** Observes one wait and, when its row would converge, asks the caller's materializer whether the

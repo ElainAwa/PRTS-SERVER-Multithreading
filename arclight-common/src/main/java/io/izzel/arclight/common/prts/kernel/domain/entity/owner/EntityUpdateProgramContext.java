@@ -62,16 +62,18 @@ final class EntityUpdateProgramContext {
     }
 
     boolean matches(Entity entity) {
-        if (entity == null) {
+        if (entity == null || identity.entityId() != entity.getId()
+            || identity.tick() != entity.level().getServer().getTickCount()) {
             return false;
         }
         String worldId = entity.level().dimension().location().toString();
-        long generation = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
-            .shared().generationOf(worldId, entity.getUUID().getMostSignificantBits(),
-                entity.getUUID().getLeastSignificantBits());
-        return identity.entityId() == entity.getId() && identity.worldId().equals(worldId)
-            && identity.tick() == entity.level().getServer().getTickCount()
-            && identity.generation() == generation;
+        if (!identity.worldId().equals(worldId)) {
+            return false;
+        }
+        var entry = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
+            .shared().entryForEntity(worldId, entity.getId(), entity.getUUID());
+        long generation = entry == null ? 0L : entry.generation();
+        return identity.generation() == generation;
     }
 
     boolean enterSegment(EntityUpdateSegmentPolicy.Segment segment) {

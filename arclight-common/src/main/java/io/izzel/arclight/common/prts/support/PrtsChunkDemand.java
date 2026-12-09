@@ -11,6 +11,16 @@ import java.util.function.Consumer;
  * cannot answer reads -1, which is no observation time and not a refusal code. */
 public final class PrtsChunkDemand {
 
+    /** Per-worker 2-slot chunk cache contract implemented by kernel worker threads so the chunk
+     * cache mixin avoids depending upward on the dispatch package. */
+    public interface WorkerChunkCache {
+        boolean chunkDemandActive();
+
+        Object lookupChunkCache(Object cache, long chunkPos);
+
+        void storeChunkCache(Object cache, long chunkPos, Object chunk);
+    }
+
     public interface DemandTap {
 
         /** One ask entered the cache. @param blocking whether the caller waits for the answer */

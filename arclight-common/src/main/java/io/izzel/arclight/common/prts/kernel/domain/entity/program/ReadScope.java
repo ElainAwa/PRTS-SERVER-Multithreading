@@ -3,10 +3,8 @@ package io.izzel.arclight.common.prts.kernel.domain.entity.program;
 
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityRowIdentity;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -52,7 +50,8 @@ public final class ReadScope {
 
     private final long waveId;
     private final Set<ReadPermit.FieldGroup> declaredGroups;
-    private final List<ReadPermit> permits = new ArrayList<>();
+    private final Set<ReadPermit> permits = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap<>());
     private final Map<ReadPermit, Long> readRevisions = new LinkedHashMap<>();
     private final Set<EntityObjectKey> foreignWrites = new LinkedHashSet<>();
     private final Set<EntityObjectKey> writerRows = new LinkedHashSet<>();
@@ -87,10 +86,13 @@ public final class ReadScope {
     }
 
     /** Issues one permit for the declared groups of this wave; a group outside them is refused. */
-    public ReadPermit issue(ReadPermit permit) {
+    public synchronized ReadPermit issue(ReadPermit permit) {
         Objects.requireNonNull(permit, "permit");
         if (closed || writeStarted) {
             throw new IllegalStateException("the read wave cannot issue a permit any more");
+        }
+        if (permit.waveId() != waveId) {
+            throw new IllegalArgumentException("the permit belongs to another read wave");
         }
         for (ReadPermit.FieldGroup group : permit.groups()) {
             if (!declaredGroups.contains(group)) {
@@ -105,11 +107,15 @@ public final class ReadScope {
     }
 
     /** Reads one row under its permit; the permit is checked before the value is read. */
-    public Read read(ReadPermit permit, LiveRowSnapshot live, long tick) {
+    public synchronized Read read(ReadPermit permit, LiveRowSnapshot live, long tick) {
         Objects.requireNonNull(permit, "permit");
         if (closed) {
             refused++;
             return new Read(Verdict.REFUSED_WAVE_CLOSED, 0);
+        }
+        if (permit.waveId() != waveId || !permits.contains(permit)) {
+            refused++;
+            return new Read(Verdict.REFUSED_IDENTITY, 0);
         }
         if (!permit.validAt(tick)) {
             refused++;
@@ -150,7 +156,7 @@ public final class ReadScope {
     }
 
     /** Declares that a writer holds the row: no permit may be issued or read until it ends. */
-    public void beginWrite(EntityRowIdentity identity) {
+    public synchronized void beginWrite(EntityRowIdentity identity) {
         Objects.requireNonNull(identity, "identity");
         if (!permits.isEmpty()) {
             throw new IllegalStateException("a writer cannot begin while read permits are open");
@@ -160,17 +166,17 @@ public final class ReadScope {
     }
 
     /** Whether the read phase already settled its permits and handed the rights to the write wave. */
-    public boolean readPhaseClosed() {
+    public synchronized boolean readPhaseClosed() {
         return readPhaseClosed;
     }
 
     /** Ends the writer's hold of one row. */
-    public void endWrite(EntityRowIdentity identity) {
+    public synchronized void endWrite(EntityRowIdentity identity) {
         writerRows.remove(key(identity));
     }
 
     /** Records a foreign write of one row; every later read of the row is refused. */
-    public void noteForeignWrite(EntityRowIdentity identity) {
+    public synchronized void noteForeignWrite(EntityRowIdentity identity) {
         Objects.requireNonNull(identity, "identity");
         foreignWrites.add(key(identity));
     }
@@ -185,7 +191,7 @@ public final class ReadScope {
      * write wave hand over atomically - a writer may begin after this call and no stale permit can
      * read once the phase is closed. A second call returns the same witness.
      */
-    public Result closeReadPhase() {
+    public synchronized Result closeReadPhase() {
         if (settled != null) {
             return settled;
         }
@@ -198,12 +204,12 @@ public final class ReadScope {
         return settled;
     }
 
-    public boolean closed() {
+    public synchronized boolean closed() {
         return closed;
     }
 
     /** The revision one permit read at, or zero when it never read. */
-    public long revisionOf(ReadPermit permit) {
+    public synchronized long revisionOf(ReadPermit permit) {
         Long revision = readRevisions.get(permit);
         return revision == null ? 0L : revision;
     }

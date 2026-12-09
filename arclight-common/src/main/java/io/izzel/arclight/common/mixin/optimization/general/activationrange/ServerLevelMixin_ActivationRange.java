@@ -22,7 +22,13 @@ public class ServerLevelMixin_ActivationRange {
 
     @Inject(method = "tick", at = @At(value = "FIELD", target = "Lnet/minecraft/server/level/ServerLevel;entityTickList:Lnet/minecraft/world/level/entity/EntityTickList;"))
     private void activationRange$activateEntity(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
-        ActivationRange.activateEntities((ServerLevel) (Object) this);
+        ServerLevel self = (ServerLevel) (Object) this;
+        if ((Object) this instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge bridge
+            && self.getServer() != null
+            && bridge.prts$activationAlreadyDone(self.getServer().getTickCount())) {
+            return;
+        }
+        ActivationRange.activateEntities(self);
     }
 
     @Inject(method = "tickNonPassenger", cancellable = true, at = @At(value = "HEAD"))

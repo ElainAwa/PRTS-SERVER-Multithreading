@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.kernel.plan;
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,7 +39,7 @@ public final class TickPlanStore {
     }
 
     private final int historyCap;
-    private final Map<Long, TickPlan> history = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, PublishedPlan> history = new LinkedHashMap<>();
     private Control control = Control.missing();
     private TickPlan latest;
     private long built;
@@ -53,15 +54,193 @@ public final class TickPlanStore {
     private long feedbackUnknownSites;
     /** The lifecycle a plan was published in; a reset starts another one and retires the plans before it. */
     private long lifecycle;
-    /** The key to step index of the newest plan, built once and dropped when another plan becomes
-     * newest; a miss falls back to the bounded scan so an older plan is still answerable. */
-    private volatile PlanIndex newestIndex;
-
-    private record PlanIndex(long planSequence, Map<String, StepRef> steps) {
+    private record Pair(String worldId, String domainId) {
     }
 
-    private static String stepKey(String worldId, String domainId, String nodeKey) {
-        return worldId + "\u0000" + domainId + "\u0000" + nodeKey;
+    /** Built lazily and retained only while its exact plan belongs to this store. */
+    private static final class PublishedPlan {
+        private final TickPlan plan;
+        private volatile Map<Pair, Map<String, StepRef>> index;
+        private volatile SortedStepMap singlePairFast;
+        private volatile boolean fastChecked;
+
+        private PublishedPlan(TickPlan plan) {
+            this.plan = plan;
+        }
+
+        private SortedStepMap checkFastSinglePair() {
+            if (!fastChecked) {
+                List<TickPlan.CommitStep> steps = plan.commitOrder();
+                int n = steps.size();
+                if (n > 0) {
+                    TickPlan.CommitStep first = steps.get(0);
+                    String w = first.worldId();
+                    String d = first.domainId();
+                    boolean ok = first.position() == 0;
+                    String prevKey = first.nodeKey();
+                    for (int i = 1; ok && i < n; i++) {
+                        TickPlan.CommitStep s = steps.get(i);
+                        String nk = s.nodeKey();
+                        if (s.position() != i
+                            || (s.worldId() != w && !w.equals(s.worldId()))
+                            || (s.domainId() != d && !d.equals(s.domainId()))
+                            || prevKey.compareTo(nk) >= 0) {
+                            ok = false;
+                            break;
+                        }
+                        prevKey = nk;
+                    }
+                    if (ok) {
+                        singlePairFast = new SortedStepMap(w, d, plan.planSequence(), steps);
+                    }
+                }
+                fastChecked = true;
+            }
+            return singlePairFast;
+        }
+
+        private Map<String, StepRef> domainMap(Pair pair) {
+            SortedStepMap fast = checkFastSinglePair();
+            if (fast != null) {
+                return fast.matchesPair(pair.worldId(), pair.domainId()) ? fast : null;
+            }
+            Map<Pair, Map<String, StepRef>> pairs = index;
+            if (pairs == null) {
+                pairs = buildIndex();
+            }
+            return pairs.get(pair);
+        }
+
+        private StepRef resolve(Pair pair, String nodeKey) {
+            SortedStepMap fast = checkFastSinglePair();
+            if (fast != null) {
+                return fast.matchesPair(pair.worldId(), pair.domainId()) ? fast.get(nodeKey) : null;
+            }
+            Map<Pair, Map<String, StepRef>> pairs = index;
+            if (pairs == null) {
+                pairs = buildIndex();
+            }
+            Map<String, StepRef> nodes = pairs.get(pair);
+            return nodes == null ? null : nodes.get(nodeKey);
+        }
+
+        private static final class SortedStepMap extends java.util.AbstractMap<String, StepRef> {
+            private final String worldId;
+            private final String domainId;
+            private final long planSequence;
+            private final List<TickPlan.CommitStep> steps;
+
+            private SortedStepMap(String worldId, String domainId, long planSequence,
+                                  List<TickPlan.CommitStep> steps) {
+                this.worldId = worldId;
+                this.domainId = domainId;
+                this.planSequence = planSequence;
+                this.steps = steps;
+            }
+
+            private boolean matchesPair(String w, String d) {
+                return (w == worldId || worldId.equals(w)) && (d == domainId || domainId.equals(d));
+            }
+
+            @Override
+            public StepRef get(Object key) {
+                if (!(key instanceof String target)) {
+                    return null;
+                }
+                int lo = 0;
+                int hi = steps.size() - 1;
+                while (lo <= hi) {
+                    int mid = (lo + hi) >>> 1;
+                    TickPlan.CommitStep s = steps.get(mid);
+                    int cmp = s.nodeKey().compareTo(target);
+                    if (cmp < 0) {
+                        lo = mid + 1;
+                    } else if (cmp > 0) {
+                        hi = mid - 1;
+                    } else {
+                        return new StepRef(planSequence, s.position(), s.intent(), s.nodeKey());
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return get(key) != null;
+            }
+
+            @Override
+            public int size() {
+                return steps.size();
+            }
+
+            @Override
+            public java.util.Set<Map.Entry<String, StepRef>> entrySet() {
+                return new java.util.AbstractSet<>() {
+                    @Override
+                    public int size() {
+                        return steps.size();
+                    }
+
+                    @Override
+                    public java.util.Iterator<Map.Entry<String, StepRef>> iterator() {
+                        return new java.util.Iterator<>() {
+                            private int i;
+
+                            @Override
+                            public boolean hasNext() {
+                                return i < steps.size();
+                            }
+
+                            @Override
+                            public Map.Entry<String, StepRef> next() {
+                                if (i >= steps.size()) {
+                                    throw new java.util.NoSuchElementException();
+                                }
+                                TickPlan.CommitStep s = steps.get(i++);
+                                StepRef ref = new StepRef(planSequence, s.position(), s.intent(),
+                                    s.nodeKey());
+                                return new SimpleImmutableEntry<>(s.nodeKey(), ref);
+                            }
+                        };
+                    }
+                };
+            }
+        }
+
+        private synchronized Map<Pair, Map<String, StepRef>> buildIndex() {
+            if (index != null) {
+                return index;
+            }
+            List<TickPlan.CommitStep> steps = plan.commitOrder();
+            Map<Pair, Map<String, StepRef>> pairs = new HashMap<>(4);
+            String lastWorld = null;
+            String lastDomain = null;
+            Map<String, StepRef> lastNodes = null;
+            int expectedNodes = Math.max(16, steps.size() * 2);
+            for (TickPlan.CommitStep step : steps) {
+                String worldId = step.worldId();
+                String domainId = step.domainId();
+                Map<String, StepRef> nodes;
+                if (lastNodes != null && worldId.equals(lastWorld) && domainId.equals(lastDomain)) {
+                    nodes = lastNodes;
+                } else {
+                    Pair pair = new Pair(worldId, domainId);
+                    nodes = pairs.get(pair);
+                    if (nodes == null) {
+                        nodes = new HashMap<>(expectedNodes);
+                        pairs.put(pair, nodes);
+                    }
+                    lastWorld = worldId;
+                    lastDomain = domainId;
+                    lastNodes = nodes;
+                }
+                nodes.putIfAbsent(step.nodeKey(),
+                    new StepRef(plan.planSequence(), step.position(), step.intent(), step.nodeKey()));
+            }
+            index = pairs;
+            return pairs;
+        }
     }
 
     public TickPlanStore(int historyCap) {
@@ -79,7 +258,7 @@ public final class TickPlanStore {
         latest = plan;
         built++;
         unknownSites += plan.unknownSites();
-        history.put(plan.planSequence(), plan);
+        history.put(plan.planSequence(), new PublishedPlan(plan));
         while (history.size() > historyCap) {
             Long oldest = history.keySet().iterator().next();
             history.remove(oldest);
@@ -110,11 +289,16 @@ public final class TickPlanStore {
     }
 
     public TickPlan planOf(long planSequence) {
-        return history.get(planSequence);
+        PublishedPlan published = history.get(planSequence);
+        return published == null ? null : published.plan;
     }
 
     public List<TickPlan> recent() {
-        return new ArrayList<>(history.values());
+        List<TickPlan> plans = new ArrayList<>(history.size());
+        for (PublishedPlan published : history.values()) {
+            plans.add(published.plan);
+        }
+        return plans;
     }
 
     /** The frame the next tick plans with. */
@@ -128,64 +312,37 @@ public final class TickPlanStore {
         return lifecycle;
     }
 
+    /** Resolves the per-node map for one exact plan, lifecycle, world and domain in a single call. */
+    public Map<String, StepRef> resolveDomainMap(long planSequence, long lifecycle, String worldId,
+                                                 String domainId) {
+        PublishedPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
+        return plan == null ? null : plan.domainMap(new Pair(worldId, domainId));
+    }
+
     /** Resolves the order of one commit in the exact plan and lifecycle a reporter names. A plan that
      * fell out of the bounded history, a lifecycle the store has left and a key the plan does not carry
      * all answer nothing: this path never falls back to the newest plan that reused the key. */
     public StepRef resolveIn(long planSequence, long lifecycle, String worldId, String domainId,
                              String nodeKey) {
-        TickPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
-        if (plan != null) {
-            for (TickPlan.CommitStep step : plan.commitOrder()) {
-                if (step.worldId().equals(worldId) && step.domainId().equals(domainId)
-                    && step.nodeKey().equals(nodeKey)) {
-                    return new StepRef(plan.planSequence(), step.position(), step.intent(),
-                        step.nodeKey());
-                }
-            }
-        }
-        return null;
+        PublishedPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
+        return plan == null ? null : plan.resolve(new Pair(worldId, domainId), nodeKey);
     }
 
     /** The commit order of the exact plan and lifecycle a seal names, as an immutable copy; a plan
      * that fell out of the bounded history and a lifecycle the store has left both answer null, and
      * this path never falls back to the newest plan that reused the sequence. */
     public List<TickPlan.CommitStep> orderIn(long planSequence, long lifecycle) {
-        TickPlan plan = lifecycle == this.lifecycle ? history.get(planSequence) : null;
+        TickPlan plan = lifecycle == this.lifecycle ? planOf(planSequence) : null;
         return plan == null ? null : List.copyOf(plan.commitOrder());
     }
 
-    /** Resolves the order of one commit by the key its job declared, newest plan first. The newest
-     * plan is indexed once; older plans are only scanned when the key is not in it. */
+    /** Resolves the order of one commit by the key its job declared, newest plan first. */
     public StepRef resolve(String worldId, String domainId, String nodeKey) {
-        List<TickPlan> plans = new ArrayList<>(history.values());
-        if (plans.isEmpty()) {
-            unresolved++;
-            return null;
-        }
-        TickPlan newest = plans.get(plans.size() - 1);
-        PlanIndex index = newestIndex;
-        if (index == null || index.planSequence() != newest.planSequence()) {
-            Map<String, StepRef> steps = new java.util.HashMap<>();
-            for (TickPlan.CommitStep step : newest.commitOrder()) {
-                steps.putIfAbsent(stepKey(step.worldId(), step.domainId(), step.nodeKey()),
-                    new StepRef(newest.planSequence(), step.position(), step.intent(),
-                        step.nodeKey()));
-            }
-            index = new PlanIndex(newest.planSequence(), steps);
-            newestIndex = index;
-        }
-        StepRef hit = index.steps().get(stepKey(worldId, domainId, nodeKey));
-        if (hit != null) {
-            return hit;
-        }
-        for (int at = plans.size() - 2; at >= 0; at--) {
-            TickPlan plan = plans.get(at);
-            for (TickPlan.CommitStep step : plan.commitOrder()) {
-                if (step.worldId().equals(worldId) && step.domainId().equals(domainId)
-                    && step.nodeKey().equals(nodeKey)) {
-                    return new StepRef(plan.planSequence(), step.position(), step.intent(),
-                        step.nodeKey());
-                }
+        Pair pair = new Pair(worldId, domainId);
+        for (PublishedPlan plan : history.reversed().values()) {
+            StepRef step = plan.resolve(pair, nodeKey);
+            if (step != null) {
+                return step;
             }
         }
         unresolved++;

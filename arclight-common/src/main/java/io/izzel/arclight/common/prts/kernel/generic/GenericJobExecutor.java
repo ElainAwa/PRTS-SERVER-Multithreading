@@ -17,6 +17,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -58,6 +59,11 @@ public final class GenericJobExecutor {
         this.context = context;
         this.metering = metering;
         this.account = account;
+    }
+
+    /** The declared queue bound of the backing worker pool, or zero when no pool is attached. */
+    public int poolQueueCap() {
+        return pool == null ? 0 : pool.spec().queueCap();
     }
 
     /** One accepted graph execution: all node handles, including nodes not submitted yet. */
@@ -139,6 +145,95 @@ public final class GenericJobExecutor {
         }
     }
 
+    /** The owner-execution route of one mixed execution: the exact keys whose bodies run on the
+     * owner's thread, and the dispatch that enqueues them there. A key outside the set, including a
+     * SERIAL node, keeps the shared-pool path, so existing SERIAL users are unaffected. */
+    private record Route(java.util.Set<String> ownerKeys, Consumer<Runnable> ownerDispatch) {
+    }
+
+    /**
+     * Starts one graph execution that runs an explicit set of node keys on the owner's thread. The
+     * caller holds the key set for this execution only; every other node, including SERIAL nodes
+     * outside the set, runs on the shared pool as before. The owner dispatch is a real scheduling
+     * hand-off (for example an existing host task queue), not a second queue owned here.
+     */
+    public Execution executeMixed(JobGraph graph, Map<String, Runnable> bodies,
+                                  java.util.Set<String> ownerKeys, Consumer<Runnable> ownerDispatch,
+                                  long deadlineNanos) {
+        return executeMixed(graph, bodies, ownerKeys, ownerDispatch, deadlineNanos, null);
+    }
+
+    /** The installer form: the caller registers settlement observers before any node can run, so a
+     * per-node resource release cannot miss a node that settles early. */
+    public Execution executeMixed(JobGraph graph, Map<String, Runnable> bodies,
+                                  java.util.Set<String> ownerKeys, Consumer<Runnable> ownerDispatch,
+                                  long deadlineNanos, Consumer<ExecutionCohort> installer) {
+        if (ownerKeys == null || ownerDispatch == null) {
+            throw new IllegalArgumentException("mixed dispatch needs an owner key set and dispatch");
+        }
+        validate(graph, bodies);
+        validateOwnerKeys(graph, ownerKeys);
+        return start(graph, bodies, deadlineNanos, null, installer,
+            new Route(java.util.Set.copyOf(ownerKeys), ownerDispatch));
+    }
+
+    /** The per-key flight form of {@link #executeMixed}. */
+    public Execution executeUpdateMixed(String updateKey, JobGraph graph,
+                                        Map<String, Runnable> bodies,
+                                        java.util.Set<String> ownerKeys,
+                                        Consumer<Runnable> ownerDispatch, long deadlineNanos) {
+        return executeUpdateMixed(updateKey, graph, bodies, ownerKeys, ownerDispatch, deadlineNanos,
+            null);
+    }
+
+    /** The installer form of {@link #executeUpdateMixed(String, JobGraph, Map, java.util.Set,
+     * Consumer, long)}. */
+    public Execution executeUpdateMixed(String updateKey, JobGraph graph,
+                                        Map<String, Runnable> bodies,
+                                        java.util.Set<String> ownerKeys,
+                                        Consumer<Runnable> ownerDispatch, long deadlineNanos,
+                                        Consumer<ExecutionCohort> installer) {
+        if (updateKey == null || updateKey.isEmpty()) {
+            throw new IllegalArgumentException("update key");
+        }
+        if (ownerKeys == null || ownerDispatch == null) {
+            throw new IllegalArgumentException("mixed dispatch needs an owner key set and dispatch");
+        }
+        if (graph == null || bodies == null) {
+            throw new IllegalArgumentException("graph and bodies");
+        }
+        Route route = new Route(java.util.Set.copyOf(ownerKeys), ownerDispatch);
+        if (updateFlights.putIfAbsent(updateKey, Boolean.TRUE) != null) {
+            return refuseUpdate(graph);
+        }
+        try {
+            validate(graph, bodies);
+            validateOwnerKeys(graph, ownerKeys);
+            return start(graph, bodies, deadlineNanos, updateKey, installer, route);
+        } catch (RuntimeException | Error failure) {
+            updateFlights.remove(updateKey);
+            throw failure;
+        }
+    }
+
+    /** An explicit owner key must name a SERIAL node: a missing key or a PARALLEL key cannot be
+     * silently run on the pool (that would drop an owner-thread requirement the caller declared). */
+    private static void validateOwnerKeys(JobGraph graph, java.util.Set<String> ownerKeys) {
+        java.util.Map<String, JobGraph.Node> byKey = new java.util.HashMap<>();
+        for (JobGraph.Node node : graph.nodes()) {
+            byKey.put(node.key(), node);
+        }
+        for (String key : ownerKeys) {
+            JobGraph.Node node = byKey.get(key);
+            if (node == null) {
+                throw new IllegalArgumentException("owner key is not a graph node: " + key);
+            }
+            if (node.siteClass() != JobDeclaration.SiteClass.SERIAL) {
+                throw new IllegalArgumentException("owner key is not a SERIAL node: " + key);
+            }
+        }
+    }
+
     /** Compatibility entry point: walks the frozen graph order with one body in flight. */
     public Execution executeSerial(JobGraph graph, Map<String, Runnable> bodies) {
         return executeSerial(graph, bodies, 0L);
@@ -159,7 +254,7 @@ public final class GenericJobExecutor {
         installSettlement(cohort);
         seedAccount(cohort);
         for (long nodeId : graph.order()) {
-            JobGraph.Node node = graph.node(nodeId);
+            JobGraph.Node node = cohort.node(nodeId);
             if (node == null) continue;
             String key = node.key();
             if (expired(deadlineNanos)) {
@@ -194,7 +289,7 @@ public final class GenericJobExecutor {
             cohort.markAccepted(key);
             cohort.registerWorkerHandle(key, handle);
             if (awaitNode(handle, deadlineNanos)) {
-                expireUnfinished(cohort, graph);
+                expireUnfinished(cohort);
                 return new Execution(cohort, cohort.handles());
             }
         }
@@ -211,6 +306,11 @@ public final class GenericJobExecutor {
 
     private Execution start(JobGraph graph, Map<String, Runnable> bodies, long deadlineNanos,
                             String updateKey, Consumer<ExecutionCohort> installer) {
+        return start(graph, bodies, deadlineNanos, updateKey, installer, null);
+    }
+
+    private Execution start(JobGraph graph, Map<String, Runnable> bodies, long deadlineNanos,
+                            String updateKey, Consumer<ExecutionCohort> installer, Route route) {
         Map<String, Runnable> bodyView = Map.copyOf(bodies);
         ExecutionCohort cohort = new ExecutionCohort(graph);
         if (updateKey != null) {
@@ -226,21 +326,22 @@ public final class GenericJobExecutor {
         }
         java.util.Set<String> released = ConcurrentHashMap.newKeySet();
         java.util.Set<String> waitingWorkers = ConcurrentHashMap.newKeySet();
-        installSettlement(cohort, remaining, bodyView, deadlineNanos, released, waitingWorkers);
+        installSettlement(cohort, remaining, bodyView, deadlineNanos, released, waitingWorkers,
+            route);
         for (JobGraph.Node node : graph.nodes()) {
             String key = node.key();
             cohort.handle(key).future().whenComplete((ignored, error) -> {
                 if (error != null) {
                     completed(cohort, remaining, key, bodyView, deadlineNanos, released,
-                        waitingWorkers);
+                        waitingWorkers, route);
                 }
             });
         }
         for (long nodeId : graph.ready()) {
-            JobGraph.Node node = graph.node(nodeId);
+            JobGraph.Node node = cohort.node(nodeId);
             if (node != null) {
                 submit(cohort, remaining, node.key(), bodyView, deadlineNanos, released,
-                    waitingWorkers);
+                    waitingWorkers, route);
             }
         }
         if (graph.nodes().isEmpty() && account != null) {
@@ -279,6 +380,13 @@ public final class GenericJobExecutor {
                                    Map<String, Runnable> bodies, long deadlineNanos,
                                    java.util.Set<String> released,
                                    java.util.Set<String> waitingWorkers) {
+        installSettlement(cohort, remaining, bodies, deadlineNanos, released, waitingWorkers, null);
+    }
+
+    private void installSettlement(ExecutionCohort cohort, Map<String, AtomicInteger> remaining,
+                                   Map<String, Runnable> bodies, long deadlineNanos,
+                                   java.util.Set<String> released,
+                                   java.util.Set<String> waitingWorkers, Route route) {
         cohort.onSettled(settlement -> {
             if (account != null) {
                 WorkAccount.Outcome outcome = outcomeOf(settlement.state());
@@ -287,12 +395,14 @@ public final class GenericJobExecutor {
                     account.settle();
                 }
             }
-            if (settlement.state() == ExecutionCohort.State.DONE && remaining != null
-                && waitingWorkers.contains(settlement.key())) {
-                // Only a resumed node releases here: a body that finished normally releases its
-                // successors from the pool completion callback, after the worker slot is free.
-                releaseSuccessors(cohort, remaining, bodies, deadlineNanos, released,
-                    waitingWorkers, cohort.graph().nodeByKey(settlement.key()));
+            if (remaining != null && waitingWorkers.contains(settlement.key())) {
+                JobGraph.Node node = cohort.nodeByKey(settlement.key());
+                if (settlement.state() == ExecutionCohort.State.DONE) {
+                    releaseSuccessors(cohort, remaining, bodies, deadlineNanos, released,
+                        waitingWorkers, node, route);
+                } else if (outcomeOf(settlement.state()) != null && node != null) {
+                    cascade(cohort, node, settlement.key());
+                }
             }
         });
     }
@@ -300,38 +410,43 @@ public final class GenericJobExecutor {
     private void completed(ExecutionCohort cohort, Map<String, AtomicInteger> remaining, String key,
                            Map<String, Runnable> bodies, long deadlineNanos,
                            java.util.Set<String> released,
-                           java.util.Set<String> waitingWorkers) {
-        JobGraph.Node node = cohort.graph().nodeByKey(key);
+                           java.util.Set<String> waitingWorkers, Route route) {
+        JobGraph.Node node = cohort.nodeByKey(key);
         if (node == null) return;
         ExecutionCohort.State state = cohort.state(key);
-        if (state == ExecutionCohort.State.WAITING) {
+        if (state == ExecutionCohort.State.WAITING || state == ExecutionCohort.State.RUNNING) {
             // The capability provider owns the terminal state; the resume settlement releases the
             // successors and this completion is not a business completion of the node.
             waitingWorkers.add(key);
-            return;
+            // A provider can settle between the state read and registration of this worker exit.
+            state = cohort.state(key);
+            if (state == ExecutionCohort.State.WAITING || state == ExecutionCohort.State.RUNNING) {
+                return;
+            }
         }
         if (state != ExecutionCohort.State.DONE) {
             cascade(cohort, node, key);
             return;
         }
         releaseSuccessors(cohort, remaining, bodies, deadlineNanos, released, waitingWorkers,
-            node);
+            node, route);
     }
 
     private void releaseSuccessors(ExecutionCohort cohort, Map<String, AtomicInteger> remaining,
                                    Map<String, Runnable> bodies, long deadlineNanos,
                                    java.util.Set<String> released,
-                                   java.util.Set<String> waitingWorkers, JobGraph.Node node) {
+                                   java.util.Set<String> waitingWorkers, JobGraph.Node node,
+                                   Route route) {
         if (node == null || released == null || !released.add(node.key())) {
             return;
         }
         for (Long successor : node.successors()) {
-            JobGraph.Node next = cohort.graph().node(successor);
+            JobGraph.Node next = cohort.node(successor);
             if (next == null) continue;
             AtomicInteger count = remaining.get(next.key());
             if (count != null && count.decrementAndGet() == 0) {
                 submit(cohort, remaining, next.key(), bodies, deadlineNanos, released,
-                    waitingWorkers);
+                    waitingWorkers, route);
             }
         }
     }
@@ -339,7 +454,7 @@ public final class GenericJobExecutor {
     private void cascade(ExecutionCohort cohort, JobGraph.Node node, String key) {
         boolean expired = RejectCode.TICK_BUDGET_EXHAUSTED.text().equals(cohort.terminalCode(key));
         for (Long successor : node.successors()) {
-            JobGraph.Node next = cohort.graph().node(successor);
+            JobGraph.Node next = cohort.node(successor);
             if (next == null) continue;
             if (expired) {
                 cohort.expire(next.key());
@@ -352,8 +467,8 @@ public final class GenericJobExecutor {
     private void submit(ExecutionCohort cohort, Map<String, AtomicInteger> remaining, String key,
                         Map<String, Runnable> bodies, long deadlineNanos,
                         java.util.Set<String> released,
-                        java.util.Set<String> waitingWorkers) {
-        JobGraph.Node node = cohort.graph().nodeByKey(key);
+                        java.util.Set<String> waitingWorkers, Route route) {
+        JobGraph.Node node = cohort.nodeByKey(key);
         if (node == null) return;
         ExecutionCohort.State state = cohort.state(key);
         if (state != ExecutionCohort.State.PENDING && state != ExecutionCohort.State.READY) return;
@@ -368,10 +483,44 @@ public final class GenericJobExecutor {
             cohort.markRejected(key);
             return;
         }
-        WorkerPool.GenericHandle handle = pool.submitGeneric(token -> run(cohort, node, body),
-            cohort.token(key),
-            () -> completed(cohort, remaining, key, bodies, deadlineNanos, released,
-                waitingWorkers));
+        if (route != null && node.siteClass() == JobDeclaration.SiteClass.SERIAL
+            && route.ownerKeys().contains(key)) {
+            // The owning thread runs this node's body; the pool never sees it. Its own return feeds
+            // the same completion path a worker exit feeds, so successor release is identical and a
+            // WAIT_RESULT body keeps the node WAITING until the provider resumes it.
+            cohort.markAccepted(key);
+            try {
+                route.ownerDispatch().accept(() -> {
+                    run(cohort, node, body);
+                    completed(cohort, remaining, key, bodies, deadlineNanos, released,
+                        waitingWorkers, route);
+                });
+            } catch (RuntimeException | Error refused) {
+                // The owner dispatcher contract is an enqueue, so a throw before it accepts the task
+                // means the body never ran: only a still-READY node is a clean pre-effect rejection.
+                // An inline dispatcher that ran the body before throwing leaves the node WAITING
+                // (provider owes the continuation) or terminal; rejecting that would misclassify a
+                // possible effect as no-effect, so it is left for its owner to settle.
+                if (cohort.state(key) == ExecutionCohort.State.READY) {
+                    cohort.markRejected(key);
+                    // A rejected owner root with successors must still reach every dependent: the
+                    // rejection settles this node and the account hook closes its unit, and the
+                    // cascade gives each successor its real terminal instead of leaving it hanging.
+                    cascade(cohort, node, key);
+                }
+                return;
+            }
+            return;
+        }
+        WorkerPool.GenericHandle handle;
+        try {
+            handle = pool.submitGeneric(token -> run(cohort, node, body), cohort.token(key),
+                () -> completed(cohort, remaining, key, bodies, deadlineNanos, released,
+                    waitingWorkers, route));
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            cohort.markRejected(key);
+            return;
+        }
         if (handle == null) {
             cohort.markRejected(key);
             return;
@@ -438,9 +587,9 @@ public final class GenericJobExecutor {
         }
     }
 
-    private static void expireUnfinished(ExecutionCohort cohort, JobGraph graph) {
-        for (long nodeId : graph.order()) {
-            JobGraph.Node node = graph.node(nodeId);
+    private static void expireUnfinished(ExecutionCohort cohort) {
+        for (long nodeId : cohort.graph().order()) {
+            JobGraph.Node node = cohort.node(nodeId);
             if (node != null) {
                 cohort.expire(node.key());
             }
@@ -451,16 +600,140 @@ public final class GenericJobExecutor {
         if (account == null) return;
         JobGraph graph = cohort.graph();
         for (JobGraph.Node node : graph.nodes()) {
-            String unitId = accountUnitId(cohort, node.key());
-            account.offer(unitId, node.key(), node.worldId(), node.domainId());
-            account.seat(unitId, graph.planSequence(), graph.tickIndex(), node.position());
+            String unitId = WorkAccount.unitId(node.key(), node.logicalUpdateOrdinal());
+            account.offerSeated(new WorkAccount.Unit(unitId, node.key(), node.worldId(),
+                node.domainId()), graph.planSequence(), graph.tickIndex(), node.position());
         }
     }
 
     /** The one unit identity of a node: its key joined with the declared logical update ordinal. */
     private static String accountUnitId(ExecutionCohort cohort, String key) {
-        JobGraph.Node node = cohort.graph().nodeByKey(key);
+        JobGraph.Node node = cohort.nodeByKey(key);
         return WorkAccount.unitId(key, node == null ? 0L : node.logicalUpdateOrdinal());
+    }
+
+    /** Runs one body as its own unit without a cohort. A node with no predecessors needs neither a
+     * graph order nor a settlement table: the seat is seeded, the body is submitted and the account
+     * is closed with the outcome a one-node cohort would settle. */
+    public WorkerPool.GenericHandle executeSingle(JobGraph.Node node, long tickIndex,
+                                                  long planSequence, Runnable body) {
+        if (node == null || body == null) {
+            throw new IllegalArgumentException("a single body needs a node and a body");
+        }
+        if (!node.predecessors().isEmpty() || !node.successors().isEmpty()) {
+            throw new IllegalArgumentException("a connected node needs a cohort execution");
+        }
+        String unitId = WorkAccount.unitId(node.key(), node.logicalUpdateOrdinal());
+        WorkAccount.Handle accountHandle = account == null ? null
+            : account.offerSeatedReady(new WorkAccount.Unit(unitId, node.key(), node.worldId(),
+                node.domainId()), planSequence, tickIndex, node.position());
+        AtomicBoolean effectPossible = new AtomicBoolean();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        GenericCancel token = new GenericCancel() {
+            @Override
+            public boolean cancelled() {
+                return cancelled.get();
+            }
+
+            @Override
+            public boolean cancel() {
+                return cancelled.compareAndSet(false, true);
+            }
+
+            @Override
+            public void markEffectPossible() {
+                effectPossible.set(true);
+            }
+
+            @Override
+            public boolean effectPossible() {
+                return effectPossible.get();
+            }
+        };
+        WorkerPool.GenericHandle handle = pool.submitGeneric(
+            ignored -> runSingle(node, unitId, accountHandle, body, effectPossible), token);
+        if (handle == null && account != null) {
+            if (accountHandle != null) {
+                account.finishSingle(accountHandle, 0.0, 0.0, true,
+                    WorkAccount.Outcome.REJECTED_BEFORE_EFFECT,
+                    RejectCode.QUEUE_CAP_EXCEEDED.text());
+            } else if (account.close(unitId, WorkAccount.Outcome.REJECTED_BEFORE_EFFECT,
+                RejectCode.QUEUE_CAP_EXCEEDED.text())) {
+                account.settle();
+            }
+        }
+        return handle;
+    }
+
+    private void runSingle(JobGraph.Node node, String unitId, WorkAccount.Handle accountHandle,
+                           Runnable body, AtomicBoolean effectPossible) {
+        if (account != null) {
+            if (accountHandle != null) {
+                account.markRunning(accountHandle);
+            } else {
+                account.markRunning(unitId);
+            }
+        }
+        boolean meterCpu = metering != null || account != null;
+        long wallStarted = System.nanoTime();
+        long cpuStarted = meterCpu ? PrtsCpuClock.now() : -1L;
+        Throwable failure = null;
+        try {
+            body.run();
+        } catch (Throwable t) {
+            failure = t;
+        }
+        double wallMs = (System.nanoTime() - wallStarted) / 1_000_000.0;
+        double cpuMs = meterCpu ? cpuMillis(cpuStarted) : 0.0;
+        boolean chargeFailed = false;
+        try {
+            if (context != null) chargeFailed = !context.charge(wallMs);
+            if (metering != null) metering.charge(node.worldId(), node.domainId(), wallMs, cpuMs);
+        } catch (Throwable t) {
+            chargeFailed = true;
+            if (failure == null) failure = t;
+        }
+        if (account == null) {
+            if (failure != null) {
+                throw singleFailure(failure);
+            }
+            return;
+        }
+        WorkAccount.Outcome outcome;
+        String code;
+        if (failure != null) {
+            outcome = effectPossible.get() ? WorkAccount.Outcome.PARTIAL_FAULT
+                : WorkAccount.Outcome.FAULT;
+            code = RejectCode.PROGRESS_UNOBSERVED.text();
+        } else if (chargeFailed) {
+            outcome = WorkAccount.Outcome.PARTIAL_FAULT;
+            code = RejectCode.QUOTA_EXCEEDED.text();
+        } else {
+            outcome = WorkAccount.Outcome.DONE;
+            code = "";
+        }
+        if (accountHandle != null) {
+            account.finishSingle(accountHandle, wallMs, cpuMs, failure != null, outcome, code);
+        } else {
+            account.meter(unitId, wallMs, cpuMs);
+            if (failure == null && account.bucket(unitId) == WorkAccount.Bucket.WAIT_RESULT) {
+                return;
+            }
+            if (account.close(unitId, outcome, code)) {
+                account.settle();
+            }
+        }
+        if (failure != null) {
+            throw singleFailure(failure);
+        }
+    }
+
+    private static RuntimeException singleFailure(Throwable failure) {
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        return failure instanceof RuntimeException runtime ? runtime
+            : new java.util.concurrent.CompletionException(failure);
     }
 
     private static WorkAccount.Outcome outcomeOf(ExecutionCohort.State state) {

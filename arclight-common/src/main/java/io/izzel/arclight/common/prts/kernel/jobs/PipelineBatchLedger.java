@@ -121,6 +121,14 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
     private record BatchBinding(BatchId batch, List<TrackedTask> tasks, long[] cells) {
     }
 
+    private static final Minted MINTED_STATE = new Minted();
+    private static final Queued QUEUED_STATE = new Queued();
+    private static final HandedOff HANDED_OFF_STATE = new HandedOff();
+    private static final RunningUnclaimed RUNNING_UNCLAIMED_STATE = new RunningUnclaimed();
+    private static final DoneUnclaimed DONE_UNCLAIMED_STATE = new DoneUnclaimed();
+    private static final CancelledUnclaimed CANCELLED_UNCLAIMED_QUEUED_CLEARED =
+        new CancelledUnclaimed(CancelPoint.QUEUED_CLEARED);
+
     /** One task the ledger tracks. The state reference is the only mutable part; a detached task
      * (reset, expiry or a bound that stopped observation) accepts no transition any more. */
     public static final class TrackedTask {
@@ -129,7 +137,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
         private final Object processor;
         private final boolean tracked;
         private final long epoch;
-        private final AtomicReference<TaskState> state = new AtomicReference<>(new Minted());
+        private final AtomicReference<TaskState> state = new AtomicReference<>(MINTED_STATE);
         private volatile boolean live = true;
 
         private TrackedTask(TaskId id, Object processor, boolean tracked, long epoch) {
@@ -173,6 +181,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
     private final AtomicLong epoch = new AtomicLong();
     private final AtomicLong trackedCount = new AtomicLong();
     private final ConcurrentSkipListMap<Long, TrackedTask> pending = new ConcurrentSkipListMap<>();
+    private final ConcurrentHashMap<Long, Set<TrackedTask>> pendingByCell = new ConcurrentHashMap<>();
     private final ConcurrentSkipListMap<Long, BatchBinding> batches = new ConcurrentSkipListMap<>();
     // Freezes whose binding is not published yet; their members and range are read from the claims
     // that already carry the batch, so a window never opens over a range that is still empty.
@@ -234,6 +243,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
             }
             TrackedTask task = new TrackedTask(id, processor, true, generation);
             pending.put(id.ordinal(), task);
+            pendingByCell.computeIfAbsent(id.cell(), ignored -> ConcurrentHashMap.newKeySet()).add(task);
             return task;
         }
     }
@@ -254,7 +264,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
         }
         for (;;) {
             TaskState now = task.state();
-            TaskState next = now instanceof Minted ? new Queued()
+            TaskState next = now instanceof Minted ? QUEUED_STATE
                 : now instanceof Claimed claimed && claimed.place() == Place.MINTED
                     ? new Claimed(claimed.batch(), Place.QUEUED) : null;
             if (next == null) {
@@ -289,7 +299,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
                 return;
             }
             TaskState next = now instanceof Claimed claimed
-                ? new Claimed(claimed.batch(), Place.HANDED_OFF) : new HandedOff();
+                ? new Claimed(claimed.batch(), Place.HANDED_OFF) : HANDED_OFF_STATE;
             if (task.state.compareAndSet(now, next)) {
                 handedOffs.increment();
                 return;
@@ -317,7 +327,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
                 continue;
             }
             if (placeOf(now) != null) {
-                if (task.state.compareAndSet(now, new RunningUnclaimed())) {
+                if (task.state.compareAndSet(now, RUNNING_UNCLAIMED_STATE)) {
                     running.set(task);
                     earlyRuns.increment();
                     return false;
@@ -344,7 +354,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
             TaskState now = task.state();
             TaskState next = now instanceof Running runningBatch
                 ? new Done(runningBatch.batch())
-                : now instanceof RunningUnclaimed ? new DoneUnclaimed() : null;
+                : now instanceof RunningUnclaimed ? DONE_UNCLAIMED_STATE : null;
             if (next == null) {
                 if (terminal(now)) {
                     return;
@@ -367,7 +377,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
         for (;;) {
             TaskState now = task.state();
             TaskState next = now instanceof HandedOff
-                ? new DoneUnclaimed()
+                ? DONE_UNCLAIMED_STATE
                 : now instanceof Claimed claimed && claimed.place() == Place.HANDED_OFF
                     ? new Done(claimed.batch()) : null;
             if (next == null) {
@@ -495,7 +505,11 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
         if (!clearQueue) {
             return;
         }
-        for (TrackedTask task : pending.values()) {
+        Set<TrackedTask> bucket = pendingByCell.get(cell);
+        if (bucket == null || bucket.isEmpty()) {
+            return;
+        }
+        for (TrackedTask task : bucket) {
             if (!accepts(task) || task.processor() != processor || task.id().cell() != cell) {
                 continue;
             }
@@ -519,7 +533,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
                 }
                 TaskState next = now instanceof Claimed claimed
                     ? new Cancelled(claimed.batch(), CancelPoint.QUEUED_CLEARED)
-                    : new CancelledUnclaimed(CancelPoint.QUEUED_CLEARED);
+                    : CANCELLED_UNCLAIMED_QUEUED_CLEARED;
                 if (task.state.compareAndSet(now, next)) {
                     queuedCleared.increment();
                     dechain(task);
@@ -545,6 +559,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
             }
             synchronized (registration) {
                 if (pending.remove(task.id().ordinal(), task)) {
+                    removeFromCellIndex(task);
                     task.detach();
                     trackedCount.decrementAndGet();
                     expired.increment();
@@ -561,6 +576,7 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
                 task.detach();
             }
             pending.clear();
+            pendingByCell.clear();
             batches.clear();
             forming.clear();
             reports.clear();
@@ -790,7 +806,19 @@ public final class PipelineBatchLedger implements PrtsPipelineBatches.TaskSink {
     private void dechain(TrackedTask task) {
         synchronized (registration) {
             if (pending.remove(task.id().ordinal(), task)) {
+                removeFromCellIndex(task);
                 trackedCount.decrementAndGet();
+            }
+        }
+    }
+
+    private void removeFromCellIndex(TrackedTask task) {
+        long cell = task.id().cell();
+        Set<TrackedTask> bucket = pendingByCell.get(cell);
+        if (bucket != null) {
+            bucket.remove(task);
+            if (bucket.isEmpty()) {
+                pendingByCell.remove(cell, bucket);
             }
         }
     }

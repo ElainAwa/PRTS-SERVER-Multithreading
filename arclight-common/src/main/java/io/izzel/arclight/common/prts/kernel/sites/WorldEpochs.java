@@ -19,10 +19,14 @@ public final class WorldEpochs {
     /** Generation of a world that is known to be absent, because the tracked world set lost it. */
     public static final long UNLIVE = -1L;
 
+    private record CachedEpoch(String worldId, long epoch) {
+    }
+
     private final Map<String, Long> live = new ConcurrentHashMap<>();
     private final AtomicLong nextEpoch = new AtomicLong(1L);
     private final AtomicLong epochChanges = new AtomicLong();
     private volatile boolean tracking;
+    private volatile CachedEpoch lastLookup;
 
     /** A world that appeared receives the next generation; a world that is still there keeps the
      * one it has; a world the list no longer carries is forgotten, so it reads as absent and a
@@ -42,7 +46,9 @@ public final class WorldEpochs {
                 return nextEpoch.getAndIncrement();
             });
         }
-        live.keySet().removeIf(worldId -> !seen.contains(worldId));
+        if (live.keySet().removeIf(worldId -> !seen.contains(worldId))) {
+            lastLookup = null;
+        }
     }
 
     /** Forgets one world and returns the generation it held: the one it carried, {@link #UNLIVE} when
@@ -52,6 +58,7 @@ public final class WorldEpochs {
             return UNTRACKED;
         }
         Long gone = live.remove(worldId);
+        lastLookup = null;
         if (gone != null) {
             return gone;
         }
@@ -63,8 +70,16 @@ public final class WorldEpochs {
         if (worldId == null || !tracking) {
             return UNTRACKED;
         }
+        CachedEpoch cached = lastLookup;
+        if (cached != null && (cached.worldId() == worldId || cached.worldId().equals(worldId))) {
+            return cached.epoch();
+        }
         Long epoch = live.get(worldId);
-        return epoch == null ? UNLIVE : epoch;
+        if (epoch == null) {
+            return UNLIVE;
+        }
+        lastLookup = new CachedEpoch(worldId, epoch);
+        return epoch;
     }
 
     public boolean tracking() {

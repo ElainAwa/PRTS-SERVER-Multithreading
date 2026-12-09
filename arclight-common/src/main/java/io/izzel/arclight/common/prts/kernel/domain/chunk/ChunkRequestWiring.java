@@ -35,10 +35,11 @@ public final class ChunkRequestWiring {
     /** The reusable synchronous scratch: one instance per calling thread, overwritten per call. */
     private static final class Scratch {
         long chunkPos;
+        int chunkX;
+        int chunkZ;
         String worldId;
         String status;
         long subscriberSeq;
-        ChunkRequestIdentity identity;
         boolean armed;
     }
 
@@ -118,23 +119,25 @@ public final class ChunkRequestWiring {
         LEDGER.register(identity(worldId, chunkX, chunkZ, status, token, taskToken));
     }
 
-    /** One synchronous demand: registers its identity and remembers it for the matching finish. */
+    /** One synchronous demand: records its coordinates in thread-local scratch without allocating
+     * identity or map entries unless a leak occurs before {@link #syncFinished(boolean)}. */
     public static void syncOpened(String worldId, int chunkX, int chunkZ, String status,
                                   long subscriberSeq) {
-        if (subscriberSeq <= 0L) {
-            subscriberSeq = SYNC_SEQ.incrementAndGet();
-        }
         Scratch scratch = SYNC.get();
         if (scratch.armed) {
             syncLeaks++;
+            long leakedSeq = scratch.subscriberSeq <= 0L
+                ? SYNC_SEQ.incrementAndGet() : scratch.subscriberSeq;
+            LEDGER.register(identity(scratch.worldId, scratch.chunkX, scratch.chunkZ,
+                scratch.status, leakedSeq, null));
         }
         scratch.chunkPos = chunkPos(chunkX, chunkZ);
+        scratch.chunkX = chunkX;
+        scratch.chunkZ = chunkZ;
         scratch.worldId = worldId;
         scratch.status = status;
         scratch.subscriberSeq = subscriberSeq;
-        scratch.identity = identity(worldId, chunkX, chunkZ, status, subscriberSeq, null);
         scratch.armed = true;
-        LEDGER.register(scratch.identity);
     }
 
     /** One finished future completes every subscriber the achieved status satisfies; the call
@@ -160,7 +163,7 @@ public final class ChunkRequestWiring {
         }
     }
 
-    /** One synchronous ask that answered completes its own subscriber only. */
+    /** One synchronous ask that answered completes its own subscriber without heap allocation. */
     public static void syncFinished(boolean satisfied) {
         Scratch scratch = SYNC.get();
         if (!scratch.armed) {
@@ -170,24 +173,35 @@ public final class ChunkRequestWiring {
         if (!satisfied) {
             return;
         }
-        // The identity captured by syncOpened is the completion identity; it is not rebuilt here.
-        LEDGER.complete(scratch.identity, scratch.status);
+        LEDGER.recordSyncDelivered(worldIncarnation(scratch.worldId), scratch.chunkPos,
+            HOLDER_GEN_UNAVAILABLE, scratch.status);
     }
 
     /** One materialized chunk advances only the layers the materialization really reports. */
     public static void materialized(String worldId, long chunkPos, String status) {
+        materialized(worldId, chunkPos, HOLDER_GEN_UNAVAILABLE, status);
+    }
+
+    /** Materialization callback carrying the real holder generation when known. */
+    public static void materialized(String worldId, long chunkPos, long holderGen, String status) {
+        long gen = Math.max(0L, holderGen);
         ChunkCompletionState state = completion(worldId, chunkPos);
-        state.mark(HOLDER_GEN_UNAVAILABLE, ChunkCompletionLayer.LOADED);
+        state.mark(gen, ChunkCompletionLayer.LOADED);
         if (PrtsChunkMaterialization.STATUS_FULL.equals(status)) {
-            state.mark(HOLDER_GEN_UNAVAILABLE, ChunkCompletionLayer.TARGET_STATUS_READY);
+            state.mark(gen, ChunkCompletionLayer.TARGET_STATUS_READY);
         }
-        // The other six layers have no production signal here; they stay NOT_OBSERVED.
-        complete(worldId, chunkPos, status);
+        // The remaining layers have no production signal here; they stay NOT_OBSERVED.
+        complete(worldId, chunkPos, gen, status);
     }
 
     /** Marks the chunk's send-ready layer from the host's own ready notification. */
     public static void sendReady(String worldId, long chunkPos) {
-        completion(worldId, chunkPos).mark(HOLDER_GEN_UNAVAILABLE,
+        sendReady(worldId, chunkPos, HOLDER_GEN_UNAVAILABLE);
+    }
+
+    /** Marks send-ready with a concrete holder generation when available. */
+    public static void sendReady(String worldId, long chunkPos, long holderGen) {
+        completion(worldId, chunkPos).mark(Math.max(0L, holderGen),
             ChunkCompletionLayer.SEND_READY);
     }
 
@@ -250,8 +264,13 @@ public final class ChunkRequestWiring {
     }
 
     private static void complete(String worldId, long chunkPos, String achievedStatus) {
-        LEDGER.complete(identity(worldId, chunkX(chunkPos), chunkZ(chunkPos), achievedStatus,
-            DEADLINE_UNAVAILABLE, null), achievedStatus);
+        complete(worldId, chunkPos, HOLDER_GEN_UNAVAILABLE, achievedStatus);
+    }
+
+    private static void complete(String worldId, long chunkPos, long holderGen, String achievedStatus) {
+        LEDGER.complete(new ChunkRequestIdentity(worldIncarnation(worldId), chunkX(chunkPos),
+            chunkZ(chunkPos), holderGen, achievedStatus,
+            subscriberId(DEADLINE_UNAVAILABLE, null), DEADLINE_UNAVAILABLE), achievedStatus);
     }
 
     private static ChunkRequestIdentity identity(String worldId, int chunkX, int chunkZ,

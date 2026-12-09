@@ -1,0 +1,272 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.chunk.save;
+
+import java.io.IOException;
+import java.nio.file.FileSystemException;
+import java.util.EnumMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Coordinates durable chunk saving across worlds: monotonic chunk dirty-revision tracking,
+ * per-region serialized {@link RegionSingleWriter} dispatch, six-level {@link SaveWatermarkLedger}
+ * progression ({@code PERSISTED} for background dirty saves, {@code DURABLE} after real
+ * {@code FileChannel.force(true)} flushes), and five-category {@link SaveManifestVector} freezing.
+ */
+public final class SaveParallelRuntime {
+
+    /** Monotonic dirty-revision bridge implemented by {@code ChunkAccess} mixins. */
+    public interface DirtyRevision {
+        long prts$dirtyRevision();
+
+        long prts$markDirtyRevision();
+    }
+
+    /** Multi-region concurrent write bridge implemented by {@code RegionFileStorageMixin}. */
+    public interface RegionWriter {
+        void prts$writeConcurrent(Object chunkPos, Object compoundTag) throws IOException;
+    }
+
+    /** Non-blocking per-region serial write lane so one region never stalls multiple cold workers. */
+    public static final class RegionWriteLane {
+        private final ConcurrentLinkedQueue<Runnable> queue = new ConcurrentLinkedQueue<>();
+        private final AtomicBoolean active = new AtomicBoolean();
+
+        public void enqueue(Runnable task) {
+            queue.offer(task);
+        }
+
+        public boolean tryAcquire() {
+            return active.compareAndSet(false, true);
+        }
+
+        public Runnable poll() {
+            return queue.poll();
+        }
+
+        public boolean isEmpty() {
+            return queue.isEmpty();
+        }
+
+        public void release() {
+            active.set(false);
+        }
+    }
+
+    private static final class WorldSaveState {
+        final SaveWatermarkLedger ledger = new SaveWatermarkLedger();
+        final SaveManifestVector manifestVector = new SaveManifestVector(ledger);
+        final RegionSingleWriter regionWriter = new RegionSingleWriter();
+        final AtomicLong revisionKeySeq = new AtomicLong();
+        final AtomicLong manifestSeq = new AtomicLong();
+        final Set<Long> persistedKeys = ConcurrentHashMap.newKeySet();
+        volatile SaveManifestVector.Manifest lastManifest;
+    }
+
+    private static final SaveParallelRuntime INSTANCE = new SaveParallelRuntime();
+
+    private final ConcurrentHashMap<String, WorldSaveState> worlds = new ConcurrentHashMap<>();
+    private final AtomicLong savesStarted = new AtomicLong();
+    private final AtomicLong savesPersisted = new AtomicLong();
+    private final AtomicLong savesDurable = new AtomicLong();
+    private final AtomicLong savesFailed = new AtomicLong();
+    private final AtomicLong parallelSerializeBatches = new AtomicLong();
+    private final AtomicLong concurrentRegionWrites = new AtomicLong();
+    private final AtomicLong manifestsFrozen = new AtomicLong();
+    private final AtomicLong unloadConsistencyPoints = new AtomicLong();
+
+    public static SaveParallelRuntime instance() {
+        return INSTANCE;
+    }
+
+    private WorldSaveState world(String worldId) {
+        return worlds.computeIfAbsent(worldId == null ? "" : worldId, ignored -> new WorldSaveState());
+    }
+
+    /** Starts a tracked chunk save revision at {@code APPLIED} and returns its unique ledger key. */
+    public long beginSave(String worldId, long chunkPos, long dirtyRevision) {
+        WorldSaveState state = world(worldId);
+        long key = state.revisionKeySeq.incrementAndGet();
+        state.ledger.advance(key, SaveWatermarkLedger.Level.APPLIED,
+            "chunk=" + chunkPos + ":rev=" + dirtyRevision);
+        savesStarted.incrementAndGet();
+        return key;
+    }
+
+    /** Advances a tracked save revision from {@code APPLIED} to {@code ENCODED}. */
+    public boolean markEncoded(String worldId, long saveKey) {
+        return world(worldId).ledger.advance(saveKey, SaveWatermarkLedger.Level.ENCODED, "encoded");
+    }
+
+    /** Advances a tracked save revision from {@code ENCODED} to {@code OS_ACCEPTED}. */
+    public boolean markOsAccepted(String worldId, long saveKey) {
+        return world(worldId).ledger.advance(saveKey, SaveWatermarkLedger.Level.OS_ACCEPTED, "os-accepted");
+    }
+
+    /** Advances a tracked save revision from {@code OS_ACCEPTED} to {@code PERSISTED}. */
+    public boolean markPersisted(String worldId, long saveKey) {
+        WorldSaveState state = world(worldId);
+        boolean ok = state.ledger.advance(saveKey, SaveWatermarkLedger.Level.PERSISTED, "persisted");
+        if (ok) {
+            state.persistedKeys.add(saveKey);
+            savesPersisted.incrementAndGet();
+        }
+        return ok;
+    }
+
+    /** Records a save failure without clearing the obligation or claiming {@code DURABLE}. */
+    public void markFailed(String worldId, long saveKey, Throwable error) {
+        SaveWatermarkLedger.Failure failure = classifyFailure(error);
+        world(worldId).ledger.fail(saveKey, failure);
+        savesFailed.incrementAndGet();
+    }
+
+    /** Executes one region-file write serialized per region key through {@link RegionSingleWriter}. */
+    public RegionSingleWriter.Result writeRegion(String worldId, String regionKey, long targetRevision,
+                                                 RegionSingleWriter.Write write) {
+        Objects.requireNonNull(regionKey, "regionKey");
+        Objects.requireNonNull(write, "write");
+        concurrentRegionWrites.incrementAndGet();
+        return world(worldId).regionWriter.write(regionKey, targetRevision, write);
+    }
+
+    /** Promotes all {@code PERSISTED} chunk saves in this world to {@code DURABLE} after {@code force(true)}. */
+    public int markDurableFlush(String worldId) {
+        WorldSaveState state = worlds.get(worldId == null ? "" : worldId);
+        if (state == null) {
+            return 0;
+        }
+        int promoted = 0;
+        for (Long key : state.persistedKeys) {
+            if (state.persistedKeys.remove(key)) {
+                if (state.ledger.advance(key, SaveWatermarkLedger.Level.DURABLE, "fsync")) {
+                    promoted++;
+                    savesDurable.incrementAndGet();
+                }
+            }
+        }
+        return promoted;
+    }
+
+    /** Freezes a five-category manifest vector at a save-all, stop, or unload linearization point. */
+    public SaveManifestVector.Frozen freezeManifest(
+            String worldId,
+            SaveManifestVector.EntryPoint entryPoint,
+            long tick,
+            long chunkCount,
+            long entityCount,
+            long poiCount,
+            long metadataCount,
+            long savedDataCount) {
+        WorldSaveState state = world(worldId);
+        Map<SaveManifestVector.Kind, Long> counts = new EnumMap<>(SaveManifestVector.Kind.class);
+        counts.put(SaveManifestVector.Kind.CHUNK, chunkCount);
+        counts.put(SaveManifestVector.Kind.ENTITY, entityCount);
+        counts.put(SaveManifestVector.Kind.POI, poiCount);
+        counts.put(SaveManifestVector.Kind.METADATA, metadataCount);
+        counts.put(SaveManifestVector.Kind.SAVED_DATA, savedDataCount);
+        long rev = state.manifestSeq.incrementAndGet();
+        SaveManifestVector.Frozen frozen = state.manifestVector.freeze(entryPoint, rev, tick, counts);
+        state.lastManifest = frozen.manifest();
+        manifestsFrozen.incrementAndGet();
+        if (entryPoint == SaveManifestVector.EntryPoint.UNLOAD) {
+            unloadConsistencyPoints.incrementAndGet();
+        }
+        return frozen;
+    }
+
+    /** Classifies storage throwables into honest {@link SaveWatermarkLedger.Failure} reasons. */
+    public static SaveWatermarkLedger.Failure classifyFailure(Throwable error) {
+        Throwable cursor = error;
+        while (cursor != null) {
+            if (cursor instanceof RegionSingleWriter.ShortWriteException) {
+                return SaveWatermarkLedger.Failure.SHORT_WRITE;
+            }
+            if (cursor instanceof CancellationException) {
+                return SaveWatermarkLedger.Failure.CANCELLED;
+            }
+            if (cursor instanceof FileSystemException) {
+                return SaveWatermarkLedger.Failure.DISK_FULL;
+            }
+            String msg = cursor.getMessage();
+            if (msg != null && (msg.contains("No space") || msg.contains("ENOSPC") || msg.contains("Disk full"))) {
+                return SaveWatermarkLedger.Failure.DISK_FULL;
+            }
+            cursor = cursor.getCause();
+        }
+        return SaveWatermarkLedger.Failure.IO_ERROR;
+    }
+
+    public void noteParallelSerializeBatch() {
+        parallelSerializeBatches.incrementAndGet();
+    }
+
+    public SaveWatermarkLedger ledger(String worldId) {
+        return world(worldId).ledger;
+    }
+
+    public RegionSingleWriter regionWriter(String worldId) {
+        return world(worldId).regionWriter;
+    }
+
+    public SaveManifestVector.Manifest lastManifest(String worldId) {
+        WorldSaveState state = worlds.get(worldId == null ? "" : worldId);
+        return state == null ? null : state.lastManifest;
+    }
+
+    /** Drops per-world save state after Step 4 of the world unload consistency point completes. */
+    public void unloadWorld(String worldId) {
+        worlds.remove(worldId == null ? "" : worldId);
+    }
+
+    public long savesStarted() {
+        return savesStarted.get();
+    }
+
+    public long savesPersisted() {
+        return savesPersisted.get();
+    }
+
+    public long savesDurable() {
+        return savesDurable.get();
+    }
+
+    public long savesFailed() {
+        return savesFailed.get();
+    }
+
+    public long parallelSerializeBatches() {
+        return parallelSerializeBatches.get();
+    }
+
+    public long concurrentRegionWrites() {
+        return concurrentRegionWrites.get();
+    }
+
+    public long manifestsFrozen() {
+        return manifestsFrozen.get();
+    }
+
+    public long unloadConsistencyPoints() {
+        return unloadConsistencyPoints.get();
+    }
+
+    /** Resets all state and counters; test use only. */
+    public void reset() {
+        worlds.clear();
+        savesStarted.set(0L);
+        savesPersisted.set(0L);
+        savesDurable.set(0L);
+        savesFailed.set(0L);
+        parallelSerializeBatches.set(0L);
+        concurrentRegionWrites.set(0L);
+        manifestsFrozen.set(0L);
+        unloadConsistencyPoints.set(0L);
+    }
+}

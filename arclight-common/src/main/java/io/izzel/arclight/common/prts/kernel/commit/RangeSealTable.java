@@ -121,6 +121,7 @@ public final class RangeSealTable {
 
     private final int capacity;
     private final Map<Key, FrozenDeclarations.RangeSeal> seals = new LinkedHashMap<>();
+    private volatile boolean nonEmpty;
     private final Map<Key, Integer> pins = new LinkedHashMap<>();
     private final Set<Key> released = new LinkedHashSet<>();
     private long generation = 1L;
@@ -133,6 +134,11 @@ public final class RangeSealTable {
 
     public RangeSealTable(int capacity) {
         this.capacity = Math.max(1, capacity);
+    }
+
+    /** Lock-free check for whether any range seal is currently published. */
+    public boolean hasAny() {
+        return nonEmpty;
     }
 
     /** The number of seals this table holds at most. */
@@ -174,6 +180,7 @@ public final class RangeSealTable {
             return Publish.FULL;
         }
         seals.put(key, seal);
+        nonEmpty = true;
         published++;
         return Publish.PUBLISHED;
     }
@@ -235,6 +242,7 @@ public final class RangeSealTable {
             released.add(key);
         } else {
             seals.remove(key);
+            nonEmpty = !seals.isEmpty();
         }
         releasals++;
         return true;
@@ -280,6 +288,7 @@ public final class RangeSealTable {
             // A released seal leaves when the last obligation on it is settled, not when any one of
             // them is.
             seals.remove(key);
+            nonEmpty = !seals.isEmpty();
         }
     }
 
@@ -309,6 +318,7 @@ public final class RangeSealTable {
     public synchronized void reset() {
         generation++;
         seals.clear();
+        nonEmpty = false;
         pins.clear();
         released.clear();
         published = 0L;

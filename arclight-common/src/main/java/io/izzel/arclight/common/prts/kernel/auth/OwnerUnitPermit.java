@@ -21,11 +21,18 @@ public final class OwnerUnitPermit {
         EVENT_HOST
     }
 
+    private static final EnumSet<Capability> DEFAULT_CAPABILITIES = EnumSet.of(
+        Capability.ENTITY_STATE, Capability.CHUNK_DEMAND, Capability.EVENT_HOST);
+
     private record Unit(String worldId, EnumSet<Capability> capabilities, boolean authorized,
                         String leasedDomain) {
     }
 
-    private static final ThreadLocal<Unit> CURRENT = new ThreadLocal<>();
+    private static final class Slot {
+        Unit unit;
+    }
+
+    private static final ThreadLocal<Slot> CURRENT = ThreadLocal.withInitial(Slot::new);
 
     /** The guarded native surfaces an entity-state ownership covers in this build. Block mutations
      * and GUI opens are deliberately absent: an object-domain unit is not a section right. */
@@ -37,38 +44,62 @@ public final class OwnerUnitPermit {
     private OwnerUnitPermit() {
     }
 
+    private static Unit currentUnit() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return (Unit) wt.ownerUnitPermit;
+        }
+        return CURRENT.get().unit;
+    }
+
     /** Binds the calling thread as one owner unit without any right: nothing passes until a real
      * lease receipt is bound by {@link #bindLease(String)}. */
     public static void enter(String worldId) {
-        CURRENT.set(new Unit(worldId, EnumSet.of(Capability.ENTITY_STATE,
-            Capability.CHUNK_DEMAND, Capability.EVENT_HOST), false, ""));
+        Unit unit = new Unit(worldId, DEFAULT_CAPABILITIES, false, "");
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.ownerUnitPermit = unit;
+        } else {
+            CURRENT.get().unit = unit;
+        }
     }
 
     public static void exit() {
-        CURRENT.remove();
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.ownerUnitPermit = null;
+        } else {
+            CURRENT.get().unit = null;
+        }
     }
 
     public static boolean active() {
-        return CURRENT.get() != null;
+        return currentUnit() != null;
     }
 
     /** Binds the admitted object domain after the registry lease and the authority decision were
      * granted; a unit without a bound domain cannot pass a guarded surface. */
     public static void bindLease(String domainId) {
-        Unit unit = CURRENT.get();
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            Unit unit = (Unit) wt.ownerUnitPermit;
+            if (unit != null) {
+                wt.ownerUnitPermit = new Unit(unit.worldId(), unit.capabilities(), true,
+                    domainId == null ? "" : domainId);
+            }
+            return;
+        }
+        Slot slot = CURRENT.get();
+        Unit unit = slot.unit;
         if (unit != null) {
-            CURRENT.set(new Unit(unit.worldId(), unit.capabilities(), true,
-                domainId == null ? "" : domainId));
+            slot.unit = new Unit(unit.worldId(), unit.capabilities(), true,
+                domainId == null ? "" : domainId);
         }
     }
 
     public static boolean authorized() {
-        Unit unit = CURRENT.get();
+        Unit unit = currentUnit();
         return unit != null && unit.authorized();
     }
 
     public static String worldId() {
-        Unit unit = CURRENT.get();
+        Unit unit = currentUnit();
         return unit == null ? "" : unit.worldId();
     }
 
@@ -77,33 +108,95 @@ public final class OwnerUnitPermit {
      * and menu surfaces are never covered by an object-domain unit. */
     public static boolean allowsTarget(String ownerClass, String method, String descriptor,
                                        Object[] arguments) {
-        Unit unit = CURRENT.get();
+        Unit unit = currentUnit();
         if (unit == null || !unit.authorized() || unit.leasedDomain().isEmpty()) {
             return false;
         }
-        String target = ownerClass + "#" + method;
-        switch (target) {
-            case "net/minecraft/server/level/ServerLevel#getEntities":
-                return arguments.length > 0 && worldOf(arguments[0], unit);
-            case "net/minecraft/server/level/ServerLevel#addEntity":
-                return arguments.length > 1 && sameEntity(arguments[1], unit);
-            case "net/minecraft/server/level/ChunkMap#addEntity":
-            case "net/minecraft/server/level/ChunkMap#removeEntity":
-                return arguments.length > 1 && sameEntity(arguments[1], unit);
-            case "net/minecraft/world/entity/LivingEntity#addEffect":
-                return arguments.length > 0 && sameEntity(arguments[0], unit);
-            default:
+        boolean worldTickLease = unit.leasedDomain().equals("world-tick:" + unit.worldId());
+        if (worldTickLease) {
+            if ("net/minecraftforge/network/NetworkHooks".equals(ownerClass)) {
                 return false;
+            }
+            if ("net/minecraft/world/level/block/state/BlockBehaviour".equals(ownerClass)) {
+                return arguments.length > 2 && worldOf(arguments[2], unit);
+            }
+            if ("net/minecraft/server/level/ChunkMap$TrackedEntity".equals(ownerClass)) {
+                return arguments.length > 1 && worldOf(arguments[1], unit);
+            }
+            if ("net/minecraft/server/level/ServerLevel".equals(ownerClass)
+                || "net/minecraft/server/level/ChunkMap".equals(ownerClass)
+                || "net/minecraft/server/level/ServerLevel$EntityCallbacks".equals(ownerClass)) {
+                return arguments.length > 0 && (worldOf(arguments[0], unit)
+                    || (arguments.length > 1 && worldOf(arguments[1], unit)));
+            }
+            if ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)) {
+                return arguments.length > 0 && worldOf(arguments[0], unit);
+            }
+            if ("net/minecraft/world/level/storage/loot/LootTable".equals(ownerClass)) {
+                return true;
+            }
         }
+        if ("net/minecraft/world/level/block/state/BlockBehaviour".equals(ownerClass)
+            && (unit.leasedDomain().startsWith("tick-island:")
+                || unit.leasedDomain().startsWith("random-chunk:")
+                || unit.leasedDomain().startsWith("be-component:"))) {
+            return arguments.length > 2 && worldOf(arguments[2], unit);
+        }
+        if (unit.leasedDomain().equals("natural-spawn:" + unit.worldId())
+            && ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)
+                || "net/minecraft/world/level/storage/loot/LootTable".equals(ownerClass))) {
+            return true;
+        }
+        if ("net/minecraft/server/level/ServerLevel".equals(ownerClass)) {
+            if ("getEntities".equals(method)) {
+                return arguments.length > 0 && worldOf(arguments[0], unit);
+            }
+            if ("addEntity".equals(method)) {
+                return arguments.length > 1 && sameEntity(arguments[1], unit);
+            }
+            return false;
+        }
+        if ("net/minecraft/server/level/ChunkMap".equals(ownerClass)) {
+            if ("addEntity".equals(method) || "removeEntity".equals(method)) {
+                return arguments.length > 1 && sameEntity(arguments[1], unit);
+            }
+            return false;
+        }
+        if ("net/minecraft/server/level/ServerLevel$EntityCallbacks".equals(ownerClass)) {
+            if ("onTrackingStart".equals(method) || "onTrackingEnd".equals(method)) {
+                return arguments.length > 1 && sameEntity(arguments[1], unit);
+            }
+            return false;
+        }
+        if ("net/minecraft/world/level/storage/loot/LootTable".equals(ownerClass)
+            && "fill".equals(method)) {
+            return true;
+        }
+        if ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)
+            && "addEffect".equals(method)) {
+            return arguments.length > 0 && (sameEntity(arguments[0], unit)
+                || (arguments[0] instanceof Entity target
+                    && io.izzel.arclight.common.prts.kernel.domain.entity.owner
+                        .OwnerWorkerSideEffects.inSameComponent(target)));
+        }
+        return false;
     }
 
     private static boolean sameEntity(Object candidate, Unit unit) {
         if (!(candidate instanceof Entity entity)) {
             return false;
         }
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .inSameComponent(entity)
+            || (entity.isPassenger()
+                && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                    .inSameComponent(entity.getRootVehicle()))) {
+            return true;
+        }
         String expected = "entity-state:" + entity.getUUID().getMostSignificantBits() + ":"
             + entity.getUUID().getLeastSignificantBits();
-        return unit.leasedDomain().startsWith(expected);
+        String worldId = entity.level().dimension().location().toString();
+        return unit.worldId().equals(worldId) && unit.leasedDomain().startsWith(expected + ":");
     }
 
     private static boolean worldOf(Object candidate, Unit unit) {
@@ -122,7 +215,7 @@ public final class OwnerUnitPermit {
 
     /** The host-served chunk demand bridge is only for an admitted owner unit. */
     public static boolean chunkDemand() {
-        Unit unit = CURRENT.get();
+        Unit unit = currentUnit();
         return unit != null && unit.authorized() && !unit.leasedDomain().isEmpty()
             && unit.capabilities().contains(Capability.CHUNK_DEMAND);
     }
@@ -130,7 +223,7 @@ public final class OwnerUnitPermit {
     /** Events an owner unit constructs carry the host dispatch shape; this is not a main-thread
      * claim: only the admitted unit window asks for it. */
     public static boolean eventShape() {
-        Unit unit = CURRENT.get();
+        Unit unit = currentUnit();
         return unit != null && unit.authorized() && !unit.leasedDomain().isEmpty()
             && unit.capabilities().contains(Capability.EVENT_HOST);
     }

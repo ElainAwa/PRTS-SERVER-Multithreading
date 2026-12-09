@@ -3,6 +3,10 @@ package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.KernelModule;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkRequestWiring;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
 import io.izzel.arclight.common.prts.support.PrtsChunkMaterialization;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.GenerationChunkHolder;
@@ -31,17 +35,32 @@ public abstract class PrtsChunkMaterializationMixin {
     private static void prts$countMaterializedChunk(WorldGenContext context, ChunkStep step,
             StaticCache2D<GenerationChunkHolder> cache, ChunkAccess chunk,
             CallbackInfoReturnable<CompletableFuture<ChunkAccess>> cir) {
-        if (!PrtsChunkMaterialization.installed()) {
+        boolean parallelEnabled = KernelSettings.chunkParallel();
+        boolean demandTapInstalled = PrtsChunkMaterialization.installed();
+        if (!demandTapInstalled && !parallelEnabled) {
             return;
         }
         String worldId = context.level().dimension().location().toString();
         long chunkPos = chunk.getPos().toLong();
         CompletableFuture<ChunkAccess> future = cir.getReturnValue();
-        // A non-async completion runs on the thread that completes the future, or on this thread
-        // when the future was already complete here: two different facts, reported apart.
+        GenerationChunkHolder centerHolder = cache.get(chunk.getPos().x, chunk.getPos().z);
+        long expectedGen = centerHolder == null
+            ? 0L
+            : ((ChunkParallelRuntime.HolderGeneration) (Object) centerHolder).prts$holderGen();
         boolean registeredLate = future.isDone();
-        future.whenComplete((materialized, failure) -> prts$reportCallback(context, cache, chunk,
-            worldId, chunkPos, registeredLate, materialized, failure));
+        future.whenComplete((materialized, failure) -> {
+            if (parallelEnabled && failure == null && materialized != null) {
+                long epoch = KernelModule.instance().guard().worldEpochs().epochOf(worldId);
+                ChunkParallelRuntime.instance().recordMaterialization(
+                    worldId, epoch, expectedGen, chunkPos, materialized);
+                ChunkRequestWiring.materialized(worldId, chunkPos, expectedGen,
+                    PrtsChunkMaterialization.STATUS_FULL);
+            }
+            if (demandTapInstalled) {
+                prts$reportCallback(context, cache, chunk,
+                    worldId, chunkPos, registeredLate, materialized, failure);
+            }
+        });
     }
 
     /** Reports one completion and the role of the thread it ran on: the identity is read from the

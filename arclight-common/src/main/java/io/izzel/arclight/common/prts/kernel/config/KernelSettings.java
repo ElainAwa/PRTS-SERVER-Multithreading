@@ -160,17 +160,27 @@ public final class KernelSettings {
     /** Lets the next plan consume the planning period's own readings of the previous tick; off. */
     public static final String PLAN_FEEDBACK = "plan-feedback";
 
-    /** Turns the parallel dispatch of the first domain on; off, so nothing is dispatched. */
+    /** Turns the full-entity parallel write-wave pipeline on; off keeps the host path. */
+    public static final String ENTITY_PARALLEL = "entity-parallel";
+
+    /** Turns the parallel chunk, light, and background save pipeline on; off keeps the host path. */
+    public static final String CHUNK_PARALLEL = "chunk-parallel";
+
+    /** Retired legacy kinematics dispatch switch; always inactive. */
     public static final String DISPATCH_PARALLEL = "dispatch-parallel";
 
-    /** Narrows the write-back to the kinematics the host itself already holds; off. */
+    /** Retired legacy kinematics identical-only switch; always inactive. */
     public static final String DISPATCH_IDENTICAL_ONLY = "dispatch-identical-only";
 
-    /** Lets the write-back own the kinematics it lands; off, so the domain only computes. */
+    /** Retired legacy kinematics takeover switch; always inactive. */
     public static final String DISPATCH_TAKEOVER = "dispatch-takeover";
 
     /** How many worker threads the pool holds; zero means derive it from the machine. */
     public static final String WORKER_COUNT = "worker-count";
+
+    /** How many commit lanes own disjoint shards of the (world, domain) pairs; zero keeps every
+     * commit call on the server thread. */
+    public static final String COMMIT_LANES = "commit-lanes";
 
     /** How many batches may wait in the pool before the tick thread takes over. */
     public static final String WORKER_QUEUE_CAP = "worker-queue-cap";
@@ -260,28 +270,102 @@ public final class KernelSettings {
         }
     }
 
+    private record HotFlags(int revision, boolean kernelEnabled, boolean enforceUnregisteredWrites,
+                            boolean selfTimers, boolean shareTable, boolean waitRegistry,
+                            boolean refuseUnregisteredWaits, boolean degradeActions,
+                            boolean waitActions, boolean writePathGuard, boolean commitIntents,
+                            boolean routeUnregisteredWrites, boolean entityParallel,
+                            boolean chunkParallel, int waitBoundMs) {
+    }
+
+    private static volatile HotFlags hotFlagsCache;
+    private static volatile boolean chunkParallelLive;
+    private static volatile boolean entityParallelLive;
+
+    private static HotFlags hotFlags() {
+        int rev = PrtsConfigManager.revision();
+        HotFlags current = hotFlagsCache;
+        if (current != null && current.revision == rev) {
+            return current;
+        }
+        boolean kernelOn = enabled();
+        HotFlags fresh = new HotFlags(
+            rev,
+            kernelOn,
+            feature(ENFORCE_UNREGISTERED_WRITES),
+            feature(SELF_TIMERS),
+            feature(SHARE_TABLE),
+            feature(WAIT_REGISTRY),
+            feature(REFUSE_UNREGISTERED_WAITS),
+            feature(DEGRADE_ACTIONS),
+            feature(WAIT_ACTIONS),
+            feature(WRITE_PATH_GUARD),
+            feature(COMMIT_INTENTS),
+            feature(ROUTE_UNREGISTERED_WRITES),
+            feature(ENTITY_PARALLEL),
+            feature(CHUNK_PARALLEL),
+            number(WAIT_BOUND_MS));
+        hotFlagsCache = fresh;
+        entityParallelLive = kernelOn && fresh.entityParallel;
+        chunkParallelLive = kernelOn && fresh.chunkParallel;
+        return fresh;
+    }
+
+    /** Whether the fast cached/parallel explosion path is active (requires kernel enabled + parallel engine). */
+    public static boolean explosionFast() {
+        HotFlags flags = hotFlags();
+        return flags.kernelEnabled && (flags.entityParallel || flags.chunkParallel);
+    }
+
+    /** Whether the unified opt-in full-entity parallel write-wave pipeline is active. */
+    public static boolean entityParallel() {
+        boolean active = enabled() && hotFlags().entityParallel;
+        entityParallelLive = active;
+        return active;
+    }
+
+    /** Whether the unified opt-in parallel chunk/light/save pipeline is active. */
+    public static boolean chunkParallel() {
+        boolean active = enabled() && hotFlags().chunkParallel;
+        chunkParallelLive = active;
+        return active;
+    }
+
+    /**
+     * Lock-free cached view of {@link #chunkParallel()} for inner per-block world-generation loops,
+     * refreshed on every config revision change and chunk-stage boundary.
+     */
+    public static boolean chunkParallelFast() {
+        return chunkParallelLive;
+    }
+
+    /** Lock-free cached view of whether either the entity or chunk parallel engine is active. */
+    public static boolean entityOrChunkParallelFast() {
+        return entityParallelLive || chunkParallelLive;
+    }
+
     public static boolean enforceUnregisteredWrites() {
-        return feature(ENFORCE_UNREGISTERED_WRITES);
+        return hotFlags().enforceUnregisteredWrites;
     }
 
     public static boolean selfTimers() {
-        return feature(SELF_TIMERS);
+        return hotFlags().selfTimers;
     }
 
     public static boolean shareTable() {
-        return feature(SHARE_TABLE);
+        return hotFlags().shareTable;
     }
 
     public static boolean waitRegistry() {
-        return feature(WAIT_REGISTRY);
+        return hotFlags().waitRegistry;
     }
 
     public static boolean refuseUnregisteredWaits() {
-        return feature(REFUSE_UNREGISTERED_WAITS);
+        return hotFlags().refuseUnregisteredWaits;
     }
 
     public static boolean degradeActions() {
-        return feature(DEGRADE_ACTIONS);
+        return hotFlags().degradeActions;
     }
 
     public static int degradeRollbackTicks() {
@@ -291,7 +375,11 @@ public final class KernelSettings {
     /** The read-only scale threshold; 2000 is the documented scale reference, not a measured
      * scheduling limit. */
     public static int scaleEntityBudget() {
-        return clamp(number(SCALE_ENTITY_BUDGET), 1, 1_000_000);
+        int raw = number(SCALE_ENTITY_BUDGET);
+        if (entityParallel() && raw < 16384) {
+            raw = 16384;
+        }
+        return clamp(raw, 1, 1_000_000);
     }
 
     public static int quotaEntityMs() {
@@ -304,7 +392,7 @@ public final class KernelSettings {
     }
 
     public static boolean waitActions() {
-        return feature(WAIT_ACTIONS);
+        return hotFlags().waitActions;
     }
 
     public static int waitRollbackTicks() {
@@ -312,15 +400,15 @@ public final class KernelSettings {
     }
 
     public static boolean writePathGuard() {
-        return feature(WRITE_PATH_GUARD);
+        return hotFlags().writePathGuard;
     }
 
     public static boolean commitIntents() {
-        return feature(COMMIT_INTENTS);
+        return hotFlags().commitIntents;
     }
 
     public static boolean routeUnregisteredWrites() {
-        return feature(ROUTE_UNREGISTERED_WRITES);
+        return hotFlags().routeUnregisteredWrites;
     }
 
     public static long selfWindowTicks() {
@@ -363,31 +451,26 @@ public final class KernelSettings {
     }
 
     public static int waitBoundMs() {
-        return number(WAIT_BOUND_MS);
+        return hotFlags().waitBoundMs;
     }
 
     public static int retryBudget() {
         return number(RETRY_BUDGET);
     }
 
+    /** Retired legacy kinematics dispatch switch; superseded by {@link #entityParallel()}. */
     public static boolean dispatchParallel() {
-        return feature(DISPATCH_PARALLEL);
+        return false;
     }
 
-    /** On, the leg lands nothing it cannot prove the host path itself produced: a row whose
-     * position, orientation and velocity are bit-identical to the world's own values is counted as
-     * taken over and left untouched (writing it would be the same value through a setter with side
-     * effects), and a row that differs is counted and stays with the host path. */
+    /** Retired legacy kinematics switch; superseded by {@link #entityParallel()}. */
     public static boolean dispatchIdenticalOnly() {
-        return feature(DISPATCH_IDENTICAL_ONLY);
+        return false;
     }
 
-    /** Answers whether the write-back may own the kinematics it lands. Off, the domain only
-     * computes: the merge settles each batch by reading the world back in the same tick, counting
-     * how many rows the host path itself produced, and landing nothing, so every state change
-     * stays with the host. */
+    /** Retired legacy kinematics switch; superseded by {@link #entityParallel()}. */
     public static boolean dispatchTakeover() {
-        return feature(DISPATCH_TAKEOVER);
+        return false;
     }
 
     /** The declared worker count, clamped to the bound the declared mode owns: the historical one
@@ -396,8 +479,17 @@ public final class KernelSettings {
         return clamp(number(WORKER_COUNT), 0, OwnerScale.workerCountMax());
     }
 
+    /** The declared commit lane count; zero keeps every commit call on the server thread. */
+    public static int commitLanes() {
+        return clamp(number(COMMIT_LANES), 0, OwnerScale.workerCountMax());
+    }
+
     public static int workerQueueCap() {
-        return clamp(number(WORKER_QUEUE_CAP), 1, WORKER_QUEUE_CAP_MAX);
+        int raw = number(WORKER_QUEUE_CAP);
+        if (entityParallel() && raw < 4096) {
+            raw = 4096;
+        }
+        return clamp(raw, 1, OwnerScale.workerQueueCapMax());
     }
 
     public static int workerBatchChunks() {
@@ -413,23 +505,23 @@ public final class KernelSettings {
     }
 
     public static boolean tickPlan() {
-        return feature(TICK_PLAN);
+        return feature(TICK_PLAN) || entityParallel();
     }
 
     public static boolean writeVersionSlots() {
-        return feature(WRITE_VERSION_SLOTS);
+        return feature(WRITE_VERSION_SLOTS) || entityParallel();
     }
 
     public static boolean writeOwnerGrants() {
-        return feature(WRITE_OWNER_GRANTS);
+        return feature(WRITE_OWNER_GRANTS) || entityParallel();
     }
 
     public static boolean writeControlledSlot() {
-        return feature(WRITE_CONTROLLED_SLOT);
+        return feature(WRITE_CONTROLLED_SLOT) || entityParallel();
     }
 
     public static boolean jobGraph() {
-        return feature(JOB_GRAPH);
+        return feature(JOB_GRAPH) || entityParallel();
     }
 
     public static boolean pipelineJobs() {
@@ -445,17 +537,25 @@ public final class KernelSettings {
     }
 
     public static boolean commitLog() {
-        return feature(COMMIT_LOG);
+        return feature(COMMIT_LOG) || entityParallel();
     }
 
     /** The declaration bound, clamped to the bound the declared mode owns: the historical one unless
      * the scale path is on. */
     public static int jobQueueCap() {
-        return clamp(number(JOB_QUEUE_CAP), 1, OwnerScale.seatBound());
+        int raw = number(JOB_QUEUE_CAP);
+        if (entityParallel() && raw < 16384) {
+            raw = 16384;
+        }
+        return clamp(raw, 1, OwnerScale.seatBound());
     }
 
     public static int commitRingCap() {
-        return clamp(number(COMMIT_RING_CAP), 1, COMMIT_RING_CAP_MAX);
+        int raw = number(COMMIT_RING_CAP);
+        if (entityParallel() && raw < 32768) {
+            raw = 32768;
+        }
+        return clamp(raw, 1, COMMIT_RING_CAP_MAX);
     }
 
     public static int planHistoryCap() {
@@ -463,10 +563,22 @@ public final class KernelSettings {
     }
 
     public static ProductCommit productCommit() {
-        boolean enabled = feature(PRODUCT_COMMIT);
+        boolean auto = entityParallel();
+        boolean enabled = feature(PRODUCT_COMMIT) || auto;
         int schemaVersion = number(PRODUCT_SCHEMA_VERSION);
         int capacityBytes = number(EFFECT_CAPACITY_BYTES);
         int capacityRecords = number(EFFECT_CAPACITY_RECORDS);
+        if (auto) {
+            if (schemaVersion <= 0) {
+                schemaVersion = SUPPORTED_SCHEMA_VERSION;
+            }
+            if (capacityBytes < 268_435_456) {
+                capacityBytes = 268_435_456;
+            }
+            if (capacityRecords < 16_384) {
+                capacityRecords = 16_384;
+            }
+        }
         String refusal = "";
         if (enabled) {
             if (schemaVersion != SUPPORTED_SCHEMA_VERSION) {

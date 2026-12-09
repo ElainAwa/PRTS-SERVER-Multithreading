@@ -9,6 +9,8 @@ public final class OwnerZoneAdmission {
 
     /** The internal walking-slice switch; dynamic, non-shipped and off by default. */
     public static final String WALK_SLICE_PROPERTY = "arclight.prts.ownerWalkSlice";
+    /** The internal resting-slice switch; dynamic, non-shipped and off by default. */
+    public static final String REST_SLICE_PROPERTY = "arclight.prts.ownerRest";
 
     private OwnerZoneAdmission() {
     }
@@ -18,9 +20,35 @@ public final class OwnerZoneAdmission {
         return baseAdmission(row);
     }
 
-    /** Whether the optional walking slice is declared for this owner process. */
+    /** Frozen-row admission when the caller has already verified EntityRowOwnershipWindow.enabled(). */
+    static boolean admitsUnchecked(EntityDueWindow.Row row) {
+        return carriesRow(row) && isAi(row);
+    }
+
+    static boolean admitsEntityRow(EntityDueWindow.Row row, boolean tier3Enabled) {
+        if (!carriesRow(row)) {
+            return false;
+        }
+        EntityEligibility.Reason reason = row.reason();
+        if (reason == EntityEligibility.Reason.AI) {
+            return true;
+        }
+        if (!tier3Enabled) {
+            return false;
+        }
+        return reason != EntityEligibility.Reason.PLAYER
+            && reason != EntityEligibility.Reason.LIFECYCLE;
+    }
+
+    /** Whether the walking slice is declared via system property or {@code entity-parallel}. */
     public static boolean walkSlice() {
-        return Boolean.getBoolean(WALK_SLICE_PROPERTY);
+        return Boolean.getBoolean(WALK_SLICE_PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
+    }
+
+    /** Whether the optional resting slice is declared for this owner process. */
+    public static boolean restSlice() {
+        return Boolean.getBoolean(REST_SLICE_PROPERTY);
     }
 
     /** Frozen-row admission for the walking slice; live pose/brain checks happen in select. */

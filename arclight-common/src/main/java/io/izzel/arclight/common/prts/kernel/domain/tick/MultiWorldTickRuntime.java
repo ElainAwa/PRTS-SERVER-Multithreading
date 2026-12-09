@@ -1,0 +1,304 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.tick;
+
+import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
+import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import net.minecraft.CrashReport;
+import net.minecraft.ReportedException;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+
+/** Concurrent multi-world tick coordinator executing independent world-local phases
+ * (scheduled block/fluid ticks, DistanceManager updates, NaturalSpawner, chunk random ticks,
+ * chunk tracking broadcasts, and chunk unloads) in parallel across active ServerLevels on the
+ * shared {@link WorkerPool}, while the primary server thread services host event/read channels. */
+public final class MultiWorldTickRuntime {
+
+    /** Bridge on Level to temporarily bind the owning world worker thread. */
+    public interface LevelThreadBridge {
+        Thread prts$swapLevelThread(Thread next);
+    }
+
+    /** Bridge on ServerChunkCache to temporarily bind the owning chunk-source thread. */
+    public interface ChunkCacheThreadBridge {
+        Thread prts$swapChunkMainThread(Thread next);
+
+        Thread prts$chunkMainThread();
+    }
+
+    /** Bridge on ServerLevel to advance clock once, carry a unique world incarnation, and execute
+     * world-local parallel phases. */
+    public interface WorldTickBridge {
+        long prts$worldIncarnation();
+
+        void prts$advanceClockIfOwner(int serverTick);
+
+        void prts$runParallelWorldCore(BooleanSupplier hasTimeLeft, int serverTick, int activeWorldCount);
+
+        void prts$runParallelEntitiesOffHost(int serverTick);
+
+        boolean prts$activationAlreadyDone(int serverTick);
+
+        boolean prts$hasPendingFluid();
+
+        void prts$joinPendingFluid();
+
+        boolean prts$tryDeferAsyncFluidAction(Runnable action);
+    }
+
+    private static final GenericCancel NO_CANCEL = new GenericCancel() {
+        @Override
+        public boolean cancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+    };
+
+    private static final class LaunchState {
+        final List<ServerLevel> active;
+        final CompletableFuture<Void>[] futures;
+        final Throwable[] failures;
+        final boolean[] yielded;
+        int yieldedCount;
+
+        @SuppressWarnings("unchecked")
+        LaunchState(List<ServerLevel> active) {
+            this.active = active;
+            int n = active.size();
+            this.futures = new CompletableFuture[n];
+            this.failures = new Throwable[n];
+            this.yielded = new boolean[n];
+        }
+    }
+
+    private static volatile BooleanSupplier LEVEL_TICK_PRE_PROBE = () -> true;
+    private static final AtomicLong WORLD_INCARNATIONS = new AtomicLong(1L);
+    private static final AtomicLong PARALLEL_WORLD_TICKS = new AtomicLong();
+    private static final AtomicLong WORLDS_DISPATCHED = new AtomicLong();
+    private static final AtomicLong COMPAT_SERIAL_WORLDS = new AtomicLong();
+
+    static {
+        WorkerPool.installHostWaitPump(() -> {
+            OwnerReadDemand.service();
+            OwnerHostEventDispatch.service();
+        });
+    }
+
+    private MultiWorldTickRuntime() {
+    }
+
+    /** Installs a live NeoForge LevelTickEvent.Pre listener probe (fail-closed default true). */
+    public static void installLevelTickPreProbe(BooleanSupplier probe) {
+        LEVEL_TICK_PRE_PROBE = probe == null ? () -> true : probe;
+    }
+
+    /** Returns true when any NeoForge mod listens to LevelTickEvent.Pre. */
+    public static boolean hasLevelTickPreListeners() {
+        return LEVEL_TICK_PRE_PROBE.getAsBoolean();
+    }
+
+    /** Allocates a monotonic incarnation ID for a ServerLevel instance so dynamic world unload and
+     * same-name recreation (e.g. Multiverse/ASWM) never alias prior per-world state. */
+    public static long nextWorldIncarnation() {
+        return WORLD_INCARNATIONS.getAndIncrement();
+    }
+
+    /** Returns true when a ServerLevel is eligible for parallel dimension execution. Standard
+     * ServerLevel instances (vanilla, Multiverse/ASWM, datapack and standard mod dimensions) enter
+     * parallel execution; custom ServerLevel subclasses stay on COMPAT_SERIAL on the main thread. */
+    public static boolean isParallelEligible(ServerLevel level) {
+        return level != null && level.getClass() == ServerLevel.class;
+    }
+
+    /** Cleans up per-world runtime caches when a dynamic dimension unloads. */
+    public static void onWorldUnload(ServerLevel level) {
+        if (level == null) {
+            return;
+        }
+        GameEventFastTrack.evictLevel(level);
+        OwnerReadDemand.evictCache(level.getChunkSource());
+        io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.evictWorld(level);
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime.evictWorld(level);
+        io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.evictWorld(
+            level.dimension().location().toString());
+    }
+
+    /** Runs world-local pre-entity phases concurrently across all eligible active ServerLevels. */
+    public static void runParallelWorldPreTick(MinecraftServer server, BooleanSupplier hasTimeLeft) {
+        if (!KernelSettings.entityParallel() || server == null) {
+            return;
+        }
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (pool == null || !pool.accepting() || pool.count() < 2) {
+            return;
+        }
+        List<ServerLevel> active = new ArrayList<>(4);
+        for (ServerLevel level : server.getAllLevels()) {
+            if (level == null || (level.players().isEmpty() && level.getForcedChunks().isEmpty())) {
+                continue;
+            }
+            if (isParallelEligible(level)) {
+                active.add(level);
+            } else {
+                COMPAT_SERIAL_WORLDS.incrementAndGet();
+            }
+        }
+        if (active.size() < 2) {
+            return;
+        }
+
+        int serverTick = server.getTickCount();
+        // Advance each independent clock owner (Overworld PrimaryLevelData and any Multiverse world
+        // with tickTime=true) once on the primary thread before parallel dimension workers start.
+        for (ServerLevel level : server.getAllLevels()) {
+            if (level instanceof WorldTickBridge bridge) {
+                bridge.prts$advanceClockIfOwner(serverTick);
+            }
+        }
+
+        LaunchState state = new LaunchState(active);
+        int worldCount = active.size();
+        for (int i = 0; i < worldCount; i++) {
+            final int idx = i;
+            final ServerLevel level = active.get(i);
+            WorkerPool.GenericHandle handle = pool.submitGeneric(
+                ignored -> runWorldOnWorker(level, hasTimeLeft, serverTick, worldCount, state.failures, idx),
+                NO_CANCEL);
+            if (handle != null) {
+                state.futures[i] = handle.future();
+            } else {
+                runWorldInline(level, hasTimeLeft, serverTick, worldCount, state.failures, idx);
+                state.futures[i] = CompletableFuture.completedFuture(null);
+            }
+        }
+
+        PARALLEL_WORLD_TICKS.incrementAndGet();
+        WORLDS_DISPATCHED.addAndGet(worldCount);
+        awaitAllAndCheck(server, state);
+    }
+
+    /** Awaits this dimension's asynchronous parallel world core right before ServerLevel.tick runs. */
+    public static void awaitWorldIfActive(ServerLevel level) {
+        // Synchronous barrier completes before tickChildren iterates worlds, preserving exact order.
+    }
+
+    private static void awaitAllAndCheck(MinecraftServer server, LaunchState state) {
+        int n = state.active.size();
+        for (int i = 0; i < n; i++) {
+            CompletableFuture<Void> f = state.futures[i];
+            int spins = 0;
+            while (!f.isDone()) {
+                boolean serviced = OwnerReadDemand.service();
+                OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueue(server);
+                if (!f.isDone()) {
+                    if (serviced || spins < 64) {
+                        spins++;
+                        Thread.onSpinWait();
+                    } else {
+                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                    }
+                }
+            }
+            f.join();
+        }
+        OwnerReadDemand.service();
+        OwnerHostEventDispatch.service();
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+            .drainWorkerSupportQueue(server);
+        for (int i = 0; i < n; i++) {
+            if (state.failures[i] != null) {
+                ServerLevel failed = state.active.get(i);
+                CrashReport report = CrashReport.forThrowable(state.failures[i], "Exception ticking world");
+                failed.fillReportDetails(report);
+                throw new ReportedException(report);
+            }
+        }
+    }
+
+    private static void runWorldOnWorker(ServerLevel level, BooleanSupplier hasTimeLeft,
+                                         int serverTick, int activeWorldCount,
+                                         Throwable[] failures, int index) {
+        Thread self = Thread.currentThread();
+        WorkerPool.PrtsWorkerThread wt = self instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+        String worldId = level.dimension().location().toString();
+        Thread priorLevelThread = null;
+        Thread priorChunkThread = null;
+        if ((Object) level instanceof LevelThreadBridge lb) {
+            priorLevelThread = lb.prts$swapLevelThread(self);
+        }
+        if ((Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb) {
+            priorChunkThread = cb.prts$swapChunkMainThread(self);
+        }
+        OwnerUnitPermit.enter(worldId);
+        OwnerUnitPermit.bindLease("world-tick:" + worldId);
+        OwnerBodyMarker.enter();
+        try {
+            if ((Object) level instanceof WorldTickBridge bridge) {
+                bridge.prts$runParallelWorldCore(hasTimeLeft, serverTick, activeWorldCount);
+            }
+        } catch (Throwable thrown) {
+            failures[index] = thrown;
+        } finally {
+            OwnerBodyMarker.exit();
+            OwnerUnitPermit.exit();
+            if (wt != null) {
+                wt.clearChunkCache();
+            }
+            if ((Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb && priorChunkThread != null) {
+                cb.prts$swapChunkMainThread(priorChunkThread);
+            }
+            if ((Object) level instanceof LevelThreadBridge lb && priorLevelThread != null) {
+                lb.prts$swapLevelThread(priorLevelThread);
+            }
+        }
+        // Overlap per-world parallel entity waves across dimensions once world-core finishes
+        // and level/chunk threads are restored to primary host identity (when no mod listens to
+        // LevelTickEvent.Pre, so event ordering stays exact).
+        if (failures[index] == null && !hasLevelTickPreListeners()
+            && (Object) level instanceof WorldTickBridge bridge) {
+            try {
+                bridge.prts$runParallelEntitiesOffHost(serverTick);
+            } catch (Throwable thrown) {
+                failures[index] = thrown;
+            }
+        }
+    }
+
+    private static void runWorldInline(ServerLevel level, BooleanSupplier hasTimeLeft,
+                                       int serverTick, int activeWorldCount,
+                                       Throwable[] failures, int index) {
+        try {
+            if ((Object) level instanceof WorldTickBridge bridge) {
+                bridge.prts$runParallelWorldCore(hasTimeLeft, serverTick, activeWorldCount);
+            }
+        } catch (Throwable thrown) {
+            failures[index] = thrown;
+        }
+    }
+
+    public static long parallelWorldTicks() {
+        return PARALLEL_WORLD_TICKS.get();
+    }
+
+    public static long worldsDispatched() {
+        return WORLDS_DISPATCHED.get();
+    }
+}

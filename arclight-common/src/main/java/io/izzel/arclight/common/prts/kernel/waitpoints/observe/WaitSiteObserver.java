@@ -22,6 +22,7 @@ public final class WaitSiteObserver implements PrtsWaitSites.SiteWaitTap {
     private final String[] waitPointIds;
     private final String[] callSiteRefs;
     private final boolean[] convergenceCandidates;
+    private final WaitPointRegistry.WaitPointEntry[] cachedEntries;
 
     /** Creates the observer for every site the seam numbers. */
     public WaitSiteObserver(WaitPointRegistry registry, LongSupplier tickIndex, IntSupplier boundMs) {
@@ -31,6 +32,7 @@ public final class WaitSiteObserver implements PrtsWaitSites.SiteWaitTap {
         this.waitPointIds = new String[PrtsWaitSites.SITE_IDS.length];
         this.callSiteRefs = new String[PrtsWaitSites.SITE_IDS.length];
         this.convergenceCandidates = new boolean[PrtsWaitSites.SITE_IDS.length];
+        this.cachedEntries = new WaitPointRegistry.WaitPointEntry[PrtsWaitSites.SITE_IDS.length];
         for (int index = 0; index < waitPointIds.length; index++) {
             WaitSite site = registry.sites().lookup(PrtsWaitSites.SITE_IDS[index]);
             if (site == null) {
@@ -55,8 +57,20 @@ public final class WaitSiteObserver implements PrtsWaitSites.SiteWaitTap {
         long waitMs = Math.max(0L, waitNanos / 1_000_000L);
         readings.noteNanos(siteIndex, waitNanos);
         readings.note(siteIndex, waitMs, convergenceCandidates[siteIndex]);
-        registry.observeWait(waitPointIds[siteIndex],
-            new WaitSpan(waitPointIds[siteIndex], callSiteRefs[siteIndex], siteId,
+        String wpId = waitPointIds[siteIndex];
+        WaitPointRegistry.WaitPointEntry entry = cachedEntries[siteIndex];
+        if (entry == null && wpId != null) {
+            entry = registry.lookup(wpId);
+            if (entry != null) {
+                cachedEntries[siteIndex] = entry;
+            }
+        }
+        if (entry != null) {
+            registry.observeRegisteredFast(entry, siteId, worldId, waitMs);
+            return;
+        }
+        registry.observeWait(wpId,
+            new WaitSpan(wpId, callSiteRefs[siteIndex], siteId,
                 worldId == null ? "" : worldId, tickIndex.getAsLong(), waitMs, null));
     }
 

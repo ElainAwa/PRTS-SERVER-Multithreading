@@ -12,6 +12,7 @@ public final class MobTickTailProgram {
     private static final EntityUpdateSegmentPolicy.Segment SEGMENT =
         EntityUpdateSegmentPolicy.Segment.MOB_TICK_TAIL;
     private static final Set<EntityUpdateSegmentPolicy.Segment> DECLARED = Set.of(SEGMENT);
+    private static final boolean DECLARED_ADMITTED = EntityUpdateSegmentPolicy.admitsWorker(DECLARED);
 
     private MobTickTailProgram() {
     }
@@ -25,11 +26,11 @@ public final class MobTickTailProgram {
 
     static void run(EntityUpdateProgramContext context, boolean identityMatches,
                     MobTickTailStages stages) {
-        // A split owner batch runs this tail in its phase-B pass, after the read wave.
-        if (NativeMovePhaseContext.inPhaseA()) {
+        if (NativeMovePhaseContext.defer(stages, () -> run(EntityUpdateProgramContext.current(),
+            identityMatches, stages))) {
             return;
         }
-        if (context == null || !identityMatches || !EntityUpdateSegmentPolicy.admitsWorker(DECLARED)) {
+        if (context == null || !identityMatches || !DECLARED_ADMITTED) {
             stages.prts$mobTickTail();
             return;
         }

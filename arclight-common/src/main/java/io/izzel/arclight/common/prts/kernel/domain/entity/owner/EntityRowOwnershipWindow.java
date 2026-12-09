@@ -45,9 +45,10 @@ public final class EntityRowOwnershipWindow {
         this.rows = Set.copyOf(unique);
     }
 
-    /** Whether the row ownership property is declared; false is the only shipped value. */
+    /** Whether the row ownership path is active via system property or {@code entity-parallel}. */
     public static boolean enabled() {
-        return Boolean.getBoolean(PROPERTY);
+        return Boolean.getBoolean(PROPERTY)
+            || io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel();
     }
 
     /** Opens one window for the named main thread; only that thread may open, hand off or close a

@@ -18,7 +18,8 @@ public class ArclightImplementer implements ILaunchPluginService {
     private static final EnumSet<Phase> OH_YES_SIR = EnumSet.of(Phase.AFTER);
     private static final EnumSet<Phase> NOT_TODAY = EnumSet.noneOf(Phase.class);
 
-    private final Map<String, Implementer> implementers = new HashMap<>();
+    // Native stage extraction composes in registration order; hash iteration is not a pipeline.
+    private final Map<String, Implementer> implementers = new LinkedHashMap<>();
     private volatile Consumer<String[]> auditAcceptor;
     private ITransformerLoader transformerLoader;
     private final boolean logger;
@@ -59,9 +60,21 @@ public class ArclightImplementer implements ILaunchPluginService {
             new io.izzel.arclight.boot.asm.PrtsLivingEntityTickTail());
         this.implementers.put("prtsLivingAiStepTail",
             new io.izzel.arclight.boot.asm.PrtsLivingEntityAiStepTail());
+        // Subclass tails must remain after movement when the superclass update is suspended.
+        this.implementers.put("prtsInheritedTickTails",
+            new io.izzel.arclight.boot.asm.PrtsInheritedTickTails());
         this.implementers.put("prtsMobTickTail", new io.izzel.arclight.boot.asm.PrtsMobTickTail());
         this.implementers.put("prtsMobAiStepPrefix",
             new io.izzel.arclight.boot.asm.PrtsMobServerAiStepPrefix());
+        this.implementers.put("prtsMoveCollision", new io.izzel.arclight.boot.asm.PrtsMoveCollision());
+        // The air cut runs last: it must see the final post-mixin tick shapes and every tail stage
+        // the earlier extractors produced, so its moved regions keep those calls verbatim.
+        this.implementers.put("prtsAirBaseTick",
+            new io.izzel.arclight.boot.asm.PrtsAirBaseTick());
+        this.implementers.put("prtsAirTickCallers",
+            new io.izzel.arclight.boot.asm.PrtsAirTickCallers());
+        this.implementers.put("prtsVillagerGossip", new io.izzel.arclight.boot.asm.PrtsVillagerGossip());
+        this.implementers.put("prtsLevelTickTail", new PrtsLevelTickTail());
         if (this.logger) {
             this.implementers.put("logger", new LoggerTransformer());
         }

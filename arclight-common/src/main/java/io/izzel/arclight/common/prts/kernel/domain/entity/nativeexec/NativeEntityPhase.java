@@ -20,16 +20,25 @@ public final class NativeEntityPhase {
     }
 
     private static final Mode MODE = parse(System.getProperty(PROPERTY, ""));
+    private static volatile boolean configParallel;
 
     private NativeEntityPhase() {
     }
 
+    /** Synchronizes the config-driven parallel entity switch from KernelModule without adding package edges. */
+    public static void syncConfigParallel(boolean enabled) {
+        configParallel = enabled;
+    }
+
     public static Mode mode() {
-        return MODE;
+        if (MODE != Mode.OFF) {
+            return MODE;
+        }
+        return configParallel ? Mode.PARALLEL : Mode.OFF;
     }
 
     public static boolean enabled() {
-        return MODE != Mode.OFF;
+        return mode() != Mode.OFF;
     }
 
     static Mode parse(String value) {

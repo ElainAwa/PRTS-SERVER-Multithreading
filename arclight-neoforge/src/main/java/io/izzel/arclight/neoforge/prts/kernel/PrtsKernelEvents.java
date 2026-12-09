@@ -5,6 +5,7 @@ import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.WorldLifecycleWiring;
 import io.izzel.arclight.common.prts.config.PrtsConfigManager;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.tick.GameEventFastTrack;
 import io.izzel.arclight.common.prts.kernel.observe.BukkitEventOrderObserver;
 import io.izzel.arclight.common.prts.kernel.observe.CloseSealWriter;
 import io.izzel.arclight.common.prts.kernel.wiring.KernelWiring;
@@ -38,12 +39,93 @@ public final class PrtsKernelEvents {
     public static synchronized void register() {
         KernelWiring.installTwoOwners();
         PrtsEntityOwnershipEvents.registerIfDeclared();
+        installVanillaGameEventProbe();
+        installPlayerTickEventProbes();
+        installTickAndDespawnEventProbes();
         if (!reloadHookInstalled) {
             PrtsConfigManager.addReloadListener(PrtsKernelEvents::syncSubscription);
             PrtsConfigManager.addReloadListener(PrtsKernelEvents::requestReloadReset);
             reloadHookInstalled = true;
         }
         syncSubscription();
+    }
+
+    private static void installVanillaGameEventProbe() {
+        if (!(NeoForge.EVENT_BUS instanceof net.neoforged.bus.EventBus bus)) {
+            GameEventFastTrack.installNeoForgeVanillaGameEventProbe(() -> true);
+            return;
+        }
+        try {
+            java.lang.reflect.Method getList =
+                net.neoforged.bus.EventBus.class.getDeclaredMethod("getListenerList", Class.class);
+            getList.setAccessible(true);
+            net.neoforged.bus.ListenerList list = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.VanillaGameEvent.class);
+            GameEventFastTrack.installNeoForgeVanillaGameEventProbe(
+                () -> list == null || list.getListeners().length > 0);
+        } catch (Throwable ignored) {
+            GameEventFastTrack.installNeoForgeVanillaGameEventProbe(() -> true);
+        }
+    }
+
+    private static void installPlayerTickEventProbes() {
+        if (!(NeoForge.EVENT_BUS instanceof net.neoforged.bus.EventBus bus)) {
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .installNeoForgePlayerTickProbes(() -> true, () -> true);
+            return;
+        }
+        try {
+            java.lang.reflect.Method getList =
+                net.neoforged.bus.EventBus.class.getDeclaredMethod("getListenerList", Class.class);
+            getList.setAccessible(true);
+            net.neoforged.bus.ListenerList preList = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.tick.PlayerTickEvent.Pre.class);
+            net.neoforged.bus.ListenerList postList = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.tick.PlayerTickEvent.Post.class);
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .installNeoForgePlayerTickProbes(
+                    () -> preList == null || preList.getListeners().length > 0,
+                    () -> postList == null || postList.getListeners().length > 0);
+        } catch (Throwable ignored) {
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .installNeoForgePlayerTickProbes(() -> true, () -> true);
+        }
+    }
+
+    private static void installTickAndDespawnEventProbes() {
+        if (!(NeoForge.EVENT_BUS instanceof net.neoforged.bus.EventBus bus)) {
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime
+                .installCreateFluidSourceProbe(() -> true);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .installMobDespawnProbe(() -> true);
+            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
+                .installLevelTickPreProbe(() -> true);
+            return;
+        }
+        try {
+            java.lang.reflect.Method getList =
+                net.neoforged.bus.EventBus.class.getDeclaredMethod("getListenerList", Class.class);
+            getList.setAccessible(true);
+            net.neoforged.bus.ListenerList fluidList = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.level.block.CreateFluidSourceEvent.class);
+            net.neoforged.bus.ListenerList despawnList = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.entity.living.MobDespawnEvent.class);
+            net.neoforged.bus.ListenerList levelPreList = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.tick.LevelTickEvent.Pre.class);
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime
+                .installCreateFluidSourceProbe(() -> fluidList == null || fluidList.getListeners().length > 0);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .installMobDespawnProbe(() -> despawnList == null || despawnList.getListeners().length > 0);
+            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
+                .installLevelTickPreProbe(() -> levelPreList == null || levelPreList.getListeners().length > 0);
+        } catch (Throwable ignored) {
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime
+                .installCreateFluidSourceProbe(() -> true);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .installMobDespawnProbe(() -> true);
+            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
+                .installLevelTickPreProbe(() -> true);
+        }
     }
 
     private static synchronized void syncSubscription() {
@@ -87,7 +169,10 @@ public final class PrtsKernelEvents {
         PrtsLoadWatcher.tickEntered();
         KernelModule module = KernelModule.instance();
         module.noteTickSource(event.getServer());
-        module.noteTickThread(event.getServer().getRunningThread());
+        Thread runningThread = event.getServer().getRunningThread();
+        module.noteTickThread(runningThread);
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch
+            .bindHostThread(runningThread);
         java.util.List<String> worlds = new java.util.ArrayList<>();
         for (ServerLevel level : event.getServer().getAllLevels()) {
             worlds.add(level.dimension().location().toString());
@@ -117,6 +202,7 @@ public final class PrtsKernelEvents {
     @SubscribeEvent
     public void onLevelUnload(LevelEvent.Unload event) {
         ServerLevel level = (ServerLevel) event.getLevel();
+        io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.onWorldUnload(level);
         KernelModule.instance().noteWorldUnload(level.dimension().location().toString(),
             unloadSourceOf(level.getServer(), level));
     }

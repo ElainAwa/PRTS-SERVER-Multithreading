@@ -184,8 +184,27 @@ public final class NativePathNode {
         return new Plan(request, region, finder, mob, ordinary);
     }
 
+    /** Runs the frozen search under the coverage the row was staged against: the world incarnation
+     * and every bound chunk/section/revision must still match the live level immediately before and
+     * after the one original search, or the row refuses instead of publishing a path read over
+     * terrain that moved. */
+    public static Path search(Plan plan, NativePathTerrain.Coverage terrain) {
+        requireStableTerrain(terrain, "before");
+        Path path = search(plan);
+        requireStableTerrain(terrain, "after");
+        return path;
+    }
+
+    /** Whether the staged terrain coverage is still the same live input; a missing chunk slot, a
+     * replaced object, a moved revision or a moved world incarnation refuses the search. */
+    static void requireStableTerrain(NativePathTerrain.Coverage terrain, String phase) {
+        if (terrain == null || !terrain.stillValid()) {
+            throw new IllegalStateException("the path terrain moved " + phase + " its search");
+        }
+    }
+
     /** Runs the frozen search; null is the original "no path" answer and is staged as one. */
-    public static Path search(Plan plan) {
+    private static Path search(Plan plan) {
         NativePathRequest request = plan.request();
         return plan.finder().findPath(plan.region(), plan.mob(), request.targets(),
             request.maxRange(), request.accuracy(), request.searchDepthMultiplier());

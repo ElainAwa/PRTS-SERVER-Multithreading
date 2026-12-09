@@ -32,11 +32,12 @@ public abstract class RedStoneOreBlockMixin {
     @Shadow private static void interact(BlockState state, Level world, BlockPos pos) { }
     // @formatter:on
 
-    private static transient Entity arclight$entity;
+    // Thread-local capture prevents concurrent entity workers stepping on redstone ore from clearing each other's entity.
+    private static final ThreadLocal<Entity> arclight$entity = new ThreadLocal<>();
 
     @Inject(method = "attack", at = @At(value = "HEAD"))
     public void arclight$interact1(BlockState state, Level worldIn, BlockPos pos, Player player, CallbackInfo ci) {
-        arclight$entity = player;
+        arclight$entity.set(player);
     }
 
     @Inject(method = "stepOn", cancellable = true, at = @At(value = "HEAD"))
@@ -55,12 +56,12 @@ public abstract class RedStoneOreBlockMixin {
                 return;
             }
         }
-        arclight$entity = entityIn;
+        arclight$entity.set(entityIn);
     }
 
     @Inject(method = "useItemOn", at = @At(value = "HEAD"))
     public void arclight$interact3(ItemStack itemStack, BlockState blockState, Level level, BlockPos blockPos, Player player, InteractionHand interactionHand, BlockHitResult blockHitResult, CallbackInfoReturnable<ItemInteractionResult> cir) {
-        arclight$entity = player;
+        arclight$entity.set(player);
     }
 
     @Inject(method = "randomTick", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"))
@@ -71,15 +72,16 @@ public abstract class RedStoneOreBlockMixin {
     }
 
     private static void interact(BlockState blockState, Level world, BlockPos blockPos, Entity entity) {
-        arclight$entity = entity;
+        arclight$entity.set(entity);
         interact(blockState, world, blockPos);
     }
 
     @Inject(method = "interact", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"))
     private static void arclight$entityChangeBlock(BlockState blockState, Level world, BlockPos blockPos, CallbackInfo ci) {
-        if (!CraftEventFactory.callEntityChangeBlockEvent(arclight$entity, blockPos, blockState.setValue(RedStoneOreBlock.LIT, true))) {
+        Entity entity = arclight$entity.get();
+        arclight$entity.remove();
+        if (entity != null && !CraftEventFactory.callEntityChangeBlockEvent(entity, blockPos, blockState.setValue(RedStoneOreBlock.LIT, true))) {
             ci.cancel();
         }
-        arclight$entity = null;
     }
 }

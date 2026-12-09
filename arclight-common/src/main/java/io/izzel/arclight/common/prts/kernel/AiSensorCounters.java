@@ -40,11 +40,13 @@ public final class AiSensorCounters {
     private static final AtomicLong BATCH_LOG = new AtomicLong();
     private static final AtomicLong LOG_COUNTER = new AtomicLong();
 
+    private static final boolean ENABLED = Boolean.getBoolean(DIAG) || Boolean.getBoolean(CARRIER);
+
     private AiSensorCounters() {
     }
 
     public static boolean enabled() {
-        return Boolean.getBoolean(DIAG) || Boolean.getBoolean(CARRIER);
+        return ENABLED;
     }
 
     public static void mixinApplied() {

@@ -22,7 +22,11 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 public final class PrtsEntityOwnershipEvents {
 
     private static final PrtsEntityOwnershipEvents INSTANCE = new PrtsEntityOwnershipEvents();
-    private static boolean subscribed;
+    private static volatile boolean subscribed;
+    private static volatile net.neoforged.bus.ListenerList preListenerList;
+    private static volatile net.neoforged.bus.ListenerList postListenerList;
+    private static volatile net.neoforged.bus.api.EventListener soloPreListener;
+    private static volatile net.neoforged.bus.api.EventListener soloPostListener;
     private static final LongAdder SERVER_PRE = new LongAdder();
     private static final LongAdder ENTITY_PRE = new LongAdder();
     private static final LongAdder ENTITY_POST = new LongAdder();
@@ -65,14 +69,127 @@ public final class PrtsEntityOwnershipEvents {
         }
         if (wanted) {
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                .setPostReplay(EventHooks::fireEntityTickPost);
+                .setPostReplay(PrtsEntityOwnershipEvents::replayPost);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setPostReplayBatch(PrtsEntityOwnershipEvents::isSoloPostListener,
+                    PrtsEntityOwnershipEvents::recordFastPostBatch);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setPreBatch(PrtsEntityOwnershipEvents::isSoloPreListener,
+                    PrtsEntityOwnershipEvents::recordFastPreBatch);
+            net.neoforged.bus.ListenerList preList = listenerListOf(EntityTickEvent.Pre.class);
+            net.neoforged.bus.ListenerList postList = listenerListOf(EntityTickEvent.Post.class);
+            java.util.Set<net.neoforged.bus.api.EventListener> beforePre = snapshotListeners(preList);
+            java.util.Set<net.neoforged.bus.api.EventListener> beforePost = snapshotListeners(postList);
             NeoForge.EVENT_BUS.register(INSTANCE);
             subscribed = true;
+            preListenerList = preList;
+            postListenerList = postList;
+            soloPreListener = findAddedListener(preList, beforePre);
+            soloPostListener = findAddedListener(postList, beforePost);
         } else {
+            soloPreListener = null;
+            soloPostListener = null;
             NeoForge.EVENT_BUS.unregister(INSTANCE);
             subscribed = false;
         }
         bindingDiagnostic();
+    }
+
+    /** Direct post replay: skips event object allocation and bus dispatch when PRTS is the only
+     * registered listener on {@link EntityTickEvent.Post}, falling back automatically to
+     * {@link EventHooks#fireEntityTickPost} the moment any other listener registers. */
+    private static void replayPost(net.minecraft.world.entity.Entity entity) {
+        if (isSoloPostListener()) {
+            ENTITY_POST.increment();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .notePost(entity);
+            EntityTickOwnership.endLegacyPoiScope();
+            if (PrtsHostTickCalls.ARMED) {
+                PrtsHostTickCalls.notePath(entity);
+            }
+            return;
+        }
+        EventHooks.fireEntityTickPost(entity);
+    }
+
+    /** Records a batch of solo-listener Post replays with one adder update. */
+    public static void recordFastPostBatch(int count) {
+        ENTITY_POST.add(count);
+    }
+
+    /** True only while PRTS is the sole registered listener on {@link EntityTickEvent.Pre}. */
+    public static boolean isSoloPreListener() {
+        return isSoleListener(preListenerList, soloPreListener);
+    }
+
+    /** True only while PRTS is the sole registered listener on {@link EntityTickEvent.Post}. */
+    public static boolean isSoloPostListener() {
+        return isSoleListener(postListenerList, soloPostListener);
+    }
+
+    private static boolean isSoleListener(net.neoforged.bus.ListenerList list,
+                                          net.neoforged.bus.api.EventListener solo) {
+        if (!subscribed || list == null || solo == null) {
+            return false;
+        }
+        net.neoforged.bus.api.EventListener[] cur = list.getListeners();
+        return cur.length == 1 && cur[0] == solo;
+    }
+
+    /** Records a Pre event handled via the solo-listener fast path. */
+    public static void recordFastPre() {
+        ENTITY_PRE.increment();
+    }
+
+    /** Records a batch of solo-listener Pre checks with one adder update. */
+    public static void recordFastPreBatch(int count) {
+        if (count > 0) {
+            ENTITY_PRE.add(count);
+        }
+    }
+
+    private static net.neoforged.bus.ListenerList listenerListOf(Class<?> eventClass) {
+        if (!(NeoForge.EVENT_BUS instanceof net.neoforged.bus.EventBus bus)) {
+            return null;
+        }
+        try {
+            java.lang.reflect.Method getList =
+                net.neoforged.bus.EventBus.class.getDeclaredMethod("getListenerList", Class.class);
+            getList.setAccessible(true);
+            return (net.neoforged.bus.ListenerList) getList.invoke(bus, eventClass);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static java.util.Set<net.neoforged.bus.api.EventListener> snapshotListeners(
+            net.neoforged.bus.ListenerList list) {
+        java.util.Set<net.neoforged.bus.api.EventListener> set =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        if (list != null) {
+            for (net.neoforged.bus.api.EventListener listener : list.getListeners()) {
+                set.add(listener);
+            }
+        }
+        return set;
+    }
+
+    private static net.neoforged.bus.api.EventListener findAddedListener(
+            net.neoforged.bus.ListenerList list,
+            java.util.Set<net.neoforged.bus.api.EventListener> before) {
+        if (list == null) {
+            return null;
+        }
+        net.neoforged.bus.api.EventListener found = null;
+        for (net.neoforged.bus.api.EventListener listener : list.getListeners()) {
+            if (!before.contains(listener)) {
+                if (found != null) {
+                    return null;
+                }
+                found = listener;
+            }
+        }
+        return found;
     }
 
     @SubscribeEvent
@@ -110,7 +227,9 @@ public final class PrtsEntityOwnershipEvents {
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
             .notePost(event.getEntity());
         EntityTickOwnership.endLegacyPoiScope();
-        PrtsHostTickCalls.notePath(event.getEntity());
+        if (PrtsHostTickCalls.ARMED) {
+            PrtsHostTickCalls.notePath(event.getEntity());
+        }
     }
 
     @SubscribeEvent

@@ -2,6 +2,8 @@ package io.izzel.arclight.common.mixin.core.server.level;
 
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.bridge.bukkit.CraftServerBridge;
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
@@ -51,6 +53,7 @@ import net.minecraft.util.ProgressListener;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomSequences;
+import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.LightningBolt;
@@ -131,6 +134,8 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     @Shadow @Final public ServerLevelData serverLevelData;
     @Shadow @Final private PersistentEntitySectionManager<Entity> entityManager;
     @Shadow @Final private EntityTickList entityTickList;
+    @Shadow private boolean shouldDiscardEntity(Entity entity) { throw new AssertionError(); }
+    @Shadow public abstract TickRateManager tickRateManager();
     @Shadow public abstract DimensionDataStorage getDataStorage();
     @Shadow protected abstract void addPlayer(ServerPlayer serverPlayer);
     @Shadow @Nullable public abstract Entity getEntity(int i);
@@ -284,6 +289,10 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     @Inject(method = "gameEvent", cancellable = true, at = @At("HEAD"))
     private void arclight$gameEventEvent(Holder<GameEvent> holder, Vec3 pos, GameEvent.Context context, CallbackInfo ci) {
+        // Skip GenericGameEvent allocation and host roundtrip when no plugin listener is registered.
+        if (GenericGameEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            return;
+        }
         var entity = context.sourceEntity();
         var i = holder.value().notificationRadius();
         boolean cancelled = io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch
@@ -334,11 +343,13 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     private void prts$ownerBodyAtTickCall(Entity entityIn) {
         if (ServerThreadOwnerPhase.hasPending(entityIn)
             && ServerThreadOwnerPhase.runPendingAtBody(entityIn)) {
+            ServerThreadOwnerPhase.traceHostEntry(entityIn, false);
             return;
         }
         if (ServerThreadOwnerPhase.ownerPhaseActive()) {
             EntityTickOwnership.noteHostEntityExecuted(true, entityIn instanceof Villager);
         }
+        ServerThreadOwnerPhase.traceHostEntry(entityIn, true);
         entityIn.tick();
     }
 
@@ -372,33 +383,134 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
      * failed freeze is dropped and the kernel keeps its legacy work source for the tick instead of
      * planning a partial window.
      */
+    private final long[] prts$chunkRangeKeys = new long[8192];
+    private final int[] prts$chunkRangeGen = new int[8192];
+    private final boolean[] prts$chunkRangeVal = new boolean[8192];
+    private int prts$chunkRangeTickGen;
+    private final java.util.ArrayList<Entity> prts$dueEntities = new java.util.ArrayList<>(64);
+    private boolean prts$regionBatchActive;
+
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.BEFORE,
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$freezeEntityDueWindow(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
-        // The independent entity-tick counter (armed only when the process asks for it) spans
-        // the host loop and the owner bodies of one level tick, so the calls it counts can be
-        // compared with the owner and host decisions of that same tick. A process without the
-        // observation property never opens the window and the counter stays inert.
+        this.prts$regionBatchActive = false;
         if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
             io.izzel.arclight.common.prts.support.PrtsHostTickCalls.beginTick();
         }
         if (!EntityDueCapture.armed()) {
             return;
         }
+        ServerLevel selfLevel = (ServerLevel) (Object) this;
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .hasPreparedWave(selfLevel)
+            || io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                .canHandle(selfLevel, this.entityTickList)) {
+            this.prts$regionBatchActive = true;
+            return;
+        }
         try {
             ServerLevel level = (ServerLevel) (Object) this;
             EntityDueCapture.begin(level.getServer().getTickCount(),
                 level.dimension().location().toString(), this.entityManager.count());
-            this.entityTickList.forEach(EntityDueCapture::row);
+            var distanceManager = this.getChunkSource().chunkMap.getDistanceManager();
+            java.util.ArrayList<Entity> dueList = this.prts$dueEntities;
+            boolean capturedParallel = false;
+            if (this.entityTickList instanceof ServerThreadOwnerPhase.EntityTickListSnapshot snap) {
+                Entity[] snapshot = snap.prts$snapshotArray();
+                if (snapshot.length >= 512) {
+                    var tickRate = this.tickRateManager();
+                    capturedParallel = ServerThreadOwnerPhase.captureDueSnapshotParallel(
+                        snapshot, this::shouldDiscardEntity, tickRate::isEntityFrozen,
+                        distanceManager::inEntityTickingRange, dueList);
+                }
+            }
+            if (!capturedParallel) {
+                int gen = ++this.prts$chunkRangeTickGen;
+                if (gen == 0) {
+                    java.util.Arrays.fill(this.prts$chunkRangeGen, 0);
+                    gen = ++this.prts$chunkRangeTickGen;
+                }
+                long[] cacheKeys = this.prts$chunkRangeKeys;
+                int[] cacheGen = this.prts$chunkRangeGen;
+                boolean[] cacheVal = this.prts$chunkRangeVal;
+                int activeGen = gen;
+                dueList.clear();
+                this.entityTickList.forEach(entity -> {
+                    if (entity.isRemoved() || this.shouldDiscardEntity(entity)
+                        || this.tickRateManager().isEntityFrozen(entity)) {
+                        return;
+                    }
+                    long chunkLong = entity.chunkPosition().toLong();
+                    int cx = (int) chunkLong;
+                    int cz = (int) (chunkLong >>> 32);
+                    int slot = (cx & 127) | ((cz & 63) << 7);
+                    boolean inRange;
+                    if (cacheGen[slot] == activeGen && cacheKeys[slot] == chunkLong) {
+                        inRange = cacheVal[slot];
+                    } else {
+                        inRange = distanceManager.inEntityTickingRange(chunkLong);
+                        cacheKeys[slot] = chunkLong;
+                        cacheGen[slot] = activeGen;
+                        cacheVal[slot] = inRange;
+                    }
+                    if (inRange) {
+                        dueList.add(entity);
+                    }
+                });
+                ServerThreadOwnerPhase.captureDueEntities(dueList);
+            }
             EntityDueCapture.end();
         } catch (Throwable failure) {
+            this.prts$dueEntities.clear();
             EntityDueCapture.fail(failure);
         }
         // The owner phase runs outside the freeze catch: its TERMINAL must propagate unchanged so
         // the server keeps the vanilla crash semantics instead of being recorded as a failed freeze.
         ServerLevel ownerLevel = (ServerLevel) (Object) this;
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .enter(ownerLevel, EntityDueCapture.current(ownerLevel.getServer().getTickCount()));
+        try {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .enter(ownerLevel, EntityDueCapture.current(ownerLevel.getServer().getTickCount()));
+        } finally {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .clearCapturedDueEntities();
+            this.prts$dueEntities.clear();
+        }
+    }
+
+    /** Short-circuits the per-entity host loop for rows already admitted into the deferred batch
+     * when PRTS is the sole Pre listener and no observation or activation hooks are active.
+     * Unadmitted, passenger, vehicle, removed or external-listener rows still run the vanilla
+     * consumer unchanged. */
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
+    private void prts$fastDeferEntityTickLoop(EntityTickList list,
+                                              java.util.function.Consumer<Entity> action,
+                                              Operation<Void> original) {
+        ServerLevel level = (ServerLevel) (Object) this;
+        if (this.prts$regionBatchActive) {
+            if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                    .finishPreparedWave(level, action)
+                || io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
+                    .runEntityTickWave(level, list, this::shouldDiscardEntity, action)) {
+                return;
+            }
+        }
+        this.prts$regionBatchActive = false;
+        Object token = ServerThreadOwnerPhase.beginFastDeferHostLoop(level);
+        if (token == null) {
+            original.call(list, action);
+            return;
+        }
+        long startedAt = System.nanoTime();
+        int[] fastCount = new int[1];
+        original.call(list, (java.util.function.Consumer<Entity>) entity -> {
+            if (!ServerThreadOwnerPhase.tryFastDeferHostTick(token, entity)) {
+                action.accept(entity);
+            } else {
+                fastCount[0]++;
+            }
+        });
+        ServerThreadOwnerPhase.finishFastDeferHostLoop(token, fastCount[0], startedAt);
     }
 
     /** Observes the level's own discard decision for a pending owner row: the row will not reach
@@ -413,15 +525,18 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
         target = "Lnet/minecraft/world/level/entity/EntityTickList;forEach(Ljava/util/function/Consumer;)V"))
     private void prts$closeOwnerPhase(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .finishDeferred();
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .endTick((ServerLevel) (Object) this);
-        // Closes the window opened before the host iteration: owner bodies run inside
-        // finishDeferred, so both the host calls and the owner calls of this level tick are in it.
-        if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
-            io.izzel.arclight.common.prts.support.PrtsHostTickCalls.endTick();
+        if (this.prts$regionBatchActive) {
+            this.prts$regionBatchActive = false;
+            return;
         }
+        ServerLevel level = (ServerLevel) (Object) this;
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerAiStepPrefixProgram
+            .finishLevelEntities(level, () -> {
+                ServerThreadOwnerPhase.endTick(level);
+                if (io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED) {
+                    io.izzel.arclight.common.prts.support.PrtsHostTickCalls.endTick();
+                }
+            });
     }
 
     @Decorate(method = "tickChunk", at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/minecraft/util/RandomSource;nextInt(I)I"))
@@ -574,11 +689,20 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     @Override
     public void bridge$pushAddEntityReason(CreatureSpawnEvent.SpawnReason reason) {
+        // Keep worker-initiated spawn reasons thread-local so parallel entity ticks do not race on arclight$reason.
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .pushSpawnReasonIfWorker(reason)) {
+            return;
+        }
         this.arclight$reason = reason;
     }
 
     @Override
     public CreatureSpawnEvent.SpawnReason bridge$getAddEntityReason() {
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.active()) {
+            return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .peekSpawnReasonIfWorker();
+        }
         return this.arclight$reason;
     }
 

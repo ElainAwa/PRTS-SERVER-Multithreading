@@ -8,6 +8,9 @@ import net.minecraft.util.SortedArraySet;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(DistanceManager.class)
 public abstract class DistanceManagerMixin_NeoForge implements DistanceManagerBridge {
@@ -32,6 +35,14 @@ public abstract class DistanceManagerMixin_NeoForge implements DistanceManagerBr
         SortedArraySet<Ticket<?>> tickets = this.forcedTickets.get(chunkPosIn);
         if (tickets != null) {
             tickets.remove(ticketIn);
+        }
+    }
+
+    // Skip Long2ObjectOpenHashMap probe when no forced chunk tickets exist in this dimension.
+    @Inject(method = "shouldForceTicks", remap = false, at = @At("HEAD"), cancellable = true)
+    private void prts$fastEmptyForcedTicks(long chunkPos, CallbackInfoReturnable<Boolean> cir) {
+        if (this.forcedTickets.isEmpty()) {
+            cir.setReturnValue(false);
         }
     }
 }

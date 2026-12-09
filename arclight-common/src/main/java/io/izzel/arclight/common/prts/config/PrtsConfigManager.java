@@ -184,31 +184,20 @@ public final class PrtsConfigManager {
                 + "# its original path and only counts it. On, the registry answers that wait with a\n"
                 + "# refusal code as well; the count is kept and the call site still runs the host\n"
                 + "# path unchanged, because the refusal is an answer and not an interception.\n"
-                + "# 'dispatch-parallel: false' leaves the first parallel domain switched off: no plan,\n"
-                + "# no worker thread and no intermediate slot exists while it is off. On, one tick\n"
-                + "# freezes its entity work into tasks, runs each task on a named worker and merges\n"
-                + "# the results on the tick thread at the next tick boundary.\n"
-                + "# 'worker-count: 0' derives the pool size from the machine (one to four workers,\n"
-                + "# never more than the processors minus one); a declared value is clamped to one\n"
-                + "# through eight. 'worker-queue-cap' is how many batches may be in flight before the\n"
-                + "# tick thread takes the work over, 'worker-batch-chunks' is how many chunks one\n"
-                + "# region covers, 'worker-deadline-grace-ms' is how long the merge waits past the\n"
-                + "# tick boundary (zero cancels immediately), and 'worker-retry-budget' is how many\n"
-                + "# retryable faults a worker attempt carries before it falls back; it is never\n"
-                + "# larger than 'retry-budget' above.\n"
-                + "# 'dispatch-identical-only: false' is the takeover boundary of the write-back leg -\n"
-                + "# off, the leg lands every value the domain computed, so the open tier owns the\n"
-                + "# kinematics it froze; on, it may only take over a row whose position, orientation\n"
-                + "# and velocity are bit-identical to what the world already holds (the host path's\n"
-                + "# own result for that tick) - an agreeing row is counted and left untouched, a\n"
-                + "# differing row stays with the host path. The open tier changes no host semantics\n"
-                + "# only in that mode.\n"
-                + "# 'dispatch-takeover: false' keeps the domain compute-only: the merge settles a batch\n"
-                + "# by reading the world back in the same tick and counting which rows the host path\n"
-                + "# itself produced, and it lands nothing, so every position, orientation and velocity\n"
-                + "# stays with the host. On, the leg hands the batch to the intent channel and the\n"
-                + "# commit segment lands it - the tier the controlled three-probe comparison registered\n"
-                + "# as a semantic deviation, reachable only by this opt-in.\n"
+                + "# 'entity-parallel: false' leaves the parallel entity write-wave pipeline off so\n"
+                + "# all entities run on the host tick. On, admitted living and non-living entities\n"
+                + "# execute concurrently in conflict-partitioned write waves and the required plan,\n"
+                + "# commit, and scale capacities are enabled automatically.\n"
+                + "# 'chunk-parallel: false' leaves the parallel chunk generation, light solving, and\n"
+                + "# background save pipeline off so chunk/light/save stay on the host path.\n"
+                + "# 'worker-count: 0' derives the pool size from the machine (up to eight workers,\n"
+                + "# never more than processors minus one); set explicitly (1..32) to match your CPU.\n"
+                + "# 'worker-queue-cap' bounds in-flight batches, 'worker-batch-chunks' sets chunk\n"
+                + "# span per batch, 'worker-deadline-grace-ms' bounds merge wait past tick boundary,\n"
+                + "# and 'worker-retry-budget' bounds retryable worker faults.\n"
+                + "# 'commit-lanes: 0' keeps every commit call on the server thread; one to sixteen\n"
+                + "# lanes each own a disjoint shard of the (world, domain) pairs, so a pair's rows\n"
+                + "# always reach the same lane and no two lanes write the same commit state.\n"
                 + "# 'tick-plan: false' leaves the planning period switched off: no plan is frozen and\n"
                 + "# nothing consumes an order. On, the tick freezes one plan - the job graph, its\n"
                 + "# topological order, the commit order derived from it, the share table and the mode\n"
@@ -302,9 +291,8 @@ public final class PrtsConfigManager {
         features.put("write-path-guard", true);
         features.put("commit-intents", false);
         features.put("route-unregistered-writes", false);
-        features.put("dispatch-parallel", false);
-        features.put("dispatch-identical-only", false);
-        features.put("dispatch-takeover", false);
+        features.put("entity-parallel", false);
+        features.put("chunk-parallel", false);
         features.put("tick-plan", false);
         features.put("write-version-slots", false);
         features.put("write-owner-grants", false);
@@ -339,12 +327,13 @@ public final class PrtsConfigManager {
         numbers.put("degrade-rollback-ticks", new IntSetting(3, 1, 600));
         numbers.put("wait-rollback-ticks", new IntSetting(3, 1, 600));
         numbers.put("retry-budget", new IntSetting(2, 0, 16));
-        numbers.put("worker-count", new IntSetting(0, 0, 16));
-        numbers.put("worker-queue-cap", new IntSetting(32, 1, 256));
+        numbers.put("worker-count", new IntSetting(0, 0, 32));
+        numbers.put("commit-lanes", new IntSetting(0, 0, 16));
+        numbers.put("worker-queue-cap", new IntSetting(32, 1, 4096));
         numbers.put("worker-batch-chunks", new IntSetting(4, 1, 64));
         numbers.put("worker-deadline-grace-ms", new IntSetting(0, 0, 1000));
         numbers.put("worker-retry-budget", new IntSetting(1, 0, 2));
-        numbers.put("job-queue-cap", new IntSetting(256, 1, 8192));
+        numbers.put("job-queue-cap", new IntSetting(256, 1, 16384));
         numbers.put("commit-ring-cap", new IntSetting(512, 1, 65536));
         numbers.put("plan-history-cap", new IntSetting(8, 1, 64));
         numbers.put("product-schema-version", new IntSetting(-1, -1, 255));
@@ -444,6 +433,14 @@ public final class PrtsConfigManager {
             throw new NullPointerException("listener");
         }
         RELOAD_LISTENERS.addIfAbsent(listener);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicInteger REVISION =
+        new java.util.concurrent.atomic.AtomicInteger(1);
+
+    /** Monotone counter incremented on every config load/reload for lock-free caller caching. */
+    public static int revision() {
+        return REVISION.get();
     }
 
     /** @return true after {@link #ensureAndLoad()} has run */
@@ -787,6 +784,7 @@ public final class PrtsConfigManager {
         for (Map.Entry<String, Entry> entry : ENTRIES.entrySet()) {
             ENABLED.put(entry.getKey(), read(entry.getKey(), entry.getValue()));
         }
+        REVISION.incrementAndGet();
     }
 
     private static boolean read(String category, Entry entry) {

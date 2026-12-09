@@ -43,11 +43,11 @@ public final class NativeRowProgram<R> {
     private final long objectGeneration;
     private final LiveRowSnapshot snapshot;
     private final ReadPermit permit;
-    private NativeReadWave.NativeRead<R> action;
-    private State state = State.OPEN;
-    private Refusal refusal;
-    private R result;
-    private Throwable failure;
+    private volatile NativeReadWave.NativeRead<R> action;
+    private volatile State state = State.OPEN;
+    private volatile Refusal refusal;
+    private volatile R result;
+    private volatile Throwable failure;
 
     NativeRowProgram(String rowKey, int seat, EntityRowIdentity identity, long objectGeneration,
                      LiveRowSnapshot snapshot, ReadPermit permit,
@@ -108,7 +108,7 @@ public final class NativeRowProgram<R> {
         return action;
     }
 
-    void stage(R value) {
+    synchronized void stage(R value) {
         if (state != State.OPEN) {
             return;
         }
@@ -116,7 +116,7 @@ public final class NativeRowProgram<R> {
         this.state = State.READY;
     }
 
-    void refuse(Refusal reason) {
+    synchronized void refuse(Refusal reason) {
         if (state == State.REFUSED) {
             return;
         }

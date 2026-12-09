@@ -25,6 +25,11 @@ public class GameEventDispatcherMixin {
 
     @Decorate(method = "post", inject = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/core/BlockPos;containing(Lnet/minecraft/core/Position;)Lnet/minecraft/core/BlockPos;"))
     private void arclight$gameEvent(Holder<GameEvent> holder, Vec3 vec3, GameEvent.Context context, @Local(ordinal = 0) int i) throws Throwable {
+        // Skip GenericGameEvent allocation and host dispatch when no plugin listener is registered.
+        if (GenericGameEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            DecorationOps.blackhole().invoke(i);
+            return;
+        }
         var entity = context.sourceEntity();
         var craftWorld = ((InjectLevelBridge) this.level).bridge$getWorldOrNull();
         if (craftWorld == null) {

@@ -244,8 +244,14 @@ public final class DispatchPass {
      * bounded policy at the moment a tick needs it, so a value is never used unclamped. */
     public static final class DispatchSettings {
 
-        /** Upper bound of the derived worker count. */
+        /** Upper bound of the derived worker count on the default path. */
         public static final int DERIVED_WORKER_CAP = 4;
+
+        /** Upper bound of the derived worker count on the legacy owner-scale path. */
+        public static final int SCALE_DERIVED_WORKER_CAP = 16;
+
+        /** Derived worker cap for full entity-parallel execution across shared domain waves. */
+        public static final int PARALLEL_DERIVED_WORKER_CAP = 24;
 
         /** Upper bound an operator may declare for the worker count on the default path; the scale
          * path owns its own, wider bound. */
@@ -271,9 +277,12 @@ public final class DispatchPass {
                              int retryBudget) {
         }
 
-        /** Derives the worker count of a machine. */
+        /** Derives the worker count of a machine; entity-parallel scales up to 24 workers on
+         * high-core hosts while preserving the historical owner-scale (16) and default (4) caps. */
         public static int derivedWorkerCount(int cores) {
-            return Math.max(1, Math.min(DERIVED_WORKER_CAP, cores - 1));
+            int cap = KernelSettings.entityParallel() ? PARALLEL_DERIVED_WORKER_CAP
+                : (OwnerScale.enabled() ? SCALE_DERIVED_WORKER_CAP : DERIVED_WORKER_CAP);
+            return Math.max(1, Math.min(cap, cores - 1));
         }
 
         /** Resolves the declared worker count, falling back to the derived form. */
@@ -288,8 +297,7 @@ public final class DispatchPass {
         public static Policy resolve() {
             int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
             int workers = workerCount(KernelSettings.workerCountDeclared(), cores);
-            int queueCap = OwnerScale.workerQueueCap(
-                KernelSettings.clamp(KernelSettings.workerQueueCap(), 1, QUEUE_CAP_MAX), workers);
+            int queueCap = OwnerScale.workerQueueCap(KernelSettings.workerQueueCap(), workers);
             int chunks = KernelSettings.clamp(KernelSettings.workerBatchChunks(), 1, BATCH_CHUNKS_MAX);
             int grace = KernelSettings.clamp(KernelSettings.workerDeadlineGraceMs(), 0,
                 DEADLINE_GRACE_MS_MAX);

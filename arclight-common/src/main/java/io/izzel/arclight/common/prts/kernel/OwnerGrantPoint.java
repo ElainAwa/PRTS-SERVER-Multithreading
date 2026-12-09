@@ -79,25 +79,94 @@ public final class OwnerGrantPoint {
         if (!enabled) {
             return;
         }
-        Set<OwnershipDomain> declaredNow = new HashSet<>();
+        Set<OwnershipDomain> declaredNow = null;
         List<JobGraph.Node> nodes = graph == null ? List.of() : graph.nodes();
-        for (JobGraph.Node node : nodes) {
-            List<JobDeclaration.OwnerDemand> demands = new ArrayList<>();
-            for (JobDeclaration.OwnerDemand demand : node.ownerDemands()) {
+        long declaredBatch = 0L;
+        long refusedUndeclaredBatch = 0L;
+        JobDeclaration.OwnerDemand lastUndeclaredDemand = null;
+        List<JobDeclaration.DomainRef> lastSingleWriteSet = null;
+        JobDeclaration.DomainRef lastOnlyRef = null;
+        for (int ni = 0, nLen = nodes.size(); ni < nLen; ni++) {
+            JobGraph.Node node = nodes.get(ni);
+            List<JobDeclaration.OwnerDemand> rawDemands = node.ownerDemands();
+            if (rawDemands.isEmpty()) {
+                continue;
+            }
+            if (rawDemands.size() == 1) {
+                JobDeclaration.OwnerDemand demand = rawDemands.get(0);
+                declaredBatch++;
+                boolean isDeclared;
+                List<JobDeclaration.DomainRef> ws = node.writeSet();
+                if (ws == lastSingleWriteSet && lastOnlyRef != null) {
+                    isDeclared = lastOnlyRef.domainId().equals(demand.domainId())
+                        && lastOnlyRef.worldId().equals(demand.worldId());
+                } else if (ws.size() == 1) {
+                    JobDeclaration.DomainRef only = ws.get(0);
+                    lastSingleWriteSet = ws;
+                    lastOnlyRef = only;
+                    isDeclared = only.domainId().equals(demand.domainId())
+                        && only.worldId().equals(demand.worldId());
+                } else {
+                    isDeclared = declared(node, demand);
+                }
+                if (demand.worldId().equals(node.worldId()) && !isDeclared) {
+                    refusedUndeclaredBatch++;
+                    lastUndeclaredDemand = demand;
+                    continue;
+                }
+                if (refusedUndeclaredBatch > 0L) {
+                    refusedUndeclared.addAndGet(refusedUndeclaredBatch);
+                    refused.addAndGet(refusedUndeclaredBatch);
+                    refuseLast(RejectTrigger.DOMAIN_SET_NOT_SPLIT, lastUndeclaredDemand, tickIndex);
+                    refusedUndeclaredBatch = 0L;
+                    lastUndeclaredDemand = null;
+                }
+                if (declaredNow == null) {
+                    declaredNow = new HashSet<>();
+                }
+                hold(node, rawDemands, graph.planSequence(), tickIndex, declaredNow);
+                continue;
+            }
+            if (refusedUndeclaredBatch > 0L) {
+                refusedUndeclared.addAndGet(refusedUndeclaredBatch);
+                refused.addAndGet(refusedUndeclaredBatch);
+                refuseLast(RejectTrigger.DOMAIN_SET_NOT_SPLIT, lastUndeclaredDemand, tickIndex);
+                refusedUndeclaredBatch = 0L;
+                lastUndeclaredDemand = null;
+            }
+            List<JobDeclaration.OwnerDemand> demands = new ArrayList<>(rawDemands.size());
+            for (JobDeclaration.OwnerDemand demand : rawDemands) {
                 if (!demands.contains(demand)) {
                     demands.add(demand);
                 }
             }
-            if (demands.isEmpty()) {
-                continue;
-            }
             demands.sort(Comparator.comparing(JobDeclaration.OwnerDemand::key)
                 .thenComparing(demand -> demand.holderKind().name())
                 .thenComparing(JobDeclaration.OwnerDemand::holderSiteId));
-            declared.addAndGet(demands.size());
+            declaredBatch += demands.size();
+            if (declaredNow == null) {
+                declaredNow = new HashSet<>();
+            }
             hold(node, demands, graph.planSequence(), tickIndex, declaredNow);
         }
-        releaseUndeclared(declaredNow);
+        if (declaredBatch > 0L) {
+            declared.addAndGet(declaredBatch);
+        }
+        if (refusedUndeclaredBatch > 0L) {
+            refusedUndeclared.addAndGet(refusedUndeclaredBatch);
+            refused.addAndGet(refusedUndeclaredBatch);
+            refuseLast(RejectTrigger.DOMAIN_SET_NOT_SPLIT, lastUndeclaredDemand, tickIndex);
+        }
+        if (!held.isEmpty()) {
+            releaseUndeclared(declaredNow == null ? Set.of() : declaredNow);
+        }
+    }
+
+    private void refuseLast(RejectTrigger trigger, JobDeclaration.OwnerDemand demand, long tickIndex) {
+        lastTrigger = trigger;
+        lastRefusedDomain = demand.key();
+        lastRefusal = new RejectTrigger.Diag5(trigger.code().text(), demand.holderSiteId(),
+            Thread.currentThread().getName(), demand.worldId(), tickIndex);
     }
 
     private void hold(JobGraph.Node node, List<JobDeclaration.OwnerDemand> demands,
@@ -206,8 +275,12 @@ public final class OwnerGrantPoint {
      * declaration. The level is not compared with the level of the declaration: a right is held at the
      * level the plan keeps the version of a declared domain at, which is what the token has to name. */
     private static boolean declared(JobGraph.Node node, JobDeclaration.OwnerDemand demand) {
-        for (JobDeclaration.DomainRef ref : node.writeSet()) {
-            if (ref.worldId().equals(demand.worldId()) && ref.domainId().equals(demand.domainId())) {
+        List<JobDeclaration.DomainRef> writeSet = node.writeSet();
+        String worldId = demand.worldId();
+        String domainId = demand.domainId();
+        for (int i = 0, len = writeSet.size(); i < len; i++) {
+            JobDeclaration.DomainRef ref = writeSet.get(i);
+            if (ref.domainId().equals(domainId) && ref.worldId().equals(worldId)) {
                 return true;
             }
         }

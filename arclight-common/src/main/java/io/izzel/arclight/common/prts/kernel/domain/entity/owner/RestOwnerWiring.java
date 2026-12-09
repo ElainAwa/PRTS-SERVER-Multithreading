@@ -126,6 +126,12 @@ public final class RestOwnerWiring {
         SKIPS.increment();
     }
 
+    static void noteSkips(int count) {
+        if (count > 0) {
+            SKIPS.add(count);
+        }
+    }
+
     static long skips() {
         return SKIPS.sum();
     }

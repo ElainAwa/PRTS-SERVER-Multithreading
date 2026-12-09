@@ -1,86 +1,85 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/*
- * The real level write entry: every setBlock attempt is judged by the write guard in place, and the
- * deferred carrier is materialized only if a routed write actually needs the commit path. The same
- * entry keeps the sapling capture's own-write read.
- */
+/* The real level write entry: setBlock is wrapped so an acquired section right is released in a
+ * finally (normal return reports a landing, a throw retains it as unknown effect), and each call
+ * owns its own decision handle so a nested write never consumes its caller's frame. */
 package io.izzel.arclight.common.prts.fixes;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.support.PrtsDeferredWrites;
 import io.izzel.arclight.common.prts.support.PrtsStructureGrowCapture;
 import io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.spongepowered.asm.mixin.Overwrite;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(Level.class)
 public abstract class PrtsLevelStructureGrowCaptureMixin {
 
-    @Inject(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z",
-        cancellable = true, at = @At("HEAD"))
-    private void prts$captureGrownTreeBlock(BlockPos pos, BlockState state, int flags, int recursionLeft,
-                                            CallbackInfoReturnable<Boolean> cir) {
-        if (!prts$admitWorldWrite(pos, state, flags, recursionLeft)) {
-            PrtsWorldWriteTaps.clearJudgedWrite();
-            cir.setReturnValue(false);
-            return;
-        }
-        if (PrtsStructureGrowCapture.capture((Level) (Object) this, pos, state, flags)) {
-            // The generator is told the block is there; it is written only if the event allows it.
-            cir.setReturnValue(true);
-        }
-    }
-
-    private boolean prts$admitWorldWrite(BlockPos pos, BlockState state, int flags, int recursionLeft) {
+    @WrapMethod(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z")
+    private boolean prts$ownWorldWrite(BlockPos pos, BlockState state, int flags, int recursionLeft,
+                                       Operation<Boolean> original) {
         Level level = (Level) (Object) this;
         PrtsWorldWriteTaps.Decision decision = PrtsWorldWriteTaps.beginBlockWrite(level,
             pos.getX(), pos.getY(), pos.getZ());
-        if (!decision.judge()) {
-            return true;
+        boolean judged = decision.judge();
+        if (judged) {
+            String worldId = level.dimension().location().toString();
+            if (!decision.admitLazy(level, worldId,
+                () -> new PrtsDeferredWrites.LevelWrite(level, pos, state, flags, recursionLeft))) {
+                // Refused before the first effect: not written, and not deferred as a success.
+                decision.abort(level);
+                return false;
+            }
         }
-        return decision.admitLazy(level, level.dimension().location().toString(),
-            () -> new PrtsDeferredWrites.LevelWrite(level, pos, state, flags, recursionLeft));
+        try {
+            if (PrtsStructureGrowCapture.capture(level, pos, state, flags)) {
+                // The generator is told the block is there; it is written only if the event allows
+                // it, so the staged block is never a landing.
+                decision.complete(level, pos.getX(), pos.getY(), pos.getZ(), null, false);
+                return true;
+            }
+            boolean result = original.call(pos, state, flags, recursionLeft);
+            if (judged) {
+                BlockState read = level.getBlockState(pos);
+                // A capture read back equal to the requested state proves only the capture; the real
+                // world changed only when the call returned true and the read-back is the new state.
+                boolean applied = result && read == state;
+                decision.complete(level, pos.getX(), pos.getY(), pos.getZ(), read, applied);
+            }
+            return result;
+        } catch (Throwable thrown) {
+            try {
+                decision.abort(level);
+            } catch (Throwable cleanup) {
+                thrown.addSuppressed(cleanup);
+            }
+            throw thrown;
+        }
     }
 
-    /** Reports what the judged write actually did: a capture that only remembers the block and a
-     * failed call both report no landing, so admissions are not counted as published writes. */
-    @Inject(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z",
-        at = @At("RETURN"))
-    private void prts$reportWorldWriteResult(BlockPos pos, BlockState state, int flags,
-                                             int recursionLeft, CallbackInfoReturnable<Boolean> cir) {
-        Object judged = PrtsWorldWriteTaps.judgedWrite();
-        if (judged == null) {
-            return;
-        }
-        PrtsWorldWriteTaps.clearJudgedWrite();
-        Level level = (Level) (Object) this;
-        // While the tree is being built the level answers a captured block from the capture list, so a
-        // read back equal to the requested state only proves the capture, not the world. The capture
-        // stage is a staging write, never a landing; the real dispatch call reports itself later.
-        if (PrtsStructureGrowCapture.capturedState(level, pos) != null) {
-            PrtsWorldWriteTaps.completeBlockWrite(level, pos.getX(), pos.getY(), pos.getZ(), null,
-                false);
-            return;
-        }
-        BlockState read = level.getBlockState(pos);
-        boolean applied = Boolean.TRUE.equals(cir.getReturnValue()) && read == state;
-        PrtsWorldWriteTaps.completeBlockWrite(level, pos.getX(), pos.getY(), pos.getZ(), read, applied);
-    }
-
-    /** The read side of the capture: only the level that started the grow answers from the capture
-     * list, so every other block read pays one field read. */
-    @Inject(method = "getBlockState", cancellable = true, at = @At("HEAD"))
-    private void prts$readCapturedTreeBlock(BlockPos pos, CallbackInfoReturnable<BlockState> cir) {
-        BlockState captured = PrtsStructureGrowCapture.capturedState((Level) (Object) this, pos);
+    /** @author PRTS
+     * @reason Check tree-grow overrides without CallbackInfoReturnable allocation on worker reads. */
+    @Overwrite
+    public BlockState getBlockState(BlockPos pos) {
+        Level self = (Level) (Object) this;
+        BlockState captured = PrtsStructureGrowCapture.capturedState(self, pos);
         if (captured != null) {
-            cir.setReturnValue(captured);
+            return captured;
         }
+        if (self.isOutsideBuildHeight(pos)) {
+            return Blocks.VOID_AIR.defaultBlockState();
+        }
+        LevelChunk chunk = self.getChunk(SectionPos.blockToSectionCoord(pos.getX()),
+            SectionPos.blockToSectionCoord(pos.getZ()));
+        return chunk.getBlockState(pos);
     }
 }

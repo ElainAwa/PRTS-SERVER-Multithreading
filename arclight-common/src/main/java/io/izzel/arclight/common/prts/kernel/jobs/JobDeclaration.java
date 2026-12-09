@@ -196,17 +196,39 @@ public record JobDeclaration(String key, long handle, String worldId, String dom
         return logicalUpdateOrdinal > 0L;
     }
 
+    private record CachedAffinity(String worldId, String domainId, String affinityKey, String value) {
+    }
+
+    private static volatile CachedAffinity lastAffinity;
+
     /** The affinity of one job: two jobs with the same affinity keep their relative order. */
     public String affinity() {
-        return worldId + "/" + domainId + "/" + affinityKey;
+        CachedAffinity cached = lastAffinity;
+        if (cached != null
+            && (worldId == cached.worldId || worldId.equals(cached.worldId))
+            && (domainId == cached.domainId || domainId.equals(cached.domainId))
+            && (affinityKey == cached.affinityKey || affinityKey.equals(cached.affinityKey))) {
+            return cached.value;
+        }
+        String value = worldId + "/" + domainId + "/" + affinityKey;
+        lastAffinity = new CachedAffinity(worldId, domainId, affinityKey, value);
+        return value;
     }
 
     /** The write domains this job declares, without the level and without duplicates. */
     public List<String> writeDomains() {
-        List<String> domains = new ArrayList<>();
-        for (DomainRef ref : writeSet) {
-            if (!domains.contains(ref.domainId())) {
-                domains.add(ref.domainId());
+        int len = writeSet.size();
+        if (len == 0) {
+            return List.of();
+        }
+        if (len == 1) {
+            return List.of(writeSet.get(0).domainId());
+        }
+        List<String> domains = new ArrayList<>(len);
+        for (int i = 0; i < len; i++) {
+            String id = writeSet.get(i).domainId();
+            if (!domains.contains(id)) {
+                domains.add(id);
             }
         }
         return domains;
@@ -215,14 +237,25 @@ public record JobDeclaration(String key, long handle, String worldId, String dom
     /** Whether the declared write set spans more than one domain: such a job is split into an
      * in-domain job and an intent, and the planning period is where that split is decided. */
     public boolean crossesDomains() {
-        return writeDomains().size() > 1;
+        int len = writeSet.size();
+        if (len <= 1) {
+            return false;
+        }
+        String first = writeSet.get(0).domainId();
+        for (int i = 1; i < len; i++) {
+            if (!first.equals(writeSet.get(i).domainId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Whether any declared reference belongs to another world than the job itself. A cross-world
      * write is never split silently: the two worlds have no common order, so it is refused. */
     public boolean crossesWorlds() {
-        for (DomainRef ref : writeSet) {
-            if (!ref.worldId().equals(worldId)) {
+        for (int i = 0, len = writeSet.size(); i < len; i++) {
+            DomainRef ref = writeSet.get(i);
+            if (ref.worldId() != worldId && !ref.worldId().equals(worldId)) {
                 return true;
             }
         }

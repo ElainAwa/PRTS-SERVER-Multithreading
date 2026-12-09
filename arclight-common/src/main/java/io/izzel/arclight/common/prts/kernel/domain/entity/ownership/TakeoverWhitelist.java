@@ -101,12 +101,17 @@ public final class TakeoverWhitelist {
 
     /** The class form used by a caller that already has the row's type. */
     public static void noteOwnerSkipped(Class<?> type) {
-        if (type == null) {
+        noteOwnerSkippedBatch(type, 1);
+    }
+
+    /** Counts a batch of owner-skipped rows of one class in a single counter update. */
+    public static void noteOwnerSkippedBatch(Class<?> type, int count) {
+        if (type == null || count <= 0) {
             return;
         }
         for (int slot = 0; slot < SLOTS; slot++) {
             if (TickModels.classOf(slot) == type) {
-                noteEntry(slot, true);
+                SKIPPED[slot].add(count);
                 return;
             }
         }

@@ -13,13 +13,12 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase;
-
-/** Behaviour: observe the final Pre verdict where the wrapper reads it, after dispatch. Why here: the
- * cancellation is final only at that point. Invariant: fire once, return the same event, record only a
- * pending row. Failure: nothing is re-fired or cancelled here. */
+/** Fences retained actors at entry and preserves the NeoForge event boundaries for admitted ticks. */
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelPrtsOwnerPhaseMixin {
+
+    @org.spongepowered.asm.mixin.Unique
+    private static final EntityTickEvent.Pre PRTS$UNCANCELED_PRE = new EntityTickEvent.Pre(null);
 
     /** Behaviour: a level write must not start while a stopped batch's body may still touch that
      * level. Why here: the save event fires after the write, so only this entry precedes it.
@@ -34,13 +33,28 @@ public abstract class ServerLevelPrtsOwnerPhaseMixin {
         }
     }
 
+    // Retained actors must stop before the host advances their tick or dispatches Pre.
+    @Inject(method = "tickNonPassenger", at = @At("HEAD"), cancellable = true, require = 1)
+    private void prts$skipRetainedActor(Entity entity, CallbackInfo ci) {
+        if (ServerThreadOwnerPhase.skipRetainedHostEntry((ServerLevel) (Object) this, entity)) {
+            ci.cancel();
+        }
+    }
+
     @Redirect(method = "tickNonPassenger", at = @At(value = "INVOKE",
         target = "Lnet/neoforged/neoforge/event/EventHooks;"
             + "fireEntityTickPre(Lnet/minecraft/world/entity/Entity;)"
             + "Lnet/neoforged/neoforge/event/tick/EntityTickEvent$Pre;"))
     private EntityTickEvent.Pre prts$observePreVerdict(Entity entity) {
+        boolean pending = ServerThreadOwnerPhase.hasPending(entity);
+        if (pending && io.izzel.arclight.neoforge.prts.kernel.PrtsEntityOwnershipEvents
+            .isSoloPreListener()) {
+            io.izzel.arclight.neoforge.prts.kernel.PrtsEntityOwnershipEvents.recordFastPre();
+            ServerThreadOwnerPhase.observePreVerdict(entity, false);
+            return PRTS$UNCANCELED_PRE;
+        }
         EntityTickEvent.Pre pre = EventHooks.fireEntityTickPre(entity);
-        if (ServerThreadOwnerPhase.hasPending(entity)) {
+        if (pending) {
             ServerThreadOwnerPhase.observePreVerdict(entity, pre.isCanceled());
         }
         return pre;

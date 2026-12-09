@@ -268,26 +268,46 @@ public final class FrozenDeclarations {
     private static final long PRIME = 0x100000001b3L;
 
     private static final FrozenDeclarations NONE = new FrozenDeclarations(FreezeKey.NONE, -1L, NOT_WIRED,
-        Map.of(), 0L);
+        Map.of(), null, null, null, 0L, true);
 
     private final FreezeKey freeze;
     private final long planSequence;
     private final String state;
     private final Map<Seat, Entry> entries;
-    private final long digest;
+    private final String fastWorldId;
+    private final String fastDomainId;
+    private final Entry[] fastEntries;
+    private volatile boolean digestReady;
+    private long digest;
 
     private FrozenDeclarations(FreezeKey freeze, long planSequence, String state, Map<Seat, Entry> entries,
-                               long digest) {
+                               String fastWorldId, String fastDomainId, Entry[] fastEntries,
+                               long digest, boolean digestReady) {
         this.freeze = freeze;
         this.planSequence = planSequence;
         this.state = state;
         this.entries = entries;
+        this.fastWorldId = fastWorldId;
+        this.fastDomainId = fastDomainId;
+        this.fastEntries = fastEntries;
         this.digest = digest;
+        this.digestReady = digestReady;
     }
 
     /** The table of a build whose producer never sealed one: a named state, not an empty success. */
     public static FrozenDeclarations none() {
         return NONE;
+    }
+
+    /** Package-private factory for a fused contiguous single-pair seal. */
+    static FrozenDeclarations sealedContiguous(FreezeKey freeze, long planSequence,
+                                               String worldId, String domainId, Entry[] entries) {
+        if (entries.length == 0) {
+            return new FrozenDeclarations(freeze, planSequence, NOT_WIRED,
+                Map.of(), null, null, null, 0L, false);
+        }
+        return new FrozenDeclarations(freeze, planSequence, SEALED,
+            null, worldId, domainId, entries, 0L, false);
     }
 
     /** Joins the declarations a domain handed in with the places the frozen plan's own commit order
@@ -300,24 +320,67 @@ public final class FrozenDeclarations {
         }
         List<Candidate> declared = candidates == null ? List.of() : candidates;
         List<Assignment> places = assignments == null ? List.of() : assignments;
-        Map<NodeKey, Candidate> byNode = new LinkedHashMap<>();
+        String commonWorld = null;
+        String commonDomain = null;
+        boolean singlePair = true;
         for (Candidate candidate : declared) {
             if (candidate == null) {
                 continue;
             }
-            NodeKey node = keyOf(candidate.worldId(), candidate.domainId(), candidate.nodeKey());
-            if (byNode.putIfAbsent(node, candidate) != null) {
-                // One node of one pair is declared once inside one freeze: a second declaration of
-                // the same node is refused rather than merged, because two of them cannot both be
-                // the source of one line.
-                return new Sealed(null, "declaration-duplicate");
+            if (commonWorld == null) {
+                commonWorld = candidate.worldId();
+                commonDomain = candidate.domainId();
+            } else if (!commonWorld.equals(candidate.worldId())
+                || !commonDomain.equals(candidate.domainId())) {
+                singlePair = false;
+                break;
             }
         }
-        Map<NodeKey, Integer> roles = rolesOf(places);
-        Map<Seat, Entry> sealed = new LinkedHashMap<>();
+        Map<String, Candidate> byNodeKey = singlePair
+            ? new it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap<>(Math.max(16, declared.size() * 2)) : null;
+        Map<NodeKey, Candidate> byNode = singlePair
+            ? null : new java.util.HashMap<>(Math.max(16, declared.size() * 2));
+        for (Candidate candidate : declared) {
+            if (candidate == null) {
+                continue;
+            }
+            if (singlePair) {
+                if (byNodeKey.putIfAbsent(candidate.nodeKey(), candidate) != null) {
+                    return new Sealed(null, "declaration-duplicate");
+                }
+            } else {
+                NodeKey node = keyOf(candidate.worldId(), candidate.domainId(), candidate.nodeKey());
+                if (byNode.putIfAbsent(node, candidate) != null) {
+                    return new Sealed(null, "declaration-duplicate");
+                }
+            }
+        }
+        boolean strictlySorted = true;
+        Assignment previous = null;
         for (Assignment place : places) {
-            NodeKey node = keyOf(place.worldId(), place.domainId(), place.nodeKey());
-            Candidate candidate = byNode.get(node);
+            if (previous != null && compareAssignment(previous, place) >= 0) {
+                strictlySorted = false;
+                break;
+            }
+            previous = place;
+        }
+        Map<NodeKey, Integer> roles = strictlySorted ? null : rolesOf(places);
+        Entry[] contiguous = singlePair && commonWorld != null && !places.isEmpty()
+            ? new Entry[places.size()] : null;
+        int contiguousCount = 0;
+        Map<Seat, Entry> sealed = contiguous == null
+            ? new LinkedHashMap<>(Math.max(16, places.size() * 2)) : null;
+        int rank = 0;
+        for (Assignment place : places) {
+            rank++;
+            Candidate candidate;
+            if (singlePair) {
+                candidate = commonWorld != null && commonWorld.equals(place.worldId())
+                    && commonDomain.equals(place.domainId())
+                    ? byNodeKey.get(place.nodeKey()) : null;
+            } else {
+                candidate = byNode.get(keyOf(place.worldId(), place.domainId(), place.nodeKey()));
+            }
             if (candidate == null || !candidate.artefactDeclared() || !candidate.bindingDeclared()) {
                 continue;
             }
@@ -326,16 +389,40 @@ public final class FrozenDeclarations {
                 return new Sealed(null, "entity-target-missing");
             }
             Seat seat = new Seat(place.worldId(), place.domainId(), planSequence, place.position());
-            Entry entry = new Entry(seat, place.nodeKey(), roles.getOrDefault(node, 0),
+            int role = strictlySorted ? rank
+                : roles.getOrDefault(keyOf(place.worldId(), place.domainId(), place.nodeKey()), 0);
+            Entry entry = new Entry(seat, place.nodeKey(), role,
                 candidate.chunk().packedPos(), candidate.targetStatus(), candidate.instanceId(),
                 candidate.worldEpoch(), candidate.kind());
+            if (contiguous != null) {
+                if (place.position() == contiguousCount && commonWorld.equals(place.worldId())
+                    && commonDomain.equals(place.domainId())) {
+                    contiguous[contiguousCount++] = entry;
+                    continue;
+                }
+                sealed = new LinkedHashMap<>(Math.max(16, places.size() * 2));
+                for (int k = 0; k < contiguousCount; k++) {
+                    sealed.put(contiguous[k].seat(), contiguous[k]);
+                }
+                contiguous = null;
+            }
             if (sealed.putIfAbsent(seat, entry) != null) {
                 return new Sealed(null, "declaration-place-duplicate");
             }
         }
+        if (contiguous != null) {
+            if (contiguousCount == 0) {
+                return new Sealed(new FrozenDeclarations(freeze, planSequence, NOT_WIRED,
+                    Map.of(), null, null, null, 0L, false), "");
+            }
+            Entry[] trimmed = contiguousCount == contiguous.length
+                ? contiguous : Arrays.copyOf(contiguous, contiguousCount);
+            return new Sealed(new FrozenDeclarations(freeze, planSequence, SEALED,
+                null, commonWorld, commonDomain, trimmed, 0L, false), "");
+        }
         String state = sealed.isEmpty() ? NOT_WIRED : SEALED;
         return new Sealed(new FrozenDeclarations(freeze, planSequence, state, sealed,
-            digestOf(freeze, planSequence, sealed)), "");
+            null, null, null, 0L, false), "");
     }
 
     /** The table of a seal that already happened, rebuilt from the entries a reader holds: how a
@@ -379,16 +466,30 @@ public final class FrozenDeclarations {
             }
         }
         return new Sealed(new FrozenDeclarations(freeze, planSequence,
-            table.isEmpty() ? NOT_WIRED : SEALED, table, digestOf(freeze, planSequence, table)), "");
+            table.isEmpty() ? NOT_WIRED : SEALED, table, null, null, null, 0L, false), "");
     }
 
     /** The one-based rank every declared node carries, assigned after sorting the places by world,
      * domain and node key; a node named twice keeps its first rank. */
     public static Map<NodeKey, Integer> rolesOf(List<Assignment> places) {
-        Map<NodeKey, Integer> roles = new LinkedHashMap<>();
-        List<Assignment> ordered = new ArrayList<>(places == null ? List.<Assignment>of() : places);
-        ordered.sort(Comparator.comparing(Assignment::worldId).thenComparing(Assignment::domainId)
-            .thenComparing(Assignment::nodeKey));
+        if (places == null || places.isEmpty()) {
+            return new LinkedHashMap<>();
+        }
+        boolean sorted = true;
+        Assignment previous = null;
+        for (Assignment place : places) {
+            if (previous != null && compareAssignment(previous, place) > 0) {
+                sorted = false;
+                break;
+            }
+            previous = place;
+        }
+        List<Assignment> ordered = places;
+        if (!sorted) {
+            ordered = new ArrayList<>(places);
+            ordered.sort(FrozenDeclarations::compareAssignment);
+        }
+        Map<NodeKey, Integer> roles = new LinkedHashMap<>(Math.max(16, ordered.size() * 2));
         for (Assignment place : ordered) {
             roles.putIfAbsent(keyOf(place.worldId(), place.domainId(), place.nodeKey()),
                 roles.size() + 1);
@@ -396,28 +497,115 @@ public final class FrozenDeclarations {
         return roles;
     }
 
+    private static int compareAssignment(Assignment left, Assignment right) {
+        int cmp = left.worldId().compareTo(right.worldId());
+        if (cmp != 0) {
+            return cmp;
+        }
+        cmp = left.domainId().compareTo(right.domainId());
+        return cmp != 0 ? cmp : left.nodeKey().compareTo(right.nodeKey());
+    }
+
     private static NodeKey keyOf(String worldId, String domainId, String nodeKey) {
         return new NodeKey(worldId, domainId, nodeKey);
     }
 
-    private static long digestOf(FreezeKey freeze, long planSequence, Map<Seat, Entry> entries) {
-        long hash = fold(OFFSET_BASIS, segment(freeze.lifecycleKey())
-            + segment(Long.toString(freeze.generation())) + segment(Long.toString(planSequence)));
-        for (Entry entry : entries.values()) {
-            hash = fold(hash, segment(entry.seat().worldId()) + segment(entry.seat().domainId())
-                + segment(Long.toString(entry.seat().planSequence()))
-                + segment(Integer.toString(entry.seat().position())) + segment(entry.nodeKey())
-                + segment(Integer.toString(entry.role()))
-                + segment(Long.toString(entry.packedChunkPos())) + segment(entry.targetStatus())
-                + segment(Long.toString(entry.instanceId()))
-                + segment(Long.toString(entry.worldEpoch())));
+    private static long digestOf(FreezeKey freeze, long planSequence, Iterable<Entry> entries) {
+        long hash = foldSegment(OFFSET_BASIS, freeze.lifecycleKey());
+        hash = foldSegment(hash, freeze.generation());
+        hash = foldSegment(hash, planSequence);
+        for (Entry entry : entries) {
+            hash = foldSegment(hash, entry.seat().worldId());
+            hash = foldSegment(hash, entry.seat().domainId());
+            hash = foldSegment(hash, entry.seat().planSequence());
+            hash = foldSegment(hash, entry.seat().position());
+            hash = foldSegment(hash, entry.nodeKey());
+            hash = foldSegment(hash, entry.role());
+            hash = foldSegment(hash, entry.packedChunkPos());
+            hash = foldSegment(hash, entry.targetStatus());
+            hash = foldSegment(hash, entry.instanceId());
+            hash = foldSegment(hash, entry.worldEpoch());
         }
         return hash;
     }
 
-    private static String segment(String value) {
+    /** Folds one segment — the decimal length, a colon and the text — without building the
+     * concatenation the digest used to write. */
+    static long foldSegment(long hash, String value) {
         String text = value == null ? "" : value;
-        return text.length() + ":" + text;
+        hash = foldLong(hash, text.length());
+        hash = foldChar(hash, ':');
+        return fold(hash, text);
+    }
+
+    static long foldSegment(long hash, long value) {
+        if (value == Long.MIN_VALUE) {
+            return fold(hash, "20:-9223372036854775808");
+        }
+        boolean neg = value < 0L;
+        long vLong = neg ? -value : value;
+        char[] digits = new char[20];
+        int pos = 20;
+        while (vLong > Integer.MAX_VALUE) {
+            long q = vLong / 10L;
+            digits[--pos] = (char) ('0' + (int) (vLong - q * 10L));
+            vLong = q;
+        }
+        int v = (int) vLong;
+        while (v >= 10) {
+            int q = v / 10;
+            digits[--pos] = (char) ('0' + (v - q * 10));
+            v = q;
+        }
+        digits[--pos] = (char) ('0' + v);
+        if (neg) {
+            digits[--pos] = '-';
+        }
+        int length = 20 - pos;
+        hash = foldLong(hash, length);
+        hash = (hash ^ ':') * PRIME;
+        for (int i = pos; i < 20; i++) {
+            hash = (hash ^ digits[i]) * PRIME;
+        }
+        return hash;
+    }
+
+    /** One character of the fold: the one step every digest is made of. */
+    static long foldChar(long hash, char value) {
+        return (hash ^ value) * PRIME;
+    }
+
+    /** Folds the decimal text of a value without building it; a negative value keeps the sign the
+     * concatenation would have written. */
+    static long foldLong(long hash, long value) {
+        if (value < 0L) {
+            if (value == Long.MIN_VALUE) {
+                return fold(hash, "-9223372036854775808");
+            }
+            hash = (hash ^ '-') * PRIME;
+            value = -value;
+        }
+        if (value < 10L) {
+            return (hash ^ (char) ('0' + (int) value)) * PRIME;
+        }
+        char[] digits = new char[20];
+        int pos = 20;
+        while (value > Integer.MAX_VALUE) {
+            long q = value / 10L;
+            digits[--pos] = (char) ('0' + (int) (value - q * 10L));
+            value = q;
+        }
+        int v = (int) value;
+        while (v >= 10) {
+            int q = v / 10;
+            digits[--pos] = (char) ('0' + (v - q * 10));
+            v = q;
+        }
+        digits[--pos] = (char) ('0' + v);
+        for (int i = pos; i < 20; i++) {
+            hash = (hash ^ digits[i]) * PRIME;
+        }
+        return hash;
     }
 
     private static long fold(long hash, String text) {
@@ -431,7 +619,18 @@ public final class FrozenDeclarations {
 
     /** The place of the entry this seat holds, or null when the seal wrote none there. */
     public Entry entryAt(Seat seat) {
-        return seat == null ? null : entries.get(seat);
+        if (seat == null) {
+            return null;
+        }
+        if (fastEntries != null) {
+            int pos = seat.position();
+            if (pos >= 0 && pos < fastEntries.length && seat.planSequence() == planSequence
+                && fastWorldId.equals(seat.worldId()) && fastDomainId.equals(seat.domainId())) {
+                return fastEntries[pos];
+            }
+            return null;
+        }
+        return entries.get(seat);
     }
 
     public FreezeKey freeze() {
@@ -447,15 +646,31 @@ public final class FrozenDeclarations {
     }
 
     public int size() {
-        return entries.size();
+        return fastEntries != null ? fastEntries.length : entries.size();
     }
 
     public long digest() {
+        if (!digestReady) {
+            digest = digestOf(freeze, planSequence, rawEntries());
+            digestReady = true;
+        }
         return digest;
     }
 
     public List<Entry> entries() {
-        return List.copyOf(entries.values());
+        return fastEntries != null ? List.of(fastEntries) : List.copyOf(entries.values());
+    }
+
+    java.util.Collection<Entry> rawEntries() {
+        return fastEntries != null ? Arrays.asList(fastEntries) : entries.values();
+    }
+
+    Entry[] contiguousEntries(String worldId, String domainId, long expectedPlanSequence) {
+        if (fastEntries != null && planSequence == expectedPlanSequence
+            && fastWorldId.equals(worldId) && fastDomainId.equals(domainId)) {
+            return fastEntries;
+        }
+        return null;
     }
 
     /** The freezes one holder has replaced, kept whole as read-only snapshots so a ticket, a log or
@@ -465,12 +680,39 @@ public final class FrozenDeclarations {
      * one that authorizes; a snapshot answers evidence and nothing else. */
     public static final class History {
 
+        private record ActiveTable(FrozenDeclarations table,
+                                   java.util.concurrent.atomic.AtomicInteger owed) {
+        }
+
+        private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<CounterObligation>
+            SETTLED_UPDATER = java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(
+                CounterObligation.class, "settled");
+
+        private static final class CounterObligation implements IdentityWitness.Obligation {
+
+            private final java.util.concurrent.atomic.AtomicInteger owed;
+            private volatile int settled;
+
+            private CounterObligation(java.util.concurrent.atomic.AtomicInteger owed) {
+                this.owed = owed;
+            }
+
+            @Override
+            public void settle() {
+                if (SETTLED_UPDATER.compareAndSet(this, 0, 1)) {
+                    owed.decrementAndGet();
+                }
+            }
+        }
+
         private final int cap;
         private FrozenDeclarations current = FrozenDeclarations.none();
+        private volatile ActiveTable active;
         private final Deque<FrozenDeclarations> retained = new ArrayDeque<>();
         /** What still owes a freeze: a ticket before its terminal, an unread line or a pending item,
          * keyed by the table itself and not by a plan number two lifecycles may share. */
-        private final Map<FrozenDeclarations, Integer> owed = new IdentityHashMap<>();
+        private final Map<FrozenDeclarations, java.util.concurrent.atomic.AtomicInteger> owed =
+            new IdentityHashMap<>();
         private long retired;
         private long evicted;
         private long withheld;
@@ -514,42 +756,34 @@ public final class FrozenDeclarations {
         /** Keeps the table of one verified freeze readable while an obligation still names it: the
          * ticket taken under it, the line its terminal writes, an unread line or a pending item. It
          * holds the read-only table itself, and a table that sealed nothing backs no seat to keep. */
-        public synchronized IdentityWitness.Obligation oblige(FrozenDeclarations table) {
+        public IdentityWitness.Obligation oblige(FrozenDeclarations table) {
             if (table == null || table.size() <= 0) {
                 return IdentityWitness.Obligation.NONE;
             }
-            owed.merge(table, 1, Integer::sum);
-            return new IdentityWitness.Obligation() {
-
-                private boolean settled;
-
-                @Override
-                public synchronized void settle() {
-                    if (settled) {
-                        return;
-                    }
-                    settled = true;
-                    History.this.settle(table);
-                }
-            };
-        }
-
-        private synchronized void settle(FrozenDeclarations table) {
-            Integer held = owed.get(table);
-            if (held == null) {
-                return;
+            ActiveTable snap = this.active;
+            if (snap != null && snap.table() == table) {
+                snap.owed().incrementAndGet();
+                return new CounterObligation(snap.owed());
             }
-            if (held <= 1) {
-                owed.remove(table);
-                return;
+            synchronized (this) {
+                java.util.concurrent.atomic.AtomicInteger counter =
+                    owed.computeIfAbsent(table, k -> new java.util.concurrent.atomic.AtomicInteger());
+                counter.incrementAndGet();
+                return new CounterObligation(counter);
             }
-            owed.put(table, held - 1);
         }
 
         /** Takes a sealed table as the current one and retires the freeze it replaces. */
         public synchronized void seal(FrozenDeclarations table) {
             retire();
             current = table == null ? FrozenDeclarations.none() : table;
+            if (current.size() > 0) {
+                java.util.concurrent.atomic.AtomicInteger counter =
+                    owed.computeIfAbsent(current, k -> new java.util.concurrent.atomic.AtomicInteger());
+                active = new ActiveTable(current, counter);
+            } else {
+                active = null;
+            }
         }
 
         /** Ends the freeze this holder is in: the table becomes a snapshot that authorizes nothing.
@@ -557,6 +791,7 @@ public final class FrozenDeclarations {
         public synchronized void retire() {
             FrozenDeclarations held = current;
             current = FrozenDeclarations.none();
+            active = null;
             if (held.size() <= 0) {
                 return;
             }
@@ -577,7 +812,8 @@ public final class FrozenDeclarations {
                 if (seen <= cap) {
                     continue;
                 }
-                if (owed.remove(candidate) != null) {
+                java.util.concurrent.atomic.AtomicInteger counter = owed.remove(candidate);
+                if (counter != null && counter.get() > 0) {
                     withheld++;
                 }
                 walk.remove();

@@ -3,6 +3,9 @@ package io.izzel.arclight.common.prts.kernel.commit;
 
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** The one control path of a controlled write: validate, reserve, publish, finalize, record. The first
  * two steps happen before the first side effect, so an order or a capacity refusal leaves the action
  * uncalled; the last two happen whatever it did, so every line ends exactly once. The action is handed
@@ -72,6 +75,31 @@ public final class CommitController {
         this.publisher = publisher;
     }
 
+    private volatile CommitLane lane;
+
+    /** Routes the calls that write commit state to one lane. Without an attached lane the calls run
+     * on the caller, exactly as before. */
+    public void attachLane(CommitLane lane) {
+        this.lane = lane;
+    }
+
+    public void detachLane() {
+        this.lane = null;
+    }
+
+    /** Whether calls that write commit state are handed to a lane. */
+    public boolean laneAttached() {
+        return lane != null;
+    }
+
+    private <T> T onLane(java.util.function.Supplier<T> work) {
+        CommitLane current = lane;
+        if (current == null || current.onLaneThread()) {
+            return work.get();
+        }
+        return current.call(work::get);
+    }
+
     public CommitReservation reservations() {
         return reservations;
     }
@@ -125,6 +153,10 @@ public final class CommitController {
     /** Takes the reservation and the start of one controlled write. The caller must run the real body
      * and hand its outcome to {@link #finishControl}; nothing is reported as written here. */
     public BeginResult beginControl(CommitTicket.ReserveRequest request) {
+        return onLane(() -> beginControlDirect(request));
+    }
+
+    private BeginResult beginControlDirect(CommitTicket.ReserveRequest request) {
         if (!reservations.ownsThread()) {
             refusals++;
             return new BeginResult(false, null, RejectCode.COUNTER_MISSING, "off-owner-thread");
@@ -155,9 +187,154 @@ public final class CommitController {
         return new BeginResult(true, ticket, null, "publishing");
     }
 
+    /** Takes the reservations and the starts of one ordered run of rows. Each row keeps its own
+     * ticket and start; the counters and refusal shapes are the ones the one-row calls give, in
+     * request order. */
+    public List<BeginResult> beginControlBatch(List<CommitTicket.ReserveRequest> requests) {
+        return onLane(() -> beginControlBatchDirect(requests));
+    }
+
+    /** Zero-allocation fast begin path for a uniform batch; writes admitted tickets directly into
+     * {@code outTickets[0..count-1]} and returns true on full admission, or returns false without
+     * mutating controller counters when any row needs the per-row {@link #beginControlBatch} path. */
+    public boolean beginControlBatchFast(List<CommitTicket.ReserveRequest> requests,
+                                         CommitTicket[] outTickets) {
+        CommitLane current = lane;
+        if (current == null || current.onLaneThread()) {
+            return beginControlBatchFastDirect(requests, outTickets);
+        }
+        return current.call(() -> beginControlBatchFastDirect(requests, outTickets));
+    }
+
+    private boolean beginControlBatchFastDirect(List<CommitTicket.ReserveRequest> requests,
+                                                CommitTicket[] outTickets) {
+        if (requests == null || outTickets == null) {
+            return false;
+        }
+        int count = requests.size();
+        if (count <= 1 || outTickets.length < count || !reservations.ownsThread()
+            || publisher == null || !dispositionGateReason().isEmpty()) {
+            return false;
+        }
+        if (reservations.tryReserveAndBeginPublishUniform(requests, outTickets)) {
+            submits += count;
+            return true;
+        }
+        return false;
+    }
+
+    private List<BeginResult> beginControlBatchDirect(List<CommitTicket.ReserveRequest> requests) {
+        if (requests == null || requests.isEmpty()) {
+            return List.of();
+        }
+        int count = requests.size();
+        if (!reservations.ownsThread()) {
+            refusals += count;
+            List<BeginResult> refused = new ArrayList<>(count);
+            for (int index = 0; index < count; index++) {
+                refused.add(new BeginResult(false, null, RejectCode.COUNTER_MISSING,
+                    "off-owner-thread"));
+            }
+            return refused;
+        }
+        if (publisher == null) {
+            notWiredRefusals += count;
+            List<BeginResult> refused = new ArrayList<>(count);
+            for (int index = 0; index < count; index++) {
+                refused.add(new BeginResult(false, null, RejectCode.NATIVE_UNDECLARED, "not-wired"));
+            }
+            return refused;
+        }
+        String gate = dispositionGateReason();
+        if (!gate.isEmpty()) {
+            dispositionGateRefusals += count;
+            List<BeginResult> refused = new ArrayList<>(count);
+            for (int index = 0; index < count; index++) {
+                refused.add(new BeginResult(false, null, RejectCode.QUEUE_CAP_EXCEEDED, gate));
+            }
+            return refused;
+        }
+        submits += count;
+        // Room and start are taken one row at a time: a row whose start is refused gives its room
+        // back before the next row asks for one, exactly as one beginControl call per row would.
+        CommitReservation.SeatRun run = reservations.inspect(requests);
+        List<BeginResult> answers = new ArrayList<>(count);
+        if (count > 1 && run.allPreReserved()) {
+            List<CommitTicket> admittedTickets = new ArrayList<>(count);
+            if (run.admitAndBeginPublishBatch(admittedTickets)) {
+                for (int index = 0; index < count; index++) {
+                    answers.add(new BeginResult(true, admittedTickets.get(index), null, "publishing"));
+                }
+                return answers;
+            }
+            admittedTickets.clear();
+            List<CommitReservation.ReserveResult> reservedList = new ArrayList<>(count);
+            boolean allAdmitted = true;
+            for (int index = 0; index < count; index++) {
+                CommitReservation.ReserveResult result = run.admit(index);
+                reservedList.add(result);
+                if (result.admitted()) {
+                    admittedTickets.add(result.ticket());
+                } else {
+                    allAdmitted = false;
+                }
+            }
+            if (allAdmitted && reservations.beginPublishBatch(admittedTickets)) {
+                for (int index = 0; index < count; index++) {
+                    answers.add(new BeginResult(true, admittedTickets.get(index), null, "publishing"));
+                }
+                return answers;
+            }
+            for (int index = 0; index < count; index++) {
+                CommitReservation.ReserveResult result = reservedList.get(index);
+                if (!result.admitted()) {
+                    refusals++;
+                    answers.add(new BeginResult(false, result.ticket(), result.code(),
+                        result.diagnostic()));
+                    continue;
+                }
+                CommitTicket ticket = result.ticket();
+                if (!reservations.beginPublish(ticket)) {
+                    reservations.release(ticket, CommitTicket.ReleaseReason.CANCELLED);
+                    refusals++;
+                    refusedStarts++;
+                    answers.add(new BeginResult(false, ticket, RejectCode.COMMIT_ORDER_VIOLATION,
+                        "publish-not-started"));
+                    continue;
+                }
+                answers.add(new BeginResult(true, ticket, null, "publishing"));
+            }
+            return answers;
+        }
+        for (int index = 0; index < count; index++) {
+            CommitReservation.ReserveResult result = run.admit(index);
+            if (!result.admitted()) {
+                refusals++;
+                answers.add(new BeginResult(false, result.ticket(), result.code(),
+                    result.diagnostic()));
+                continue;
+            }
+            CommitTicket ticket = result.ticket();
+            if (!reservations.beginPublish(ticket)) {
+                reservations.release(ticket, CommitTicket.ReleaseReason.CANCELLED);
+                refusals++;
+                refusedStarts++;
+                answers.add(new BeginResult(false, ticket, RejectCode.COMMIT_ORDER_VIOLATION,
+                    "publish-not-started"));
+                continue;
+            }
+            answers.add(new BeginResult(true, ticket, null, "publishing"));
+        }
+        return answers;
+    }
+
     /** Gives back a begun ticket whose dispatch was refused before the body entered: the caller
      * proves no effect ran and no shared access was taken. An uncertain start keeps its obligation. */
     public boolean abandonControl(CommitTicket ticket, String diagnostic) {
+        return onLane(() -> abandonControlDirect(ticket, diagnostic));
+    }
+
+    private boolean abandonControlDirect(CommitTicket ticket, String diagnostic) {
         if (!reservations.ownsThread()) {
             refusals++;
             return false;
@@ -165,8 +342,12 @@ public final class CommitController {
         return reservations.abandonUnstarted(ticket, diagnostic).released();
     }
 
-    /** Writes the terminal line of a begun controlled write after its real body answered. */    /** Writes the terminal line of a begun controlled write after its real body answered. */
+    /** Writes the terminal line of a begun controlled write after its real body answered. */
     public SubmitResult finishControl(CommitTicket ticket, CommitTicket.Outcome outcome) {
+        return onLane(() -> finishControlDirect(ticket, outcome));
+    }
+
+    private SubmitResult finishControlDirect(CommitTicket ticket, CommitTicket.Outcome outcome) {
         if (!reservations.ownsThread()) {
             refusals++;
             return new SubmitResult(false, null, RejectCode.COUNTER_MISSING, "off-owner-thread", 0,
@@ -187,8 +368,99 @@ public final class CommitController {
     }
 
     /** Hands one published effect record to the published archive and frees its live room. */
+    /** One row whose terminal line is ready to be written. */
+    public record Finish(CommitTicket ticket, CommitTicket.Outcome outcome) {
+    }
+
+    /** Writes the terminal lines of one run in order, with one lane hop for the whole run. */
+    public List<SubmitResult> finishControlBatch(List<Finish> finishes) {
+        return onLane(() -> finishControlBatchDirect(finishes));
+    }
+
+    /** Zero-allocation fast path for an all-PUBLISHED batch; returns true if every item was
+     * recorded as PUBLISHED, or false without mutating state so the caller falls back to
+     * {@link #finishControlBatch(List)}. */
+    public boolean finishControlBatchPublished(List<CommitTicket> tickets,
+                                               List<CommitTicket.Outcome> outcomes) {
+        return finishControlBatchPublished(tickets, outcomes, false);
+    }
+
+    /** Zero-allocation fast path for an all-PUBLISHED batch with optional immediate archival into
+     * the consumed ring when the caller has already verified that every row will consume cleanly. */
+    public boolean finishControlBatchPublished(List<CommitTicket> tickets,
+                                               List<CommitTicket.Outcome> outcomes,
+                                               boolean consumeImmediately) {
+        CommitLane current = lane;
+        if (current == null || current.onLaneThread()) {
+            return finishControlBatchPublishedDirect(tickets, outcomes, consumeImmediately);
+        }
+        return current.call(() -> finishControlBatchPublishedDirect(tickets, outcomes,
+            consumeImmediately));
+    }
+
+    private boolean finishControlBatchPublishedDirect(List<CommitTicket> tickets,
+                                                      List<CommitTicket.Outcome> outcomes,
+                                                      boolean consumeImmediately) {
+        if (tickets == null || outcomes == null || tickets.size() != outcomes.size()
+            || tickets.size() <= 1 || !reservations.ownsThread()) {
+            return false;
+        }
+        long[] totalUnits = new long[1];
+        if (!reservations.finalizeBatchPublished(tickets, outcomes, totalUnits,
+            consumeImmediately)) {
+            return false;
+        }
+        acceptedPublished += tickets.size();
+        publishedUnits += totalUnits[0];
+        return true;
+    }
+
+    private List<SubmitResult> finishControlBatchDirect(List<Finish> finishes) {
+        if (finishes == null || finishes.isEmpty()) {
+            return List.of();
+        }
+        int count = finishes.size();
+        if (count == 1 || !reservations.ownsThread()) {
+            List<SubmitResult> answers = new ArrayList<>(count);
+            for (Finish finish : finishes) {
+                answers.add(finishControlDirect(finish.ticket(), finish.outcome()));
+            }
+            return answers;
+        }
+        List<CommitTicket> tickets = new ArrayList<>(count);
+        List<CommitTicket.Outcome> outcomes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            Finish finish = finishes.get(i);
+            if (finish.ticket() == null || finish.outcome() == null) {
+                List<SubmitResult> answers = new ArrayList<>(count);
+                for (Finish f : finishes) {
+                    answers.add(finishControlDirect(f.ticket(), f.outcome()));
+                }
+                return answers;
+            }
+            tickets.add(finish.ticket());
+            outcomes.add(finish.outcome());
+        }
+        List<CommitReservation.FinalizeResult> doneList = reservations.finalizeBatch(tickets, outcomes);
+        List<SubmitResult> answers = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            CommitReservation.FinalizeResult done = doneList.get(i);
+            if (done.finalized() && done.terminal() == CommitTicket.Terminal.PUBLISHED) {
+                acceptedPublished++;
+                publishedUnits += done.unitCount();
+            }
+            answers.add(new SubmitResult(done.finalized(), done.terminal(), done.code(),
+                done.diagnostic(), done.successBatch(), done.unitCount(), tickets.get(i)));
+        }
+        return answers;
+    }
+
+    public boolean[] consumePublishedBatch(List<CommitTicket> tickets) {
+        return onLane(() -> reservations.consumePublishedBatch(tickets));
+    }
+
     public boolean consumePublished(CommitTicket ticket) {
-        return reservations.consumePublished(ticket);
+        return onLane(() -> reservations.consumePublished(ticket));
     }
 
     private CommitTicket.Outcome publish(CommitTicket ticket, CommitTicket.ReserveRequest request) {
@@ -223,6 +495,10 @@ public final class CommitController {
     /** The owner safe point of a reset, entered only when nothing is publishing and no item waits for a
      * disposition. What the holder of the log does with a granted decision comes after it. */
     public ResetDecision enterReset() {
+        return onLane(this::enterResetDirect);
+    }
+
+    private ResetDecision enterResetDirect() {
         ResetDecision refusal = refuseReset();
         if (refusal != null) {
             return refusal;
@@ -271,8 +547,19 @@ public final class CommitController {
     /** Ends this controller: nothing new is taken, what never published is given back, and what may
      * have run keeps its room and stays readable. A second close gives back nothing. */
     public CommitReservation.CloseResult close() {
+        return onLane(this::closeDirect);
+    }
+
+    private CommitReservation.CloseResult closeDirect() {
         closeCalls++;
         return reservations.close();
+    }
+
+    /** Marks one seat disposed without an effect; the lane owns the reservation that records it. */
+    public CommitReservation.DispositionResult disposeNoEffect(FrozenDeclarations declarations,
+                                                               FrozenDeclarations.Entry entry,
+                                                               String nativeCause) {
+        return onLane(() -> reservations.disposeNoEffect(declarations, entry, nativeCause));
     }
 
     /** How often this controller was asked to close, next to the room the newest call gave back. */

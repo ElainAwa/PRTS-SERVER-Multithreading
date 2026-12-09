@@ -24,13 +24,24 @@ public final class OwnerHostEventDispatch {
     private static final ConcurrentLinkedQueue<Request> REQUESTS = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<Call> CALLS = new ConcurrentLinkedQueue<>();
     private static final ThreadLocal<Boolean> ON_HOST = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static volatile Thread hostThread;
 
     private OwnerHostEventDispatch() {
     }
 
+    /** Binds the server's primary tick thread so calls already on the host never park on themselves. */
+    public static void bindHostThread(Thread thread) {
+        hostThread = thread;
+    }
+
+    private static boolean isPrimaryHostThread() {
+        Thread host = hostThread;
+        return host != null && Thread.currentThread() == host;
+    }
+
     /** Whether this worker event should be handed to the host instead of dispatched locally. */
     public static boolean active() {
-        return OwnerUnitPermit.eventShape() && !ON_HOST.get();
+        return OwnerUnitPermit.eventShape() && !ON_HOST.get() && !isPrimaryHostThread();
     }
 
     /** Queues one event for the parked host and waits for its dispatch. */
@@ -39,6 +50,10 @@ public final class OwnerHostEventDispatch {
         // the difference between a refused row and a server thread waiting for itself.
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.fence(
             io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.Refusal.EVENT);
+        if (ON_HOST.get() || isPrimaryHostThread()) {
+            Bukkit.getPluginManager().callEvent(event);
+            return;
+        }
         Request request = new Request(event, new CompletableFuture<>());
         REQUESTS.add(request);
         StageCounters.note("ownerHostEvent");
@@ -97,7 +112,7 @@ public final class OwnerHostEventDispatch {
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.fence(
             io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.Refusal
                 .HOST_CALLBACK);
-        if (!OwnerUnitPermit.eventShape() || ON_HOST.get()) {
+        if (!OwnerUnitPermit.eventShape() || ON_HOST.get() || isPrimaryHostThread()) {
             return action.get();
         }
         Call call = new Call((Supplier<Object>) action, new CompletableFuture<>());
@@ -119,6 +134,13 @@ public final class OwnerHostEventDispatch {
     /** Dispatches every queued event on the calling (host) thread; one failing event does not hide
      * the others and the original throwable travels back to its worker. */
     public static void service() {
+        if (hostThread == null) {
+            hostThread = Thread.currentThread();
+        }
+        if (REQUESTS.isEmpty() && CALLS.isEmpty()) {
+            return;
+        }
+        Boolean previous = ON_HOST.get();
         Request request;
         while ((request = REQUESTS.poll()) != null) {
             ON_HOST.set(Boolean.TRUE);
@@ -127,8 +149,6 @@ public final class OwnerHostEventDispatch {
                 request.future().complete(null);
             } catch (Throwable failure) {
                 request.future().completeExceptionally(failure);
-            } finally {
-                ON_HOST.remove();
             }
         }
         Call call;
@@ -138,13 +158,25 @@ public final class OwnerHostEventDispatch {
                 call.future().complete(call.action().get());
             } catch (Throwable failure) {
                 call.future().completeExceptionally(failure);
-            } finally {
-                ON_HOST.remove();
             }
+        }
+        // A nested service (called from inside a host call) must restore the outer host scope, not
+        // clear it; only a top-level service that entered with no scope clears it.
+        if (previous != null && previous) {
+            ON_HOST.set(Boolean.TRUE);
+        } else {
+            ON_HOST.remove();
         }
     }
 
+    static void enqueueCompletion(Runnable action) {
+        CALLS.add(new Call(() -> {
+            action.run();
+            return null;
+        }, new CompletableFuture<>()));
+    }
+
     public static boolean pending() {
-        return !REQUESTS.isEmpty();
+        return !REQUESTS.isEmpty() || !CALLS.isEmpty();
     }
 }

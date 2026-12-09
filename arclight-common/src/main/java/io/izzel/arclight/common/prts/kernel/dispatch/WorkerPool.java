@@ -6,6 +6,8 @@ import io.izzel.arclight.common.prts.kernel.arena.ArenaLedger;
 import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
 import io.izzel.arclight.common.prts.kernel.codes.RejectCode;
 import io.izzel.arclight.common.prts.kernel.domain.entity.CancelToken;
+import io.izzel.arclight.common.prts.kernel.domain.entity.EntityCandidateView;
+import io.izzel.arclight.common.prts.kernel.domain.entity.EntityIntegrator;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkBody;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkPlan.WorkBatch;
@@ -16,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -28,11 +31,94 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /** The pool is never shared with the host or with a mod: it has a fixed size, its threads are
  * named so a result can be attributed to the thread that produced it, their priority never exceeds
  * the priority of the tick thread, and none of them is bound to a core. */
 public final class WorkerPool {
+
+    /** Kernel worker thread carrying fast-path thread-local slots so hot owner guards avoid
+     * ThreadLocalMap hash probing on every entity/profiler/random/gossip check. */
+    public static final class PrtsWorkerThread extends Thread
+            implements io.izzel.arclight.common.prts.support.PrtsChunkDemand.WorkerChunkCache {
+        public boolean ownerBodyActive;
+        public boolean chunkDemandActive;
+        public boolean playerRegionWorker;
+        public Object ownerRandomContext;
+        public Object workerFastRandom;
+        public Object ownerUnitPermit;
+        public Object ownerLeaseState;
+        public Object ownerSideEffects;
+        public Object tickParallelScope;
+        public Object beParallelScope;
+        public Object captureTickingBlockEntity;
+        public Object captureTickingLevel;
+        public Object captureTickingPos;
+        public Object captureTickingEntity;
+        public Object captureEntityChangeBlock;
+        public boolean captureLastEntityChangeBlockResult;
+        public Object arclightWorkerCaptures;
+        public Object gossipFrame;
+        public long[] waitSiteOpen;
+        public Object lastChunkCache;
+        public Object lastLevel;
+        public long lastLevelChunkPos = Long.MIN_VALUE;
+        public Object lastLevelChunk;
+        public final long[] chunkCacheKeys = new long[16];
+        public final Object[] chunkCacheVals = new Object[16];
+        public int chunkCacheGen = 1;
+        public final int[] chunkCacheSlotGen = new int[16];
+        volatile boolean retired;
+
+        PrtsWorkerThread(Runnable target, String name) {
+            super(target, name);
+        }
+
+        @Override
+        public boolean chunkDemandActive() {
+            return chunkDemandActive;
+        }
+
+        @Override
+        public Object lookupChunkCache(Object cache, long chunkPos) {
+            if (lastChunkCache == cache) {
+                int slot = (((int) chunkPos) ^ (((int) (chunkPos >>> 32)) * 31)) & 15;
+                if (chunkCacheSlotGen[slot] == chunkCacheGen && chunkCacheKeys[slot] == chunkPos) {
+                    return chunkCacheVals[slot];
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public void storeChunkCache(Object cache, long chunkPos, Object chunk) {
+            if (lastChunkCache != cache) {
+                lastChunkCache = cache;
+                if (++chunkCacheGen == 0) {
+                    java.util.Arrays.fill(chunkCacheSlotGen, 0);
+                    chunkCacheGen = 1;
+                }
+            }
+            int slot = (((int) chunkPos) ^ (((int) (chunkPos >>> 32)) * 31)) & 15;
+            chunkCacheKeys[slot] = chunkPos;
+            chunkCacheVals[slot] = chunk;
+            chunkCacheSlotGen[slot] = chunkCacheGen;
+        }
+
+        /** Clears the wave-scoped 16-slot direct-mapped chunk cache in O(1) via generation bump. */
+        public void clearChunkCache() {
+            lastChunkCache = null;
+            lastLevel = null;
+            lastLevelChunkPos = Long.MIN_VALUE;
+            lastLevelChunk = null;
+            if (++chunkCacheGen == 0) {
+                java.util.Arrays.fill(chunkCacheSlotGen, 0);
+                java.util.Arrays.fill(chunkCacheVals, null);
+                chunkCacheGen = 1;
+            }
+        }
+    }
 
     /** The shape of one pool. */
     public record Spec(int count, String namePrefix, int priority, int queueCap,
@@ -80,7 +166,7 @@ public final class WorkerPool {
 
     private record Item(WorkBatch batch, CancelToken token, WorkBody body, ArenaSlot slot,
                         ArenaSlot.Lease lease, WorkerHandle handle, Runnable task,
-                        Runnable afterRelease, CompletableFuture<Void> future) {
+                        Runnable afterRelease, CompletableFuture<Void> future, Thread submitter) {
     }
 
     private final Spec spec;
@@ -88,11 +174,11 @@ public final class WorkerPool {
     private final DispatchReadings readings;
     private final ArenaLedger arena;
     private final Map<String, LinkedBlockingQueue<Item>> shards = new ConcurrentHashMap<>();
-    private final LinkedBlockingQueue<Item> genericQueue = new LinkedBlockingQueue<>();
+    private final ConcurrentLinkedQueue<Item> genericQueue = new ConcurrentLinkedQueue<>();
     private final Semaphore signals = new Semaphore(0);
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicInteger running = new AtomicInteger();
-    private final Object drainLock = new Object();
+    private final ReentrantReadWriteLock drainLock = new ReentrantReadWriteLock();
     private final AtomicLong newestEpoch = new AtomicLong();
     private final AtomicInteger active = new AtomicInteger();
     private final AtomicBoolean accepting = new AtomicBoolean(true);
@@ -121,7 +207,7 @@ public final class WorkerPool {
         int priority = Math.min(Thread.NORM_PRIORITY, currentPriority());
         ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
         for (int index = 0; index < spec.count(); index++) {
-            Thread thread = new Thread(this::work, spec.namePrefix() + index);
+            Thread thread = new PrtsWorkerThread(this::work, spec.namePrefix() + index);
             if (contextClassLoader != null) {
                 thread.setContextClassLoader(contextClassLoader);
             }
@@ -160,20 +246,22 @@ public final class WorkerPool {
             return null;
         }
         WorkerHandle handle = new WorkerHandle(batch.batchId(), batch.batchEpoch());
-        newestEpoch.accumulateAndGet(batch.batchEpoch(), Math::max);
         tokens.add(token);
-        Item item = new Item(batch, token, body, slot, lease, handle, null, null, null);
-        synchronized (drainLock) {
+        Item item = new Item(batch, token, body, slot, lease, handle, null, null, null, Thread.currentThread());
+        drainLock.readLock().lock();
+        try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
                 tokens.remove(token);
                 return null;
             }
-            shards.computeIfAbsent(batch.task().worldId(), key -> new LinkedBlockingQueue<>())
-                .offer(item);
+            newestEpoch.accumulateAndGet(batch.batchEpoch(), Math::max);
+            shards.computeIfAbsent(batch.task().worldId(), key -> new LinkedBlockingQueue<>()).offer(item);
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.readLock().unlock();
         }
-        readings.noteQueueDepth(queued());
-        signals.release();
         return handle;
     }
 
@@ -213,10 +301,280 @@ public final class WorkerPool {
         void run(GenericCancel token) throws Exception;
     }
 
+    /** One half-open range slice {@code [from, to)} executed during dynamic parallel fanout. */
+    @FunctionalInterface
+    public interface RangeTask {
+        void run(int from, int to);
+    }
+
+    /** One half-open range slice {@code [from, to)} with a caller/worker slot index {@code slot}. */
+    @FunctionalInterface
+    public interface IndexedRangeTask {
+        void run(int slot, int from, int to);
+    }
+
+    private static final GenericCancel PARALLEL_FOR_CANCEL = new GenericCancel() {
+        @Override
+        public boolean cancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+    };
+
+    /** Executes {@code [0, count)} across pool workers plus the calling thread using dynamic
+     * chunk stealing and a work-count completion barrier, so the caller returns as soon as the
+     * last real slice finishes without waiting for unstarted queued helper tasks. */
+    public void parallelFor(int count, int minChunk, RangeTask task) {
+        if (count <= 0) {
+            return;
+        }
+        int chunk = Math.max(minChunk, (count + 47) / 48);
+        int chunks = (count + chunk - 1) / chunk;
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? 12 : 24;
+        int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
+        if (workers <= 0 || !accepting()) {
+            task.run(0, count);
+            return;
+        }
+        AtomicInteger sliceCursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(chunks);
+        CompletableFuture<Void> allDone = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        int submitted = 0;
+        for (int w = 0; w < workers; w++) {
+            GenericHandle h = submitGeneric(ignored -> {
+                int doneLocal = 0;
+                try {
+                    int idx;
+                    while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                        int from = idx * chunk;
+                        task.run(from, Math.min(count, from + chunk));
+                        doneLocal++;
+                    }
+                } catch (Throwable t) {
+                    firstFailure.compareAndSet(null, t);
+                    doneLocal++;
+                    allDone.completeExceptionally(t);
+                    return;
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        allDone.complete(null);
+                    }
+                }
+            }, PARALLEL_FOR_CANCEL);
+            if (h != null) {
+                submitted++;
+            }
+        }
+        int doneLocal = 0;
+        try {
+            int idx;
+            while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                int from = idx * chunk;
+                task.run(from, Math.min(count, from + chunk));
+                doneLocal++;
+            }
+        } catch (Throwable t) {
+            firstFailure.compareAndSet(null, t);
+            allDone.completeExceptionally(t);
+            throw t;
+        } finally {
+            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                allDone.complete(null);
+            }
+        }
+        if (submitted > 0 && !allDone.isDone()) {
+            awaitSingle(allDone);
+        }
+        Throwable failure = firstFailure.get();
+        if (failure != null) {
+            rethrowUnchecked(failure);
+        }
+    }
+
+    /** Executes {@code [0, count)} using dynamic chunk stealing with a unique slot index in
+     * {@code [0, slots)} per participating thread (slot 0 is always the calling thread) and a
+     * work-count completion barrier. Returns the number of slots {@code slots <= maxSlots}. */
+    public int parallelForIndexed(int count, int minChunk, int maxSlots, IndexedRangeTask task) {
+        if (count <= 0) {
+            return 0;
+        }
+        int chunk = Math.max(minChunk, (count + 47) / 48);
+        int chunks = (count + chunk - 1) / chunk;
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Math.min(12, maxSlots - 1) : (maxSlots - 1);
+        int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
+        if (workers <= 0 || !accepting()) {
+            task.run(0, 0, count);
+            return 1;
+        }
+        AtomicInteger sliceCursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(chunks);
+        CompletableFuture<Void> allDone = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        int allocated = 1;
+        for (int w = 0; w < workers; w++) {
+            int slot = allocated;
+            GenericHandle h = submitGeneric(ignored -> {
+                int doneLocal = 0;
+                try {
+                    int idx;
+                    while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                        int from = idx * chunk;
+                        task.run(slot, from, Math.min(count, from + chunk));
+                        doneLocal++;
+                    }
+                } catch (Throwable t) {
+                    firstFailure.compareAndSet(null, t);
+                    doneLocal++;
+                    allDone.completeExceptionally(t);
+                    return;
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        allDone.complete(null);
+                    }
+                }
+            }, PARALLEL_FOR_CANCEL);
+            if (h != null) {
+                allocated++;
+            }
+        }
+        int doneLocal = 0;
+        try {
+            int idx;
+            while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                int from = idx * chunk;
+                task.run(0, from, Math.min(count, from + chunk));
+                doneLocal++;
+            }
+        } catch (Throwable t) {
+            firstFailure.compareAndSet(null, t);
+            allDone.completeExceptionally(t);
+            throw t;
+        } finally {
+            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                allDone.complete(null);
+            }
+        }
+        if (allocated > 1 && !allDone.isDone()) {
+            awaitSingle(allDone);
+        }
+        Throwable failure = firstFailure.get();
+        if (failure != null) {
+            rethrowUnchecked(failure);
+        }
+        return allocated;
+    }
+
+    private static void awaitSingle(CompletableFuture<Void> done) {
+        if (done.isDone()) {
+            return;
+        }
+        boolean onWorker = Thread.currentThread() instanceof PrtsWorkerThread;
+        Runnable pump = onWorker ? null : hostWaitPump;
+        long deadline = System.nanoTime() + AWAIT_SPIN_NANOS;
+        while (!done.isDone() && System.nanoTime() < deadline) {
+            if (pump != null) {
+                pump.run();
+            }
+            Thread.onSpinWait();
+        }
+        if (!done.isDone()) {
+            if (pump != null) {
+                while (!done.isDone()) {
+                    pump.run();
+                    if (!done.isDone()) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                    }
+                }
+            } else {
+                try {
+                    done.join();
+                } catch (java.util.concurrent.CompletionException ignored) {
+                }
+            }
+        }
+    }
+
+    private static void rethrowUnchecked(Throwable t) {
+        if (t instanceof RuntimeException re) {
+            throw re;
+        }
+        if (t instanceof Error err) {
+            throw err;
+        }
+        throw new RuntimeException(t);
+    }
+
+    private static final long AWAIT_SPIN_NANOS = 600_000L;
+
+    /** Optional host-pump callback invoked while a non-worker (server) thread awaits futures in
+     * {@link #joinAll}, preventing AB-BA deadlocks if a worker issues a host read/event demand. */
+    private static volatile Runnable hostWaitPump;
+
+    /** Installs the host read/event pump executed during server-thread {@link #joinAll} waits. */
+    public static void installHostWaitPump(Runnable pump) {
+        hostWaitPump = pump;
+    }
+
+    /** Waits for every future in {@code futures} using a brief bounded spin before blocking, so
+     * short parallel slices avoid OS futex park/wakeup latency while servicing any host demands. */
+    public static void joinAll(List<CompletableFuture<Void>> futures) {
+        int n = futures.size();
+        if (n == 0) {
+            return;
+        }
+        Runnable pump = Thread.currentThread() instanceof PrtsWorkerThread ? null : hostWaitPump;
+        long deadline = 0L;
+        for (int i = 0; i < n; i++) {
+            CompletableFuture<Void> f = futures.get(i);
+            if (!f.isDone()) {
+                if (deadline == 0L) {
+                    deadline = System.nanoTime() + AWAIT_SPIN_NANOS;
+                }
+                while (!f.isDone() && System.nanoTime() < deadline) {
+                    if (pump != null) {
+                        pump.run();
+                    }
+                    Thread.onSpinWait();
+                }
+                if (!f.isDone()) {
+                    if (pump != null) {
+                        while (!f.isDone()) {
+                            pump.run();
+                            if (!f.isDone()) {
+                                java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                            }
+                        }
+                    } else {
+                        f.join();
+                        continue;
+                    }
+                }
+            }
+            f.join();
+        }
+    }
+
     /** One submitted generic job: its completion future and cancellation token. */
     public record GenericHandle(CompletableFuture<Void> future, GenericCancel token) {
         public boolean cancel() { return token.cancel(); }
         public void await(long timeout, TimeUnit unit) throws Exception {
+            if (!future.isDone()) {
+                long spinUntil = System.nanoTime() + Math.min(AWAIT_SPIN_NANOS, unit.toNanos(timeout));
+                while (!future.isDone() && System.nanoTime() < spinUntil) {
+                    Thread.onSpinWait();
+                }
+            }
+            if (future.isDone()) {
+                future.get();
+                return;
+            }
             future.get(timeout, unit);
         }
     }
@@ -237,28 +595,73 @@ public final class WorkerPool {
         }
         tokens.add(token);
         CompletableFuture<Void> future = new CompletableFuture<>();
-        Item item = new Item(null, null, null, null, null, null, () -> {
-            try {
-                if (token.cancelled()) throw new WorkBody.CancelledFault();
-                job.run(token);
-                future.complete(null);
-            } catch (Throwable t) {
-                future.completeExceptionally(t);
-            } finally {
-                tokens.remove(token);
-            }
-        }, afterRelease, future);
-        synchronized (drainLock) {
+        Item item = genericItem(job, token, afterRelease, future);
+        drainLock.readLock().lock();
+        try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
                 tokens.remove(token);
                 return null;
             }
             genericQueue.offer(item);
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.readLock().unlock();
         }
-        readings.noteQueueDepth(queued());
-        signals.release();
         return new GenericHandle(future, token);
+    }
+
+    /** One of two independent original actions whose queue capacity is reserved together. */
+    public record PairAction(GenericJob job, GenericCancel token, Runnable afterRelease) {
+        public PairAction {
+            java.util.Objects.requireNonNull(job);
+            java.util.Objects.requireNonNull(token);
+            java.util.Objects.requireNonNull(afterRelease);
+        }
+    }
+
+    /** Makes both actions visible together. A refusal leaves both actions with the caller. */
+    public boolean submitPair(PairAction first, PairAction second) {
+        if (first.token().equals(second.token()) || first.token().cancelled() || second.token().cancelled()
+            || !accepting.get() || active.get() < 2 || spec.queueCap() < 2) {
+            return false;
+        }
+        drainLock.writeLock().lock();
+        try {
+            if (!accepting.get() || active.get() < 2 || spec.queueCap() < 2) return false;
+            var left = genericItem(first.job(), first.token(), first.afterRelease(), new CompletableFuture<>());
+            var right = genericItem(second.job(), second.token(), second.afterRelease(), new CompletableFuture<>());
+            if (inFlight.addAndGet(2) > spec.queueCap()) {
+                inFlight.addAndGet(-2);
+                return false;
+            }
+            tokens.add(first.token());
+            tokens.add(second.token());
+            genericQueue.add(left);
+            genericQueue.add(right);
+            readings.noteQueueDepth(queued());
+            signals.release(2);
+            return true;
+        } finally {
+            drainLock.writeLock().unlock();
+        }
+    }
+
+    private Item genericItem(GenericJob job, GenericCancel token, Runnable afterRelease,
+                             CompletableFuture<Void> future) {
+        return new Item(null, null, null, null, null, null, () -> {
+            try {
+                if (token.cancelled()) throw new WorkBody.CancelledFault();
+                job.run(token);
+                future.complete(null);
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        }, () -> {
+            tokens.remove(token);
+            if (afterRelease != null) afterRelease.run();
+        }, future, null);
     }
 
     private boolean submitRunnable(Runnable task) {
@@ -269,7 +672,8 @@ public final class WorkerPool {
             inFlight.decrementAndGet();
             return false;
         }
-        synchronized (drainLock) {
+        drainLock.readLock().lock();
+        try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
                 return false;
@@ -283,37 +687,126 @@ public final class WorkerPool {
                 inFlight.decrementAndGet();
                 return false;
             }
-            shard.offer(new Item(null, null, null, null, null, null, task, null, null));
+            shard.offer(new Item(null, null, null, null, null, null, task, null, null, null));
+            readings.noteQueueDepth(queued());
+            signals.release();
+        } finally {
+            drainLock.readLock().unlock();
         }
-        readings.noteQueueDepth(queued());
-        signals.release();
         return true;
+    }
+
+    /** Runs one admitted frozen batch of the calling thread, if an eligible shard head is ready. */
+    public boolean serviceFrozenBatch() {
+        if (FaultInjection.enabled() || !drainLock.writeLock().tryLock()) return false;
+        Item item;
+        try {
+            item = claimFrozenBatch(Thread.currentThread());
+        } finally {
+            drainLock.writeLock().unlock();
+        }
+        if (item == null) return false;
+        runItem(item, false);
+        return true;
+    }
+
+    private Item claimFrozenBatch(Thread caller) {
+        if (!accepting.get() || active.get() <= 0) return null;
+        int remaining = spec.queueCap();
+        for (LinkedBlockingQueue<Item> shard : shards.values()) {
+            if (eligibleFrozenBatch(shard.peek(), caller)) {
+                // A worker may already hold the last permit while waiting to poll.
+                if (!signals.tryAcquire()) return null;
+                running.incrementAndGet();
+                return shard.poll();
+            }
+            if (--remaining == 0) break;
+        }
+        return null;
+    }
+
+    private boolean eligibleFrozenBatch(Item item, Thread caller) {
+        if (item == null || item.body() != EntityIntegrator.INSTANCE || item.submitter() != caller
+            || item.handle().isDone() || item.token().cancelled()) return false;
+        WorkBatch batch = item.batch();
+        ArenaSlot slot = item.slot();
+        ArenaSlot.Lease lease = item.lease();
+        return batch.batchEpoch() == newestEpoch.get() && batch.batchEpoch() == item.token().batchEpoch()
+            && batch.task().worldId().equals(batch.view().worldId()) && batch.task().worldEpoch() == batch.view().worldEpoch()
+            && batch.rangeEnd() <= batch.view().count() && batch.task().entityCount() <= EntityCandidateView.MAX_CANDIDATES
+            && lease != null && slot != null && slot.state() == ArenaSlot.State.PINNED
+            && lease.ownerBatchId() == batch.batchId() && lease.ownerPlanEpoch() == batch.batchEpoch()
+            && lease.slotIndex() == slot.index() && lease.generation() == slot.generation()
+            && lease.scratch() == slot.scratch() && slot.ownerBatchId() == batch.batchId()
+            && lease.segment().segmentKind() == EntityIntegrator.SEGMENT_KIND
+            && lease.segment().worldId().equals(batch.task().worldId())
+            && lease.segment().regionId().equals(batch.task().regionId())
+            && lease.segment().equals(slot.segment());
+    }
+
+    private static final long ADAPTIVE_SPIN_NANOS = 300_000L;
+    private static final long OVERSUBSCRIBED_SPIN_NANOS = 60_000L;
+
+    /** Computes worker spin budget in nanoseconds, backing off when workers approach host core count. */
+    public static long spinBudgetNanos(int workerCount, int availableProcessors) {
+        int headroomThreshold = Math.max(2, availableProcessors - 2);
+        if (workerCount >= headroomThreshold) {
+            return OVERSUBSCRIBED_SPIN_NANOS;
+        }
+        return workerCount >= 12 ? 100_000L : ADAPTIVE_SPIN_NANOS;
     }
 
     private void work() {
         Thread self = Thread.currentThread();
+        PrtsWorkerThread prtsSelf = self instanceof PrtsWorkerThread wt ? wt : null;
+        long spinBudget = spinBudgetNanos(spec.count(), Runtime.getRuntime().availableProcessors());
+        boolean recentlyActive = false;
         while (!shuttingDown.get()) {
-            try {
-                signals.tryAcquire(50L, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                self.interrupt();
-                return;
+            boolean acquired = signals.availablePermits() > 0 && signals.tryAcquire();
+            if (!acquired && recentlyActive) {
+                long spinDeadline = System.nanoTime() + spinBudget;
+                while (!shuttingDown.get()) {
+                    Thread.onSpinWait();
+                    if (signals.availablePermits() > 0 && signals.tryAcquire()) {
+                        acquired = true;
+                        break;
+                    }
+                    if (System.nanoTime() >= spinDeadline) {
+                        break;
+                    }
+                }
+            }
+            if (!acquired && !shuttingDown.get()) {
+                try {
+                    acquired = signals.tryAcquire(50L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    self.interrupt();
+                    return;
+                }
             }
             if (shuttingDown.get()) {
                 return;
             }
+            if (!acquired) {
+                recentlyActive = false;
+                continue;
+            }
             Item item = poll();
             if (item != null) {
-                runItem(item);
+                runItem(item, true);
+                recentlyActive = true;
+            } else {
+                recentlyActive = false;
             }
-            if (!threads.contains(self)) {
+            if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
                 return;
             }
         }
     }
 
     private Item poll() {
-        synchronized (drainLock) {
+        drainLock.readLock().lock();
+        try {
             Item generic = genericQueue.poll();
             if (generic != null) {
                 running.incrementAndGet();
@@ -327,18 +820,20 @@ public final class WorkerPool {
                 }
             }
             return null;
+        } finally {
+            drainLock.readLock().unlock();
         }
     }
 
-    private void runItem(Item item) {
+    private void runItem(Item item, boolean worker) {
         try {
-            runItemBody(item);
+            runItemBody(item, worker);
         } finally {
             running.decrementAndGet();
         }
     }
 
-    private void runItemBody(Item item) {
+    private void runItemBody(Item item, boolean worker) {
         Thread self = Thread.currentThread();
         if (item.task() != null) {
             try {
@@ -350,18 +845,12 @@ public final class WorkerPool {
                 inFlight.decrementAndGet();
                 readings.noteQueueDepth(queued());
             }
-            if (item.afterRelease() != null) {
-                try {
-                    item.afterRelease().run();
-                } catch (Throwable ignored) {
-                    // A completion hook is not allowed to kill the worker that released the slot.
-                }
-            }
+            notifyReleased(item);
             return;
         }
         // A declared fault sleeps here, before the execution clock, so a fault leg never lands in
         // the worker cost row.
-        FaultInjection.pauseWorker();
+        if (worker) FaultInjection.pauseWorker();
         long startedAt = System.nanoTime();
         TaskOutcome outcome;
         int attempts = 0;
@@ -401,7 +890,7 @@ public final class WorkerPool {
                 } catch (Throwable t) {
                     outcome = TaskOutcome.failed(item.batch().batchId(), attempts, self,
                         RejectCode.PROGRESS_UNOBSERVED.text());
-                    retire(self);
+                    if (worker) retire(self);
                     break;
                 }
             }
@@ -428,6 +917,9 @@ public final class WorkerPool {
     }
 
     private void retire(Thread thread) {
+        if (thread instanceof PrtsWorkerThread wt) {
+            wt.retired = true;
+        }
         if (threads.remove(thread)) {
             active.decrementAndGet();
             readings.noteThreadRetired();
@@ -477,13 +969,28 @@ public final class WorkerPool {
             queuedDropped, runningPending);
     }
 
+    private static void notifyReleased(Item item) {
+        if (item.afterRelease() != null) {
+            try {
+                item.afterRelease().run();
+            } catch (Throwable ignored) {
+                // A failed notification cannot strand other accepted work during shutdown.
+            }
+        }
+    }
+
     private int drainQueued() {
         List<Item> drained = new ArrayList<>();
-        synchronized (drainLock) {
-            genericQueue.drainTo(drained);
+        drainLock.writeLock().lock();
+        try {
+            for (Item queued; (queued = genericQueue.poll()) != null; ) {
+                drained.add(queued);
+            }
             for (LinkedBlockingQueue<Item> shard : shards.values()) {
                 shard.drainTo(drained);
             }
+        } finally {
+            drainLock.writeLock().unlock();
         }
         for (Item item : drained) {
             inFlight.decrementAndGet();
@@ -494,6 +1001,7 @@ public final class WorkerPool {
             if (item.future() != null) {
                 item.future().completeExceptionally(
                     new CancellationException("worker pool shut down"));
+                notifyReleased(item);
             } else if (item.handle() != null) {
                 item.handle().complete(TaskOutcome.cancelled(item.batch().batchId(), 0,
                     Thread.currentThread().threadId(), Thread.currentThread().getName(),

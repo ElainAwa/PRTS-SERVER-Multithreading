@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.fixes.owner;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerPathCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.pathfinder.PathTypeCache;
 import net.minecraft.world.level.pathfinder.PathfindingContext;

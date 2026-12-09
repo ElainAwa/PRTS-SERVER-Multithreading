@@ -46,7 +46,7 @@ public abstract class LivingEntityMixin_Vanilla extends EntityMixin_Vanilla impl
             return;
         }
 
-        container = new ArclightDamageContainer(event);
+        container = new ArclightDamageContainer(event, originalDamage);
         originalDamage = (float) consumed.damage();
         DecorationOps.blackhole().invoke(container, originalDamage);
 

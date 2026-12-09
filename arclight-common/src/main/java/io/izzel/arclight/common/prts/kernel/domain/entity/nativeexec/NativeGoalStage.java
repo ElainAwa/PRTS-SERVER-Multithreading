@@ -22,7 +22,7 @@ public final class NativeGoalStage {
     }
 
     public static void stage(String rowKey, List<LivingEntity> candidates) {
-        READY.put(rowKey, candidates == null ? List.of() : candidates);
+        READY.put(rowKey, candidates == null ? List.of() : List.copyOf(candidates));
         STAGED.incrementAndGet();
     }
 
@@ -43,7 +43,11 @@ public final class NativeGoalStage {
 
     public static void bind(String rowKey) {
         List<LivingEntity> staged = READY.remove(rowKey);
-        if (staged != null) CURRENT.set(staged);
+        if (staged != null) {
+            CURRENT.set(staged);
+        } else {
+            CURRENT.remove();
+        }
     }
 
     public static List<LivingEntity> take() {

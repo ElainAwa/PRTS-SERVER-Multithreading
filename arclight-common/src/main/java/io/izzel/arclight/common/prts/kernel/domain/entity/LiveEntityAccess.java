@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity;
 
+import io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor;
 import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerToken;
 import io.izzel.arclight.common.prts.kernel.auth.WriteVersionSlots;
 import io.izzel.arclight.common.prts.kernel.diff.StateHasher;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations;
@@ -13,6 +15,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.schedule.Activity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.craftbukkit.v.CraftWorld;
@@ -64,6 +68,107 @@ public final class LiveEntityAccess {
         entity.setXRot((float) pitch);
         entity.setDeltaMovement(velX, velY, velZ);
         // The host tick owns the tracker send pass; the write-back must not send a second time.
+    }
+
+    /**
+     * Admits one native position write before the setter writes it. The caller passes the actor
+     * credential its body lease already holds; this call borrows it and asks the move authority for
+     * the source and target section memberships and any needed directory key. Even an unchanged
+     * position validates its credential because the native method can still request the target chunk.
+     * A refused action is never invoked.
+     */
+    public static boolean admitNativeSetPos(Entity entity, double x, double y, double z,
+                                            Runnable write, OwnerRegistry registry,
+                                            WriteVersionSlots versions, OwnerToken actor) {
+        if (!(entity.level() instanceof ServerLevel level)) {
+            return false;
+        }
+        long targetSection = SectionPos.asLong(BlockPos.containing(x, y, z));
+        long sourceSection = SectionPos.asLong(BlockPos.containing(entity.getX(), entity.getY(),
+            entity.getZ()));
+        boolean sameSection = sourceSection == targetSection;
+        // getChunkNow returns null on workers even when the chunk is already FULL; check the
+        // visible ChunkMap holder so cross-section moves on worker threads see loaded chunks
+        // without triggering chunk loading or blocking on a chunk task.
+        if (!sameSection && !hasFullChunk(level, SectionPos.x(targetSection),
+            SectionPos.z(targetSection))) {
+            if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.active()) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                    .runOnHost(() -> {
+                        write.run();
+                        return null;
+                    });
+                return true;
+            }
+            return false;
+        }
+        String worldId = level.dimension().location().toString();
+        java.util.UUID uuid = entity.getUUID();
+        long uuidHigh = uuid.getMostSignificantBits();
+        long uuidLow = uuid.getLeastSignificantBits();
+        EntityObjectGenerations.Entry genEntry = EntityObjectGenerations.shared()
+            .entryForEntity(worldId, entity.getId(), uuid);
+        long generation = genEntry == null ? 0L : genEntry.generation();
+        String expectedDomain = genEntry != null ? genEntry.entityStateKey()
+            : EntityMoveResources.ENTITY_STATE_PREFIX + uuidHigh + ":" + uuidLow + ":0";
+        if (!actor.worldId().equals(worldId) || !actor.domainId().equals(expectedDomain)) {
+            return false;
+        }
+        EntityRowIdentity identity = new EntityRowIdentity(worldId, actor.worldEpoch(), uuidHigh,
+            uuidLow, entity.getId(), entity.tickCount);
+        int maxAttempts = sameSection ? 1 : 128;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            boolean targetExists = sameSection
+                || EntityMoveGate.LIVE_FACTS.exists(level, targetSection);
+            boolean sourceEmptiesAfter = !sameSection
+                && EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection);
+            EntityMoveResources.Move move = new EntityMoveResources.Move(identity, generation,
+                sourceSection, targetSection, targetExists, sourceEmptiesAfter);
+            if (NativePositionAdmission.admit(registry, versions, actor, move,
+                level.getServer().getTickCount(), actor.expireTick(),
+                () -> (move.sameSection()
+                        || hasFullChunk(level, SectionPos.x(targetSection),
+                            SectionPos.z(targetSection)))
+                    && (move.sameSection() || ((!move.targetSectionExists()
+                        || EntityMoveGate.LIVE_FACTS.exists(level, targetSection))
+                        && (move.sourceEmptiesAfter()
+                            || !EntityMoveGate.LIVE_FACTS.emptiesAfter(level, sourceSection)))),
+                write)) {
+                return true;
+            }
+            if (sameSection) {
+                return false;
+            }
+            // Retry only while our actor credential is still validly installed; transient section
+            // or world-directory contention clears in microseconds once the rival move finishes.
+            var installed = registry.lookup(actor.worldId(), actor.level(), actor.domainId());
+            if (installed.isEmpty() || !installed.get().equals(actor)) {
+                return false;
+            }
+            if (attempt < 16) {
+                Thread.onSpinWait();
+            } else {
+                java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+            }
+        }
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.active()) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+                .runOnHost(() -> {
+                    write.run();
+                    return null;
+                });
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean hasFullChunk(ServerLevel level, int chunkX, int chunkZ) {
+        Object chunkMap = level.getChunkSource().chunkMap;
+        if (chunkMap instanceof PrtsChunkMapAccessor accessor) {
+            var holder = accessor.prts$visibleChunk(ChunkPos.asLong(chunkX, chunkZ));
+            return holder != null && holder.getChunkIfPresent(ChunkStatus.FULL) != null;
+        }
+        return level.getChunkSource().getChunkNow(chunkX, chunkZ) != null;
     }
 
     /** Reads the whitelisted kinematics of one entity into a row; the identity fields of the row are
