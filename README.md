@@ -2,7 +2,7 @@
 
 > 中文版：[README_zh.md](README_zh.md)
 
-A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit/Spigot plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low (~1.1–1.4 GB post-GC live heap with 8,000 normal-AI villagers across 2,300+ loaded chunks, zero Full GC; full entity domain holding 20.00 TPS over 10-minute 8,000-entity mixed and villager soaks). Currently at `0.1.0-SNAPSHOT` under active development.
+A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit/Spigot plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low (~1.1–1.4 GB post-GC live heap with 8,000 normal-AI villagers across 2,300+ loaded chunks, zero Full GC; 8,000-entity 10-minute soaks at 20.00 TPS; **450 dispersed active players across Overworld, Nether, and End with ~24K–25K live entities sustaining 20 TPS under ~46–51% total CPU**). Currently at `0.1.0-SNAPSHOT` under active development.
 
 ## Kernel & Base Integration
 
@@ -32,14 +32,28 @@ Once the pure-JVM parallel kernel matures across core domains, the roadmap leave
 | 2026-12 | **Villager Pilot · Parallel Write Waves & Base De-taxing** | Done | Added conflict-partitioned parallel write waves, fused batch commits, dynamic chunk stealing, and 15+ concurrent entity/AI/POI host refactors; passed 4,096 / 8,000 dense and dispersed steady-state runs |
 | 2026-12 | **Full Entity Domain Takeover** | Done | Expanded conflict-partitioned parallel write waves and commit gates across all living and non-living entities (villagers, passive/hostile mobs, items, XP orbs, projectiles, vehicles/jockeys, TNT); added conservative mod entity/AI admission & runtime circuit breaker; passed 10-minute 8,000-entity mixed & villager soaks and 2,000+ chain TNT stress tests |
 | 2026-12 | **Chunk / Light / Save Domain & Explosion Acceleration** | Done | Parallelized chunk generation stages, region file I/O, dual-engine deduplicated lighting, and background/unload save serialization; added bit-identical worldgen hotspot optimizations (noise, aquifers, climate R-tree, splines, placement modifiers) and cached/parallel explosion raycasts & entity exposure; verified on 24,576 pure chunks (430.9 chunks/s avg) and a 204-mod pack (6,144 chunks, 7.19× steady speedup, 0 errors) |
-| Next | **Block Entities / Redstone / Scheduled Ticks / Net & Commands** | Up Next | Move block entities and high-frequency block updates onto the kernel and optimize command/network paths |
-| Upcoming | **Multi-World Soak & Default-On Release** | Planned | Multi-dimension long-run stress tests, mod/plugin compatibility hardening, and promoting verified domains to default-on |
+| 2026-12 | **Block Entities / Redstone / Scheduled Ticks / Net & Commands** | Done | Island-partitioned parallel scheduled block/fluid ticks and 9-color random ticks; incremental device-graph parallel block entities (verified 448/448 hopper-furnace item conservation) with mod BE fallback & circuit breaker; spatial entity/block-break broadcasts, network publish store, and safe-point `/reload` coordination |
+| 2026-12 | **Multi-World, Player-Region Parallelism & 450-Player 3-Dim 20 TPS** | Done | Concurrent multi-world ticking across standard `ServerLevel` dimensions (custom `ServerLevel` subclasses default safely to serial); 32×32 player-region parallel moves, connection ticks, and player ticks with fine-grained Bukkit/NeoForge event guards; zero-convoy work-stealing barriers, lock-free worker `Level.random`, fused parallel `tickChunks`, O(dirty) chunk broadcasts, and thread-local block drop & Arclight captures; verified on 450 dispersed active players across 3 dimensions (~24K–25K entities, 0 errors, 0 disconnects, 0 Full GC) |
+| Up Next | **Long-Run Qualification & Default-On Promotion** | Planned | Extended multi-dimension soak qualification, broader modpack/plugin compatibility matrix, and promoting verified domains to default-on |
 | Optional | **C++20 Native Acceleration** | Optional | Offload suitable compute-heavy vanilla hot paths to optional C++20 native modules where benchmarks show clear net gain |
 | Optional | **Multi-Instance Logical Server (1,000+ Players)** | Optional | Coordinate multiple server instances into a single logical server to scale past single-host limits |
 
 ## Benchmarks
 
-Measured on an **i9-14900KF (32 logical threads)**, **real Overworld (not superflat)**, **normal AI (no NoAI/Marker shortcuts)**, entity activation range disabled.
+Measured on an **i9-14900KF (32 logical threads)**, **real Overworld / Nether / End (not superflat)**, **normal AI (no NoAI/Marker shortcuts)**.
+
+### Multi-World & 450 Dispersed Active Players (Overworld + Nether + End, Real Protocol Bots)
+
+450 real-protocol active player bots dispersed across all 3 dimensions (**270 Overworld / 100 Nether / 80 End**, `view-distance=4`, `simulation-distance=4`, **24,185–25,003 live entities**, >1.06M moves, >678K digs, >714K swings, >85K teleports, 180 respawns), G1GC:
+
+| Stage / Configuration | Steady MSPT Avg (Min Window) | Steady P50 (Min P50) | Server CPU (`<80%` Gate) | Live `save-all flush` | Full GC / Disconnects / Errors |
+|---|---|---|---|---|---|
+| Earlier Single-World Serial Baseline | `~289.6 ms` | `218.4 ms` | — | `34.1 s` | 0 / 0 / 0 |
+| Multi-World + Player-Region Initial Framework | `~73.6 ms` | `66.9 ms` | ~55% | — | 0 / 0 / 0 |
+| **Current Multi-World + Zero-Convoy + Fused `tickChunks` (Run A)** | **`49.40 ms`** (**`46.4 ms`**) | **`45.34 ms`** (**`43.1 ms`**) | **`45.6–50.8%`** (14.6–16.3c) | **`14.79 s`** | **0 / 0 / 0** (`Exit code: 0`) |
+| **Clean No-Diag Acceptance Verification (Run B, 25,003 peak entities)** | **`51.7 ms`** (**`48.7 ms`**) | **`47.91 ms`** (**`43.8 ms`**) | **`47.2–50.9%`** (15.1–16.3c) | **`17.69 s`** | **0 / 0 / 0** (`Exit code: 0`) |
+
+- **Functional & Compatibility Regression**: `1,495` unit tests (`1,494` passed, `0` failures, `0` errors, `1` skipped); live regression verified `8/8` cobblestone generators, `8/8` piston updates, `448/448` (`420` raw iron + `28` smelted iron ingots) hopper-furnace chain item conservation under concurrent mid-run block breaks, `/reload` safe-point recovery, and `0` Mixin injection errors under `-Dmixin.debug.countInjections=true` (both parallel-on and default-off).
 
 ### Full Entity Domain · 10-Minute Soak & Stress Validation (Generational ZGC)
 
