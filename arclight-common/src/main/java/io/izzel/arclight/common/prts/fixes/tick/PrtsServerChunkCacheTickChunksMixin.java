@@ -159,7 +159,7 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         java.util.concurrent.CompletableFuture<Void> f = this.prts$pendingFastLoopFuture;
         if (f != null) {
             this.prts$pendingFastLoopFuture = null;
-            f.join();
+            io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.awaitFuture(f);
         }
     }
 

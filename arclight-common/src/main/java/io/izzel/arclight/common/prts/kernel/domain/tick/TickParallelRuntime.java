@@ -279,6 +279,39 @@ public final class TickParallelRuntime {
     private static final int RANDOM_TICK_COLORS = 9;
     private static final int MIN_COLOR_PARALLEL_CHUNKS = 12;
 
+    private static final ClassValue<Boolean> VANILLA_TYPE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return type.getName().startsWith("net.minecraft.");
+        }
+    };
+
+    private static boolean isVanillaTickType(Object type) {
+        return type != null && VANILLA_TYPE.get(type.getClass());
+    }
+
+    private static <T> void runModTicksOnHost(ServerLevel level, boolean fluid,
+                                              List<ScheduledTick<T>> modTicks,
+                                              BiConsumer<BlockPos, T> ticker) {
+        if (modTicks == null || modTicks.isEmpty()) {
+            return;
+        }
+        Runnable body = () -> {
+            for (int i = 0, n = modTicks.size(); i < n; i++) {
+                ScheduledTick<T> t = modTicks.get(i);
+                ticker.accept(t.pos(), t.type());
+            }
+        };
+        if (fluid && (Object) level instanceof MultiWorldTickRuntime.WorldTickBridge bridge
+            && bridge.prts$tryDeferAsyncFluidAction(body)) {
+            return;
+        }
+        MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
+            body.run();
+            return null;
+        });
+    }
+
     private static volatile java.util.function.BooleanSupplier CREATE_FLUID_SOURCE_PROBE = () -> true;
 
     /** Installs a live NeoForge CreateFluidSourceEvent listener probe (fail-closed default true). */
@@ -487,8 +520,44 @@ public final class TickParallelRuntime {
             return false;
         }
         int total = toRunThisTick.size();
-        if (total < MIN_PARALLEL_TICKS) {
+        if (total == 0) {
             return false;
+        }
+        boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+        if (total < MIN_PARALLEL_TICKS) {
+            if (primary) {
+                return false;
+            }
+            boolean hasModTick = false;
+            for (ScheduledTick<T> t : toRunThisTick) {
+                if (!isVanillaTickType(t.type())) {
+                    hasModTick = true;
+                    break;
+                }
+            }
+            if (!hasModTick) {
+                return false;
+            }
+            List<ScheduledTick<T>> vanillaSmall = new ArrayList<>(total);
+            List<ScheduledTick<T>> modSmall = new ArrayList<>(total);
+            ScheduledTick<T> polledSmall;
+            while ((polledSmall = toRunThisTick.poll()) != null) {
+                alreadyRunThisTick.add(polledSmall);
+                if (isVanillaTickType(polledSmall.type())) {
+                    vanillaSmall.add(polledSmall);
+                } else {
+                    modSmall.add(polledSmall);
+                }
+            }
+            if (!toRunThisTickSet.isEmpty()) {
+                toRunThisTickSet.clear();
+            }
+            for (int i = 0, n = vanillaSmall.size(); i < n; i++) {
+                ScheduledTick<T> t = vanillaSmall.get(i);
+                ticker.accept(t.pos(), t.type());
+            }
+            runModTicksOnHost(level, fluid, modSmall, ticker);
+            return true;
         }
         WorkerPool pool = SharedRuntime.shared().pool();
         if (pool == null || !pool.accepting() || pool.count() <= 1) {
@@ -496,23 +565,41 @@ public final class TickParallelRuntime {
         }
 
         List<ScheduledTick<T>> drained = new ArrayList<>(total);
+        List<ScheduledTick<T>> modTicks = null;
         ScheduledTick<T> polled;
         while ((polled = toRunThisTick.poll()) != null) {
-            drained.add(polled);
+            alreadyRunThisTick.add(polled);
+            if (isVanillaTickType(polled.type())) {
+                drained.add(polled);
+            } else {
+                if (modTicks == null) {
+                    modTicks = new ArrayList<>(4);
+                }
+                modTicks.add(polled);
+            }
         }
         if (!toRunThisTickSet.isEmpty()) {
             toRunThisTickSet.clear();
         }
-        alreadyRunThisTick.addAll(drained);
+        int vanillaTotal = drained.size();
+        if (vanillaTotal < MIN_PARALLEL_TICKS) {
+            for (int i = 0; i < vanillaTotal; i++) {
+                ScheduledTick<T> t = drained.get(i);
+                ticker.accept(t.pos(), t.type());
+            }
+            runModTicksOnHost(level, fluid, modTicks, ticker);
+            return true;
+        }
 
-        if (fluid && total >= 128) {
+        if (fluid && vanillaTotal >= 128) {
             runColoredFluidTickWave(level, ownerTicks, drained, ticker, pool);
+            runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
         int mergeRadius = fluid ? FLUID_ISLAND_MERGE_RADIUS : BLOCK_ISLAND_MERGE_RADIUS;
         List<Island<T>> islands = partitionIslands(drained, mergeRadius);
         List<ScheduledTick<T>> megaFluidTicks = null;
-        if (fluid && total >= 64) {
+        if (fluid && vanillaTotal >= 64) {
             List<Island<T>> normal = null;
             for (int i = 0, n = islands.size(); i < n; i++) {
                 Island<T> isl = islands.get(i);
@@ -539,13 +626,15 @@ public final class TickParallelRuntime {
             if (megaFluidTicks != null) {
                 runColoredFluidTickWave(level, ownerTicks, megaFluidTicks, ticker, pool);
             }
+            runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
         if (islands.size() == 1 && megaFluidTicks == null) {
-            for (int i = 0, n = drained.size(); i < n; i++) {
+            for (int i = 0; i < vanillaTotal; i++) {
                 ScheduledTick<T> t = drained.get(i);
                 ticker.accept(t.pos(), t.type());
             }
+            runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
 
@@ -568,7 +657,6 @@ public final class TickParallelRuntime {
         AtomicInteger cursor = new AtomicInteger(0);
         AtomicInteger remaining = new AtomicInteger(islandCount);
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
-        boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
         int workers = primary ? Math.min(pool.count(), islandCount)
             : Math.min(Math.max(12, pool.count() - 3), islandCount - 1);
         int submitted = 0;
@@ -662,10 +750,11 @@ public final class TickParallelRuntime {
             }
         }
         if (submitted == 0 && primary) {
-            for (int i = 0, n = drained.size(); i < n; i++) {
+            for (int i = 0; i < vanillaTotal; i++) {
                 ScheduledTick<T> t = drained.get(i);
                 ticker.accept(t.pos(), t.type());
             }
+            runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
 
@@ -680,7 +769,7 @@ public final class TickParallelRuntime {
         }
         SCHEDULED_WAVES_PARALLEL.incrementAndGet();
         SCHEDULED_ISLANDS_EXECUTED.addAndGet(islandCount);
-        SCHEDULED_TICKS_EXECUTED.addAndGet(total);
+        SCHEDULED_TICKS_EXECUTED.addAndGet(vanillaTotal);
 
         for (int i = 0; i < islandCount; i++) {
             if (failures[i] != null) {
@@ -690,6 +779,7 @@ public final class TickParallelRuntime {
         if (megaFluidTicks != null) {
             runColoredFluidTickWave(level, ownerTicks, megaFluidTicks, ticker, pool);
         }
+        runModTicksOnHost(level, fluid, modTicks, ticker);
         return true;
     }
 
@@ -1248,9 +1338,13 @@ public final class TickParallelRuntime {
         }
 
         if (mainThreadSamples != null) {
-            for (int i = 0, n = mainThreadSamples.size(); i < n; i++) {
-                executeSampleOnServerThread(level, mainThreadSamples.get(i), false);
-            }
+            final List<ChunkSample> hostSamples = mainThreadSamples;
+            MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
+                for (int i = 0, n = hostSamples.size(); i < n; i++) {
+                    executeSampleOnServerThread(level, hostSamples.get(i), false);
+                }
+                return null;
+            });
         }
 
         RANDOM_BATCHES_PARALLEL.incrementAndGet();
@@ -1351,6 +1445,9 @@ public final class TickParallelRuntime {
             return true;
         }
         Block b = state.getBlock();
+        if (!isVanillaTickType(b)) {
+            return true;
+        }
         return b instanceof SaplingBlock || b instanceof MushroomBlock
             || b instanceof FungusBlock || b instanceof BambooStalkBlock;
     }

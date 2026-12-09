@@ -308,7 +308,7 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         }
         if (runActivation) {
             if (activationFuture != null) {
-                activationFuture.join();
+                io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.awaitFuture(activationFuture);
             } else {
                 org.spigotmc.ActivationRange.activateEntities(self);
             }

@@ -11,6 +11,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 /** Dormant host-served bridge for chunk reads an owner worker cannot serve itself: the worker queues
  * the request and parks on the future while the thread currently owning the target ServerChunkCache
@@ -90,6 +91,12 @@ public final class OwnerReadDemand {
             BY_CACHE.computeIfAbsent(cache, ignored -> new ConcurrentLinkedQueue<>()).add(request);
         }
         PENDING_COUNT.incrementAndGet();
+        if ((Object) cache instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.ChunkCacheThreadBridge bridge) {
+            Thread owner = bridge.prts$chunkMainThread();
+            if (owner != null && owner != Thread.currentThread()) {
+                LockSupport.unpark(owner);
+            }
+        }
         return request;
     }
 
@@ -100,6 +107,25 @@ public final class OwnerReadDemand {
         }
         ConcurrentLinkedQueue<Request> queue = BY_CACHE.get(cache);
         return queue != null && !queue.isEmpty() && drainQueue(queue);
+    }
+
+    /** Serves queued reads only for ServerChunkCaches explicitly owned by the calling thread.
+     * Safe for world-owner worker threads waiting inside nested parallel fan-outs. */
+    public static boolean serviceOwnedByCurrentThread() {
+        if (PENDING_COUNT.get() == 0 || BY_CACHE.isEmpty()) {
+            return false;
+        }
+        Thread current = Thread.currentThread();
+        boolean served = false;
+        for (Map.Entry<ServerChunkCache, ConcurrentLinkedQueue<Request>> entry : BY_CACHE.entrySet()) {
+            ConcurrentLinkedQueue<Request> queue = entry.getValue();
+            if (!queue.isEmpty() && isStrictlyOwnedBy(entry.getKey(), current)) {
+                if (drainQueue(queue)) {
+                    served = true;
+                }
+            }
+        }
+        return served;
     }
 
     /** Serves all queued reads whose target ServerChunkCache is currently owned by this thread. */
@@ -123,6 +149,13 @@ public final class OwnerReadDemand {
 
     public static boolean pending() {
         return PENDING_COUNT.get() > 0;
+    }
+
+    private static boolean isStrictlyOwnedBy(ServerChunkCache cache, Thread thread) {
+        if ((Object) cache instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.ChunkCacheThreadBridge bridge) {
+            return bridge.prts$chunkMainThread() == thread;
+        }
+        return false;
     }
 
     private static boolean isCurrentThreadOwner(ServerChunkCache cache) {

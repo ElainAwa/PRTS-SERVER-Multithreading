@@ -8,6 +8,7 @@ import org.bukkit.event.Event;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 
 /** The host decision channel for plugin events an owner worker raises: the worker queues the event
@@ -56,6 +57,7 @@ public final class OwnerHostEventDispatch {
         }
         Request request = new Request(event, new CompletableFuture<>());
         REQUESTS.add(request);
+        wakeHost();
         StageCounters.note("ownerHostEvent");
         try {
             request.future().join();
@@ -88,6 +90,7 @@ public final class OwnerHostEventDispatch {
             return null;
         }, new CompletableFuture<>());
         CALLS.add(call);
+        wakeHost();
         try {
             call.future().join();
         } catch (CompletionException failure) {
@@ -117,6 +120,7 @@ public final class OwnerHostEventDispatch {
         }
         Call call = new Call((Supplier<Object>) action, new CompletableFuture<>());
         CALLS.add(call);
+        wakeHost();
         try {
             return (T) call.future().join();
         } catch (CompletionException failure) {
@@ -174,6 +178,13 @@ public final class OwnerHostEventDispatch {
             action.run();
             return null;
         }, new CompletableFuture<>()));
+    }
+
+    private static void wakeHost() {
+        Thread host = hostThread;
+        if (host != null && host != Thread.currentThread()) {
+            LockSupport.unpark(host);
+        }
     }
 
     public static boolean pending() {

@@ -17,15 +17,20 @@ public abstract class PrtsChunkCacheThreadBindingMixin implements MultiWorldTick
     @Mutable
     Thread mainThread;
 
+    @org.spongepowered.asm.mixin.Unique
+    private volatile Thread prts$ownerThread;
+
     @Override
     public Thread prts$swapChunkMainThread(Thread next) {
         Thread prior = this.mainThread;
         this.mainThread = next;
+        this.prts$ownerThread = next;
         return prior;
     }
 
     @Override
     public Thread prts$chunkMainThread() {
-        return this.mainThread;
+        Thread owner = this.prts$ownerThread;
+        return owner != null ? owner : this.mainThread;
     }
 }

@@ -80,6 +80,8 @@
     "neoforge.PermissionAPIMixin",
     "prts.modsupport.PrtsUnlockableRecipesLoginSyncMixin",
     "prts.owner.MinecraftServerPrtsOwnerPhaseMixin",
+    "prts.owner.PrtsChunkLoadHostEventMixin",
+    "prts.owner.PrtsChunkMapHostEventMixin",
     "prts.owner.ServerLevelPrtsOwnerPhaseMixin",
     "neoforge.items.CombinedInvWrapperAccessor",
     "neoforge.items.RangedWrapperAccessor",

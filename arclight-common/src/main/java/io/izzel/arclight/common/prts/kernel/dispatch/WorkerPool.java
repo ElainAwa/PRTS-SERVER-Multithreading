@@ -474,11 +474,28 @@ public final class WorkerPool {
     }
 
     private static void awaitSingle(CompletableFuture<Void> done) {
+        awaitDoneWithPump(done, false);
+    }
+
+    /** Awaits {@code done} while pumping host or owned-chunk-cache read demands on the waiting
+     * thread, preventing AB-BA deadlocks when either the server thread or a world-owner worker
+     * awaits nested parallel tasks. Propagates any failure via {@link CompletableFuture#join()}. */
+    public static void awaitFuture(CompletableFuture<?> done) {
+        if (done == null) {
+            return;
+        }
+        awaitDoneWithPump(done, true);
+    }
+
+    private static void awaitDoneWithPump(CompletableFuture<?> done, boolean propagateFailure) {
         if (done.isDone()) {
+            if (propagateFailure) {
+                done.join();
+            }
             return;
         }
         boolean onWorker = Thread.currentThread() instanceof PrtsWorkerThread;
-        Runnable pump = onWorker ? null : hostWaitPump;
+        Runnable pump = onWorker ? workerWaitPump : hostWaitPump;
         long deadline = System.nanoTime() + AWAIT_SPIN_NANOS;
         while (!done.isDone() && System.nanoTime() < deadline) {
             if (pump != null) {
@@ -488,18 +505,27 @@ public final class WorkerPool {
         }
         if (!done.isDone()) {
             if (pump != null) {
+                Thread waiter = Thread.currentThread();
+                done.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
                 while (!done.isDone()) {
                     pump.run();
                     if (!done.isDone()) {
-                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                        java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
                     }
                 }
             } else {
                 try {
                     done.join();
                 } catch (java.util.concurrent.CompletionException ignored) {
+                    if (propagateFailure) {
+                        throw ignored;
+                    }
                 }
+                return;
             }
+        }
+        if (propagateFailure) {
+            done.join();
         }
     }
 
@@ -516,22 +542,33 @@ public final class WorkerPool {
     private static final long AWAIT_SPIN_NANOS = 600_000L;
 
     /** Optional host-pump callback invoked while a non-worker (server) thread awaits futures in
-     * {@link #joinAll}, preventing AB-BA deadlocks if a worker issues a host read/event demand. */
+     * {@link #joinAll} or {@link #awaitFuture}, preventing AB-BA deadlocks on host demands. */
     private static volatile Runnable hostWaitPump;
 
-    /** Installs the host read/event pump executed during server-thread {@link #joinAll} waits. */
+    /** Optional worker-pump callback invoked while a worker thread awaits nested futures,
+     * servicing read demands for any chunk cache currently owned by that worker thread. */
+    private static volatile Runnable workerWaitPump;
+
+    /** Installs the host read/event pump executed during server-thread future waits. */
     public static void installHostWaitPump(Runnable pump) {
         hostWaitPump = pump;
     }
 
+    /** Installs the owned-cache read pump executed during worker-thread nested future waits. */
+    public static void installWorkerWaitPump(Runnable pump) {
+        workerWaitPump = pump;
+    }
+
     /** Waits for every future in {@code futures} using a brief bounded spin before blocking, so
-     * short parallel slices avoid OS futex park/wakeup latency while servicing any host demands. */
+     * short parallel slices avoid OS futex park/wakeup latency while servicing any host or
+     * owned-cache read demands. */
     public static void joinAll(List<CompletableFuture<Void>> futures) {
         int n = futures.size();
         if (n == 0) {
             return;
         }
-        Runnable pump = Thread.currentThread() instanceof PrtsWorkerThread ? null : hostWaitPump;
+        boolean onWorker = Thread.currentThread() instanceof PrtsWorkerThread;
+        Runnable pump = onWorker ? workerWaitPump : hostWaitPump;
         long deadline = 0L;
         for (int i = 0; i < n; i++) {
             CompletableFuture<Void> f = futures.get(i);
@@ -547,10 +584,12 @@ public final class WorkerPool {
                 }
                 if (!f.isDone()) {
                     if (pump != null) {
+                        Thread waiter = Thread.currentThread();
+                        f.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
                         while (!f.isDone()) {
                             pump.run();
                             if (!f.isDone()) {
-                                java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                                java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
                             }
                         }
                     } else {

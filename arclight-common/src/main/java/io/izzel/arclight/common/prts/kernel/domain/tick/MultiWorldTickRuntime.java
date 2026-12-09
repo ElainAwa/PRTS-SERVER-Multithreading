@@ -100,6 +100,7 @@ public final class MultiWorldTickRuntime {
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                 .drainWorkerSupportQueueIfHost();
         });
+        WorkerPool.installWorkerWaitPump(OwnerReadDemand::serviceOwnedByCurrentThread);
     }
 
     private MultiWorldTickRuntime() {
@@ -193,6 +194,39 @@ public final class MultiWorldTickRuntime {
         PARALLEL_WORLD_TICKS.incrementAndGet();
         WORLDS_DISPATCHED.addAndGet(worldCount);
         awaitAllAndCheck(server, state);
+    }
+
+    /** Executes {@code action} on the server's primary thread while temporarily restoring
+     * {@code level}'s thread and chunk-source mainThread identity for the duration of the host call,
+     * so NeoForge/mod lifecycle listeners that require the primary server thread or read chunks
+     * execute safely without AB-BA deadlocks. */
+    public static <T> T runOnHostWithLevel(ServerLevel level, java.util.function.Supplier<T> action) {
+        if (level == null || io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()
+            || !OwnerUnitPermit.eventShape()) {
+            return action.get();
+        }
+        Thread caller = Thread.currentThread();
+        boolean callerOwnsChunk = (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb
+            && cb.prts$chunkMainThread() == caller;
+        return OwnerHostEventDispatch.callOnHost(() -> {
+            Thread host = Thread.currentThread();
+            Thread priorLevel = callerOwnsChunk && (Object) level instanceof LevelThreadBridge lb
+                ? lb.prts$swapLevelThread(host) : null;
+            Thread priorChunk = callerOwnsChunk
+                && (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb
+                ? cb.prts$swapChunkMainThread(host) : null;
+            try {
+                return action.get();
+            } finally {
+                if (priorChunk != null
+                    && (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb) {
+                    cb.prts$swapChunkMainThread(priorChunk);
+                }
+                if (priorLevel != null && (Object) level instanceof LevelThreadBridge lb) {
+                    lb.prts$swapLevelThread(priorLevel);
+                }
+            }
+        });
     }
 
     /** Awaits this dimension's asynchronous parallel world core right before ServerLevel.tick runs. */
