@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerPlayerConnection;
@@ -19,11 +20,16 @@ import java.util.Set;
 /** Fast tracking-range and out-of-range checks for ChunkMap.TrackedEntity when parallel engines
  * are active, preserving exact vanilla pairing and unpairing semantics. */
 @Mixin(ChunkMap.TrackedEntity.class)
-public abstract class PrtsTrackedEntityFastMixin {
+public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.TrackedEntityBridge {
 
     @Shadow
     @Final
     Entity entity;
+
+    @Override
+    public Entity prts$entity() {
+        return this.entity;
+    }
 
     @Shadow
     @Final

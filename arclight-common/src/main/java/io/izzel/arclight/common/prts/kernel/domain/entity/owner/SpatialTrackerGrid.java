@@ -28,6 +28,28 @@ public final class SpatialTrackerGrid {
                          int scaledRange, boolean global) {
     }
 
+    /** Bridge implemented by ChunkMap mixin to expose its spatial grid for local broadcasts. */
+    public interface SpatialTrackerBridge {
+        SpatialTrackerGrid prts$trackerGrid();
+    }
+
+    /** Bridge implemented by TrackedEntity mixin to expose its underlying entity without reflection. */
+    public interface TrackedEntityBridge {
+        Entity prts$entity();
+    }
+
+    private static final class MoveStamp {
+        long tick;
+        double x;
+        double z;
+
+        MoveStamp(long tick, double x, double z) {
+            this.tick = tick;
+            this.x = x;
+            this.z = z;
+        }
+    }
+
     private final ConcurrentHashMap<Long, CopyOnWriteArrayList<ChunkMap.TrackedEntity>> cells =
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CopyOnWriteArrayList<ServerPlayer>> playerCells =
@@ -36,6 +58,7 @@ public final class SpatialTrackerGrid {
     private final CopyOnWriteArrayList<ChunkMap.TrackedEntity> globalTrackers =
         new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<ServerPlayer> globalPlayers = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<Integer, MoveStamp> moveStamps = new ConcurrentHashMap<>();
 
     /** Registers or refreshes one tracked entity in its 256x256 cell and global fallback if needed. */
     public void add(Entity entity, ChunkMap.TrackedEntity tracker, int scaledRange,
@@ -69,6 +92,7 @@ public final class SpatialTrackerGrid {
 
     /** Removes one tracked entity from its cell and global sets. */
     public void remove(int entityId) {
+        moveStamps.remove(entityId);
         Entry prev = byId.remove(entityId);
         if (prev == null) {
             return;
@@ -228,6 +252,59 @@ public final class SpatialTrackerGrid {
             }
         }
         return result;
+    }
+
+    /** Collects players in the local 3x3 256-block cells around one block position (plus globals). */
+    public List<ServerPlayer> collectNearPlayersAt(int blockX, int blockZ) {
+        int cx = blockX >> CELL_SHIFT;
+        int cz = blockZ >> CELL_SHIFT;
+        List<ServerPlayer> result = new ArrayList<>(8);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                CopyOnWriteArrayList<ServerPlayer> bucket =
+                    playerCells.get(ChunkPos.asLong(cx + dx, cz + dz));
+                if (bucket != null) {
+                    result.addAll(bucket);
+                }
+            }
+        }
+        if (!globalPlayers.isEmpty()) {
+            for (ServerPlayer p : globalPlayers) {
+                if (!result.contains(p)) {
+                    result.add(p);
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Returns true when a duplicate same-tick sub-4-block move within the same 16-block section
+     * can safely coalesce its redundant entity-map tracker scan; otherwise records the new stamp. */
+    public boolean shouldCoalesceMove(ServerPlayer player, long gameTime, SectionPos lastSectionPos) {
+        SectionPos current = SectionPos.of(player);
+        if (lastSectionPos == null || !lastSectionPos.equals(current)) {
+            moveStamps.put(player.getId(), new MoveStamp(gameTime, player.getX(), player.getZ()));
+            return false;
+        }
+        MoveStamp stamp = moveStamps.get(player.getId());
+        if (stamp != null && stamp.tick == gameTime) {
+            double dx = player.getX() - stamp.x;
+            double dz = player.getZ() - stamp.z;
+            if (dx * dx + dz * dz < 16.0D) {
+                return true;
+            }
+            stamp.x = player.getX();
+            stamp.z = player.getZ();
+            return false;
+        }
+        if (stamp == null) {
+            moveStamps.put(player.getId(), new MoveStamp(gameTime, player.getX(), player.getZ()));
+        } else {
+            stamp.tick = gameTime;
+            stamp.x = player.getX();
+            stamp.z = player.getZ();
+        }
+        return false;
     }
 
     private void removeFromCell(long key, ChunkMap.TrackedEntity tracker, Entity entity) {

@@ -6,6 +6,7 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentInt2Ob
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
+import it.unimi.dsi.fastutil.objects.ObjectLists;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.PlayerMap;
 import net.minecraft.server.level.ServerLevel;
@@ -24,10 +25,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.List;
 
 /** Replaces ChunkMap.entityMap with a ConcurrentInt2ObjectMap after construction to stay CME-free
- * under worker unregisters, indexes trackers in a 128x128 spatial grid for O(local) move updates,
- * and skips tracked-entity network broadcast scans when no player is in the level. */
+ * under worker unregisters, indexes trackers in a 256x256 spatial grid for O(local) move and tick
+ * updates, coalesces duplicate same-tick sub-section moves, and skips empty-world tracking ticks. */
 @Mixin(ChunkMap.class)
-public abstract class PrtsChunkMapEntityMapMixin {
+public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.SpatialTrackerBridge {
 
     @Shadow
     @Final
@@ -47,6 +48,11 @@ public abstract class PrtsChunkMapEntityMapMixin {
 
     @Unique
     private final SpatialTrackerGrid prts$trackerGrid = new SpatialTrackerGrid();
+
+    @Override
+    public SpatialTrackerGrid prts$trackerGrid() {
+        return this.prts$trackerGrid;
+    }
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void prts$concurrentEntityMap(CallbackInfo ci) {
@@ -83,13 +89,17 @@ public abstract class PrtsChunkMapEntityMapMixin {
         }
     }
 
-    // Visit only local 3x3 256-block cells (+ prior cells and global/vehicle trackers) on move.
+    // Visit only local 3x3 256-block cells (+ prior cells and globals) and coalesce redundant intra-tick micro-moves.
     @Redirect(method = "move", at = @At(value = "INVOKE", remap = false,
         target = "Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;values()Lit/unimi/dsi/fastutil/objects/ObjectCollection;"))
     private ObjectCollection<ChunkMap.TrackedEntity> prts$nearTrackedOnMove(
             Int2ObjectMap<ChunkMap.TrackedEntity> map, ServerPlayer player) {
         if (!KernelSettings.entityOrChunkParallelFast()) {
             return map.values();
+        }
+        if (this.prts$trackerGrid.shouldCoalesceMove(player, this.level.getGameTime(),
+            player.getLastSectionPos())) {
+            return ObjectLists.emptyList();
         }
         return this.prts$trackerGrid.collectNear(player, player.getLastSectionPos(),
             map.get(player.getId()), this.serverViewDistance);
@@ -103,5 +113,21 @@ public abstract class PrtsChunkMapEntityMapMixin {
             return level.players();
         }
         return this.prts$trackerGrid.collectNearPlayers(player, player.getLastSectionPos());
+    }
+
+    // Restrict per-entity section-crossing updates in ChunkMap.tick() to nearby players instead of all players.
+    @Redirect(method = "tick()V", at = @At(value = "INVOKE", ordinal = 0,
+        target = "Lnet/minecraft/server/level/ChunkMap$TrackedEntity;updatePlayers(Ljava/util/List;)V"))
+    private void prts$nearPlayersOnTickUpdate(ChunkMap.TrackedEntity tracker, List<ServerPlayer> allPlayers) {
+        if (KernelSettings.entityOrChunkParallelFast()
+            && (Object) tracker instanceof SpatialTrackerGrid.TrackedEntityBridge bridge) {
+            Entity entity = bridge.prts$entity();
+            if (entity != null && !entity.isVehicle()) {
+                tracker.updatePlayers(this.prts$trackerGrid.collectNearPlayersAt(
+                    entity.getBlockX(), entity.getBlockZ()));
+                return;
+            }
+        }
+        tracker.updatePlayers(allPlayers);
     }
 }

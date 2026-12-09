@@ -48,6 +48,12 @@ public final class WorkerPool {
         public Object ownerUnitPermit;
         public Object ownerLeaseState;
         public Object ownerSideEffects;
+        public Object tickParallelScope;
+        public Object beParallelScope;
+        public Object captureTickingBlockEntity;
+        public Object captureTickingLevel;
+        public Object captureTickingPos;
+        public Object captureTickingEntity;
         public Object gossipFrame;
         public Object lastChunkCache;
         public long lastChunkPos0 = Long.MIN_VALUE;

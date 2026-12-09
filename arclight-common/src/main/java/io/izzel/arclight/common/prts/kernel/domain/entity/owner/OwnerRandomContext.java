@@ -10,7 +10,7 @@ import java.util.UUID;
 /** The owner-body answer to which keyed shared stream a level draw belongs to. The context is set
  * only while one owner body runs and names a stable world seed and dimension, the business kind and
  * the object identity; it is never a thread id, an object hash or the clock. */
-final class OwnerRandomContext {
+public final class OwnerRandomContext {
 
     /** One owner body's stream components. */
     record Row(long worldSeed, String worldIdentity, String dimension, String business,
@@ -25,6 +25,16 @@ final class OwnerRandomContext {
     private static final ThreadLocal<Row> CURRENT = new ThreadLocal<>();
 
     private OwnerRandomContext() {
+    }
+
+    /** Enters a keyed stream context for a non-entity domain (ticks, random ticks, block entities). */
+    public static void enter(ServerLevel level, String business, long objectIdentity) {
+        if (level == null || business == null || business.isEmpty()) {
+            exit();
+            return;
+        }
+        String dimension = level.dimension().location().toString();
+        enter(new Row(level.getSeed(), dimension, dimension, business, objectIdentity, -1));
     }
 
     static void enter(ServerLevel level, Entity entity, String business) {
@@ -45,7 +55,7 @@ final class OwnerRandomContext {
         CURRENT.set(row);
     }
 
-    static void exit() {
+    public static void exit() {
         if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
             wt.ownerRandomContext = null;
             return;

@@ -303,15 +303,26 @@ public class ArclightCaptures {
     private static transient BlockEntity tickingBlockEntity;
 
     public static void captureTickingBlockEntity(BlockEntity entity) {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureTickingBlockEntity = entity;
+            return;
+        }
         tickingBlockEntity = entity;
     }
 
     public static void resetTickingBlockEntity() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureTickingBlockEntity = null;
+            return;
+        }
         tickingBlockEntity = null;
     }
 
     @SuppressWarnings("unchecked")
     public static <T extends BlockEntity> T getTickingBlockEntity() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return (T) wt.captureTickingBlockEntity;
+        }
         return (T) tickingBlockEntity;
     }
 
@@ -319,19 +330,35 @@ public class ArclightCaptures {
     private static BlockPos tickingPosition;
 
     public static void captureTickingBlock(ServerLevel level, BlockPos pos) {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureTickingLevel = level;
+            wt.captureTickingPos = pos;
+            return;
+        }
         tickingLevel = level;
         tickingPosition = pos;
     }
 
     public static ServerLevel getTickingLevel() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return (ServerLevel) wt.captureTickingLevel;
+        }
         return tickingLevel;
     }
 
     public static BlockPos getTickingPosition() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return (BlockPos) wt.captureTickingPos;
+        }
         return tickingPosition;
     }
 
     public static void resetTickingBlock() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureTickingLevel = null;
+            wt.captureTickingPos = null;
+            return;
+        }
         tickingLevel = null;
         tickingPosition = null;
     }
@@ -339,14 +366,25 @@ public class ArclightCaptures {
     private static Entity tickingEntity;
 
     public static void captureTickingEntity(Entity entity) {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureTickingEntity = entity;
+            return;
+        }
         tickingEntity = entity;
     }
 
     public static Entity getTickingEntity() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            return (Entity) wt.captureTickingEntity;
+        }
         return tickingEntity;
     }
 
     public static void resetTickingEntity() {
+        if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
+            wt.captureTickingEntity = null;
+            return;
+        }
         tickingEntity = null;
     }
 

@@ -77,6 +77,11 @@
     "pipeline.PrtsChunkFlowMailboxMixin",
     "pipeline.PrtsChunkSorterSubmitMixin",
     "be.PrtsBlockEntityWriteTapMixin",
+    "be.PrtsBoundTickingBlockEntityMixin",
+    "be.PrtsRebindableTickingBlockEntityMixin",
+    "be.PrtsLevelChunkBlockEntityGraphMixin",
+    "be.PrtsLevelTickBlockEntitiesParallelMixin",
+    "be.PrtsHopperParallelGuardMixin",
     "pipeline.PrtsChunkSorterMessageAccessor",
     "observation.PrtsEntitySelfCostMixin",
     "observation.PrtsBlockEntitySelfCostMixin",
@@ -126,6 +131,10 @@
     "pipeline.PrtsChunkSendReadyMixin",
     "pipeline.PrtsChunkSendDelayMixin",
     "net.PrtsOutboundAcceptanceMixin",
+    "net.PrtsDestroyBlockProgressMixin",
+    "net.PrtsServerEntityPublishMixin",
+    "net.PrtsCommandsContractMixin",
+    "net.PrtsServerReloadCoordinatorMixin",
     "owner.PrtsPathTypeCacheMixin",
     "owner.PrtsOwnerProfilerMixin",
     "owner.PrtsOwnerGoalProfilerMixin",
@@ -154,6 +163,10 @@
     "owner.PrtsOwnerLevelTicksMixin",
     "owner.PrtsPersistentEntitySectionManagerMixin",
     "owner.PrtsOwnerMobPickupMixin",
-    "owner.PrtsOwnerItemMergeMixin"
+    "owner.PrtsOwnerItemMergeMixin",
+    "tick.PrtsLevelTicksParallelMixin",
+    "tick.PrtsNeighborUpdaterMixin",
+    "tick.PrtsServerLevelTickParallelMixin",
+    "tick.PrtsServerChunkCacheTickChunksMixin"
   ]
 }
