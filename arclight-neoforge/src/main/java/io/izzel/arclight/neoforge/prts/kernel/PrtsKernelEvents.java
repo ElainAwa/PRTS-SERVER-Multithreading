@@ -173,6 +173,8 @@ public final class PrtsKernelEvents {
         module.noteTickThread(runningThread);
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch
             .bindHostThread(runningThread);
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+            .bindHostServer(event.getServer());
         java.util.List<String> worlds = new java.util.ArrayList<>();
         for (ServerLevel level : event.getServer().getAllLevels()) {
             worlds.add(level.dimension().location().toString());

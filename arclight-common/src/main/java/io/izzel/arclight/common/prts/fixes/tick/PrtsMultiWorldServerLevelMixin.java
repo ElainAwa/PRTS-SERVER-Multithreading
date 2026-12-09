@@ -117,10 +117,17 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
             return;
         }
         this.prts$pendingFluidFuture = null;
+        net.minecraft.server.MinecraftServer server = ((ServerLevel) (Object) this).getServer();
+        boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
         int spins = 0;
         while (!f.isDone()) {
             boolean served = io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                 .serviceFor(this.chunkSource);
+            if (onHost) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueue(server);
+            }
             if (!f.isDone()) {
                 if (served || ++spins < 32) {
                     Thread.onSpinWait();
@@ -131,6 +138,11 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         }
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
             .serviceFor(this.chunkSource);
+        if (onHost) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.service();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .drainWorkerSupportQueue(server);
+        }
         f.join();
         this.prts$asyncFluidActive = false;
         if (!this.prts$pendingFluidActions.isEmpty()) {
@@ -189,9 +201,29 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         java.util.concurrent.CompletableFuture<Void> activationFuture = null;
         if (runActivation && pool != null && pool.accepting() && pool.count() >= 4
             && activeWorldCount * 3 + 2 <= pool.count()) {
+            String actWorldId = self.dimension().location().toString();
             io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle ah =
-                pool.submitGeneric(ignored -> org.spigotmc.ActivationRange.activateEntities(self),
-                    new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
+                pool.submitGeneric(ignored -> {
+                    boolean enteredPermit = !io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.authorized();
+                    boolean enteredBody = !io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker.active();
+                    if (enteredPermit) {
+                        io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.enter(actWorldId);
+                        io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.bindLease("world-tick:" + actWorldId);
+                    }
+                    if (enteredBody) {
+                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker.enter();
+                    }
+                    try {
+                        org.spigotmc.ActivationRange.activateEntities(self);
+                    } finally {
+                        if (enteredBody) {
+                            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker.exit();
+                        }
+                        if (enteredPermit) {
+                            io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.exit();
+                        }
+                    }
+                }, new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
                         @Override
                         public boolean cancelled() {
                             return false;

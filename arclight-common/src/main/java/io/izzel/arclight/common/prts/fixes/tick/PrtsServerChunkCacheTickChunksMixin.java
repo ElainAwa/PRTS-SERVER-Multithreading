@@ -150,10 +150,17 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         java.util.concurrent.CompletableFuture<Void> f = this.prts$pendingTrackerFuture;
         if (f != null) {
             this.prts$pendingTrackerFuture = null;
+            MinecraftServer server = this.level.getServer();
+            boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
             int spins = 0;
             while (!f.isDone()) {
                 boolean served = io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                     .serviceFor((ServerChunkCache) (Object) this);
+                if (onHost) {
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueue(server);
+                }
                 if (!f.isDone()) {
                     if (served || ++spins < 32) {
                         Thread.onSpinWait();
@@ -162,7 +169,15 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                     }
                 }
             }
+            if (onHost) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueue(server);
+            }
             f.join();
+            if ((Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
+                bridge.prts$finishParallelTracking();
+            }
         }
     }
 

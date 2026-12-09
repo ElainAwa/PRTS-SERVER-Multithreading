@@ -1313,6 +1313,8 @@ public final class TickParallelRuntime {
             if (primary) {
                 OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueueIfHost();
                 if (!waveDone.isDone()) {
                     Thread.onSpinWait();
                 }
@@ -1331,6 +1333,8 @@ public final class TickParallelRuntime {
         OwnerReadDemand.service();
         if (primary) {
             OwnerHostEventDispatch.service();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .drainWorkerSupportQueueIfHost();
         }
     }
 

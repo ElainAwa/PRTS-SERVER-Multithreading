@@ -41,7 +41,15 @@ public class ClassInstanceMultiMapMixin<T> {
     @Unique
     private volatile ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> prts$byClass;
     @Unique
+    private volatile ConcurrentHashMap<Class<?>, Collection<T>> prts$views;
+    @Unique
     private volatile CopyOnWriteArrayList<T> prts$all;
+    @Unique
+    private volatile Collection<T> prts$allView;
+    @Unique
+    private volatile Class<?> prts$lastSubClass;
+    @Unique
+    private volatile Collection<?> prts$lastSubView;
 
     @Redirect(method = "<init>", at = @At(value = "INVOKE", remap = false, target = "Lcom/google/common/collect/Maps;newHashMap()Ljava/util/HashMap;"))
     private HashMap<Class<?>, List<T>> optimization$dropClass() {
@@ -74,11 +82,16 @@ public class ClassInstanceMultiMapMixin<T> {
         } else {
             CopyOnWriteArrayList<T> all = new CopyOnWriteArrayList<>();
             all.add(p_add_1_);
-            ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> created = new ConcurrentHashMap<>();
+            Collection<T> allView = Collections.unmodifiableCollection(all);
+            ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> created = new ConcurrentHashMap<>(4);
+            ConcurrentHashMap<Class<?>, Collection<T>> views = new ConcurrentHashMap<>(4);
             created.put(baseClass, all);
+            views.put(baseClass, allView);
             this.allInstances = all;
             this.byClass = (Map<Class<?>, List<T>>) (Map<?, ?>) created;
             this.prts$all = all;
+            this.prts$allView = allView;
+            this.prts$views = views;
             this.prts$byClass = created;
             return true;
         }
@@ -108,20 +121,34 @@ public class ClassInstanceMultiMapMixin<T> {
     @Overwrite
     @SuppressWarnings("unchecked")
     public <S> Collection<S> find(Class<S> p_219790_1_) {
-        if (p_219790_1_ == baseClass) {
-            CopyOnWriteArrayList<T> all = this.prts$all;
-            return all == null ? Collections.emptyList()
-                : (Collection<S>) Collections.unmodifiableCollection(all);
-        }
-        ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> map = this.prts$byClass;
-        if (map == null) {
+        CopyOnWriteArrayList<T> all = this.prts$all;
+        if (all == null || all.isEmpty()) {
             return Collections.emptyList();
         }
-        CopyOnWriteArrayList<T> collection = map.get(p_219790_1_);
-        if (collection == null) {
-            collection = this.prts$createList(p_219790_1_);
+        if (p_219790_1_ == baseClass) {
+            return (Collection<S>) this.prts$allView;
         }
-        return (Collection<S>) Collections.unmodifiableCollection(collection);
+        if (p_219790_1_ == this.prts$lastSubClass) {
+            Collection<?> cached = this.prts$lastSubView;
+            if (cached != null) {
+                return (Collection<S>) cached;
+            }
+        }
+        ConcurrentHashMap<Class<?>, Collection<T>> views = this.prts$views;
+        if (views == null) {
+            return Collections.emptyList();
+        }
+        Collection<T> view = views.get(p_219790_1_);
+        if (view == null) {
+            CopyOnWriteArrayList<T> created = this.prts$createList(p_219790_1_);
+            view = views.get(p_219790_1_);
+            if (view == null) {
+                view = Collections.unmodifiableCollection(created);
+            }
+        }
+        this.prts$lastSubView = view;
+        this.prts$lastSubClass = p_219790_1_;
+        return (Collection<S>) view;
     }
 
     /** @author IzzelAliz @reason Iterate over copy-on-write snapshot without concurrent modification */
@@ -169,6 +196,10 @@ public class ClassInstanceMultiMapMixin<T> {
             }
         }
         CopyOnWriteArrayList<T> list = new CopyOnWriteArrayList<>(matched);
+        ConcurrentHashMap<Class<?>, Collection<T>> views = this.prts$views;
+        if (views != null) {
+            views.put(p_219790_1_, Collections.unmodifiableCollection(list));
+        }
         map.put(p_219790_1_, list);
         return list;
     }

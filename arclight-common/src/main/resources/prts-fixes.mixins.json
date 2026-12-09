@@ -167,6 +167,7 @@
     "owner.PrtsSpatialNearestPlayerMixin",
     "owner.PrtsNavigatingMobSpatialMixin",
     "owner.PrtsUnloadedChunkEntityGuardMixin",
+    "owner.PrtsBlockCollisionsFastMixin",
     "owner.PrtsCollisionChunkNowMixin",
     "net.PrtsUnloadedChunkActionGuardMixin",
     "net.PrtsPlayerListSpatialBroadcastMixin",

@@ -777,6 +777,8 @@ public final class BlockEntityParallelRuntime {
             if (primary) {
                 OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueueIfHost();
             }
             if (!waveDone.isDone()) {
                 Thread.onSpinWait();
@@ -786,6 +788,8 @@ public final class BlockEntityParallelRuntime {
         if (primary) {
             OwnerReadDemand.service();
             OwnerHostEventDispatch.service();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .drainWorkerSupportQueueIfHost();
         }
     }
 

@@ -59,6 +59,9 @@ public final class SpatialTrackerGrid {
             return null;
         }
 
+        default void prts$finishParallelTracking() {
+        }
+
         default void prts$enqueueDirtyHolder(net.minecraft.server.level.ChunkHolder holder) {
         }
 

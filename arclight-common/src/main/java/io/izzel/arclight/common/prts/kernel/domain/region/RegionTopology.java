@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.region;
 
+import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -96,35 +98,88 @@ public final class RegionTopology {
         return List.copyOf(regions);
     }
 
+    /** Synchronizes the full observed chunk set in O(N) with a single topology pass, advancing
+     * each resulting component's generation once only when loaded membership actually changed. */
+    public synchronized void syncObserved(long[] desiredChunks) {
+        LongOpenHashSet desired = new LongOpenHashSet(Math.max(16, desiredChunks.length));
+        for (long chunk : desiredChunks) {
+            desired.add(chunk);
+        }
+        if (desired.size() == chunks.size()) {
+            boolean same = true;
+            for (long existing : chunks) {
+                if (!desired.contains(existing)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                return;
+            }
+        }
+        chunks.clear();
+        for (long chunk : desiredChunks) {
+            chunks.add(chunk);
+        }
+        regroup();
+        LongOpenHashSet distinctAfter = new LongOpenHashSet();
+        for (long region : regionOfChunk.values()) {
+            distinctAfter.add(region);
+        }
+        for (long region : distinctAfter) {
+            generations.merge(region, 1L, Long::sum);
+        }
+    }
+
     /** A readout reset is a plain observation and never a topology change. */
     public synchronized void resetReadout() {
     }
 
     private void regroup() {
         regionOfChunk.clear();
-        Set<Long> unvisited = new LinkedHashSet<>(chunks);
+        int n = chunks.size();
+        if (n == 0) {
+            return;
+        }
+        LongOpenHashSet unvisited = new LongOpenHashSet(n);
+        for (long c : chunks) {
+            unvisited.add(c);
+        }
+        LongArrayFIFOQueue queue = new LongArrayFIFOQueue(Math.min(n, 256));
+        long[] compBuf = new long[Math.min(n, 256)];
         for (long seed : chunks) {
-            if (!unvisited.contains(seed)) {
+            if (!unvisited.remove(seed)) {
                 continue;
             }
-            Set<Long> component = new LinkedHashSet<>();
-            java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
-            queue.add(seed);
+            int compSize = 0;
+            long regionId = seed;
+            queue.enqueue(seed);
             while (!queue.isEmpty()) {
-                long node = queue.poll();
-                if (!unvisited.remove(node)) {
-                    continue;
+                long node = queue.dequeueLong();
+                if (compSize == compBuf.length) {
+                    compBuf = java.util.Arrays.copyOf(compBuf, compBuf.length << 1);
                 }
-                component.add(node);
-                for (long neighbour : neighbours(node)) {
-                    if (unvisited.contains(neighbour)) {
-                        queue.add(neighbour);
+                compBuf[compSize++] = node;
+                if (node < regionId) {
+                    regionId = node;
+                }
+                int x = (int) (node >> 32);
+                int z = (int) node;
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dz == 0) {
+                            continue;
+                        }
+                        long neighbour = (((long) (x + dx)) << 32) | ((z + dz) & 0xFFFFFFFFL);
+                        if (unvisited.remove(neighbour)) {
+                            queue.enqueue(neighbour);
+                        }
                     }
                 }
             }
-            long regionId = component.stream().mapToLong(Long::longValue).min().orElse(seed);
-            for (long chunk : component) {
-                regionOfChunk.put(chunk, regionId);
+            Long boxedRegion = Long.valueOf(regionId);
+            for (int i = 0; i < compSize; i++) {
+                regionOfChunk.put(compBuf[i], boxedRegion);
             }
         }
     }

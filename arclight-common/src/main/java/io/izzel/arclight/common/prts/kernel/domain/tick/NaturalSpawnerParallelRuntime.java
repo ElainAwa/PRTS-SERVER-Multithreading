@@ -48,24 +48,38 @@ import java.util.function.Supplier;
  * sequentially on the owning world thread after the parallel wave finishes. */
 public final class NaturalSpawnerParallelRuntime {
 
-    /** Bridge on NaturalSpawner.SpawnState exposing backing maps for parallel createState merging. */
+    /** Bridge on NaturalSpawner.SpawnState exposing backing maps for parallel createState merging
+     * and lock-free category cap checks. */
     public interface SpawnStateBridge {
         Object2IntOpenHashMap<MobCategory> prts$mobCategoryCounts();
 
         PotentialCalculator prts$spawnPotential();
+
+        boolean prts$canSpawnCategoryParallel(MobCategory classification, ChunkPos pos, int limit);
+
+        void prts$prepareParallelReads(Set<EntityType<?>> spawnCostTypes);
     }
 
-    /** Bridge on LocalMobCapCalculator to install parallel-computed nearby-player lists and batch-merge counts. */
+    /** Bridge on LocalMobCapCalculator to install parallel-computed nearby-player lists, batch-merge
+     * counts, and evaluate cached local mob caps lock-free. */
     public interface LocalMobCapBridge {
         void prts$putPlayersNear(long chunkPosLong, List<net.minecraft.server.level.ServerPlayer> players);
 
         void prts$addMobsBatch(long chunkPosLong, List<net.minecraft.server.level.ServerPlayer> players,
                               int[] counts, MobCategory[] categories);
+
+        boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos);
+
+        void prts$addMobParallel(ChunkPos pos, MobCategory category);
     }
 
-    /** Bridge on LocalMobCapCalculator.MobCounts for zero-boxing primitive delta additions. */
+    /** Bridge on LocalMobCapCalculator.MobCounts for zero-boxing primitive delta additions and lock-free reads. */
     public interface MobCountsBridge {
         void prts$addMany(MobCategory category, int delta);
+
+        boolean prts$canSpawnAtomic(MobCategory category);
+
+        void prts$incrementAtomic(MobCategory category);
     }
 
     private record ChargeSample(BlockPos pos, double charge) {
@@ -348,6 +362,7 @@ public final class NaturalSpawnerParallelRuntime {
                 }
             }
         }
+        bridge.prts$prepareParallelReads(spawnCostTypes);
         return state;
     }
 
@@ -486,16 +501,31 @@ public final class NaturalSpawnerParallelRuntime {
             if (submitted == 0) {
                 sliceRunner.run(0, count);
             } else {
+                net.minecraft.server.MinecraftServer server = level.getServer();
+                boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
+                int spins = 0;
                 while (!waveDone.isDone()) {
-                    OwnerReadDemand.service();
-                    OwnerHostEventDispatch.service();
+                    boolean served = OwnerReadDemand.service();
+                    if (onHost) {
+                        OwnerHostEventDispatch.service();
+                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                            .drainWorkerSupportQueue(server);
+                    }
                     if (!waveDone.isDone()) {
-                        Thread.onSpinWait();
+                        if (onHost || served || ++spins < 32) {
+                            Thread.onSpinWait();
+                        } else {
+                            java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                        }
                     }
                 }
                 waveDone.join();
                 OwnerReadDemand.service();
-                OwnerHostEventDispatch.service();
+                if (onHost) {
+                    OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueue(server);
+                }
             }
         }
         PARALLEL_WAVES.incrementAndGet();

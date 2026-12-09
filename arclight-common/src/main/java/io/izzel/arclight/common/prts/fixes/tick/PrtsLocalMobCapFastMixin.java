@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.tick;
 
 import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
+import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.MobCategory;
@@ -10,12 +11,14 @@ import net.minecraft.world.level.LocalMobCapCalculator;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
-/** Exposes pre-populated chunk-to-nearby-players cache writes and zero-boxing batch mob-count
- * merges on LocalMobCapCalculator for NaturalSpawnerParallelRuntime. */
+/** Exposes pre-populated chunk-to-nearby-players cache writes, zero-boxing batch mob-count merges,
+ * and lock-free parallel mob-cap probes on LocalMobCapCalculator for NaturalSpawnerParallelRuntime. */
 @Mixin(LocalMobCapCalculator.class)
 public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallelRuntime.LocalMobCapBridge {
 
@@ -28,17 +31,29 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
     private Map<ServerPlayer, ?> playerMobCounts;
 
     @Shadow
+    @Final
+    private net.minecraft.server.level.ChunkMap chunkMap;
+
+    @Shadow
     public abstract void addMob(ChunkPos pos, MobCategory category);
+
+    @Unique
+    private final ConcurrentHashMap<Long, List<ServerPlayer>> prts$concurrentNear = new ConcurrentHashMap<>(4096);
+
+    @Unique
+    private final ConcurrentHashMap<ServerPlayer, Object> prts$concurrentPlayerCounts = new ConcurrentHashMap<>(512);
 
     @Override
     public void prts$putPlayersNear(long chunkPosLong, List<ServerPlayer> players) {
         this.playersNearChunk.put(chunkPosLong, players);
+        this.prts$concurrentNear.put(HashCommon.mix(chunkPosLong), players);
     }
 
     @Override
     public void prts$addMobsBatch(long chunkPosLong, List<ServerPlayer> players,
                                   int[] counts, MobCategory[] categories) {
         this.playersNearChunk.put(chunkPosLong, players);
+        this.prts$concurrentNear.put(HashCommon.mix(chunkPosLong), players);
         int firstInitCat = -1;
         for (int p = 0, pn = players.size(); p < pn; p++) {
             if (this.playerMobCounts.get(players.get(p)) == null) {
@@ -53,12 +68,73 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
             }
         }
         for (int p = 0, pn = players.size(); p < pn; p++) {
-            Object mcObj = this.playerMobCounts.get(players.get(p));
+            ServerPlayer sp = players.get(p);
+            Object mcObj = this.playerMobCounts.get(sp);
+            if (mcObj != null) {
+                this.prts$concurrentPlayerCounts.put(sp, mcObj);
+            }
             if (mcObj instanceof NaturalSpawnerParallelRuntime.MobCountsBridge mb) {
                 for (int c = 0; c < categories.length; c++) {
                     int n = c == firstInitCat ? counts[c] - 1 : counts[c];
                     if (n > 0) {
                         mb.prts$addMany(categories[c], n);
+                    }
+                }
+            }
+        }
+    }
+
+    @Override
+    public boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos) {
+        Long key = HashCommon.mix(pos.toLong());
+        List<ServerPlayer> players = this.prts$concurrentNear.get(key);
+        if (players == null) {
+            players = this.chunkMap.getPlayersCloseForSpawning(pos);
+            List<ServerPlayer> prev = this.prts$concurrentNear.putIfAbsent(key, players);
+            if (prev != null) {
+                players = prev;
+            }
+        }
+        for (int i = 0, n = players.size(); i < n; i++) {
+            Object mcObj = this.prts$concurrentPlayerCounts.get(players.get(i));
+            if (mcObj == null
+                || (mcObj instanceof NaturalSpawnerParallelRuntime.MobCountsBridge mb
+                    && mb.prts$canSpawnAtomic(category))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public void prts$addMobParallel(ChunkPos pos, MobCategory category) {
+        Long key = HashCommon.mix(pos.toLong());
+        List<ServerPlayer> players = this.prts$concurrentNear.get(key);
+        if (players == null) {
+            players = this.chunkMap.getPlayersCloseForSpawning(pos);
+            List<ServerPlayer> prev = this.prts$concurrentNear.putIfAbsent(key, players);
+            if (prev != null) {
+                players = prev;
+            }
+        }
+        boolean anyMissing = false;
+        for (int i = 0, n = players.size(); i < n; i++) {
+            Object mcObj = this.prts$concurrentPlayerCounts.get(players.get(i));
+            if (mcObj instanceof NaturalSpawnerParallelRuntime.MobCountsBridge mb) {
+                mb.prts$incrementAtomic(category);
+            } else {
+                anyMissing = true;
+            }
+        }
+        if (anyMissing) {
+            synchronized (this) {
+                this.addMob(pos, category);
+                for (int i = 0, n = players.size(); i < n; i++) {
+                    ServerPlayer sp = players.get(i);
+                    Object mcObj = this.playerMobCounts.get(sp);
+                    if (mcObj != null && this.prts$concurrentPlayerCounts.putIfAbsent(sp, mcObj) == null
+                        && mcObj instanceof NaturalSpawnerParallelRuntime.MobCountsBridge mb) {
+                        mb.prts$incrementAtomic(category);
                     }
                 }
             }

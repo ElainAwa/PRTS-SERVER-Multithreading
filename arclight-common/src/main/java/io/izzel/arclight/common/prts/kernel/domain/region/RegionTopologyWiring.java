@@ -8,10 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
-/** The readout-exit witness of the region topology: the real ticking chunks of one world are fed to
- * the eight-connected topology; a load/unload that really merges or splits a component advances the
- * topology generation, and a readout reset leaves it untouched. It never touches scheduling, the
- * barrier count or the slow-region isolation. */
+/** Readout-exit witness of per-world 8-connected region topology; resets leave topology untouched. */
 public final class RegionTopologyWiring {
 
     private static final Map<String, RegionTopology> TOPOLOGIES = new LinkedHashMap<>();
@@ -26,21 +23,7 @@ public final class RegionTopologyWiring {
         }
         RegionTopology topology = TOPOLOGIES.computeIfAbsent(worldId,
             RegionTopology::new);
-        Set<Long> desired = new LinkedHashSet<>();
-        for (long chunk : chunks) {
-            desired.add(chunk);
-        }
-        Set<Long> current = loaded(topology);
-        for (long chunk : desired) {
-            if (!current.contains(chunk)) {
-                topology.load(chunk);
-            }
-        }
-        for (long chunk : current) {
-            if (!desired.contains(chunk)) {
-                topology.unload(chunk);
-            }
-        }
+        topology.syncObserved(chunks);
     }
 
     /** The topology of one world, for the readout witness and the local tests. */

@@ -37,11 +37,9 @@ public abstract class NaturalSpawner_SpawnStateMixin implements WorldEntitySpawn
 
     @Override
     public boolean bridge$canSpawn(MobCategory classification, ChunkPos pos, int limit) {
-        if (io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime.isWorkerActive()) {
-            synchronized (this) {
-                int i = limit * this.spawnableChunkCount / 289;
-                return this.mobCategoryCounts.getInt(classification) >= i ? false : this.localMobCapCalculator.canSpawn(classification, pos);
-            }
+        if (io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime.isWorkerActive()
+            && (Object) this instanceof io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime.SpawnStateBridge bridge) {
+            return bridge.prts$canSpawnCategoryParallel(classification, pos, limit);
         }
         int i = limit * this.spawnableChunkCount / 289;
         return this.mobCategoryCounts.getInt(classification) >= i ? false : this.localMobCapCalculator.canSpawn(classification, pos);

@@ -53,6 +53,7 @@ public final class ServerThreadOwnerPhase {
     public static final String TRACE_PROPERTY = "arclight.prts.ownerPhaseTrace";
     private static final Map<String, LevelPhase> PENDING = new LinkedHashMap<>();
     private static volatile boolean phaseActive;
+    private static volatile MinecraftServer hostServer;
     private static volatile ServerLevel activeSingleLevel;
     private static volatile LevelPhase activeSinglePhase;
     private static long totalSelected;
@@ -2659,11 +2660,26 @@ public final class ServerThreadOwnerPhase {
         ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
     }
 
+    /** Binds the running server instance for host-thread support-queue draining without touching ArclightServer. */
+    public static void bindHostServer(MinecraftServer server) {
+        hostServer = server;
+    }
+
     /** Drains only Arclight's synchronous worker Waitable queue while a parallel entity wave is in
      * flight, leaving server.pollTask() (RCON/console commands such as save-all or stop) until the
      * wave settles so commands never re-enter against prts$saveFence. */
     public static void drainWorkerSupportQueue(MinecraftServer server) {
         if (server != null) {
+            hostServer = server;
+            ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
+        }
+    }
+
+    /** Drains Arclight's synchronous AsyncCatcher/Waitable queue when invoked on the primary server
+     * thread, preventing worker-to-host AB-BA deadlocks during parallel wave joins. */
+    public static void drainWorkerSupportQueueIfHost() {
+        MinecraftServer server = hostServer;
+        if (server != null && Thread.currentThread() == server.getRunningThread()) {
             ((MinecraftServerBridge) server).bridge$drainQueuedTasks();
         }
     }

@@ -513,14 +513,7 @@ public final class RegionEntityBatchRuntime {
             return false;
         }
         ServerLevel lvl = sp.serverLevel();
-        if (!io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.isParallelEligible(lvl)) {
-            return false;
-        }
-        var holder = ((io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor) lvl.getChunkSource().chunkMap)
-            .prts$visibleChunk(net.minecraft.world.level.ChunkPos.asLong(sp.getBlockX() >> 4, sp.getBlockZ() >> 4));
-        return holder != null
-            && (holder.getTickingChunk() != null
-                || holder.getChunkIfPresentUnchecked(net.minecraft.world.level.chunk.status.ChunkStatus.FULL) != null);
+        return io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.isParallelEligible(lvl);
     }
 
     private static boolean isBaseParallelEligible(Entity e) {
@@ -593,8 +586,8 @@ public final class RegionEntityBatchRuntime {
         }
         // LPT priority: place multi-actor conflict component roots ahead of singletons so
         // dependency chains start immediately instead of lengthening the wave tail.
+        int insert = 0;
         if (partition.conflictComponentCount() > 0 && readyCount > 1) {
-            int insert = 0;
             for (int r = 0; r < readyCount; r++) {
                 int idx = readyBuf[r];
                 if (partition.componentSize(idx) > 1) {
@@ -605,6 +598,33 @@ public final class RegionEntityBatchRuntime {
                     insert++;
                 }
             }
+        }
+        // Cluster remaining independent entities by 2x2-chunk spatial buckets (O(N) counting sort)
+        // so each worker processes co-located entities back-to-back with warm chunk/L2 caches
+        // while side-effect flush order remains strictly ascending by original seat index.
+        int indepCount = readyCount - insert;
+        if (indepCount >= 64) {
+            final int buckets = 1024;
+            int[] counts = new int[buckets];
+            int[] scratch = new int[indepCount];
+            for (int r = insert; r < readyCount; r++) {
+                Entity e = entities[readyBuf[r]];
+                int b = (((e.getBlockX() >> 5) * 31) ^ (e.getBlockZ() >> 5)) & (buckets - 1);
+                counts[b]++;
+            }
+            int acc = 0;
+            for (int b = 0; b < buckets; b++) {
+                int c = counts[b];
+                counts[b] = acc;
+                acc += c;
+            }
+            for (int r = insert; r < readyCount; r++) {
+                int idx = readyBuf[r];
+                Entity e = entities[idx];
+                int b = (((e.getBlockX() >> 5) * 31) ^ (e.getBlockZ() >> 5)) & (buckets - 1);
+                scratch[counts[b]++] = idx;
+            }
+            System.arraycopy(scratch, 0, readyBuf, insert, indepCount);
         }
 
         AtomicBoolean[] compFailed = partition.conflictComponentCount() > 0

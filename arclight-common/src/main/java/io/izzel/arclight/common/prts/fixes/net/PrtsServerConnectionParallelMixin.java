@@ -56,6 +56,13 @@ public abstract class PrtsServerConnectionParallelMixin {
         List<Connection> snapshot;
         synchronized (this.connections) {
             if (this.connections.size() < 2) {
+                for (int i = 0, n = this.connections.size(); i < n; i++) {
+                    Connection c = this.connections.get(i);
+                    if ((Object) c instanceof PlayerRegionParallelRuntime.CoalescedFlushBridge fb
+                        && fb.prts$consumeFlushDirty()) {
+                        c.flushChannel();
+                    }
+                }
                 return;
             }
             snapshot = new ArrayList<>(this.connections);
@@ -68,7 +75,9 @@ public abstract class PrtsServerConnectionParallelMixin {
             Connection conn = snapshot.get(i);
             if (!conn.isConnecting() && !conn.isConnected()) {
                 anyDisconnected = true;
-                break;
+            } else if ((Object) conn instanceof PlayerRegionParallelRuntime.CoalescedFlushBridge fb
+                && fb.prts$consumeFlushDirty()) {
+                conn.flushChannel();
             }
         }
         if (anyDisconnected) {

@@ -10,10 +10,12 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundSwingPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.RelativeMovement;
 import net.minecraft.world.food.FoodData;
 import net.minecraft.world.phys.Vec3;
@@ -59,6 +61,16 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
 
     @Unique
     private List<Runnable> prts$postMoveActions;
+
+    @Unique
+    private InteractionHand prts$queuedSwingHand;
+
+    @Override
+    public InteractionHand prts$drainQueuedSwing() {
+        InteractionHand hand = this.prts$queuedSwingHand;
+        this.prts$queuedSwingHand = null;
+        return hand;
+    }
 
     @Override
     public boolean prts$isMoveBatchEligible(ServerboundMovePlayerPacket packet) {
@@ -207,6 +219,21 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
         }
         if (PlayerRegionParallelRuntime.tryEnqueueMove(
             (ServerGamePacketListenerImpl) (Object) this, packet)) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "handleAnimate", cancellable = true, at = @At(value = "INVOKE",
+        shift = At.Shift.AFTER,
+        target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/server/level/ServerLevel;)V"))
+    private void prts$batchArmSwingWithMoves(ServerboundSwingPacket packet, CallbackInfo ci) {
+        if (!PlayerRegionParallelRuntime.isFlushingMoves()
+            && !PlayerRegionParallelRuntime.isWorkerActive()
+            && io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel()
+            && this.prts$hasQueuedMoves()
+            && !this.prts$hasPostMoveActions()
+            && org.bukkit.event.player.PlayerAnimationEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            this.prts$queuedSwingHand = packet.getHand();
             ci.cancel();
         }
     }

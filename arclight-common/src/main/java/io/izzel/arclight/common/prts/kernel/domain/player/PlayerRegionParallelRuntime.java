@@ -56,6 +56,8 @@ public final class PlayerRegionParallelRuntime {
         boolean prts$hasPostMoveActions();
 
         List<Runnable> prts$drainPostMoveActions();
+
+        net.minecraft.world.InteractionHand prts$drainQueuedSwing();
     }
 
     /** Bridge on ServerGamePacketListenerImpl for non-blunt server-thread PlayerMoveEvent approval. */
@@ -72,6 +74,11 @@ public final class PlayerRegionParallelRuntime {
         boolean prts$isDestroyingOrDelayed();
 
         boolean prts$hasDelayedDestroy();
+    }
+
+    /** Bridge on Connection to coalesce high-frequency tick broadcast flushes to once per tick. */
+    public interface CoalescedFlushBridge {
+        boolean prts$consumeFlushDirty();
     }
 
     private static final GenericCancel NO_CANCEL = new GenericCancel() {
@@ -229,6 +236,7 @@ public final class PlayerRegionParallelRuntime {
             return;
         }
         List<ServerboundMovePlayerPacket> packets = bridge.prts$drainQueuedMoves();
+        net.minecraft.world.InteractionHand swing = bridge.prts$drainQueuedSwing();
         List<Runnable> postActions = bridge.prts$drainPostMoveActions();
         boolean prev = flushingMoves;
         flushingMoves = true;
@@ -237,6 +245,10 @@ public final class PlayerRegionParallelRuntime {
                 for (int i = 0, n = packets.size(); i < n; i++) {
                     handler.handleMovePlayer(packets.get(i));
                 }
+            }
+            if (swing != null && handler.player != null && !handler.player.isRemoved()) {
+                handler.player.resetLastActionTime();
+                handler.player.swing(swing);
             }
             if (postActions != null) {
                 for (int i = 0, n = postActions.size(); i < n; i++) {
@@ -258,6 +270,7 @@ public final class PlayerRegionParallelRuntime {
 
         List<ServerGamePacketListenerImpl> activeHandlers = new ArrayList<>(snapshot.size());
         List<List<ServerboundMovePlayerPacket>> activePackets = new ArrayList<>(snapshot.size());
+        List<net.minecraft.world.InteractionHand> activeSwings = new ArrayList<>(snapshot.size());
         List<List<Runnable>> activePostActions = new ArrayList<>(snapshot.size());
         int totalPackets = 0;
 
@@ -267,10 +280,11 @@ public final class PlayerRegionParallelRuntime {
                 continue;
             }
             List<ServerboundMovePlayerPacket> pkts = bridge.prts$drainQueuedMoves();
+            net.minecraft.world.InteractionHand swing = bridge.prts$drainQueuedSwing();
             List<Runnable> post = bridge.prts$drainPostMoveActions();
             boolean hasPkts = pkts != null && !pkts.isEmpty();
             boolean hasPost = post != null && !post.isEmpty();
-            if (!hasPkts && !hasPost) {
+            if (!hasPkts && swing == null && !hasPost) {
                 continue;
             }
             if (h.player == null || h.player.isRemoved() || !h.player.isAlive()
@@ -279,6 +293,7 @@ public final class PlayerRegionParallelRuntime {
             }
             activeHandlers.add(h);
             activePackets.add(hasPkts ? pkts : List.of());
+            activeSwings.add(swing);
             activePostActions.add(hasPost ? post : null);
             if (hasPkts) {
                 totalPackets += pkts.size();
@@ -299,6 +314,7 @@ public final class PlayerRegionParallelRuntime {
             // cancellations/teleports happen synchronously, while approved moves run physics in parallel.
             List<ServerGamePacketListenerImpl> approvedHandlers = new ArrayList<>(activeHandlers.size());
             List<List<ServerboundMovePlayerPacket>> approvedPackets = new ArrayList<>(activeHandlers.size());
+            List<net.minecraft.world.InteractionHand> approvedSwings = new ArrayList<>(activeHandlers.size());
             List<List<Runnable>> approvedPostActions = new ArrayList<>(activeHandlers.size());
             int approvedTotal = 0;
             boolean prev = flushingMoves;
@@ -307,10 +323,15 @@ public final class PlayerRegionParallelRuntime {
                 for (int i = 0, n = activeHandlers.size(); i < n; i++) {
                     ServerGamePacketListenerImpl h = activeHandlers.get(i);
                     List<ServerboundMovePlayerPacket> pkts = activePackets.get(i);
+                    net.minecraft.world.InteractionHand swing = activeSwings.get(i);
                     List<Runnable> post = activePostActions.get(i);
                     if (!((Object) h instanceof MoveEventPreApprovalBridge preBridge)) {
                         for (int p = 0, pn = pkts.size(); p < pn; p++) {
                             h.handleMovePlayer(pkts.get(p));
+                        }
+                        if (swing != null && h.player != null && !h.player.isRemoved()) {
+                            h.player.resetLastActionTime();
+                            h.player.swing(swing);
                         }
                         runPostActions(h, post);
                         continue;
@@ -330,9 +351,14 @@ public final class PlayerRegionParallelRuntime {
                     if (kept != null && !kept.isEmpty()) {
                         approvedHandlers.add(h);
                         approvedPackets.add(kept);
+                        approvedSwings.add(swing);
                         approvedPostActions.add(post);
                         approvedTotal += kept.size();
                     } else {
+                        if (swing != null && h.player != null && !h.player.isRemoved()) {
+                            h.player.resetLastActionTime();
+                            h.player.swing(swing);
+                        }
                         runPostActions(h, post);
                     }
                 }
@@ -341,6 +367,7 @@ public final class PlayerRegionParallelRuntime {
             }
             activeHandlers = approvedHandlers;
             activePackets = approvedPackets;
+            activeSwings = approvedSwings;
             activePostActions = approvedPostActions;
             totalPackets = approvedTotal;
             if (activeHandlers.isEmpty()) {
@@ -358,6 +385,11 @@ public final class PlayerRegionParallelRuntime {
                     List<ServerboundMovePlayerPacket> pkts = activePackets.get(i);
                     for (int p = 0, pn = pkts.size(); p < pn; p++) {
                         h.handleMovePlayer(pkts.get(p));
+                    }
+                    net.minecraft.world.InteractionHand swing = activeSwings.get(i);
+                    if (swing != null && h.player != null && !h.player.isRemoved()) {
+                        h.player.resetLastActionTime();
+                        h.player.swing(swing);
                     }
                     runPostActions(h, activePostActions.get(i));
                 }
@@ -383,6 +415,7 @@ public final class PlayerRegionParallelRuntime {
 
         final List<ServerGamePacketListenerImpl> handlersRef = activeHandlers;
         final List<List<ServerboundMovePlayerPacket>> packetsRef = activePackets;
+        final List<net.minecraft.world.InteractionHand> swingsRef = activeSwings;
 
         boolean prev = flushingMoves;
         flushingMoves = true;
@@ -394,7 +427,7 @@ public final class PlayerRegionParallelRuntime {
                         int idx = members[m];
                         ServerGamePacketListenerImpl h = handlersRef.get(idx);
                         List<ServerboundMovePlayerPacket> pkts = packetsRef.get(idx);
-                        sideEffects[idx] = runPlayerMoveOnWorker(h, pkts, failures, idx);
+                        sideEffects[idx] = runPlayerMoveOnWorker(h, pkts, swingsRef.get(idx), failures, idx);
                     }
                 }
             });
@@ -794,6 +827,8 @@ public final class PlayerRegionParallelRuntime {
             boolean serviced = OwnerReadDemand.service();
             if (primary) {
                 OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueueIfHost();
             }
             if (!waveDone.isDone()) {
                 if (serviced || spins < 64) {
@@ -808,16 +843,23 @@ public final class PlayerRegionParallelRuntime {
         OwnerReadDemand.service();
         if (primary) {
             OwnerHostEventDispatch.service();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .drainWorkerSupportQueueIfHost();
         }
     }
 
     private static OwnerWorkerSideEffects runPlayerMoveOnWorker(ServerGamePacketListenerImpl handler,
                                                                 List<ServerboundMovePlayerPacket> pkts,
+                                                                net.minecraft.world.InteractionHand swing,
                                                                 Throwable[] failures, int index) {
         if (!(Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread)) {
             try {
                 for (int i = 0, n = pkts.size(); i < n; i++) {
                     handler.handleMovePlayer(pkts.get(i));
+                }
+                if (swing != null && handler.player != null && !handler.player.isRemoved()) {
+                    handler.player.resetLastActionTime();
+                    handler.player.swing(swing);
                 }
             } catch (Throwable thrown) {
                 failures[index] = thrown;
@@ -835,6 +877,10 @@ public final class PlayerRegionParallelRuntime {
         try {
             for (int i = 0, n = pkts.size(); i < n; i++) {
                 handler.handleMovePlayer(pkts.get(i));
+            }
+            if (swing != null && !player.isRemoved() && player.isAlive()) {
+                player.resetLastActionTime();
+                player.swing(swing);
             }
         } catch (Throwable thrown) {
             failures[index] = thrown;

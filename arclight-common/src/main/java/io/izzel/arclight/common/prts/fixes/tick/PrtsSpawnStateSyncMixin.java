@@ -6,22 +6,33 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.QuartPos;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LocalMobCapCalculator;
 import net.minecraft.world.level.NaturalSpawner;
 import net.minecraft.world.level.PotentialCalculator;
+import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
-/** Serializes SpawnState mob-cap and potential-calculator mutations only when called from a
- * parallel NaturalSpawnerParallelRuntime worker, preserving exact vanilla spawn caps, and exposes
- * backing maps for parallel createState population. */
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+
+/** Coordinates SpawnState mob-cap and potential-calculator access during parallel
+ * NaturalSpawnerParallelRuntime waves using lock-free atomic category counters and unlocked
+ * spawn-cost fast paths, eliminating cross-worker monitor contention with exact vanilla caps. */
 @Mixin(NaturalSpawner.SpawnState.class)
 public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelRuntime.SpawnStateBridge {
+
+    @Shadow
+    @Final
+    private int spawnableChunkCount;
 
     @Shadow
     @Final
@@ -30,6 +41,16 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
     @Shadow
     @Final
     private PotentialCalculator spawnPotential;
+
+    @Shadow
+    @Final
+    private LocalMobCapCalculator localMobCapCalculator;
+
+    @Unique
+    private AtomicIntegerArray prts$catCounts;
+
+    @Unique
+    private Set<EntityType<?>> prts$spawnCostTypes;
 
     @Override
     public Object2IntOpenHashMap<MobCategory> prts$mobCategoryCounts() {
@@ -41,15 +62,42 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
         return this.spawnPotential;
     }
 
+    @Override
+    public void prts$prepareParallelReads(Set<EntityType<?>> spawnCostTypes) {
+        this.prts$spawnCostTypes = spawnCostTypes;
+        MobCategory[] cats = MobCategory.values();
+        AtomicIntegerArray arr = new AtomicIntegerArray(cats.length);
+        for (int i = 0; i < cats.length; i++) {
+            arr.set(i, this.mobCategoryCounts.getInt(cats[i]));
+        }
+        this.prts$catCounts = arr;
+    }
+
+    @Override
+    public boolean prts$canSpawnCategoryParallel(MobCategory classification, ChunkPos pos, int limit) {
+        int cap = limit * this.spawnableChunkCount / 289;
+        AtomicIntegerArray counts = this.prts$catCounts;
+        if (counts != null) {
+            if (counts.get(classification.ordinal()) >= cap) {
+                return false;
+            }
+            if ((Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge) {
+                return bridge.prts$canSpawnParallel(classification, pos);
+            }
+        }
+        synchronized (this) {
+            return this.mobCategoryCounts.getInt(classification) >= cap ? false
+                : this.localMobCapCalculator.canSpawn(classification, pos);
+        }
+    }
+
     @WrapMethod(method = "canSpawnForCategory(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/world/level/ChunkPos;)Z")
     private boolean prts$syncCanSpawnForCategory(MobCategory category, ChunkPos pos,
                                                  Operation<Boolean> original) {
         if (!NaturalSpawnerParallelRuntime.isWorkerActive()) {
             return original.call(category, pos);
         }
-        synchronized (this) {
-            return original.call(category, pos);
-        }
+        return prts$canSpawnCategoryParallel(category, pos, category.getMaxInstancesPerChunk());
     }
 
     @WrapMethod(method = "canSpawn(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/chunk/ChunkAccess;)Z")
@@ -58,8 +106,19 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
         if (!NaturalSpawnerParallelRuntime.isWorkerActive()) {
             return original.call(type, pos, chunk);
         }
-        synchronized (this) {
-            return original.call(type, pos, chunk);
+        Set<EntityType<?>> costTypes = this.prts$spawnCostTypes;
+        if (costTypes != null && !costTypes.contains(type)) {
+            return true;
+        }
+        MobSpawnSettings.MobSpawnCost cost = chunk.getNoiseBiome(
+            QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()))
+            .value().getMobSettings().getMobSpawnCost(type);
+        if (cost == null) {
+            return true;
+        }
+        double charge = cost.charge();
+        synchronized (this.spawnPotential) {
+            return this.spawnPotential.getPotentialEnergyChange(pos, charge) <= cost.energyBudget();
         }
     }
 
@@ -69,8 +128,38 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
             original.call(mob, chunk);
             return;
         }
-        synchronized (this) {
-            original.call(mob, chunk);
+        EntityType<?> type = mob.getType();
+        BlockPos pos = mob.blockPosition();
+        double charge = 0.0D;
+        Set<EntityType<?>> costTypes = this.prts$spawnCostTypes;
+        if (costTypes == null || costTypes.contains(type)) {
+            MobSpawnSettings.MobSpawnCost cost = chunk.getNoiseBiome(
+                QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()))
+                .value().getMobSettings().getMobSpawnCost(type);
+            if (cost != null) {
+                charge = cost.charge();
+            }
+        }
+        if (charge != 0.0D) {
+            synchronized (this.spawnPotential) {
+                this.spawnPotential.addCharge(pos, charge);
+            }
+        }
+        MobCategory cat = type.getCategory();
+        AtomicIntegerArray counts = this.prts$catCounts;
+        if (counts != null) {
+            counts.incrementAndGet(cat.ordinal());
+        }
+        synchronized (this.mobCategoryCounts) {
+            this.mobCategoryCounts.addTo(cat, 1);
+        }
+        ChunkPos chunkPos = new ChunkPos(pos);
+        if ((Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge) {
+            bridge.prts$addMobParallel(chunkPos, cat);
+        } else {
+            synchronized (this) {
+                this.localMobCapCalculator.addMob(chunkPos, cat);
+            }
         }
     }
 }

@@ -75,6 +75,11 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     }
 
     @Shadow
+    private int getPlayerViewDistance(ServerPlayer player) {
+        throw new AssertionError();
+    }
+
+    @Shadow
     abstract boolean anyPlayerCloseEnoughForSpawning(ChunkPos pos);
 
     @Override
@@ -122,6 +127,9 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     @Unique
     private final ConcurrentLinkedQueue<ChunkHolder> prts$dirtyBroadcastHolders =
         new ConcurrentLinkedQueue<>();
+
+    @Unique
+    private volatile Runnable prts$pendingSerialTrackingFlush;
 
     @Override
     public void prts$enqueueDirtyHolder(ChunkHolder holder) {
@@ -251,7 +259,7 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             return null;
         }
         for (ServerPlayer player : this.playerMap.getAllPlayers()) {
-            this.updateChunkTracking(player);
+            this.prts$updateChunkTrackingIfMoved(player);
         }
         Object[] trackers = this.entityMap instanceof ConcurrentInt2ObjectMap<ChunkMap.TrackedEntity> cm
             ? cm.snapshotArray()
@@ -289,9 +297,18 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             movedBx[m] = movedArr[m].getBlockX();
             movedBz[m] = movedArr[m].getBlockZ();
         }
+        this.prts$pendingSerialTrackingFlush = null;
         WorkerPool.GenericHandle handle = pool.submitGeneric(
-            ignored -> this.prts$runTrackingPass(pool, trackers, allPlayers, viewDist,
-                movedCount, movedArr, movedBx, movedBz),
+            ignored -> {
+                ConcurrentLinkedQueue<ChunkMap.TrackedEntity> deferred =
+                    this.prts$runParallelTrackingStage(pool, trackers, viewDist,
+                        movedCount, movedArr, movedBx, movedBz);
+                if (!deferred.isEmpty()) {
+                    this.prts$pendingSerialTrackingFlush = () ->
+                        this.prts$flushSerialDeferredTracking(deferred, allPlayers, viewDist,
+                            movedCount, movedArr, movedBx, movedBz);
+                }
+            },
             new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
                 @Override
                 public boolean cancelled() {
@@ -306,10 +323,19 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
         return handle == null ? null : handle.future();
     }
 
+    @Override
+    public void prts$finishParallelTracking() {
+        Runnable flush = this.prts$pendingSerialTrackingFlush;
+        if (flush != null) {
+            this.prts$pendingSerialTrackingFlush = null;
+            flush.run();
+        }
+    }
+
     @Unique
-    private void prts$runTrackingPass(WorkerPool pool, Object[] trackers, List<ServerPlayer> allPlayers,
-                                      int viewDist, int movedCount, ServerPlayer[] movedArr,
-                                      int[] movedBx, int[] movedBz) {
+    private ConcurrentLinkedQueue<ChunkMap.TrackedEntity> prts$runParallelTrackingStage(
+            WorkerPool pool, Object[] trackers, int viewDist, int movedCount,
+            ServerPlayer[] movedArr, int[] movedBx, int[] movedBz) {
         int count = trackers.length;
         int viewBlocks = Math.max(2, viewDist) * 16;
         int checkRange = viewBlocks + 32;
@@ -395,7 +421,16 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                 }
             }
         });
+        return serialDeferred;
+    }
 
+    @Unique
+    private void prts$flushSerialDeferredTracking(
+            ConcurrentLinkedQueue<ChunkMap.TrackedEntity> serialDeferred, List<ServerPlayer> allPlayers,
+            int viewDist, int movedCount, ServerPlayer[] movedArr, int[] movedBx, int[] movedBz) {
+        int viewBlocks = Math.max(2, viewDist) * 16;
+        int checkRange = viewBlocks + 32;
+        net.minecraft.server.level.DistanceManager distanceMgr = this.getDistanceManager();
         for (ChunkMap.TrackedEntity tracker : serialDeferred) {
             if (!((Object) tracker instanceof SpatialTrackerGrid.TrackedEntityBridge bridge)) {
                 continue;
@@ -450,7 +485,7 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             return;
         }
         for (ServerPlayer player : this.playerMap.getAllPlayers()) {
-            this.updateChunkTracking(player);
+            this.prts$updateChunkTrackingIfMoved(player);
         }
         Object[] trackers = this.entityMap instanceof ConcurrentInt2ObjectMap<ChunkMap.TrackedEntity> cm
             ? cm.snapshotArray()
@@ -488,17 +523,45 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             movedBx[m] = movedArr[m].getBlockX();
             movedBz[m] = movedArr[m].getBlockZ();
         }
-        this.prts$runTrackingPass(pool, trackers, allPlayers, viewDist,
-            movedCount, movedArr, movedBx, movedBz);
+        ConcurrentLinkedQueue<ChunkMap.TrackedEntity> deferred =
+            this.prts$runParallelTrackingStage(pool, trackers, viewDist,
+                movedCount, movedArr, movedBx, movedBz);
+        if (!deferred.isEmpty()) {
+            this.prts$flushSerialDeferredTracking(deferred, allPlayers, viewDist,
+                movedCount, movedArr, movedBx, movedBz);
+        }
         ci.cancel();
     }
 
+    @Unique
+    private void prts$updateChunkTrackingIfMoved(ServerPlayer player) {
+        net.minecraft.server.level.ChunkTrackingView view = player.getChunkTrackingView();
+        if (view instanceof net.minecraft.server.level.ChunkTrackingView.Positioned pos
+            && pos.center().x == (player.getBlockX() >> 4)
+            && pos.center().z == (player.getBlockZ() >> 4)
+            && pos.viewDistance() == this.getPlayerViewDistance(player)) {
+            return;
+        }
+        this.updateChunkTracking(player);
+    }
+
     // Defer ChunkMap.move(ServerPlayer) from player-region workers to post-wave server-thread flush
-    // so TrackedEntity.seenBy and DistanceManager never race while keeping exact vanilla visibility.
+    // on section crossings; intra-section micro-moves only mark the spatial grid for parallel tick.
     @Inject(method = "move(Lnet/minecraft/server/level/ServerPlayer;)V", at = @At("HEAD"), cancellable = true)
     private void prts$deferWorkerChunkMapMove(ServerPlayer player, CallbackInfo ci) {
         if (!io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isWorkerActive()) {
             return;
+        }
+        if (KernelSettings.entityParallel() && this.entityMap.size() >= 256) {
+            SectionPos last = player.getLastSectionPos();
+            if (last != null
+                && (player.getBlockX() >> 4) == last.x()
+                && (player.getBlockY() >> 4) == last.y()
+                && (player.getBlockZ() >> 4) == last.z()) {
+                this.prts$trackerGrid.markPlayerMoved(player);
+                ci.cancel();
+                return;
+            }
         }
         ChunkMap self = (ChunkMap) (Object) this;
         if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects.deferBroadcast(() -> {

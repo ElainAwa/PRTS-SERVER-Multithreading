@@ -97,6 +97,8 @@ public final class MultiWorldTickRuntime {
         WorkerPool.installHostWaitPump(() -> {
             OwnerReadDemand.service();
             OwnerHostEventDispatch.service();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .drainWorkerSupportQueueIfHost();
         });
     }
 

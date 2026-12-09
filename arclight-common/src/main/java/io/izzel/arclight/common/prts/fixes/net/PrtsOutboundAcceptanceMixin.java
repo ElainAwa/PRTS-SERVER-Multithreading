@@ -3,6 +3,8 @@ package io.izzel.arclight.common.prts.fixes.net;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.net.OutboundAcceptance;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -12,17 +14,52 @@ import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
+import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundSoundPacket;
+import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Acceptance at the two real write calls inside doSendPacket. FORWARD calls the original write
- * once with its own future, a deferred request returns a same-loop placeholder that the real future
- * completes once while the original listener stays owned by doSendPacket, and a refused request
- * returns a failed future so that same listener runs once. Off unless the product property is set. */
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Acceptance at the two real write calls inside doSendPacket, plus per-tick coalesced Netty
+ * flush for high-frequency play-phase entity/block broadcast packets when entityParallel is on. */
 @Mixin(Connection.class)
-public abstract class PrtsOutboundAcceptanceMixin {
+public abstract class PrtsOutboundAcceptanceMixin implements PlayerRegionParallelRuntime.CoalescedFlushBridge {
+
+    @Unique
+    private final AtomicBoolean prts$flushDirty = new AtomicBoolean();
+
+    @Override
+    public boolean prts$consumeFlushDirty() {
+        return this.prts$flushDirty.getAndSet(false);
+    }
+
+    @Unique
+    private static boolean prts$isCoalesceableBroadcast(Object message) {
+        return message instanceof ClientboundMoveEntityPacket
+            || message instanceof ClientboundRotateHeadPacket
+            || message instanceof ClientboundSetEntityDataPacket
+            || message instanceof ClientboundSetEntityMotionPacket
+            || message instanceof ClientboundTeleportEntityPacket
+            || message instanceof ClientboundAnimatePacket
+            || message instanceof ClientboundBlockUpdatePacket
+            || message instanceof ClientboundSectionBlocksUpdatePacket
+            || message instanceof ClientboundBlockDestructionPacket
+            || message instanceof ClientboundSoundPacket
+            || message instanceof ClientboundSoundEntityPacket;
+    }
 
     @WrapOperation(method = "doSendPacket",
         at = @At(value = "INVOKE", target =
@@ -35,6 +72,17 @@ public abstract class PrtsOutboundAcceptanceMixin {
         at = @At(value = "INVOKE", target =
             "Lio/netty/channel/Channel;writeAndFlush(Ljava/lang/Object;)Lio/netty/channel/ChannelFuture;"))
     private ChannelFuture prts$writeAndFlush(Channel instance, Object message, Operation<ChannelFuture> original) {
+        if (!OutboundAcceptance.enabled() && KernelSettings.entityParallel()
+            && prts$isCoalesceableBroadcast(message)
+            && instance != null && instance.isActive()) {
+            if (!this.prts$flushDirty.get()) {
+                this.prts$flushDirty.set(true);
+            }
+            return instance.write(message);
+        }
+        if (this.prts$flushDirty.get()) {
+            this.prts$flushDirty.set(false);
+        }
         return prts$accept(instance, message, true, original);
     }
 
@@ -64,16 +112,19 @@ public abstract class PrtsOutboundAcceptanceMixin {
 
     @Inject(method = "flushChannel", at = @At("HEAD"))
     private void prts$flushQueued(CallbackInfo ci) {
+        this.prts$flushDirty.lazySet(false);
         OutboundAcceptance.flushQueued(this);
     }
 
     @Inject(method = "disconnect(Lnet/minecraft/network/DisconnectionDetails;)V", at = @At("HEAD"))
     private void prts$dropOnDisconnect(DisconnectionDetails details, CallbackInfo ci) {
+        this.prts$flushDirty.lazySet(false);
         OutboundAcceptance.drop(this);
     }
 
     @Inject(method = "channelInactive", at = @At("HEAD"))
     private void prts$dropOnInactive(CallbackInfo ci) {
+        this.prts$flushDirty.lazySet(false);
         OutboundAcceptance.drop(this);
     }
 
