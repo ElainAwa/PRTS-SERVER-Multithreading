@@ -59,50 +59,40 @@ public interface PaperWorldChunkApiMixin {
     }
 
     default void getChunkAtAsync(Location location, Consumer<? super Chunk> callback) {
-        this.getChunkAtAsync(chunkX(location), chunkZ(location), true, callback);
+        this.getChunkAtAsync(PaperChunkCoordinates.chunkX(location), PaperChunkCoordinates.chunkZ(location), true,
+                callback);
     }
 
     default void getChunkAtAsync(Location location, boolean generate, Consumer<? super Chunk> callback) {
-        this.getChunkAtAsync(chunkX(location), chunkZ(location), generate, callback);
+        this.getChunkAtAsync(PaperChunkCoordinates.chunkX(location), PaperChunkCoordinates.chunkZ(location), generate,
+                callback);
     }
 
     default void getChunkAtAsync(Block block, Consumer<? super Chunk> callback) {
-        this.getChunkAtAsync(chunkX(block), chunkZ(block), true, callback);
+        this.getChunkAtAsync(PaperChunkCoordinates.chunkX(block), PaperChunkCoordinates.chunkZ(block), true, callback);
     }
 
     default void getChunkAtAsync(Block block, boolean generate, Consumer<? super Chunk> callback) {
-        this.getChunkAtAsync(chunkX(block), chunkZ(block), generate, callback);
+        this.getChunkAtAsync(PaperChunkCoordinates.chunkX(block), PaperChunkCoordinates.chunkZ(block), generate,
+                callback);
     }
 
     default CompletableFuture<Chunk> getChunkAtAsync(Location location) {
-        return this.getChunkAtAsync(chunkX(location), chunkZ(location), true);
+        return this.getChunkAtAsync(PaperChunkCoordinates.chunkX(location), PaperChunkCoordinates.chunkZ(location),
+                true);
     }
 
     default CompletableFuture<Chunk> getChunkAtAsync(Location location, boolean generate) {
-        return this.getChunkAtAsync(chunkX(location), chunkZ(location), generate);
+        return this.getChunkAtAsync(PaperChunkCoordinates.chunkX(location), PaperChunkCoordinates.chunkZ(location),
+                generate);
     }
 
     default CompletableFuture<Chunk> getChunkAtAsync(Block block) {
-        return this.getChunkAtAsync(chunkX(block), chunkZ(block), true);
+        return this.getChunkAtAsync(PaperChunkCoordinates.chunkX(block), PaperChunkCoordinates.chunkZ(block), true);
     }
 
     default CompletableFuture<Chunk> getChunkAtAsync(Block block, boolean generate) {
-        return this.getChunkAtAsync(chunkX(block), chunkZ(block), generate);
+        return this.getChunkAtAsync(PaperChunkCoordinates.chunkX(block), PaperChunkCoordinates.chunkZ(block), generate);
     }
 
-    private static int chunkX(Location location) {
-        return (int) Math.floor(location.getX()) >> 4;
-    }
-
-    private static int chunkZ(Location location) {
-        return (int) Math.floor(location.getZ()) >> 4;
-    }
-
-    private static int chunkX(Block block) {
-        return block.getX() >> 4;
-    }
-
-    private static int chunkZ(Block block) {
-        return block.getZ() >> 4;
-    }
 }
