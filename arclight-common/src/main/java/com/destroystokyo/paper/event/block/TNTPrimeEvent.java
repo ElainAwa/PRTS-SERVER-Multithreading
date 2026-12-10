@@ -27,12 +27,14 @@ public class TNTPrimeEvent extends org.bukkit.event.block.BlockEvent implements 
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
+    private static final org.bukkit.event.HandlerList HANDLERS = new org.bukkit.event.HandlerList();
+
     public org.bukkit.event.HandlerList getHandlers() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return HANDLERS;
     }
 
     public static org.bukkit.event.HandlerList getHandlerList() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return HANDLERS;
     }
 
     public enum PrimeReason {
