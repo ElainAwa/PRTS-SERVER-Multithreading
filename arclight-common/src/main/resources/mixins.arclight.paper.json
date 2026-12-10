@@ -10,9 +10,8 @@
     "defaultRequire": 1
   },
   "mixins": [
-    "PaperJoinMessageMixin",
-    "PaperPlayerProfileApiMixin",
-    "PaperPluginLoadMixin",
-    "PaperWorldChunkApiMixin"
+    "api/PaperChunkApiMixin",
+    "api/PaperRegionAccessorApiMixin",
+    "api/PaperWorldApiMixin"
   ]
 }
