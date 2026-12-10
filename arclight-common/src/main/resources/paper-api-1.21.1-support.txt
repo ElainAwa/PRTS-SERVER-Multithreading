@@ -7,7 +7,7 @@ SUPPORTED
 
 PARTIAL
 - Paper-only types: public javap matched paper-api 1.21.1. Package-private anonymous classes were not part of that comparison. Methods with no server behavior throw UnsupportedOperationException("UNSUPPORTED").
-- Extra instance methods on existing Bukkit types: added on the server types and throw UNSUPPORTED, except the async chunk lookups, the read-only player profile, and join-message rendering, which keep their current behavior.
+- Extra instance methods on existing Bukkit types: added on the server types and throw UNSUPPORTED, except async chunk lookups, the read-only player profile, join-message rendering, and the Server methods that share the Bukkit static readout below.
 - Events: a plugin can register a listener because each paper event has its own handler list. The server does not construct or fire those events. Cancelling one still throws. Chat still uses one renderer pass for the speaker.
 - Chunks: the two integer async lookups are implemented. The other async overloads throw.
 - Profiles: reads are available. Writes are refused.
@@ -15,9 +15,10 @@ PARTIAL
 - Datapack source names are real. Refresh and enable stay abstract.
 - Feature-flag lookup throws when no flag provider is installed.
 - Items: paper component methods throw unless the method was already part of Bukkit. They do not invent component data.
+- Bukkit static methods: the class loader adds paper's 55 static methods to org.bukkit.Bukkit. TPS, the current tick, stopping, the command map, world lookup by key, the motd, the shutdown message, the Minecraft version, component broadcasts, component inventory titles, and the three read-only profile constructors read data the server already has. The matching Server methods call the same readout. The other 39 still throw, including the plugins folder, the version message, and the exact profile constructor.
 
 NOT_SUPPORTED
-- 76 public static methods and 71 public constructors that paper adds to existing Bukkit types. Mixin cannot add them, so those calls do not resolve.
+- 21 public static methods on types other than org.bukkit.Bukkit, and 71 public constructors, that paper adds to existing Bukkit types. Mixin cannot add them, so those calls do not resolve.
 - Folia region schedulers. The types exist and their calls throw.
 - Timings. The types exist and their calls throw. No timer runs.
 - Paper brigadier commands. The types exist and their calls throw.
