@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package com.destroystokyo.paper.event.entity;
+
+/**
+ * Signature of the 1.21.1 paper type. Calls with no server behavior are unsupported.
+ */
+public class EnderDragonFlameEvent extends org.bukkit.event.entity.EntityEvent implements org.bukkit.event.Cancellable {
+
+    public EnderDragonFlameEvent(org.bukkit.entity.EnderDragon arg0, org.bukkit.entity.AreaEffectCloud arg1) {
+        super((org.bukkit.entity.Entity) null);
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public org.bukkit.entity.EnderDragon getEntity() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public org.bukkit.entity.AreaEffectCloud getAreaEffectCloud() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public boolean isCancelled() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public void setCancelled(boolean arg0) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public org.bukkit.event.HandlerList getHandlers() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public static org.bukkit.event.HandlerList getHandlerList() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+}
