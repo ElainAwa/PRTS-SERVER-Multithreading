@@ -37,6 +37,7 @@ public class ArclightImplementer extends GameTransformer {
         this.implementers.put("enum", new EnumDefinalizer());
         this.implementers.put("paperBukkit", new PaperBukkitStaticsImplementer());
         this.implementers.put("paperTypes", new PaperTypeStaticsImplementer());
+        this.implementers.put("paperConstructors", new PaperConstructorImplementer());
         boolean logger = detectTransformLogger();
         if (logger) {
             this.implementers.put("logger", new LoggerTransformer());
