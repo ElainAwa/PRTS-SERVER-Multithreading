@@ -157,6 +157,16 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
         return this.hasStopped();
     }
 
+    @Override
+    public double[] bridge$recentTps() {
+        return this.recentTps.clone();
+    }
+
+    @Override
+    public int bridge$currentTick() {
+        return currentTick;
+    }
+
     @Inject(method = "<init>", at = @At("RETURN"))
     public void arclight$loadOptions(Thread p_236723_, LevelStorageSource.LevelStorageAccess p_236724_, PackRepository p_236725_, WorldStem worldStem, Proxy p_236727_, DataFixer p_236728_, Services p_236729_, ChunkProgressListenerFactory p_236730_, CallbackInfo ci) {
         String[] arguments = ManagementFactory.getRuntimeMXBean().getInputArguments().toArray(new String[0]);

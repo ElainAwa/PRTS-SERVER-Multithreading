@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.mixin.paper.api;
 
+import io.izzel.arclight.common.paper.PaperBukkitStatics;
 import org.spongepowered.asm.mixin.Mixin;
 
 // Paper methods on org.bukkit.Server.
@@ -13,7 +14,7 @@ public interface PaperServerApiMixin {
     }
 
     public default java.lang.String getMinecraftVersion() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.getMinecraftVersion();
     }
 
     public default void broadcast(net.md_5.bungee.api.chat.BaseComponent arg0) {
@@ -33,11 +34,11 @@ public interface PaperServerApiMixin {
     }
 
     public default org.bukkit.World getWorld(org.bukkit.NamespacedKey arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.getWorld(arg0);
     }
 
     public default org.bukkit.World getWorld(net.kyori.adventure.key.Key arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.getWorld(arg0);
     }
 
     public default org.bukkit.inventory.ItemStack createExplorerMap(
@@ -67,11 +68,11 @@ public interface PaperServerApiMixin {
     }
 
     public default int broadcast(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.broadcast(arg0);
     }
 
     public default int broadcast(net.kyori.adventure.text.Component arg0, java.lang.String arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.broadcast(arg0, arg1);
     }
 
     public default org.bukkit.OfflinePlayer getOfflinePlayerIfCached(java.lang.String arg0) {
@@ -89,12 +90,12 @@ public interface PaperServerApiMixin {
 
     public default org.bukkit.inventory.Inventory createInventory(
             org.bukkit.inventory.InventoryHolder arg0, org.bukkit.event.inventory.InventoryType arg1, net.kyori.adventure.text.Component arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.createInventory(arg0, arg1, arg2);
     }
 
     public default org.bukkit.inventory.Inventory createInventory(
             org.bukkit.inventory.InventoryHolder arg0, int arg1, net.kyori.adventure.text.Component arg2) throws java.lang.IllegalArgumentException {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.createInventory(arg0, arg1, arg2);
     }
 
     public default org.bukkit.inventory.Merchant createMerchant(net.kyori.adventure.text.Component arg0) {
@@ -102,7 +103,7 @@ public interface PaperServerApiMixin {
     }
 
     public default net.kyori.adventure.text.Component motd() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.motd();
     }
 
     public default void motd(net.kyori.adventure.text.Component arg0) {
@@ -110,11 +111,11 @@ public interface PaperServerApiMixin {
     }
 
     public default net.kyori.adventure.text.Component shutdownMessage() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.shutdownMessage();
     }
 
     public default double[] getTPS() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.getTPS();
     }
 
     public default long[] getTickTimes() {
@@ -126,7 +127,7 @@ public interface PaperServerApiMixin {
     }
 
     public default org.bukkit.command.CommandMap getCommandMap() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.getCommandMap();
     }
 
     public default void reloadPermissions() {
@@ -150,16 +151,16 @@ public interface PaperServerApiMixin {
     }
 
     public default com.destroystokyo.paper.profile.PlayerProfile createProfile(java.util.UUID arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.createProfile(arg0);
     }
 
     public default com.destroystokyo.paper.profile.PlayerProfile createProfile(java.lang.String arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.createProfile(arg0);
     }
 
     public default com.destroystokyo.paper.profile.PlayerProfile createProfile(
             java.util.UUID arg0, java.lang.String arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.createProfile(arg0, arg1);
     }
 
     public default com.destroystokyo.paper.profile.PlayerProfile createProfileExact(
@@ -168,11 +169,11 @@ public interface PaperServerApiMixin {
     }
 
     public default int getCurrentTick() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.getCurrentTick();
     }
 
     public default boolean isStopping() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBukkitStatics.isStopping();
     }
 
     public default com.destroystokyo.paper.entity.ai.MobGoals getMobGoals() {
