@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.boot.asm;
 
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -488,6 +490,182 @@ public class PaperConstructorImplementer implements Implementer {
             "ALOAD 0",
             "ALOAD 1",
             "INVOKESPECIAL org/bukkit/event/weather/WeatherEvent.<init> (Lorg/bukkit/World;)V"),
+        added("org/bukkit/Vibration",
+            "(Lorg/bukkit/Vibration$Destination;I)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/WorldCreator",
+            "(Ljava/lang/String;Lorg/bukkit/NamespacedKey;)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/WorldCreator",
+            "(Lorg/bukkit/NamespacedKey;)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 1",
+            "INVOKEVIRTUAL org/bukkit/NamespacedKey.getKey ()Ljava/lang/String;",
+            "ALOAD 1",
+            "INVOKESPECIAL org/bukkit/WorldCreator.<init> (Ljava/lang/String;Lorg/bukkit/NamespacedKey;)V"),
+        added("org/bukkit/attribute/AttributeModifier",
+            "(Lorg/bukkit/NamespacedKey;DLorg/bukkit/attribute/AttributeModifier$Operation;)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 1",
+            "DLOAD 2",
+            "ALOAD 4",
+            "GETSTATIC org/bukkit/inventory/EquipmentSlotGroup.ANY Lorg/bukkit/inventory/EquipmentSlotGroup;",
+            "INVOKESPECIAL org/bukkit/attribute/AttributeModifier.<init> (Lorg/bukkit/NamespacedKey;"
+            + "DLorg/bukkit/attribute/AttributeModifier$Operation;Lorg/bukkit/inventory/EquipmentSlotGroup;)V"),
+        added("org/bukkit/command/SimpleCommandMap",
+            "(Lorg/bukkit/Server;Ljava/util/Map;)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/inventory/MerchantRecipe",
+            "(Lorg/bukkit/inventory/ItemStack;IIZIFZ)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 1",
+            "ILOAD 2",
+            "ILOAD 3",
+            "ILOAD 4",
+            "ILOAD 5",
+            "FLOAD 6",
+            "ICONST_0",
+            "ICONST_0",
+            "ILOAD 7",
+            "INVOKESPECIAL org/bukkit/inventory/MerchantRecipe.<init> (Lorg/bukkit/inventory/ItemStack;IIZIFIIZ)V"),
+        added("org/bukkit/inventory/MerchantRecipe",
+            "(Lorg/bukkit/inventory/ItemStack;IIZIFIIZ)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/inventory/MerchantRecipe",
+            "(Lorg/bukkit/inventory/MerchantRecipe;)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.result Lorg/bukkit/inventory/ItemStack;",
+            "INVOKEVIRTUAL org/bukkit/inventory/ItemStack.clone ()Lorg/bukkit/inventory/ItemStack;",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.uses I",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.maxUses I",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.experienceReward Z",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.villagerExperience I",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.priceMultiplier F",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.demand I",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.specialPrice I",
+            "ALOAD 1",
+            "GETFIELD org/bukkit/inventory/MerchantRecipe.ignoreDiscounts Z",
+            "INVOKESPECIAL org/bukkit/inventory/MerchantRecipe.<init> (Lorg/bukkit/inventory/ItemStack;IIZIFIIZ)V"),
+        added("org/bukkit/inventory/SmithingRecipe",
+            "(Lorg/bukkit/NamespacedKey;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/RecipeChoice;"
+            + "Lorg/bukkit/inventory/RecipeChoice;Z)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/inventory/SmithingTransformRecipe",
+            "(Lorg/bukkit/NamespacedKey;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/RecipeChoice;"
+            + "Lorg/bukkit/inventory/RecipeChoice;Lorg/bukkit/inventory/RecipeChoice;Z)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 1",
+            "ALOAD 2",
+            "ALOAD 4",
+            "ALOAD 5",
+            "ILOAD 6",
+            "INVOKESPECIAL org/bukkit/inventory/SmithingRecipe.<init> (Lorg/bukkit/NamespacedKey;"
+            + "Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/RecipeChoice;"
+            + "Lorg/bukkit/inventory/RecipeChoice;Z)V"),
+        added("org/bukkit/inventory/SmithingTrimRecipe",
+            "(Lorg/bukkit/NamespacedKey;Lorg/bukkit/inventory/RecipeChoice;Lorg/bukkit/inventory/RecipeChoice;"
+            + "Lorg/bukkit/inventory/RecipeChoice;Z)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 1",
+            "NEW org/bukkit/inventory/ItemStack",
+            "DUP",
+            "GETSTATIC org/bukkit/Material.AIR Lorg/bukkit/Material;",
+            "INVOKESPECIAL org/bukkit/inventory/ItemStack.<init> (Lorg/bukkit/Material;)V",
+            "ALOAD 3",
+            "ALOAD 4",
+            "ILOAD 5",
+            "INVOKESPECIAL org/bukkit/inventory/SmithingRecipe.<init> (Lorg/bukkit/NamespacedKey;"
+            + "Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/RecipeChoice;"
+            + "Lorg/bukkit/inventory/RecipeChoice;Z)V"),
+        added("org/bukkit/map/MapCursor",
+            "(BBBBZLnet/kyori/adventure/text/Component;)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/map/MapCursor",
+            "(BBBLorg/bukkit/map/MapCursor$Type;ZLnet/kyori/adventure/text/Component;)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/plugin/PluginDescriptionFile",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;"
+            + "Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;"
+            + "Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;"
+            + "Lorg/bukkit/plugin/PluginLoadOrder;Ljava/util/List;Lorg/bukkit/permissions/PermissionDefault;"
+            + "Ljava/util/Set;Ljava/lang/String;Ljava/util/List;)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+        added("org/bukkit/plugin/UnknownDependencyException",
+            "(Ljava/util/Collection;Ljava/lang/String;)V",
+            false,
+            "ALOAD 0",
+            "LDC \", \"",
+            "ALOAD 1",
+            "INVOKESTATIC java/lang/String.join (Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
+            "ALOAD 2",
+            "INVOKEDYNAMIC makeConcatWithConstants (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+            + " Unknown/missing dependency plugins: [\u0001]. Please download and install these plugins to "
+            + "run '\u0001'.",
+            "INVOKESPECIAL org/bukkit/plugin/UnknownDependencyException.<init> (Ljava/lang/String;)V"),
+        added("org/bukkit/plugin/java/PluginClassLoader",
+            "(Ljava/lang/ClassLoader;Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/io/File;Ljava/io/File;"
+            + "Ljava/lang/ClassLoader;Ljava/util/jar/JarFile;"
+            + "Lio/papermc/paper/plugin/provider/entrypoint/DependencyContext;)V",
+            false,
+            "ALOAD 0",
+            "ALOAD 4",
+            "INVOKEVIRTUAL java/io/File.getName ()Ljava/lang/String;",
+            "ICONST_1",
+            "ANEWARRAY java/net/URL",
+            "DUP",
+            "ICONST_0",
+            "ALOAD 4",
+            "INVOKEVIRTUAL java/io/File.toURI ()Ljava/net/URI;",
+            "INVOKEVIRTUAL java/net/URI.toURL ()Ljava/net/URL;",
+            "AASTORE",
+            "ALOAD 1",
+            "INVOKESPECIAL java/net/URLClassLoader.<init> (Ljava/lang/String;[Ljava/net/URL;Ljava/lang/ClassLoader;)V"),
+        added("org/bukkit/plugin/messaging/ChannelNameTooLongException",
+            "(ILjava/lang/String;)V",
+            false,
+            "ALOAD 0",
+            "GETSTATIC org/bukkit/plugin/messaging/Messenger.MAX_CHANNEL_SIZE I",
+            "ILOAD 1",
+            "ALOAD 2",
+            "INVOKEDYNAMIC makeConcatWithConstants (IILjava/lang/String;)Ljava/lang/String;"
+            + " Attempted to send a Plugin Message to a channel that was too large. The maximum length a channel "
+            + "may be is \u0001 chars (attempted \u0001 - '\u0001.",
+            "INVOKESPECIAL java/lang/RuntimeException.<init> (Ljava/lang/String;)V"),
+        added("org/bukkit/potion/PotionEffect",
+            "(Lorg/bukkit/potion/PotionEffectType;IIZZZLorg/bukkit/potion/PotionEffect;)V",
+            false,
+            "ALOAD 0",
+            "INVOKESPECIAL java/lang/Object.<init> ()V"),
     };
 
     @Override
@@ -574,6 +752,17 @@ public class PaperConstructorImplementer implements Implementer {
             code.add(new TypeInsnNode(Opcodes.CHECKCAST, step.substring(10)));
             return stack;
         }
+        if (step.startsWith("ANEWARRAY ")) {
+            code.add(new TypeInsnNode(Opcodes.ANEWARRAY, step.substring(10)));
+            return stack;
+        }
+        if (step.equals("AASTORE")) {
+            code.add(new InsnNode(Opcodes.AASTORE));
+            return stack - 3;
+        }
+        if (step.startsWith("INVOKEDYNAMIC ")) {
+            return emitConcat(code, step.substring("INVOKEDYNAMIC ".length()), stack);
+        }
         if (step.startsWith("LDC ")) {
             code.add(new LdcInsnNode(unquote(step.substring(4))));
             return stack + 1;
@@ -597,6 +786,25 @@ public class PaperConstructorImplementer implements Implementer {
             return stack - popped + Type.getReturnType(member.descriptor).getSize();
         }
         throw new IllegalArgumentException(step);
+    }
+
+    private static int emitConcat(InsnList code, String body, int stack) {
+        int space = body.indexOf(' ');
+        String name = body.substring(0, space);
+        String rest = body.substring(space + 1);
+        int descEnd = rest.indexOf(' ');
+        String descriptor = rest.substring(0, descEnd);
+        String recipe = rest.substring(descEnd + 1);
+        code.add(new InvokeDynamicInsnNode(name, descriptor, new Handle(Opcodes.H_INVOKESTATIC,
+            "java/lang/invoke/StringConcatFactory", "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                + "Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+            false), recipe));
+        int popped = 0;
+        for (Type argument : Type.getArgumentTypes(descriptor)) {
+            popped += argument.getSize();
+        }
+        return stack - popped + Type.getReturnType(descriptor).getSize();
     }
 
     private static String unquote(String value) {
