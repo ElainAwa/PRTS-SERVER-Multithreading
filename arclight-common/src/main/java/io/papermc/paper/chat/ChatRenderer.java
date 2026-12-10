@@ -24,4 +24,7 @@ public interface ChatRenderer {
 
         Component render(Player source, Component sourceDisplayName, Component message);
     }
+
+    interface Default extends ChatRenderer, ViewerUnaware {
+    }
 }

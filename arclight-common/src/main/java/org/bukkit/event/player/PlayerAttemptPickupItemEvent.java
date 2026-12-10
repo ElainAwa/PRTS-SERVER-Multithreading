@@ -53,16 +53,6 @@ public class PlayerAttemptPickupItemEvent extends PlayerEvent implements Cancell
     }
 
     /**
-     * Returns the handler list of this event.
-     *
-     * @return the static handler list
-     */
-    @NotNull
-    public static HandlerList getHandlerList() {
-        return HANDLERS;
-    }
-
-    /**
      * Returns the item the player attempted to pick up.
      *
      * @return the item on the ground
@@ -82,21 +72,21 @@ public class PlayerAttemptPickupItemEvent extends PlayerEvent implements Cancell
     }
 
     /**
-     * Returns whether the pickup animation reaches the player when this event prevents the pickup.
-     *
-     * @return {@code true} when the item flies at the player
-     */
-    public boolean getFlyAtPlayer() {
-        return this.flyAtPlayer;
-    }
-
-    /**
      * Sets whether the pickup animation reaches the player when this event prevents the pickup.
      *
      * @param flyAtPlayer {@code true} when the item should fly at the player
      */
     public void setFlyAtPlayer(boolean flyAtPlayer) {
         this.flyAtPlayer = flyAtPlayer;
+    }
+
+    /**
+     * Returns whether the pickup animation reaches the player when this event prevents the pickup.
+     *
+     * @return {@code true} when the item flies at the player
+     */
+    public boolean getFlyAtPlayer() {
+        return this.flyAtPlayer;
     }
 
     @Override
@@ -113,6 +103,16 @@ public class PlayerAttemptPickupItemEvent extends PlayerEvent implements Cancell
     @NotNull
     @Override
     public HandlerList getHandlers() {
+        return HANDLERS;
+    }
+
+    /**
+     * Returns the handler list of this event.
+     *
+     * @return the static handler list
+     */
+    @NotNull
+    public static HandlerList getHandlerList() {
         return HANDLERS;
     }
 }
