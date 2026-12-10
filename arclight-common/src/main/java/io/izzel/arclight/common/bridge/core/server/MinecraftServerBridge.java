@@ -24,6 +24,10 @@ public interface MinecraftServerBridge {
 
     boolean bridge$hasStopped();
 
+    double[] bridge$recentTps();
+
+    int bridge$currentTick();
+
     Commands bridge$getVanillaCommands();
 
     void arclight$onServerLoad(ServerLevel level);
