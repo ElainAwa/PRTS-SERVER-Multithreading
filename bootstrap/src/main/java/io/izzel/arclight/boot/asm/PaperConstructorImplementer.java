@@ -84,20 +84,27 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/event/block/BlockEvent.<init> (Lorg/bukkit/block/Block;)V"),
         added("org/bukkit/event/block/SignChangeEvent",
             "(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;Ljava/util/List;Lorg/bukkit/block/sign/Side;)V",
-            false,
-            "ALOAD 0",
-            "ALOAD 1",
-            "INVOKESPECIAL org/bukkit/event/block/BlockEvent.<init> (Lorg/bukkit/block/Block;)V"),
-        added("org/bukkit/event/block/SignChangeEvent",
-            "(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;Ljava/util/List;)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
             "ALOAD 3",
-            "GETSTATIC org/bukkit/block/sign/Side.FRONT Lorg/bukkit/block/sign/Side;",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.writeLines "
+            + "(Ljava/util/List;)[Ljava/lang/String;",
+            "ALOAD 4",
             "INVOKESPECIAL org/bukkit/event/block/SignChangeEvent.<init> (Lorg/bukkit/block/Block;"
-            + "Lorg/bukkit/entity/Player;Ljava/util/List;Lorg/bukkit/block/sign/Side;)V"),
+            + "Lorg/bukkit/entity/Player;[Ljava/lang/String;Lorg/bukkit/block/sign/Side;)V"),
+        added("org/bukkit/event/block/SignChangeEvent",
+            "(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;Ljava/util/List;)V",
+            true,
+            "ALOAD 0",
+            "ALOAD 1",
+            "ALOAD 2",
+            "ALOAD 3",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.writeLines "
+            + "(Ljava/util/List;)[Ljava/lang/String;",
+            "INVOKESPECIAL org/bukkit/event/block/SignChangeEvent.<init> (Lorg/bukkit/block/Block;"
+            + "Lorg/bukkit/entity/Player;[Ljava/lang/String;)V"),
         added("org/bukkit/event/entity/EntityBreakDoorEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/block/Block;Lorg/bukkit/block/data/BlockData;)V",
             true,
@@ -513,9 +520,18 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/event/weather/WeatherEvent.<init> (Lorg/bukkit/World;)V"),
         added("org/bukkit/Vibration",
             "(Lorg/bukkit/Vibration$Destination;I)V",
-            false,
+            true,
             "ALOAD 0",
-            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+            "NEW org/bukkit/Location",
+            "DUP",
+            "ACONST_NULL",
+            "DCONST_0",
+            "DCONST_0",
+            "DCONST_0",
+            "INVOKESPECIAL org/bukkit/Location.<init> (Lorg/bukkit/World;DDD)V",
+            "ALOAD 1",
+            "ILOAD 2",
+            "INVOKESPECIAL org/bukkit/Vibration.<init> (Lorg/bukkit/Location;Lorg/bukkit/Vibration$Destination;I)V"),
         added("org/bukkit/WorldCreator",
             "(Ljava/lang/String;Lorg/bukkit/NamespacedKey;)V",
             false,
@@ -777,6 +793,10 @@ public class PaperConstructorImplementer implements Implementer {
             code.add(new InsnNode(step.equals("ICONST_0") ? Opcodes.ICONST_0
                 : step.equals("ICONST_1") ? Opcodes.ICONST_1 : Opcodes.ACONST_NULL));
             return stack + 1;
+        }
+        if (step.equals("DCONST_0")) {
+            code.add(new InsnNode(Opcodes.DCONST_0));
+            return stack + 2;
         }
         if (step.equals("DUP")) {
             code.add(new InsnNode(Opcodes.DUP));
