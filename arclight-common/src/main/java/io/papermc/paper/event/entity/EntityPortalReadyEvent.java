@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.papermc.paper.event.entity;
+
+/**
+ * Signature of the 1.21.1 paper type. Calls with no server behavior are unsupported.
+ */
+public class EntityPortalReadyEvent extends org.bukkit.event.entity.EntityEvent implements org.bukkit.event.Cancellable {
+
+    public EntityPortalReadyEvent(org.bukkit.entity.Entity arg0, org.bukkit.World arg1, org.bukkit.PortalType arg2) {
+        super((org.bukkit.entity.Entity) null);
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public org.bukkit.World getTargetWorld() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public void setTargetWorld(org.bukkit.World arg0) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public org.bukkit.PortalType getPortalType() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public boolean isCancelled() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public void setCancelled(boolean arg0) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public org.bukkit.event.HandlerList getHandlers() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public static org.bukkit.event.HandlerList getHandlerList() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+}
