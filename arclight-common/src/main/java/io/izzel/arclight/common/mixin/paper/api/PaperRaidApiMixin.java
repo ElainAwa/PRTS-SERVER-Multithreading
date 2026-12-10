@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.mixin.paper.api;
+
+import org.spongepowered.asm.mixin.Mixin;
+
+// Paper methods on org.bukkit.Raid.
+// Calls with no server behavior are unsupported.
+@Mixin(value = org.bukkit.Raid.class, remap = false)
+public interface PaperRaidApiMixin {
+
+    public default int getId() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    public default org.bukkit.boss.BossBar getBossBar() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+}
