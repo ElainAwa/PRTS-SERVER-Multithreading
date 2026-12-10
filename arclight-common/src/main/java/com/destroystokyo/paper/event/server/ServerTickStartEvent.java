@@ -2,17 +2,19 @@
 package com.destroystokyo.paper.event.server;
 
 /**
- * Signature of the 1.21.1 paper type. Calls with no server behavior are unsupported.
+ * Stores the server tick count for the tick that is starting.
  */
 public class ServerTickStartEvent extends org.bukkit.event.Event {
 
-    public ServerTickStartEvent(int arg0) {
+    private final int tickNumber;
+
+    public ServerTickStartEvent(int tickNumber) {
         super();
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        this.tickNumber = tickNumber;
     }
 
     public int getTickNumber() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return this.tickNumber;
     }
 
     private static final org.bukkit.event.HandlerList HANDLERS = new org.bukkit.event.HandlerList();
