@@ -12,6 +12,9 @@
   "mixins": [
     "api/PaperChunkApiMixin",
     "api/PaperRegionAccessorApiMixin",
-    "api/PaperWorldApiMixin"
+    "api/PaperWorldApiMixin",
+    "api/PaperEntityApiMixin",
+    "api/PaperHumanEntityApiMixin",
+    "api/PaperPlayerApiMixin"
   ]
 }
