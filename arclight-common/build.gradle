@@ -26,7 +26,8 @@ def paperCompileSpigot = tasks.register('paperCompileSpigot') {
         if (input == null) {
             throw new GradleException('No spigot jar to patch for paper signatures')
         }
-        io.izzel.arclight.gradle.PatchPaperCompileJar.patch(input.toPath(), outFile.get().asFile.toPath())
+        def nest = sourceSets.paperNest.java.destinationDirectory.get().asFile.toPath()
+        io.izzel.arclight.gradle.PatchPaperCompileJar.patch(input.toPath(), outFile.get().asFile.toPath(), nest)
     }
 }
 
@@ -163,6 +164,23 @@ sourceSets.paperNest.compileClasspath = paperNestLibs
 tasks.named('compilePaperNestJava') {
     classpath = paperNestLibs
     options.encoding = 'UTF-8'
+}
+def paperNestCompile = layout.buildDirectory.dir('paper-nest-compile')
+def copyPaperNestCompile = tasks.register('copyPaperNestCompile', Copy) {
+    dependsOn tasks.named('compilePaperNestJava')
+    from(sourceSets.paperNest.java.destinationDirectory) {
+        include '**/*$*'
+    }
+    into paperNestCompile
+}
+dependencies {
+    compileOnly files(paperNestCompile)
+}
+tasks.named('paperCompileSpigot') {
+    dependsOn tasks.named('compilePaperNestJava')
+}
+tasks.named('compileJava') {
+    dependsOn copyPaperNestCompile
 }
 def copyPaperNestInners = tasks.register('copyPaperNestInners', Copy) {
     dependsOn tasks.named('compileJava'), tasks.named('compilePaperNestJava')
