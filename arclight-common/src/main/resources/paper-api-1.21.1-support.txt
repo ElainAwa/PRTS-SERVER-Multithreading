@@ -16,9 +16,10 @@ PARTIAL
 - Feature-flag lookup throws when no flag provider is installed.
 - Items: paper component methods throw unless the method was already part of Bukkit. They do not invent component data.
 - Bukkit static methods: the class loader adds paper's 55 static methods to org.bukkit.Bukkit. TPS, the current tick, stopping, the command map, world lookup by key, the motd, the shutdown message, the Minecraft version, component broadcasts, component inventory titles, and the three read-only profile constructors read data the server already has. The matching Server methods call the same readout. The other 39 still throw, including the plugins folder, the version message, and the exact profile constructor.
+- Other static methods: the class loader adds the remaining 21 paper static methods. Chunk keys use the server's chunk position packing, and the chunk instance method uses that same key. Component command broadcasts use the existing string broadcast. ItemStack.of uses the existing item constructors. The other 15 still throw, including block keys, item byte serialization, empty items and recipe choices, world creators that carry a key, legacy plugin checks, event executors, and the vehicle collision handler list.
 
 NOT_SUPPORTED
-- 21 public static methods on types other than org.bukkit.Bukkit, and 71 public constructors, that paper adds to existing Bukkit types. Mixin cannot add them, so those calls do not resolve.
+- 71 public constructors that paper adds to existing Bukkit types. Mixin cannot add them, so those calls do not resolve.
 - Folia region schedulers. The types exist and their calls throw.
 - Timings. The types exist and their calls throw. No timer runs.
 - Paper brigadier commands. The types exist and their calls throw.
