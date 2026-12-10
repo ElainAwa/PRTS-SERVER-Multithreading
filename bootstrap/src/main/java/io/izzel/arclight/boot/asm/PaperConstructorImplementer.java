@@ -15,7 +15,7 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
-// Adds paper constructors that mixin cannot merge. Each one calls an existing constructor, then throws.
+// Adds paper constructors that mixin cannot merge. A constructor returns when its arguments reach an existing one.
 public class PaperConstructorImplementer implements Implementer {
 
     private static final Added[] ADDED = {
@@ -64,7 +64,7 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/entity/Player;ZLorg/bukkit/inventory/EquipmentSlot;)V"),
         added("org/bukkit/event/block/BlockPhysicsEvent",
             "(Lorg/bukkit/block/Block;Lorg/bukkit/block/data/BlockData;III)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -100,7 +100,7 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/entity/Player;Ljava/util/List;Lorg/bukkit/block/sign/Side;)V"),
         added("org/bukkit/event/entity/EntityBreakDoorEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/block/Block;Lorg/bukkit/block/data/BlockData;)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -150,7 +150,7 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/event/entity/EntityEvent.<init> (Lorg/bukkit/entity/Entity;)V"),
         added("org/bukkit/event/entity/EntityShootBowEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/entity/Entity;F)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -165,7 +165,7 @@ public class PaperConstructorImplementer implements Implementer {
         added("org/bukkit/event/entity/EntityShootBowEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/ItemStack;"
             + "Lorg/bukkit/entity/Entity;F)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -343,10 +343,14 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/event/player/PlayerEvent.<init> (Lorg/bukkit/entity/Player;)V"),
         added("org/bukkit/event/player/PlayerJoinEvent",
             "(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
-            "INVOKESPECIAL org/bukkit/event/player/PlayerEvent.<init> (Lorg/bukkit/entity/Player;)V"),
+            "ALOAD 2",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.write "
+            + "(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;",
+            "INVOKESPECIAL org/bukkit/event/player/PlayerJoinEvent.<init> "
+            + "(Lorg/bukkit/entity/Player;Ljava/lang/String;)V"),
         added("org/bukkit/event/player/PlayerKickEvent",
             "(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;Lnet/kyori/adventure/text/Component;)V",
             false,
@@ -364,14 +368,19 @@ public class PaperConstructorImplementer implements Implementer {
             "(Lorg/bukkit/entity/Player;Ljava/lang/String;Ljava/net/InetAddress;"
             + "Lorg/bukkit/event/player/PlayerLoginEvent$Result;Lnet/kyori/adventure/text/Component;"
             + "Ljava/net/InetAddress;)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
             "ALOAD 3",
+            "ALOAD 4",
+            "ALOAD 5",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.write "
+            + "(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;",
             "ALOAD 6",
             "INVOKESPECIAL org/bukkit/event/player/PlayerLoginEvent.<init> (Lorg/bukkit/entity/Player;"
-            + "Ljava/lang/String;Ljava/net/InetAddress;Ljava/net/InetAddress;)V"),
+            + "Ljava/lang/String;Ljava/net/InetAddress;Lorg/bukkit/event/player/PlayerLoginEvent$Result;"
+            + "Ljava/lang/String;Ljava/net/InetAddress;)V"),
         added("org/bukkit/event/player/PlayerQuitEvent",
             "(Lorg/bukkit/entity/Player;Ljava/lang/String;Lorg/bukkit/event/player/PlayerQuitEvent$QuitReason;)V",
             false,
@@ -431,7 +440,7 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/event/entity/EntityUnleashEvent$UnleashReason;Z)V"),
         added("org/bukkit/event/server/BroadcastMessageEvent",
             "(Lnet/kyori/adventure/text/Component;Ljava/util/Set;)V",
-            false,
+            true,
             "ALOAD 0",
             "ICONST_0",
             "ALOAD 1",
@@ -440,13 +449,18 @@ public class PaperConstructorImplementer implements Implementer {
             + "Ljava/util/Set;)V"),
         added("org/bukkit/event/server/BroadcastMessageEvent",
             "(ZLnet/kyori/adventure/text/Component;Ljava/util/Set;)V",
-            false,
+            true,
             "ALOAD 0",
             "ILOAD 1",
-            "INVOKESPECIAL org/bukkit/event/server/ServerEvent.<init> (Z)V"),
+            "ALOAD 2",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.write "
+            + "(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;",
+            "ALOAD 3",
+            "INVOKESPECIAL org/bukkit/event/server/BroadcastMessageEvent.<init> "
+            + "(ZLjava/lang/String;Ljava/util/Set;)V"),
         added("org/bukkit/event/server/ServerListPingEvent",
             "(Ljava/net/InetAddress;Lnet/kyori/adventure/text/Component;II)V",
-            false,
+            true,
             "ALOAD 0",
             "LDC \"\"",
             "ALOAD 1",
@@ -457,10 +471,17 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lnet/kyori/adventure/text/Component;II)V"),
         added("org/bukkit/event/server/ServerListPingEvent",
             "(Ljava/lang/String;Ljava/net/InetAddress;Lnet/kyori/adventure/text/Component;II)V",
-            false,
+            true,
             "ALOAD 0",
-            "ICONST_1",
-            "INVOKESPECIAL org/bukkit/event/server/ServerEvent.<init> (Z)V"),
+            "ALOAD 1",
+            "ALOAD 2",
+            "ALOAD 3",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.write "
+            + "(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;",
+            "ILOAD 4",
+            "ILOAD 5",
+            "INVOKESPECIAL org/bukkit/event/server/ServerListPingEvent.<init> (Ljava/lang/String;"
+            + "Ljava/net/InetAddress;Ljava/lang/String;II)V"),
         added("org/bukkit/event/server/TabCompleteEvent",
             "(Lorg/bukkit/command/CommandSender;Ljava/lang/String;Ljava/util/List;ZLorg/bukkit/Location;)V",
             false,
@@ -510,7 +531,7 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/WorldCreator.<init> (Ljava/lang/String;Lorg/bukkit/NamespacedKey;)V"),
         added("org/bukkit/attribute/AttributeModifier",
             "(Lorg/bukkit/NamespacedKey;DLorg/bukkit/attribute/AttributeModifier$Operation;)V",
-            false,
+            true,
             "ALOAD 0",
             "ALOAD 1",
             "DLOAD 2",
@@ -603,14 +624,31 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/inventory/RecipeChoice;Z)V"),
         added("org/bukkit/map/MapCursor",
             "(BBBBZLnet/kyori/adventure/text/Component;)V",
-            false,
+            true,
             "ALOAD 0",
-            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+            "ILOAD 1",
+            "ILOAD 2",
+            "ILOAD 3",
+            "ILOAD 4",
+            "ILOAD 5",
+            "ALOAD 6",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.write "
+            + "(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;",
+            "INVOKESPECIAL org/bukkit/map/MapCursor.<init> (BBBBZLjava/lang/String;)V"),
         added("org/bukkit/map/MapCursor",
             "(BBBLorg/bukkit/map/MapCursor$Type;ZLnet/kyori/adventure/text/Component;)V",
-            false,
+            true,
             "ALOAD 0",
-            "INVOKESPECIAL java/lang/Object.<init> ()V"),
+            "ILOAD 1",
+            "ILOAD 2",
+            "ILOAD 3",
+            "ALOAD 4",
+            "ILOAD 5",
+            "ALOAD 6",
+            "INVOKESTATIC io/izzel/arclight/common/paper/PaperJoinMessages.write "
+            + "(Lnet/kyori/adventure/text/Component;)Ljava/lang/String;",
+            "INVOKESPECIAL org/bukkit/map/MapCursor.<init> (BBBLorg/bukkit/map/MapCursor$Type;"
+            + "ZLjava/lang/String;)V"),
         added("org/bukkit/plugin/PluginDescriptionFile",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;"
             + "Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/util/Map;Ljava/lang/String;"
@@ -622,7 +660,7 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL java/lang/Object.<init> ()V"),
         added("org/bukkit/plugin/UnknownDependencyException",
             "(Ljava/util/Collection;Ljava/lang/String;)V",
-            false,
+            true,
             "ALOAD 0",
             "LDC \", \"",
             "ALOAD 1",
@@ -652,7 +690,7 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL java/net/URLClassLoader.<init> (Ljava/lang/String;[Ljava/net/URL;Ljava/lang/ClassLoader;)V"),
         added("org/bukkit/plugin/messaging/ChannelNameTooLongException",
             "(ILjava/lang/String;)V",
-            false,
+            true,
             "ALOAD 0",
             "GETSTATIC org/bukkit/plugin/messaging/Messenger.MAX_CHANNEL_SIZE I",
             "ILOAD 1",
