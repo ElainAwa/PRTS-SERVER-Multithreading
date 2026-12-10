@@ -139,6 +139,25 @@
     "api/PaperVehicleBlockCollisionEventApiMixin",
     "api/PaperVehicleCollisionEventApiMixin",
     "api/PaperVehicleExitEventApiMixin",
-    "api/PaperWeatherChangeEventApiMixin"
+    "api/PaperWeatherChangeEventApiMixin",
+    "api/PaperCommandApiMixin",
+    "api/PaperCommandMapApiMixin",
+    "api/PaperCommandSenderApiMixin",
+    "api/PaperDisplaySlotApiMixin",
+    "api/PaperFormattedCommandAliasApiMixin",
+    "api/PaperJavaPluginApiMixin",
+    "api/PaperLibraryLoaderApiMixin",
+    "api/PaperObjectiveApiMixin",
+    "api/PaperPluginApiMixin",
+    "api/PaperPluginClassLoaderApiMixin",
+    "api/PaperPluginDescriptionFileApiMixin",
+    "api/PaperPluginManagerApiMixin",
+    "api/PaperProxiedCommandSenderApiMixin",
+    "api/PaperRegisteredListenerApiMixin",
+    "api/PaperScoreApiMixin",
+    "api/PaperScoreboardApiMixin",
+    "api/PaperSimpleCommandMapApiMixin",
+    "api/PaperSimplePluginManagerApiMixin",
+    "api/PaperTeamApiMixin"
   ]
 }
