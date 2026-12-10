@@ -27,12 +27,14 @@ public class EndermanEscapeEvent extends org.bukkit.event.entity.EntityEvent imp
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
+    private static final org.bukkit.event.HandlerList HANDLERS = new org.bukkit.event.HandlerList();
+
     public org.bukkit.event.HandlerList getHandlers() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return HANDLERS;
     }
 
     public static org.bukkit.event.HandlerList getHandlerList() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return HANDLERS;
     }
 
     public enum Reason {
