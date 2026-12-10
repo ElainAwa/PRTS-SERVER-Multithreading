@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.mixin.paper.api;
 
+import io.izzel.arclight.common.paper.PaperTypeStatics;
 import org.spongepowered.asm.mixin.Mixin;
 
 // Paper methods on org.bukkit.Chunk.
@@ -9,7 +10,8 @@ import org.spongepowered.asm.mixin.Mixin;
 public interface PaperChunkApiMixin {
 
     public default long getChunkKey() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        org.bukkit.Chunk chunk = (org.bukkit.Chunk) (Object) this;
+        return PaperTypeStatics.chunkKey(chunk.getX(), chunk.getZ());
     }
 
     public default org.bukkit.ChunkSnapshot getChunkSnapshot(boolean arg0, boolean arg1, boolean arg2, boolean arg3) {
