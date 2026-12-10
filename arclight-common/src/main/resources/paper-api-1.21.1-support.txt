@@ -9,7 +9,7 @@ PARTIAL
 - Paper-only types: public javap matched paper-api 1.21.1. Package-private anonymous classes were not part of that comparison. Methods with no server behavior throw UnsupportedOperationException("UNSUPPORTED").
 - Extra instance methods on existing Bukkit types: added on the server types and throw UNSUPPORTED, except async chunk lookups, the read-only player profile, join-message rendering, and the Server methods that share the Bukkit static readout below.
 - Events: a plugin can register a listener because each paper event has its own handler list. The server fires ServerTickStartEvent at the start of each server tick with the tick count the server already stores. Other paper events are still not constructed or fired. Cancelling one still throws. Chat still uses one renderer pass for the speaker.
-- Chunks: the two integer async lookups are implemented. The other async overloads throw.
+- Chunks: the two integer async lookups are implemented. Location, block, and callback overloads use those lookups. Urgent lookups and the four-argument lookup still throw.
 - Profiles: reads are available. Writes are refused.
 - Plugins: a jar that has only paper-plugin.yml is refused. bootstrap() is not called.
 - Datapack source names are real. Refresh and enable stay abstract.
