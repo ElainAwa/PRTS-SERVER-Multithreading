@@ -10,10 +10,34 @@ loom {
     accessWidenerPath = file('src/main/resources/arclight.accesswidener')
 }
 
+configurations {
+    paperSpigotInput {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+
+def paperCompileSpigot = tasks.register('paperCompileSpigot') {
+    def outFile = layout.buildDirectory.file('paper/spigot-paper-compile.jar')
+    inputs.files(configurations.paperSpigotInput)
+    outputs.file(outFile)
+    doLast {
+        def input = configurations.paperSpigotInput.files.find { it.name.endsWith('.jar') }
+        if (input == null) {
+            throw new GradleException('No spigot jar to patch for paper signatures')
+        }
+        io.izzel.arclight.gradle.PatchPaperCompileJar.patch(input.toPath(), outFile.get().asFile.toPath())
+    }
+}
+
 dependencies {
+    paperSpigotInput libs.spigot.api
+
     modImplementation libs.fabric.loader
 
     compileOnly rootProject.ext.generatedSpigot
+
+    compileOnly files(paperCompileSpigot.map { it.outputs.files.singleFile })
 
     // The NeoForge half of the totem death protection method cures effects by category, a type only
     // that platform has. The class is filtered out before it is loaded on the other platform.
@@ -94,7 +118,7 @@ tasks.register('verifyThirdPartyPaper') {
 }
 
 compileJava {
-    dependsOn tasks.named('verifyThirdPartyPaper')
+    dependsOn tasks.named('verifyThirdPartyPaper'), paperCompileSpigot
     options.compilerArgs << '-XDignore.symbol.file' << '-XDenableSunApiLintControl'
     // Optional compatibility mixins target mod classes that are not a compile dependency; runtime
     // Mixin still resolves and validates their targets, this only keeps javac's AP from requiring
@@ -121,3 +145,32 @@ tasks.named('compileCompatSourceSetJava') {
     options.compilerArgs << '-proc:none'
 }
 sourceSets.main.output.classesDirs.from(sourceSets.compatSourceSet.output.classesDirs)
+
+// Public nested types that paper adds to existing Bukkit classes. The host classes are compile
+// stand-ins and are not copied; only the inner class files are merged into the server output.
+sourceSets {
+    paperNest {
+        java.srcDir 'src/paper-nest/java'
+    }
+}
+def paperNestLibs = files(
+        rootProject.file('third-party/paper/adventure-api-4.17.0.jar'),
+        rootProject.file('third-party/paper/adventure-key-4.17.0.jar'),
+        rootProject.file('third-party/paper/examination-api-1.3.0.jar'),
+        rootProject.file('third-party/paper/examination-string-1.3.0.jar')
+)
+sourceSets.paperNest.compileClasspath = paperNestLibs
+tasks.named('compilePaperNestJava') {
+    classpath = paperNestLibs
+    options.encoding = 'UTF-8'
+}
+def copyPaperNestInners = tasks.register('copyPaperNestInners', Copy) {
+    dependsOn tasks.named('compileJava'), tasks.named('compilePaperNestJava')
+    from(sourceSets.paperNest.java.destinationDirectory) {
+        include '**/*$*'
+    }
+    into sourceSets.main.java.destinationDirectory
+}
+tasks.named('classes') {
+    dependsOn copyPaperNestInners
+}

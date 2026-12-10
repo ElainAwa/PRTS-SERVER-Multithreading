@@ -136,7 +136,7 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
-    public CompletableFuture<org.bukkit.profile.PlayerProfile> update() {
+    public CompletableFuture<PlayerProfile> update() {
         return unsupported();
     }
 

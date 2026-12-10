@@ -6,6 +6,7 @@ import org.bukkit.profile.PlayerTextures;
 import java.util.Collection;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Paper's profile view. Reads come from the server profile. Writes are unsupported.
@@ -69,6 +70,8 @@ public interface PlayerProfile extends org.bukkit.profile.PlayerProfile {
     boolean complete(boolean textures);
 
     boolean complete(boolean textures, boolean onlineMode);
+
+    CompletableFuture<PlayerProfile> update();
 
     default boolean hasTextures() {
         return this.hasProperty("textures");
