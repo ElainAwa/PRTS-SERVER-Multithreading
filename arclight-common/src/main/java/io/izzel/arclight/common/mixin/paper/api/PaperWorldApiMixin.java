@@ -179,67 +179,6 @@ public interface PaperWorldApiMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public default void getChunkAtAsync(int arg0, int arg1, org.bukkit.World.ChunkLoadCallback arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(org.bukkit.Location arg0, org.bukkit.World.ChunkLoadCallback arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(org.bukkit.block.Block arg0, org.bukkit.World.ChunkLoadCallback arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(
-            int arg0, int arg1, java.util.function.Consumer<? super org.bukkit.Chunk> arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(
-            int arg0, int arg1, boolean arg2, java.util.function.Consumer<? super org.bukkit.Chunk> arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(
-            org.bukkit.Location arg0, java.util.function.Consumer<? super org.bukkit.Chunk> arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(
-            org.bukkit.Location arg0, boolean arg1, java.util.function.Consumer<? super org.bukkit.Chunk> arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(
-            org.bukkit.block.Block arg0, java.util.function.Consumer<? super org.bukkit.Chunk> arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void getChunkAtAsync(
-            org.bukkit.block.Block arg0, boolean arg1, java.util.function.Consumer<? super org.bukkit.Chunk> arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(
-            org.bukkit.Location arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(
-            org.bukkit.block.Block arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(
-            org.bukkit.block.Block arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
     public default java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsyncUrgently(
             org.bukkit.Location arg0) {
         throw new UnsupportedOperationException("UNSUPPORTED");

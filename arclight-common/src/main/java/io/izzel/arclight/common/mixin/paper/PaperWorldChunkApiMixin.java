@@ -6,16 +6,21 @@ import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Chunk;
+import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.craftbukkit.v.CraftWorld;
 import org.spongepowered.asm.mixin.Mixin;
 
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 @Mixin(value = World.class, remap = false)
 public interface PaperWorldChunkApiMixin {
     // Adds the async chunk lookups on World, the type plugins hold.
     // The two-argument form starts generation. A non-CraftWorld completes with null.
+    // Location and block forms use those chunk coordinates. Callbacks accept that future.
 
     /** Returns the chunk at these coordinates, generating it when it is not loaded. */
     default CompletableFuture<Chunk> getChunkAtAsync(int x, int z) {
@@ -31,5 +36,73 @@ public interface PaperWorldChunkApiMixin {
         ServerChunkCache cache = level.getChunkSource();
         return PaperChunkLoads.bukkitChunk(
             cache.getChunkFuture(x, z, ChunkStatus.FULL, PaperChunkLoads.generationFlag(generate)));
+    }
+
+    default void getChunkAtAsync(int x, int z, World.ChunkLoadCallback callback) {
+        PaperChunkLoads.whenLoaded(this.getChunkAtAsync(x, z, true), Objects.requireNonNull(callback));
+    }
+
+    default void getChunkAtAsync(Location location, World.ChunkLoadCallback callback) {
+        PaperChunkLoads.whenLoaded(this.getChunkAtAsync(location, true), Objects.requireNonNull(callback));
+    }
+
+    default void getChunkAtAsync(Block block, World.ChunkLoadCallback callback) {
+        PaperChunkLoads.whenLoaded(this.getChunkAtAsync(block, true), Objects.requireNonNull(callback));
+    }
+
+    default void getChunkAtAsync(int x, int z, Consumer<? super Chunk> callback) {
+        PaperChunkLoads.whenLoaded(this.getChunkAtAsync(x, z, true), callback);
+    }
+
+    default void getChunkAtAsync(int x, int z, boolean generate, Consumer<? super Chunk> callback) {
+        PaperChunkLoads.whenLoaded(this.getChunkAtAsync(x, z, generate), callback);
+    }
+
+    default void getChunkAtAsync(Location location, Consumer<? super Chunk> callback) {
+        this.getChunkAtAsync(chunkX(location), chunkZ(location), true, callback);
+    }
+
+    default void getChunkAtAsync(Location location, boolean generate, Consumer<? super Chunk> callback) {
+        this.getChunkAtAsync(chunkX(location), chunkZ(location), generate, callback);
+    }
+
+    default void getChunkAtAsync(Block block, Consumer<? super Chunk> callback) {
+        this.getChunkAtAsync(chunkX(block), chunkZ(block), true, callback);
+    }
+
+    default void getChunkAtAsync(Block block, boolean generate, Consumer<? super Chunk> callback) {
+        this.getChunkAtAsync(chunkX(block), chunkZ(block), generate, callback);
+    }
+
+    default CompletableFuture<Chunk> getChunkAtAsync(Location location) {
+        return this.getChunkAtAsync(chunkX(location), chunkZ(location), true);
+    }
+
+    default CompletableFuture<Chunk> getChunkAtAsync(Location location, boolean generate) {
+        return this.getChunkAtAsync(chunkX(location), chunkZ(location), generate);
+    }
+
+    default CompletableFuture<Chunk> getChunkAtAsync(Block block) {
+        return this.getChunkAtAsync(chunkX(block), chunkZ(block), true);
+    }
+
+    default CompletableFuture<Chunk> getChunkAtAsync(Block block, boolean generate) {
+        return this.getChunkAtAsync(chunkX(block), chunkZ(block), generate);
+    }
+
+    private static int chunkX(Location location) {
+        return (int) Math.floor(location.getX()) >> 4;
+    }
+
+    private static int chunkZ(Location location) {
+        return (int) Math.floor(location.getZ()) >> 4;
+    }
+
+    private static int chunkX(Block block) {
+        return block.getX() >> 4;
+    }
+
+    private static int chunkZ(Block block) {
+        return block.getZ() >> 4;
     }
 }
