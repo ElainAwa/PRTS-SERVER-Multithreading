@@ -204,11 +204,6 @@ public interface PaperWorldApiMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public default java.util.concurrent.CompletableFuture<org.bukkit.Chunk> getChunkAtAsync(
-            int arg0, int arg1, boolean arg2, boolean arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
     public default java.lang.Iterable<? extends net.kyori.adventure.audience.Audience> audiences() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
