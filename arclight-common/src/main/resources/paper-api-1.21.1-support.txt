@@ -1,0 +1,29 @@
+Paper API 1.21.1 support on this server. Levels are SUPPORTED, PARTIAL, or NOT_SUPPORTED.
+An instance of the server was not run for this list.
+
+SUPPORTED
+- Bukkit scheduler main-thread and async tasks, through the existing scheduler.
+- Existing Bukkit commands, events, items, and inventories that this server already implemented.
+
+PARTIAL
+- Paper-only types: public javap matched paper-api 1.21.1. Package-private anonymous classes were not part of that comparison. Methods with no server behavior throw UnsupportedOperationException("UNSUPPORTED").
+- Extra instance methods on existing Bukkit types: added on the server types and throw UNSUPPORTED, except async chunk lookups, the read-only player profile, join-message rendering, and the Server methods that share the Bukkit static readout below.
+- Events: a plugin can register a listener because each paper event has its own handler list. The server fires ServerTickStartEvent at the start of each server tick with the tick count the server already stores. Other paper events are still not constructed or fired. Cancelling one still throws. Chat still uses one renderer pass for the speaker.
+- Chunks: the two integer async lookups are implemented. Location, block, and callback overloads use those lookups. The four-argument lookup uses the integer lookup when urgent is false and throws when urgent is true. The five urgent lookups still throw.
+- Profiles: reads are available. Writes are refused.
+- Plugins: a jar that has only paper-plugin.yml is refused. bootstrap() is not called.
+- Datapack source names are real. Refresh and enable stay abstract.
+- Feature-flag lookup throws when no flag provider is installed.
+- Items: ItemMeta displayName and lore, and ItemStack displayName, getLore, lore, setLore, item flags, asOne, asQuantity, add, and subtract, read or rewrite fields the stack already stores. A missing custom name reads as null. itemName, Bungee component arrays, serializeAsBytes, enchantWithLevels, tooltip, rarity, repair, durability damage, hover events, the persistent data container, getI18NDisplayName, and isEmpty still throw.
+- Bukkit static methods: the class loader adds paper's 55 static methods to org.bukkit.Bukkit. TPS, the current tick, stopping, the command map, world lookup by key, the motd, the shutdown message, the Minecraft version, component broadcasts, component inventory titles, and the three read-only profile constructors read data the server already has. The matching Server methods call the same readout. The other 39 still throw, including the plugins folder, the version message, and the exact profile constructor.
+- Other static methods: the class loader adds the remaining 21 paper static methods. Chunk keys use the server's chunk position packing, and the chunk instance method uses that same key. Component command broadcasts use the existing string broadcast. ItemStack.of uses the existing item constructors. The other 15 still throw, including block keys, item byte serialization, empty items and recipe choices, world creators that carry a key, legacy plugin checks, event executors, and the vehicle collision handler list.
+- Constructors: the class loader adds the 72 public constructors paper adds to existing Bukkit types. Nineteen build an object because every argument reaches a constructor that already stores it: AttributeModifier(NamespacedKey, double, Operation), which passes the key through; BlockPhysicsEvent(Block, BlockData, int, int, int); EntityBreakDoorEvent(LivingEntity, Block, BlockData); both extra EntityShootBowEvent constructors; PlayerEvent(Player, boolean), which passes the boolean to Event and stores the player; PlayerJoinEvent(Player, Component), the PlayerLoginEvent component kick message, both BroadcastMessageEvent component constructors, both ServerListPingEvent component motd constructors, both MapCursor component captions, and both SignChangeEvent component line lists, which store the legacy string; Vibration(Destination, int), which stores the destination, the arrival time, and the empty origin; and UnknownDependencyException(Collection, String) and ChannelNameTooLongException(int, String), which pass a message built from their arguments. The other 53 still throw, including both WorldCreator key constructors and constructors that would drop a cause, equipment slot, damage source, recipe, quit reason, hidden potion effect, dependency context, or command map. The server still does not fire the events.
+- Commands: SimpleCommandMap.getKnownCommands() returns the command map the server already uses. Brigadier registration still throws.
+- Registry keys: GAME_EVENT, STRUCTURE_TYPE, INSTRUMENT, MOB_EFFECT, BLOCK, ITEM, CAT_VARIANT, FROG_VARIANT, VILLAGER_PROFESSION, VILLAGER_TYPE, MAP_DECORATION_TYPE, MENU, BIOME, STRUCTURE, TRIM_MATERIAL, TRIM_PATTERN, DAMAGE_TYPE, WOLF_VARIANT, ENCHANTMENT, JUKEBOX_SONG, BANNER_PATTERN, PAINTING_VARIANT, ATTRIBUTE, ENTITY_TYPE, PARTICLE_TYPE, POTION, SOUND_EVENT, MEMORY_MODULE_TYPE, and FLUID use the key of the Bukkit registry the server already exposes. No RegistryKey constant stays null. Registry access, registry events, and entry writes still throw.
+
+NOT_SUPPORTED
+- Folia region schedulers. The types exist and their calls throw.
+- Timings. The types exist and their calls throw. No timer runs.
+- Paper brigadier commands. The types exist and their calls throw.
+- MiniMessage tag resolution, plain and gson component serializers, and Maven library resolution. The types exist so signatures compile. The server does not perform those operations.
+- Per-viewer chat rendering.

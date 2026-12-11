@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.server;
 
+import com.destroystokyo.paper.event.server.ServerTickStartEvent;
 import com.mojang.datafixers.DataFixer;
 import io.izzel.arclight.api.ArclightVersion;
 import io.izzel.arclight.common.bridge.bukkit.CraftServerBridge;
@@ -155,6 +156,16 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
     @Override
     public boolean bridge$hasStopped() {
         return this.hasStopped();
+    }
+
+    @Override
+    public double[] bridge$recentTps() {
+        return this.recentTps.clone();
+    }
+
+    @Override
+    public int bridge$currentTick() {
+        return currentTick;
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -534,6 +545,13 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
     @Inject(method = "tickServer", at = @At("HEAD"))
     private void arclight$tickWatchdog(CallbackInfo ci) {
         arclight$tickSpigotWatchdogInternal();
+    }
+
+    // Fired after tickCount increments, so listeners see this tick.
+    @Inject(method = "tickServer", at = @At(value = "FIELD", opcode = Opcodes.PUTFIELD, shift = At.Shift.AFTER,
+            target = "Lnet/minecraft/server/MinecraftServer;tickCount:I"))
+    private void arclight$fireTickStart(CallbackInfo ci) {
+        this.server.getPluginManager().callEvent(new ServerTickStartEvent(this.tickCount));
     }
 
     @Override
