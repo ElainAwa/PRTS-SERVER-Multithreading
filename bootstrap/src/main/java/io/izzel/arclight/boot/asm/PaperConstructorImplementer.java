@@ -348,6 +348,15 @@ public class PaperConstructorImplementer implements Implementer {
             "ALOAD 0",
             "ALOAD 1",
             "INVOKESPECIAL org/bukkit/event/player/PlayerEvent.<init> (Lorg/bukkit/entity/Player;)V"),
+        added("org/bukkit/event/player/PlayerEvent",
+            "(Lorg/bukkit/entity/Player;Z)V",
+            true,
+            "ALOAD 0",
+            "ILOAD 2",
+            "INVOKESPECIAL org/bukkit/event/Event.<init> (Z)V",
+            "ALOAD 0",
+            "ALOAD 1",
+            "PUTFIELD org/bukkit/event/player/PlayerEvent.player Lorg/bukkit/entity/Player;"),
         added("org/bukkit/event/player/PlayerJoinEvent",
             "(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;)V",
             true,
@@ -825,11 +834,15 @@ public class PaperConstructorImplementer implements Implementer {
             code.add(new LdcInsnNode(unquote(step.substring(4))));
             return stack + 1;
         }
-        if (step.startsWith("GETSTATIC ") || step.startsWith("GETFIELD ")) {
+        if (step.startsWith("GETSTATIC ") || step.startsWith("GETFIELD ") || step.startsWith("PUTFIELD ")) {
             Member member = member(step);
-            int opcode = step.startsWith("GETSTATIC ") ? Opcodes.GETSTATIC : Opcodes.GETFIELD;
+            int opcode = step.startsWith("GETSTATIC ") ? Opcodes.GETSTATIC
+                : step.startsWith("GETFIELD ") ? Opcodes.GETFIELD : Opcodes.PUTFIELD;
             code.add(new FieldInsnNode(opcode, member.owner, member.name, member.descriptor));
             int change = Type.getType(member.descriptor).getSize();
+            if (opcode == Opcodes.PUTFIELD) {
+                return stack - 1 - change;
+            }
             return opcode == Opcodes.GETFIELD ? stack - 1 + change : stack + change;
         }
         if (step.startsWith("INVOKE")) {
