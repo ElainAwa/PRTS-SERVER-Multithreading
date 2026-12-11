@@ -1,10 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.papermc.paper.registry;
 
+import net.kyori.adventure.key.Key;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+
 /**
- * Signature of the 1.21.1 paper type. Calls with no server behavior are unsupported.
+ * Holds the key of a registry the server already exposes.
  */
-record RegistryKeyImpl<T>(net.kyori.adventure.key.Key key) implements io.papermc.paper.registry.RegistryKey<T> {
+record RegistryKeyImpl<T>(Key key) implements RegistryKey<T> {
     static final java.util.Set<io.papermc.paper.registry.RegistryKey<?>> REGISTRY_KEYS = null;
 
     public boolean equals(java.lang.Object arg0) {
@@ -15,8 +20,13 @@ record RegistryKeyImpl<T>(net.kyori.adventure.key.Key key) implements io.papermc
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    static <T> io.papermc.paper.registry.RegistryKey<T> create(java.lang.String arg0) {
+    static <T> RegistryKey<T> create(java.lang.String arg0) {
         throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    static <T> RegistryKey<T> of(ResourceKey<? extends Registry<?>> registry) {
+        ResourceLocation location = registry.location();
+        return new RegistryKeyImpl<>(Key.key(location.getNamespace(), location.getPath()));
     }
 
     static <T> io.papermc.paper.registry.RegistryKey<T> createInternal(java.lang.String arg0) {
@@ -24,10 +34,6 @@ record RegistryKeyImpl<T>(net.kyori.adventure.key.Key key) implements io.papermc
     }
 
     public final java.lang.String toString() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public net.kyori.adventure.key.Key key() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }
