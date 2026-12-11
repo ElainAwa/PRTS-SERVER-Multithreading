@@ -4,6 +4,7 @@ package io.izzel.arclight.common.paper;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -38,6 +39,30 @@ public final class PaperJoinMessages {
         String[] written = new String[lines.size()];
         for (int index = 0; index < lines.size(); index++) {
             written[index] = write(lines.get(index));
+        }
+        return written;
+    }
+
+    /** Returns each stored line as a component. A null list reads as null. */
+    public static List<Component> readLines(List<String> lines) {
+        if (lines == null) {
+            return null;
+        }
+        List<Component> read = new ArrayList<>(lines.size());
+        for (String line : lines) {
+            read.add(read(line));
+        }
+        return read;
+    }
+
+    /** Returns each component as a stored line. A null list writes as null. */
+    public static List<String> writeLineList(List<? extends Component> lines) {
+        if (lines == null) {
+            return null;
+        }
+        List<String> written = new ArrayList<>(lines.size());
+        for (Component line : lines) {
+            written.add(write(line));
         }
         return written;
     }
