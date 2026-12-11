@@ -95,4 +95,11 @@ public interface PaperWorldChunkApiMixin {
         return this.getChunkAtAsync(PaperChunkCoordinates.chunkX(block), PaperChunkCoordinates.chunkZ(block), generate);
     }
 
+    default CompletableFuture<Chunk> getChunkAtAsync(int x, int z, boolean generate, boolean urgent) {
+        if (urgent) {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+        return this.getChunkAtAsync(x, z, generate);
+    }
+
 }
