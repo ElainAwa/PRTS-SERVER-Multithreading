@@ -173,14 +173,13 @@ def copyPaperNestCompile = tasks.register('copyPaperNestCompile', Copy) {
     }
     into paperNestCompile
 }
-dependencies {
-    compileOnly files(paperNestCompile)
-}
 tasks.named('paperCompileSpigot') {
     dependsOn tasks.named('compilePaperNestJava')
 }
 tasks.named('compileJava') {
     dependsOn copyPaperNestCompile
+    // Not compileOnly: that classpath is copied by the compat source set, which does not depend on this copy.
+    classpath += files(paperNestCompile)
 }
 def copyPaperNestInners = tasks.register('copyPaperNestInners', Copy) {
     dependsOn tasks.named('compileJava'), tasks.named('compilePaperNestJava')
