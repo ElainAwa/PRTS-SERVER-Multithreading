@@ -63,7 +63,9 @@ public abstract class CommandsMixin_NeoForge implements CommandsBridge {
             at = @At(value = "INVOKE", remap = false,
                     target = "Lnet/neoforged/neoforge/event/EventHooks;onCommandRegister(Lcom/mojang/brigadier/CommandDispatcher;Lnet/minecraft/commands/Commands$CommandSelection;Lnet/minecraft/commands/CommandBuildContext;)V"))
     private void prts$enterModPhase(CallbackInfo ci) {
-        ((BukkitDispatcher) this.dispatcher).setModPhase(true);
+        BukkitDispatcher bukkitDispatcher = (BukkitDispatcher) this.dispatcher;
+        bukkitDispatcher.registerVanillaMinecraftAliases();
+        bukkitDispatcher.setModPhase(true);
     }
 
     @Override

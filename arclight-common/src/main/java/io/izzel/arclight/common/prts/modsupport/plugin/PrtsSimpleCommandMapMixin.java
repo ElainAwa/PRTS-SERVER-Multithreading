@@ -33,4 +33,16 @@ public abstract class PrtsSimpleCommandMapMixin {
             command.unregister((CommandMap) (Object) this);
         }
     }
+
+    // Skip already-namespaced minecraft:* Brigadier aliases when CraftServer populates vanilla
+    // commands under the "minecraft" fallback prefix so no duplicate minecraft:minecraft:* entries appear.
+    @Inject(method = "register(Ljava/lang/String;Ljava/lang/String;Lorg/bukkit/command/Command;)Z",
+        at = @At("HEAD"), cancellable = true, require = 1)
+    private void prts$skipDuplicateMinecraftPrefix(
+            String label, String fallbackPrefix, Command command,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir) {
+        if ("minecraft".equals(fallbackPrefix) && label != null && label.startsWith("minecraft:")) {
+            cir.setReturnValue(false);
+        }
+    }
 }

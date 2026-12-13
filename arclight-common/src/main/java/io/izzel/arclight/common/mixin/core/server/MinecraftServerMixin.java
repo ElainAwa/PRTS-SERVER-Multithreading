@@ -508,9 +508,10 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
         this.server.syncCommands();
     }
 
+    // Report PRTS Server as the dedicated server brand in F3 debug screen and status responses.
     @Inject(method = "getServerModName", remap = false, cancellable = true, at = @At("RETURN"))
     private void arclight$brand(CallbackInfoReturnable<String> cir) {
-        cir.setReturnValue(cir.getReturnValue() + " arclight/" + ArclightVersion.current().getReleaseName());
+        cir.setReturnValue("PRTS Server");
     }
 
     private boolean arclight$skipWatchdogSetTime = false;
