@@ -76,6 +76,8 @@
     "pipeline.PrtsPipelineMailboxMixin",
     "pipeline.PrtsChunkFlowMailboxMixin",
     "pipeline.PrtsChunkSorterSubmitMixin",
+    "pipeline.PrtsChunkPriorityQueueMixin",
+    "pipeline.PrtsDistanceManagerBindMixin",
     "be.PrtsBlockEntityWriteTapMixin",
     "be.PrtsBoundTickingBlockEntityMixin",
     "be.PrtsRebindableTickingBlockEntityMixin",

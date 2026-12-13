@@ -47,15 +47,53 @@ public final class ChunkParallelRuntime {
         Object prts$readConcurrent(Object chunkPos) throws java.io.IOException;
     }
 
+    /** World-id binding bridge for throttled chunk ticket priority queues. */
+    public interface WorldScopedQueue {
+        void prts$bindWorldId(String worldId);
+    }
+
+    /** Fast region existence and blender-scan bridge implemented by RegionFileStorageMixin. */
+    public interface RegionScanner {
+        boolean prts$regionExistsFast(int regionX, int regionZ);
+
+        boolean prts$isKnownModernRegion(int regionX, int regionZ);
+
+        java.util.BitSet prts$scanOldChunksInRegion(int regionX, int regionZ,
+                                                    java.util.function.Predicate<Object> isOldChunk)
+            throws java.io.IOException;
+    }
+
+    private static final class UrgentRegion {
+        final int centerX;
+        final int centerZ;
+        final int radius;
+
+        UrgentRegion(int centerX, int centerZ, int radius) {
+            this.centerX = centerX;
+            this.centerZ = centerZ;
+            this.radius = radius;
+        }
+    }
+
+    private static final UrgentRegion[] EMPTY_URGENT_REGIONS = new UrgentRegion[0];
+
     private static final class WorldState {
         final ChunkRegionLockTable lockTable = new ChunkRegionLockTable();
         final Set<Long> urgentChunks = ConcurrentHashMap.newKeySet();
+        final Object urgentRegionLock = new Object();
+        volatile UrgentRegion[] urgentRegions = EMPTY_URGENT_REGIONS;
         final ChunkOwnerMaterializer materializer = new ChunkOwnerMaterializer();
         final ConcurrentHashMap<Long, ChunkEntityLinkage> entityLinkages = new ConcurrentHashMap<>();
         final Object serialWorldGenLock = new Object();
     }
 
     private static final ChunkParallelRuntime INSTANCE = new ChunkParallelRuntime();
+    private static final ThreadLocal<Boolean> INLINE_GEN = new ThreadLocal<>();
+
+    /** Returns true while executing a worldgen step inside a ChunkColdExecutor worker thread. */
+    public static boolean isInlineGenActive() {
+        return Boolean.TRUE.equals(INLINE_GEN.get());
+    }
 
     private final ConcurrentHashMap<String, WorldState> worlds = new ConcurrentHashMap<>();
     private final Set<Class<?>> quarantinedGenerators = ConcurrentHashMap.newKeySet();
@@ -95,10 +133,70 @@ public final class ChunkParallelRuntime {
         }
     }
 
+    /** Marks a chunk neighborhood as urgently awaited by the server thread so its full generation
+     * pyramid (including radius-8 STRUCTURE_STARTS/NOISE prerequisites) runs in the URGENT lane. */
+    public Object markUrgentRadius(String worldId, int centerX, int centerZ, int radius) {
+        WorldState state = world(worldId);
+        UrgentRegion region = new UrgentRegion(centerX, centerZ, Math.max(0, radius));
+        synchronized (state.urgentRegionLock) {
+            UrgentRegion[] prev = state.urgentRegions;
+            UrgentRegion[] next = java.util.Arrays.copyOf(prev, prev.length + 1);
+            next[prev.length] = region;
+            state.urgentRegions = next;
+        }
+        return region;
+    }
+
+    /** Removes a previously registered urgent neighborhood token once the blocking lookup completes. */
+    public void unmarkUrgentRadius(String worldId, Object token) {
+        if (token == null) {
+            return;
+        }
+        WorldState state = worlds.get(worldId == null ? "" : worldId);
+        if (state == null) {
+            return;
+        }
+        synchronized (state.urgentRegionLock) {
+            UrgentRegion[] prev = state.urgentRegions;
+            int idx = -1;
+            for (int i = 0; i < prev.length; i++) {
+                if (prev[i] == token) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                return;
+            }
+            if (prev.length == 1) {
+                state.urgentRegions = EMPTY_URGENT_REGIONS;
+                return;
+            }
+            UrgentRegion[] next = new UrgentRegion[prev.length - 1];
+            System.arraycopy(prev, 0, next, 0, idx);
+            System.arraycopy(prev, idx + 1, next, idx, prev.length - idx - 1);
+            state.urgentRegions = next;
+        }
+    }
+
     /** Returns whether the chunk is currently awaited urgently by the server thread. */
     public boolean isUrgent(String worldId, long chunkPos) {
         WorldState state = worlds.get(worldId == null ? "" : worldId);
-        return state != null && state.urgentChunks.contains(chunkPos);
+        if (state == null) {
+            return false;
+        }
+        UrgentRegion[] regions = state.urgentRegions;
+        if (regions.length > 0) {
+            int cx = (int) chunkPos;
+            int cz = (int) (chunkPos >>> 32);
+            for (int i = 0; i < regions.length; i++) {
+                UrgentRegion r = regions[i];
+                if (Math.abs(cx - r.centerX) <= r.radius && Math.abs(cz - r.centerZ) <= r.radius) {
+                    return true;
+                }
+            }
+        }
+        return !state.urgentChunks.isEmpty() && state.urgentChunks.contains(chunkPos);
     }
 
     /** Classifies cold chunk work into URGENT, NEAR, or BACKGROUND priority lanes. */
@@ -184,6 +282,25 @@ public final class ChunkParallelRuntime {
             Class<?> generatorClass,
             Supplier<CompletableFuture<T>> stepWork,
             Consumer<Throwable> onFirstQuarantine) {
+        return dispatchStepWithScore(executor, worldId, chunkX, chunkZ, writeRadius, nearPlayer, 0,
+            generatorClass, stepWork, onFirstQuarantine);
+    }
+
+    /**
+     * Dispatches one generation step onto the shared cold executor with directional priority score,
+     * optional multi-chunk write locking, and per-class circuit-breaker fallback.
+     */
+    public <T> CompletableFuture<T> dispatchStepWithScore(
+            ChunkColdExecutor executor,
+            String worldId,
+            int chunkX,
+            int chunkZ,
+            int writeRadius,
+            boolean nearPlayer,
+            int priorityScore,
+            Class<?> generatorClass,
+            Supplier<CompletableFuture<T>> stepWork,
+            Consumer<Throwable> onFirstQuarantine) {
         Objects.requireNonNull(executor, "executor");
         Objects.requireNonNull(stepWork, "stepWork");
         WorldState state = world(worldId);
@@ -194,12 +311,13 @@ public final class ChunkParallelRuntime {
         parallelStepsDispatched.incrementAndGet();
 
         if (isQuarantined(generatorClass)) {
-            boolean accepted = executor.submit(priority, () -> runSerialized(state, stepWork, result, startedNs));
+            boolean accepted = executor.submit(priority, priorityScore,
+                () -> runSerialized(state, stepWork, result, startedNs));
             return accepted ? result : null;
         }
 
         if (writeRadius <= 0) {
-            boolean accepted = executor.submit(priority,
+            boolean accepted = executor.submit(priority, priorityScore,
                 () -> runParallel(state, generatorClass, stepWork, result, null, startedNs, onFirstQuarantine));
             return accepted ? result : null;
         }
@@ -207,7 +325,7 @@ public final class ChunkParallelRuntime {
         lockedStepsDispatched.incrementAndGet();
         boolean urgent = priority == ChunkColdExecutor.Priority.URGENT;
         state.lockTable.acquireSquare(chunkX, chunkZ, writeRadius, urgent, lease -> {
-            boolean accepted = executor.submit(priority,
+            boolean accepted = executor.submit(priority, priorityScore,
                 () -> runParallel(state, generatorClass, stepWork, result, lease, startedNs, onFirstQuarantine));
             if (!accepted) {
                 lease.close();
@@ -220,6 +338,8 @@ public final class ChunkParallelRuntime {
     private <T> void runSerialized(WorldState state, Supplier<CompletableFuture<T>> stepWork,
                                    CompletableFuture<T> out, long startedNs) {
         CompletableFuture<T> inner;
+        Boolean prevInline = INLINE_GEN.get();
+        INLINE_GEN.set(Boolean.TRUE);
         synchronized (state.serialWorldGenLock) {
             try {
                 inner = stepWork.get();
@@ -227,6 +347,12 @@ public final class ChunkParallelRuntime {
                 finishStep(startedNs);
                 out.completeExceptionally(thrown);
                 return;
+            } finally {
+                if (prevInline == null) {
+                    INLINE_GEN.remove();
+                } else {
+                    INLINE_GEN.set(prevInline);
+                }
             }
         }
         bridgeInner(inner, out, null, startedNs);
@@ -239,9 +365,16 @@ public final class ChunkParallelRuntime {
                                  long startedNs,
                                  Consumer<Throwable> onFirstQuarantine) {
         CompletableFuture<T> inner;
+        Boolean prevInline = INLINE_GEN.get();
+        INLINE_GEN.set(Boolean.TRUE);
         try {
             inner = stepWork.get();
         } catch (Throwable thrown) {
+            if (prevInline == null) {
+                INLINE_GEN.remove();
+            } else {
+                INLINE_GEN.set(prevInline);
+            }
             if (generatorClass != null && isRecoverableConcurrencyFault(thrown)) {
                 if (quarantine(generatorClass) && onFirstQuarantine != null) {
                     onFirstQuarantine.accept(thrown);
@@ -258,6 +391,11 @@ public final class ChunkParallelRuntime {
             finishStep(startedNs);
             out.completeExceptionally(thrown);
             return;
+        }
+        if (prevInline == null) {
+            INLINE_GEN.remove();
+        } else {
+            INLINE_GEN.set(prevInline);
         }
         bridgeInner(inner, out, lease, startedNs);
     }

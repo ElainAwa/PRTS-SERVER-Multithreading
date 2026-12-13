@@ -9,15 +9,21 @@ import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkCompletionState;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkRequestWiring;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.FlightLookaheadController;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.PlayerFlightPredictor;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ByteMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.level.ChunkGenerationTask;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.GenerationChunkHolder;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.server.level.progress.ChunkProgressListener;
 import net.minecraft.util.StaticCache2D;
 import net.minecraft.util.thread.BlockableEventLoop;
@@ -47,6 +53,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.Comparator;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
@@ -68,6 +75,10 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
 
     @Unique
     private static final Logger PRTS_LOGGER = LoggerFactory.getLogger("PRTS-ChunkParallel");
+
+    @Unique
+    private static final TicketType<ChunkPos> PRTS_FLIGHT_LOOKAHEAD =
+        TicketType.create("prts_flight_lookahead", Comparator.comparingLong(ChunkPos::toLong), 12);
 
     @Shadow
     @Final
@@ -130,6 +141,17 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
     }
 
     @Shadow
+    public abstract DistanceManager getDistanceManager();
+
+    @Shadow
+    private int serverViewDistance;
+
+    @Shadow
+    private void runGenerationTask(ChunkGenerationTask task) {
+        throw new AssertionError();
+    }
+
+    @Shadow
     private static boolean isChunkDataValid(CompoundTag tag) {
         throw new AssertionError();
     }
@@ -141,6 +163,10 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
     private void prts$wrapChunkTypeCache(CallbackInfo ci) {
         this.chunkTypeCache = Long2ByteMaps.synchronize(this.chunkTypeCache);
         KernelSettings.chunkParallel();
+        DistanceManager dm = this.getDistanceManager();
+        if ((Object) dm instanceof ChunkParallelRuntime.WorldScopedQueue scoped) {
+            scoped.prts$bindWorldId(this.prts$worldId());
+        }
     }
 
     @Inject(method = "scheduleChunkLoad", at = @At("HEAD"), cancellable = true, require = 1)
@@ -191,6 +217,34 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
             || status == ChunkStatus.SPAWN;
     }
 
+    @Unique
+    private static int prts$stageBaseScore(ChunkStatus status) {
+        // Stage-first completion ordering (SRPT): finish near-FULL chunks before opening new ones
+        // so in-flight pyramids drain rapidly to FULL without starving neighbor prerequisites.
+        if (status == ChunkStatus.SPAWN) {
+            return 1_000_000;
+        }
+        if (status == ChunkStatus.FEATURES) {
+            return 2_000_000;
+        }
+        if (status == ChunkStatus.CARVERS) {
+            return 3_000_000;
+        }
+        if (status == ChunkStatus.SURFACE) {
+            return 4_000_000;
+        }
+        if (status == ChunkStatus.NOISE) {
+            return 5_000_000;
+        }
+        if (status == ChunkStatus.BIOMES) {
+            return 6_000_000;
+        }
+        if (status == ChunkStatus.STRUCTURE_REFERENCES) {
+            return 7_000_000;
+        }
+        return 8_000_000;
+    }
+
     @Inject(method = "applyStep", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$dispatchParallelStep(
             GenerationChunkHolder holder,
@@ -206,10 +260,6 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         }
         WorldGenContext ctx = this.worldGenContext;
         Class<?> generatorClass = ctx.generator() == null ? null : ctx.generator().getClass();
-        if ((target == ChunkStatus.BIOMES || target == ChunkStatus.NOISE)
-                && generatorClass == NoiseBasedChunkGenerator.class) {
-            return;
-        }
         ChunkColdExecutor executor = KernelModule.instance().chunkColdExecutor();
         if (executor == null) {
             return;
@@ -223,17 +273,25 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         if (target == ChunkStatus.STRUCTURE_STARTS) {
             this.chunkGeneratorState.ensureStructuresGenerated();
         }
-        boolean nearPlayer = holder.getTicketLevel() <= 33;
         int writeRadius = Math.max(0, step.blockStateWriteRadius());
         String worldId = this.prts$worldId();
+        PlayerFlightPredictor predictor = PlayerFlightPredictor.instance();
+        boolean fastFlight = predictor.hasFastFlight(worldId);
+        int rawSpatial = fastFlight
+            ? predictor.scoreAdmissionForWorld(worldId, pos.x, pos.z)
+            : predictor.scoreForWorld(worldId, pos.x, pos.z);
+        boolean nearPlayer = holder.getTicketLevel() <= 33;
+        int spatialScore = Math.min(999_999, rawSpatial);
+        int priorityScore = prts$stageBaseScore(target) + spatialScore;
 
-        CompletableFuture<ChunkAccess> future = ChunkParallelRuntime.instance().dispatchStepWithCause(
+        CompletableFuture<ChunkAccess> future = ChunkParallelRuntime.instance().dispatchStepWithScore(
             executor,
             worldId,
             pos.x,
             pos.z,
             writeRadius,
             nearPlayer,
+            priorityScore,
             generatorClass,
             () -> step.apply(ctx, cache, parent),
             thrown -> PRTS_LOGGER.warn(
@@ -244,6 +302,64 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         }
         this.progressListener.onStatusChange(pos, target);
         cir.setReturnValue(future);
+    }
+
+    @Inject(method = "runGenerationTask", at = @At("HEAD"), cancellable = true, require = 1)
+    private void prts$dispatchGenerationTaskConcurrent(ChunkGenerationTask task, CallbackInfo ci) {
+        if (!KernelSettings.chunkParallelFast() || KernelSettings.pipelineJobs()) {
+            return;
+        }
+        ChunkColdExecutor executor = KernelModule.instance().chunkColdExecutor();
+        if (executor == null) {
+            return;
+        }
+        GenerationChunkHolder center = task.getCenter();
+        ChunkPos pos = center.getPos();
+        String worldId = this.prts$worldId();
+        PlayerFlightPredictor predictor = PlayerFlightPredictor.instance();
+        boolean fastFlight = predictor.hasFastFlight(worldId);
+        int rawScore = fastFlight
+            ? predictor.scoreAdmissionForWorld(worldId, pos.x, pos.z)
+            : predictor.scoreForWorld(worldId, pos.x, pos.z);
+        boolean nearPlayer = center.getTicketLevel() <= 33;
+        ChunkColdExecutor.Priority priority = ChunkParallelRuntime.instance().classify(
+            worldId, pos.toLong(), nearPlayer);
+        int score = Math.min(999_999, rawScore);
+        boolean accepted = executor.submit(priority, score, () -> this.prts$advanceGenerationTask(task));
+        if (accepted) {
+            ci.cancel();
+        }
+    }
+
+    @Unique
+    private void prts$advanceGenerationTask(ChunkGenerationTask task) {
+        try {
+            CompletableFuture<?> wait = task.runUntilWait();
+            while (wait != null && wait.isDone()) {
+                wait = task.runUntilWait();
+            }
+            if (wait != null) {
+                wait.thenRun(() -> this.runGenerationTask(task));
+            }
+        } catch (Throwable thrown) {
+            PRTS_LOGGER.error("Concurrent ChunkGenerationTask advancement failed for {}",
+                task.getCenter().getPos(), thrown);
+            throw thrown;
+        }
+    }
+
+    @Inject(method = "move", at = @At("HEAD"), require = 1)
+    private void prts$trackPlayerFlightVector(ServerPlayer player, CallbackInfo ci) {
+        if (!KernelSettings.chunkParallelFast() || player == null) {
+            return;
+        }
+        PlayerFlightPredictor.instance().updatePlayer(
+            this.prts$worldId(),
+            player.getId(),
+            player.getX() / 16.0,
+            player.getZ() / 16.0,
+            this.serverViewDistance,
+            this.level.getGameTime());
     }
 
     @Inject(method = "onFullChunkStatusChange", at = @At("HEAD"), require = 1)
@@ -282,6 +398,9 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
 
     @Inject(method = "close", at = @At("HEAD"), require = 1)
     private void prts$cleanupWorldRuntimeOnClose(CallbackInfo ci) {
-        ChunkParallelRuntime.instance().unloadWorld(this.prts$worldId());
+        String worldId = this.prts$worldId();
+        ChunkParallelRuntime.instance().unloadWorld(worldId);
+        PlayerFlightPredictor.instance().unloadWorld(worldId);
+        FlightLookaheadController.instance().unloadWorld(worldId);
     }
 }

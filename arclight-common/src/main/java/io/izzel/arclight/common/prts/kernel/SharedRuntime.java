@@ -102,6 +102,27 @@ public final class SharedRuntime {
         return pool;
     }
 
+    /** Returns the active pool, lazily opening it when entity-parallel or chunk-parallel is enabled. */
+    public WorkerPool ensurePool() {
+        WorkerPool current = pool;
+        if (current != null && current.accepting()) {
+            return current;
+        }
+        if (draining != null) {
+            return null;
+        }
+        if (!io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityOrChunkParallelFast()
+            && !io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel()
+            && !io.izzel.arclight.common.prts.kernel.config.KernelSettings.chunkParallel()) {
+            return null;
+        }
+        if (open()) {
+            WorkerPool opened = pool;
+            return opened != null && opened.accepting() ? opened : null;
+        }
+        return null;
+    }
+
     /** The shared executor, or null while the runtime is closed. */
     public GenericJobExecutor executor() {
         return executor;

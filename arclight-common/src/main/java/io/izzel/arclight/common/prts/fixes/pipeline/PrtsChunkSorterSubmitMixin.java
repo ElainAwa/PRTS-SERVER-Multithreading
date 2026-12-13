@@ -3,21 +3,27 @@ package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.sites.ChunkPipelineWriteTap;
 import io.izzel.arclight.common.prts.kernel.sites.WriteTapContext;
 import io.izzel.arclight.common.prts.support.PrtsChunkSorterSubmit;
 import io.izzel.arclight.common.prts.support.PrtsPipelineBatches;
+import net.minecraft.server.level.ChunkTaskPriorityQueue;
 import net.minecraft.server.level.ChunkTaskPriorityQueueSorter;
 import net.minecraft.util.Unit;
 import net.minecraft.util.thread.ProcessorHandle;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Map;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 
@@ -31,11 +37,39 @@ import java.util.function.IntSupplier;
  */
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(ChunkTaskPriorityQueueSorter.class)
-public abstract class PrtsChunkSorterSubmitMixin {
+public abstract class PrtsChunkSorterSubmitMixin implements ChunkParallelRuntime.WorldScopedQueue {
+
+    @Shadow
+    @Final
+    private Map<ProcessorHandle<?>, ChunkTaskPriorityQueue<? extends Function<ProcessorHandle<Unit>, ?>>> queues;
 
     @Unique
     private static final WriteTapContext PRTS$SORTER_CTX =
         new WriteTapContext("", null, 0L, 0L, "chunk", "chunk.sorter.submit");
+
+    @Override
+    public void prts$bindWorldId(String worldId) {
+        if (this.queues == null) {
+            return;
+        }
+        for (ChunkTaskPriorityQueue<?> queue : this.queues.values()) {
+            if ((Object) queue instanceof ChunkParallelRuntime.WorldScopedQueue scoped) {
+                scoped.prts$bindWorldId(worldId);
+            }
+        }
+    }
+
+    // Vanilla DistanceManager creates its player-ticket throttler with maxTasks=4, which caps
+    // whole-world concurrent player chunk generation to 4 in-flight tickets regardless of CPU cores.
+    // Scale concurrency with CPU threads so heavy modded worldgen keeps all worker cores saturated.
+    @ModifyVariable(method = "<init>", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    private static int prts$scalePlayerTicketConcurrency(int maxTasks) {
+        if (!KernelSettings.chunkParallel() || maxTasks <= 0 || maxTasks >= 64) {
+            return maxTasks;
+        }
+        int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
+        return Math.max(maxTasks, Math.min(128, Math.max(48, cpus * 3)));
+    }
 
     @Shadow
     private <T> void submit(ProcessorHandle<T> processor,

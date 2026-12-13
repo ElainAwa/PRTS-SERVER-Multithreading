@@ -71,6 +71,9 @@ public abstract class PrtsChunkDemandMixin {
     private ChunkAccess[] lastChunk;
 
     @Shadow
+    public abstract boolean pollTask();
+
+    @Shadow
     @Nullable
     protected abstract ChunkHolder getVisibleChunkIfPresent(long chunkPos);
 
@@ -360,9 +363,9 @@ public abstract class PrtsChunkDemandMixin {
         profiler.incrementCounter("getChunkCacheMiss");
         boolean urgentMarked = blocking && KernelSettings.chunkParallel();
         String worldId = urgentMarked ? prts$worldId() : null;
-        if (urgentMarked) {
-            ChunkParallelRuntime.instance().markUrgent(worldId, chunkPos);
-        }
+        Object urgentToken = urgentMarked
+            ? ChunkParallelRuntime.instance().markUrgentRadius(worldId, x, z, 8)
+            : null;
         try {
             CompletableFuture<ChunkResult<ChunkAccess>> future =
                 this.getChunkFutureMainThread(x, z, status, blocking);
@@ -376,8 +379,25 @@ public abstract class PrtsChunkDemandMixin {
             this.storeInCache(chunkPos, loaded, status);
             return loaded;
         } finally {
-            if (urgentMarked) {
-                ChunkParallelRuntime.instance().unmarkUrgent(worldId, chunkPos);
+            if (urgentToken != null) {
+                ChunkParallelRuntime.instance().unmarkUrgentRadius(worldId, urgentToken);
+            }
+        }
+    }
+
+    // Guarantee bounded main-thread chunk completion drain every tick even when MSPT >= 50ms,
+    // preventing waitUntilNextTick()'s haveTime() gate from starving FULL completions and workers.
+    @Inject(method = "tick(Ljava/util/function/BooleanSupplier;Z)V", at = @At("RETURN"), require = 1)
+    private void prts$drainChunkCompletionsBounded(java.util.function.BooleanSupplier hasTimeLeft,
+                                                   boolean tickChunks,
+                                                   org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        if (!KernelSettings.chunkParallelFast() || Thread.currentThread() != this.mainThread) {
+            return;
+        }
+        long deadline = System.nanoTime() + 6_000_000L;
+        for (int i = 0; i < 64 && System.nanoTime() < deadline; i++) {
+            if (!this.pollTask()) {
+                break;
             }
         }
     }

@@ -204,7 +204,7 @@ public final class NaturalSpawnerParallelRuntime {
             LocalMobCapCalculator calculator,
             Supplier<NaturalSpawner.SpawnState> emptyStateFactory) {
         int count = entities.size();
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (count < MIN_PARALLEL_STATE_ENTITIES || pool == null || !pool.accepting() || pool.count() < 2) {
             return null;
         }
@@ -536,7 +536,7 @@ public final class NaturalSpawnerParallelRuntime {
         if (count == 0 || batch.spawnState == null) {
             return;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (count < MIN_PARALLEL_CHUNKS || pool == null || !pool.accepting() || pool.count() < 2) {
             for (int i = 0; i < count; i++) {
                 NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
@@ -633,20 +633,15 @@ public final class NaturalSpawnerParallelRuntime {
             } else {
                 net.minecraft.server.MinecraftServer server = level.getServer();
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
-                int spins = 0;
                 while (!waveDone.isDone()) {
-                    boolean served = OwnerReadDemand.service();
+                    OwnerReadDemand.service();
                     if (onHost) {
                         OwnerHostEventDispatch.service();
                         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                             .drainWorkerSupportQueue(server);
                     }
                     if (!waveDone.isDone()) {
-                        if (served || ++spins < 64) {
-                            Thread.onSpinWait();
-                        } else {
-                            java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
-                        }
+                        Thread.onSpinWait();
                     }
                 }
                 waveDone.join();

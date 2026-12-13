@@ -21,7 +21,7 @@ public abstract class PrtsPostProcessFluidMixin {
     @Redirect(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/material/FluidState;tick(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V"))
     private void prts$schedulePostProcessFluid(FluidState fluidState, Level level, BlockPos pos) {
-        if (KernelSettings.entityParallelFast() && level instanceof ServerLevel) {
+        if (KernelSettings.entityOrChunkParallelFast() && level instanceof ServerLevel) {
             level.scheduleTick(pos, fluidState.getType(), 0);
             return;
         }
@@ -31,7 +31,7 @@ public abstract class PrtsPostProcessFluidMixin {
     @Redirect(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/Level;setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"))
     private boolean prts$skipNoOpPostProcessSetBlock(Level level, BlockPos pos, BlockState updated, int flags) {
-        if (KernelSettings.entityParallelFast()
+        if (KernelSettings.entityOrChunkParallelFast()
             && ((LevelChunk) (Object) this).getBlockState(pos) == updated) {
             return false;
         }

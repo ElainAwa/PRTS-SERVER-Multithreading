@@ -8,9 +8,12 @@ import com.llamalad7.mixinextras.sugar.ref.LocalBooleanRef;
 import com.llamalad7.mixinextras.sugar.ref.LocalIntRef;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveManifestVector;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime;
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.Util;
@@ -20,6 +23,8 @@ import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ImposterProtoChunk;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkType;
 import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import org.objectweb.asm.Opcodes;
@@ -73,11 +78,21 @@ public abstract class PrtsChunkDurableSaveMixin {
     @Final
     private Queue<Runnable> unloadQueue;
 
+    @Shadow
+    @Final
+    private Long2LongMap chunkSaveCooldowns;
+
     @Unique
     private String prts$saveWorldId;
 
     @Unique
     private static final int PRTS_SAVE_WAVE_SIZE = 256;
+
+    @Unique
+    private static final int PRTS_UNLOAD_WAVE_SIZE = 8;
+
+    @Unique
+    private static final int PRTS_INCREMENTAL_SAVE_CAP = 4;
 
     @Unique
     private static final ThreadLocal<ActiveSave> PRTS_ACTIVE_SAVE = new ThreadLocal<>();
@@ -111,59 +126,72 @@ public abstract class PrtsChunkDurableSaveMixin {
             return;
         }
         CompoundTag[] encoded = new CompoundTag[count];
-        AtomicInteger cursor = new AtomicInteger();
-        int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
-        int workerCap = Math.max(2, Math.min(16, cpus / 2));
-        int workers = Math.min(count - 1, workerCap);
-        ExecutorService ioPool = Util.ioPool();
-        int launched = 0;
-        CountDownLatch latch = new CountDownLatch(workers);
-        if (ioPool != null && !ioPool.isShutdown() && !ioPool.isTerminated()) {
-            for (int w = 0; w < workers; w++) {
-                try {
-                    ioPool.execute(() -> {
-                        try {
-                            int idx;
-                            while ((idx = cursor.getAndIncrement()) < count) {
-                                try {
-                                    encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
-                                } catch (Throwable ignored) {
-                                    // Main-thread save() falls back cleanly for mod block entities.
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
+        if (pool != null && pool.accepting() && pool.count() >= 2) {
+            pool.parallelFor(count, 1, (from, to) -> {
+                for (int i = from; i < to; i++) {
+                    try {
+                        encoded[i] = ChunkSerializer.write(this.level, dirty.get(i));
+                    } catch (Throwable ignored) {
+                        // Main-thread save() falls back cleanly for mod block entities.
+                    }
+                }
+            });
+        } else {
+            AtomicInteger cursor = new AtomicInteger();
+            int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
+            int workerCap = Math.max(2, Math.min(16, cpus / 2));
+            int workers = Math.min(count - 1, workerCap);
+            ExecutorService ioPool = Util.ioPool();
+            int launched = 0;
+            CountDownLatch latch = new CountDownLatch(workers);
+            if (ioPool != null && !ioPool.isShutdown() && !ioPool.isTerminated()) {
+                for (int w = 0; w < workers; w++) {
+                    try {
+                        ioPool.execute(() -> {
+                            try {
+                                int idx;
+                                while ((idx = cursor.getAndIncrement()) < count) {
+                                    try {
+                                        encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
+                                    } catch (Throwable ignored) {
+                                        // Main-thread save() falls back cleanly for mod block entities.
+                                    }
                                 }
+                            } finally {
+                                latch.countDown();
                             }
-                        } finally {
-                            latch.countDown();
-                        }
-                    });
-                    launched++;
-                } catch (Throwable rejected) {
-                    latch.countDown();
-                    break;
+                        });
+                        launched++;
+                    } catch (Throwable rejected) {
+                        latch.countDown();
+                        break;
+                    }
                 }
             }
-        }
-        for (int remaining = launched; remaining < workers; remaining++) {
-            latch.countDown();
-        }
-        int idx;
-        while ((idx = cursor.getAndIncrement()) < count) {
-            try {
-                encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
-            } catch (Throwable ignored) {
-                // Main-thread save() handles serialization and error reporting.
+            for (int remaining = launched; remaining < workers; remaining++) {
+                latch.countDown();
             }
-        }
-        boolean interrupted = false;
-        while (true) {
-            try {
-                latch.await();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;
+            int idx;
+            while ((idx = cursor.getAndIncrement()) < count) {
+                try {
+                    encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
+                } catch (Throwable ignored) {
+                    // Main-thread save() handles serialization and error reporting.
+                }
             }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    latch.await();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
         for (int i = 0; i < count; i++) {
             if (encoded[i] != null) {
@@ -225,19 +253,22 @@ public abstract class PrtsChunkDurableSaveMixin {
             return;
         }
         int pendingSize = this.pendingUnloads.size();
-        int queueSize = Math.max(2, pendingSize);
         pollCap.set(Math.max(2048, pendingSize * 2));
+        int queueSize = this.unloadQueue.size();
         if (queueSize < 2) {
             return;
         }
         boolean hasBudget = hasMoreTime.getAsBoolean();
-        if (queueSize <= 2000 && !hasBudget) {
+        int forced = Math.max(0, queueSize - 2000);
+        if (forced == 0 && !hasBudget) {
             return;
         }
-        int forced = Math.max(0, queueSize - 2000);
-        int limit = hasBudget ? Math.max(queueSize, 64) : Math.min(queueSize, Math.max(64, forced + 64));
+        int waveCap = forced > 0
+            ? Math.min(PRTS_SAVE_WAVE_SIZE, Math.max(PRTS_UNLOAD_WAVE_SIZE, forced))
+            : Math.min(queueSize, PRTS_UNLOAD_WAVE_SIZE);
+        int limit = forced > PRTS_UNLOAD_WAVE_SIZE ? Math.min(queueSize, Math.max(waveCap, forced)) : waveCap;
         Map<Long, CompoundTag> existing = PRTS_PREBUILT_NBT.get();
-        List<ChunkAccess> dirty = new ArrayList<>(Math.min(limit, 512));
+        List<ChunkAccess> dirty = new ArrayList<>(Math.min(limit, PRTS_SAVE_WAVE_SIZE));
         for (ChunkHolder holder : this.pendingUnloads.values()) {
             if (dirty.size() >= limit) {
                 break;
@@ -246,8 +277,7 @@ public abstract class PrtsChunkDurableSaveMixin {
                 continue;
             }
             ChunkAccess chunk = holder.getLatestChunk();
-            if (chunk == null || !chunk.isUnsaved()
-                || chunk.getPersistedStatus().getChunkType() != ChunkType.LEVELCHUNK) {
+            if (chunk == null || !chunk.isUnsaved() || chunk instanceof ImposterProtoChunk) {
                 continue;
             }
             if (existing != null && existing.containsKey(chunk.getPos().toLong())) {
@@ -258,7 +288,7 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (dirty.size() < 2) {
             return;
         }
-        int firstBatch = Math.min(dirty.size(), PRTS_SAVE_WAVE_SIZE);
+        int firstBatch = Math.min(dirty.size(), waveCap);
         Map<Long, CompoundTag> cache = existing;
         if (cache == null) {
             cache = new HashMap<>(firstBatch * 2);
@@ -290,6 +320,56 @@ public abstract class PrtsChunkDurableSaveMixin {
         }
         pollCap.set(remaining - 1);
         return original.call(queue);
+    }
+
+    @Inject(method = "processUnloads",
+        at = @At(value = "FIELD",
+            target = "Lnet/minecraft/server/level/ChunkMap;visibleChunkMap:Lit/unimi/dsi/fastutil/longs/Long2ObjectLinkedOpenHashMap;",
+            opcode = Opcodes.GETFIELD,
+            ordinal = 0),
+        require = 1)
+    private void prts$parallelEncodeIncrementalSaves(BooleanSupplier hasMoreTime, CallbackInfo ci,
+                                                     @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
+        if (!KernelSettings.chunkParallelFast() || !hasMoreTime.getAsBoolean()) {
+            return;
+        }
+        if (this.unloadQueue.size() >= 16 || (this.level.getGameTime() & 3L) != 0L) {
+            return;
+        }
+        Map<Long, CompoundTag> existing = PRTS_PREBUILT_NBT.get();
+        long now = System.currentTimeMillis();
+        List<ChunkAccess> dirty = new ArrayList<>(PRTS_INCREMENTAL_SAVE_CAP);
+        for (ChunkHolder holder : this.visibleChunkMap.values()) {
+            if (!holder.wasAccessibleSinceLastSave() || !holder.isReadyForSaving()) {
+                continue;
+            }
+            ChunkAccess chunk = holder.getLatestChunk();
+            if (!(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk)
+                || !chunk.isUnsaved()) {
+                continue;
+            }
+            long posLong = chunk.getPos().toLong();
+            if (now < this.chunkSaveCooldowns.getOrDefault(posLong, -1L)) {
+                continue;
+            }
+            if (existing != null && existing.containsKey(posLong)) {
+                continue;
+            }
+            dirty.add(chunk);
+            if (dirty.size() >= PRTS_INCREMENTAL_SAVE_CAP) {
+                break;
+            }
+        }
+        if (dirty.size() < 2) {
+            return;
+        }
+        Map<Long, CompoundTag> cache = existing;
+        if (cache == null) {
+            cache = new HashMap<>(dirty.size() * 2);
+            PRTS_PREBUILT_NBT.set(cache);
+            ownedCache.set(true);
+        }
+        this.prts$parallelEncodeBatch(dirty, cache);
     }
 
     @Inject(method = "processUnloads", at = @At("RETURN"), require = 1)

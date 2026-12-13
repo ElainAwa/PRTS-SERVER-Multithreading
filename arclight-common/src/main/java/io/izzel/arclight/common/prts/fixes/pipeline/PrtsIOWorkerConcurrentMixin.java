@@ -9,6 +9,7 @@ import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.PlayerFlightPredictor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.RegionSingleWriter;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveWatermarkLedger;
@@ -29,11 +30,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import javax.annotation.Nullable;
 import java.io.IOException;
+import java.util.BitSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -51,7 +54,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
     private static final Logger PRTS_IO_LOGGER = LoggerFactory.getLogger("PRTS-ChunkIO");
 
     @Unique
-    private record PendingOverlay(long gen, @Nullable CompoundTag data) {
+    private record PendingOverlay(long gen, @Nullable CompoundTag data, boolean oldChunk) {
         Optional<CompoundTag> toOptionalCopy() {
             return Optional.ofNullable(this.data == null ? null : this.data.copy());
         }
@@ -65,8 +68,30 @@ public abstract class PrtsIOWorkerConcurrentMixin {
     @Final
     private RegionFileStorage storage;
 
+    @Shadow
+    private boolean isOldChunk(CompoundTag tag) {
+        throw new AssertionError();
+    }
+
+    @Unique
+    private String prts$cachedWorldId;
+
+    @Unique
+    private String prts$worldId() {
+        String id = this.prts$cachedWorldId;
+        if (id == null) {
+            var dim = this.storage.info().dimension();
+            id = dim == null ? "" : dim.location().toString();
+            this.prts$cachedWorldId = id;
+        }
+        return id;
+    }
+
     @Unique
     private final ConcurrentHashMap<ChunkPos, PendingOverlay> prts$pendingOverlay = new ConcurrentHashMap<>();
+
+    @Unique
+    private final AtomicInteger prts$oldOverlayCount = new AtomicInteger();
 
     @Unique
     private final ConcurrentHashMap<Long, SaveParallelRuntime.RegionWriteLane> prts$regionLanes =
@@ -121,12 +146,37 @@ public abstract class PrtsIOWorkerConcurrentMixin {
         }
     }
 
+    @Unique
+    private void prts$putPendingOverlay(ChunkPos pos, long gen, @Nullable CompoundTag data) {
+        boolean old = data != null && this.isOldChunk(data);
+        if (old) {
+            this.prts$oldOverlayCount.incrementAndGet();
+        }
+        PendingOverlay prev = this.prts$pendingOverlay.put(pos, new PendingOverlay(gen, data, old));
+        if (prev != null && prev.oldChunk()) {
+            this.prts$oldOverlayCount.decrementAndGet();
+        }
+    }
+
+    @Unique
+    private void prts$removePendingOverlayIfGen(ChunkPos pos, long gen) {
+        this.prts$pendingOverlay.computeIfPresent(pos, (k, v) -> {
+            if (v.gen() != gen) {
+                return v;
+            }
+            if (v.oldChunk()) {
+                this.prts$oldOverlayCount.decrementAndGet();
+            }
+            return null;
+        });
+    }
+
     @Inject(method = "store", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$storeAcrossRegions(ChunkPos pos, @Nullable CompoundTag data,
                                          CallbackInfoReturnable<CompletableFuture<Void>> cir) {
         long gen = this.prts$writeGen.incrementAndGet();
         // ChunkSerializer.write already produces an unshared CompoundTag; copy only if loadAsync hits overlay.
-        this.prts$pendingOverlay.put(pos, new PendingOverlay(gen, data));
+        this.prts$putPendingOverlay(pos, gen, data);
         if (!KernelSettings.chunkParallel() || this.shutdownRequested.get()) {
             this.prts$activeStoreGen.set(gen);
             return;
@@ -163,7 +213,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
                 future.completeExceptionally(ex);
             } finally {
                 this.prts$inFlightWrites.remove(future);
-                this.prts$pendingOverlay.computeIfPresent(pos, (k, v) -> v.gen() == gen ? null : v);
+                this.prts$removePendingOverlayIfGen(pos, gen);
             }
         });
         prts$pumpRegionLane(lane, executor);
@@ -181,11 +231,10 @@ public abstract class PrtsIOWorkerConcurrentMixin {
         long gen = boxed;
         CompletableFuture<Void> future = cir.getReturnValue();
         if (future == null) {
-            this.prts$pendingOverlay.computeIfPresent(pos, (k, v) -> v.gen() == gen ? null : v);
+            this.prts$removePendingOverlayIfGen(pos, gen);
             return;
         }
-        future.whenComplete((ignored, error) ->
-            this.prts$pendingOverlay.computeIfPresent(pos, (k, v) -> v.gen() == gen ? null : v));
+        future.whenComplete((ignored, error) -> this.prts$removePendingOverlayIfGen(pos, gen));
     }
 
     @Inject(method = "loadAsync", at = @At("HEAD"), cancellable = true, require = 1)
@@ -205,7 +254,8 @@ public abstract class PrtsIOWorkerConcurrentMixin {
         }
         CompletableFuture<Optional<CompoundTag>> result = new CompletableFuture<>();
         long startedNs = System.nanoTime();
-        boolean accepted = executor.submit(ChunkColdExecutor.Priority.URGENT, () -> {
+        int score = PlayerFlightPredictor.instance().scoreForWorld(this.prts$worldId(), pos.x, pos.z);
+        boolean accepted = executor.submit(ChunkColdExecutor.Priority.URGENT, score, () -> {
             try {
                 PendingOverlay recheck = this.prts$pendingOverlay.get(pos);
                 if (recheck != null) {
@@ -219,6 +269,57 @@ public abstract class PrtsIOWorkerConcurrentMixin {
             } catch (Exception ex) {
                 PRTS_IO_LOGGER.warn("Failed to read chunk {} concurrently", pos, ex);
                 result.completeExceptionally(ex);
+            }
+        });
+        if (accepted) {
+            cir.setReturnValue(result);
+        }
+    }
+
+    @Inject(method = "createOldDataForRegion", at = @At("HEAD"), cancellable = true, require = 1)
+    private void prts$createOldDataForRegionFast(int regionX, int regionZ,
+                                                 CallbackInfoReturnable<CompletableFuture<BitSet>> cir) {
+        if (!KernelSettings.chunkParallelFast() || this.shutdownRequested.get()) {
+            return;
+        }
+        ChunkParallelRuntime.RegionScanner scanner = (ChunkParallelRuntime.RegionScanner) (Object) this.storage;
+        boolean anyOldOverlay = this.prts$oldOverlayCount.get() > 0;
+        if (!anyOldOverlay
+            && (scanner.prts$isKnownModernRegion(regionX, regionZ)
+                || !scanner.prts$regionExistsFast(regionX, regionZ))) {
+            cir.setReturnValue(CompletableFuture.completedFuture(new BitSet()));
+            return;
+        }
+        ChunkColdExecutor executor = KernelModule.instance().chunkIoExecutor();
+        if (executor == null) {
+            return;
+        }
+        CompletableFuture<BitSet> result = new CompletableFuture<>();
+        int centerX = (regionX << 5) + 16;
+        int centerZ = (regionZ << 5) + 16;
+        int score = PlayerFlightPredictor.instance().scoreForWorld(this.prts$worldId(), centerX, centerZ);
+        boolean accepted = executor.submit(ChunkColdExecutor.Priority.URGENT, score, () -> {
+            try {
+                BitSet bitSet = scanner.prts$scanOldChunksInRegion(
+                    regionX, regionZ, tag -> this.isOldChunk((CompoundTag) tag));
+                if (!this.prts$pendingOverlay.isEmpty()) {
+                    for (var entry : this.prts$pendingOverlay.entrySet()) {
+                        ChunkPos p = entry.getKey();
+                        if (p.getRegionX() == regionX && p.getRegionZ() == regionZ) {
+                            CompoundTag tag = entry.getValue().data();
+                            int bitIndex = p.getRegionLocalZ() * 32 + p.getRegionLocalX();
+                            if (tag != null && this.isOldChunk(tag)) {
+                                bitSet.set(bitIndex);
+                            } else {
+                                bitSet.clear(bitIndex);
+                            }
+                        }
+                    }
+                }
+                result.complete(bitSet);
+            } catch (Exception ex) {
+                PRTS_IO_LOGGER.warn("Failed to scan region ({}, {}) concurrently for blending", regionX, regionZ, ex);
+                result.complete(new BitSet());
             }
         });
         if (accepted) {

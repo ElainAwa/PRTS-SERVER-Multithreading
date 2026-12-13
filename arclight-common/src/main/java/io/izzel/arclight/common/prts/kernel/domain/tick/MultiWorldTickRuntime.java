@@ -147,7 +147,7 @@ public final class MultiWorldTickRuntime {
         if (!KernelSettings.entityParallel() || server == null) {
             return;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (pool == null || !pool.accepting() || pool.count() < 2) {
             return;
         }

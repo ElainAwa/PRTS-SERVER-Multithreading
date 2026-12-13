@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.stage.UncheckedPaletteSetter;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.StructureManager;
@@ -24,6 +25,10 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
+
 /**
  * Eliminates per-block palette readback, fluid-state lookups, and incremental block counting inside
  * {@link NoiseBasedChunkGenerator#doFill} when {@code chunk-parallel} is enabled, then recomputes
@@ -37,6 +42,26 @@ public abstract class PrtsNoiseChunkGeneratorDoFillMixin {
     @Shadow
     @Final
     private Holder<NoiseGeneratorSettings> settings;
+
+    @WrapOperation(
+        method = {"createBiomes", "fillFromNoise"},
+        at = @At(
+            value = "INVOKE",
+            target = "Ljava/util/concurrent/CompletableFuture;supplyAsync(Ljava/util/function/Supplier;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;"),
+        require = 2)
+    private <U> CompletableFuture<U> prts$inlineAsyncWhenOnColdWorker(
+            Supplier<U> supplier,
+            Executor executor,
+            Operation<CompletableFuture<U>> original) {
+        if (!ChunkParallelRuntime.isInlineGenActive()) {
+            return original.call(supplier, executor);
+        }
+        try {
+            return CompletableFuture.completedFuture(supplier.get());
+        } catch (Throwable thrown) {
+            return CompletableFuture.failedFuture(thrown);
+        }
+    }
 
     @SuppressWarnings("unchecked")
     @WrapOperation(

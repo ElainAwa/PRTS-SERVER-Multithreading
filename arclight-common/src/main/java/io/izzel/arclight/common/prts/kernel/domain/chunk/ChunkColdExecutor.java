@@ -36,11 +36,13 @@ public final class ChunkColdExecutor {
 
     private static final class Entry implements Comparable<Entry> {
         final int rank;
+        final int score;
         final long sequence;
         final Runnable task;
 
-        Entry(Priority priority, long sequence, Runnable task) {
+        Entry(Priority priority, int score, long sequence, Runnable task) {
             this.rank = priority.rank;
+            this.score = score;
             this.sequence = sequence;
             this.task = task;
         }
@@ -48,6 +50,10 @@ public final class ChunkColdExecutor {
         @Override
         public int compareTo(Entry other) {
             int cmp = Integer.compare(this.rank, other.rank);
+            if (cmp != 0) {
+                return cmp;
+            }
+            cmp = Integer.compare(this.score, other.score);
             return cmp != 0 ? cmp : Long.compare(this.sequence, other.sequence);
         }
     }
@@ -55,9 +61,12 @@ public final class ChunkColdExecutor {
     private final Supplier<Executor> executorSupplier;
     private final IntSupplier maxConcurrencySupplier;
     private final int urgentSurge;
-    private final PriorityBlockingQueue<Entry> queue = new PriorityBlockingQueue<>();
+    private final PriorityBlockingQueue<Entry> urgentQueue = new PriorityBlockingQueue<>();
+    private final PriorityBlockingQueue<Entry> normalQueue = new PriorityBlockingQueue<>();
     private final AtomicLong seq = new AtomicLong();
     private final AtomicInteger inFlight = new AtomicInteger();
+    private final AtomicInteger urgentQueued = new AtomicInteger();
+    private final AtomicInteger normalQueued = new AtomicInteger();
     private final AtomicLong submitted = new AtomicLong();
     private final AtomicLong completed = new AtomicLong();
     private final AtomicLong failed = new AtomicLong();
@@ -82,13 +91,25 @@ public final class ChunkColdExecutor {
 
     /** Submits one cold task into the named priority lane; never blocks the caller thread. */
     public boolean submit(Priority priority, Runnable task) {
+        return submit(priority, 0, task);
+    }
+
+    /** Submits one cold task into the named priority lane ordered by ascending directional score. */
+    public boolean submit(Priority priority, int score, Runnable task) {
         Objects.requireNonNull(priority, "priority");
         Objects.requireNonNull(task, "task");
         Executor backing = executorSupplier.get();
         if (backing == null || isUnavailable(backing)) {
             return false;
         }
-        queue.offer(new Entry(priority, seq.incrementAndGet(), task));
+        Entry entry = new Entry(priority, score, seq.incrementAndGet(), task);
+        if (priority == Priority.URGENT) {
+            urgentQueue.offer(entry);
+            urgentQueued.incrementAndGet();
+        } else {
+            normalQueue.offer(entry);
+            normalQueued.incrementAndGet();
+        }
         submitted.incrementAndGet();
         pump(backing);
         return true;
@@ -106,7 +127,7 @@ public final class ChunkColdExecutor {
     /** Drains all remaining queued tasks inline during shutdown so no caller future can stall. */
     public void drainInline() {
         Entry next;
-        while ((next = queue.poll()) != null) {
+        while ((next = pollUrgent()) != null || (next = pollNormal()) != null) {
             try {
                 next.task.run();
                 completed.incrementAndGet();
@@ -116,40 +137,61 @@ public final class ChunkColdExecutor {
         }
     }
 
+    private Entry pollUrgent() {
+        Entry entry = urgentQueue.poll();
+        if (entry != null) {
+            urgentQueued.decrementAndGet();
+        }
+        return entry;
+    }
+
+    private Entry pollNormal() {
+        Entry entry = normalQueue.poll();
+        if (entry != null) {
+            normalQueued.decrementAndGet();
+        }
+        return entry;
+    }
+
     private static boolean isUnavailable(Executor backing) {
         return backing instanceof ExecutorService service && (service.isShutdown() || service.isTerminated());
     }
 
     private void pump(Executor backing) {
         int cap = Math.max(1, maxConcurrencySupplier.getAsInt());
+        int surgeCap = cap + urgentSurge;
         while (true) {
-            Entry head = queue.peek();
-            if (head == null) {
-                return;
-            }
-            int effectiveCap = head.rank == Priority.URGENT.rank ? cap + urgentSurge : cap;
             int active = inFlight.get();
-            if (active >= effectiveCap) {
+            boolean hasUrgent = urgentQueued.get() > 0;
+            boolean hasNormal = normalQueued.get() > 0;
+            if (!hasUrgent && !hasNormal) {
                 return;
             }
-            Entry next = queue.poll();
-            if (next == null) {
-                return;
-            }
-            int nextCap = next.rank == Priority.URGENT.rank ? cap + urgentSurge : cap;
-            if (active >= nextCap) {
-                queue.offer(next);
+            boolean canRunUrgent = hasUrgent && active < surgeCap;
+            boolean canRunNormal = hasNormal && active < cap;
+            if (!canRunUrgent && !canRunNormal) {
                 return;
             }
             if (!inFlight.compareAndSet(active, active + 1)) {
-                queue.offer(next);
                 continue;
             }
+            Entry next = null;
+            if (canRunUrgent) {
+                next = pollUrgent();
+            }
+            if (next == null && active < cap) {
+                next = pollNormal();
+            }
+            if (next == null) {
+                inFlight.decrementAndGet();
+                return;
+            }
+            final Entry work = next;
             try {
-                backing.execute(() -> runEntry(next));
+                backing.execute(() -> runEntry(work));
             } catch (Throwable rejected) {
                 // Backing pool closed concurrently: execute inline so futures never hang at stop.
-                runEntryInlineAfterReject(next);
+                runEntryInlineAfterReject(work);
                 return;
             }
         }
@@ -194,7 +236,7 @@ public final class ChunkColdExecutor {
     }
 
     public int queued() {
-        return queue.size();
+        return Math.max(0, urgentQueued.get() + normalQueued.get());
     }
 
     public long submitted() {

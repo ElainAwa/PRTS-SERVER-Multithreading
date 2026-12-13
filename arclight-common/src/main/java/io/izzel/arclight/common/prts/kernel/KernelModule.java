@@ -244,6 +244,8 @@ public final class KernelModule {
     private final WorldLifecycleOwner worldLifecycle = new WorldLifecycleOwner();
     private final StallAttributionObserver attribution = new StallAttributionObserver();
     private final ChunkDemandObserver chunkDemand = new ChunkDemandObserver();
+    private static final int CACHED_COLD_CAP =
+        Math.max(4, Math.max(2, Runtime.getRuntime().availableProcessors()) - 4);
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
             () -> {
@@ -261,11 +263,8 @@ public final class KernelModule {
                 }
                 return pool != null && pool.accepting() ? pool.executor() : null;
             },
-            () -> {
-                int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
-                return Math.max(4, cpus - 2);
-            },
-            8);
+            () -> CACHED_COLD_CAP,
+            4);
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkIoExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
             () -> {
@@ -283,10 +282,7 @@ public final class KernelModule {
                 }
                 return pool != null && pool.accepting() ? pool.executor() : null;
             },
-            () -> {
-                int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
-                return Math.max(4, cpus - 2);
-            },
+            () -> CACHED_COLD_CAP,
             4);
     private final SelfCostTap selfCosts = new SelfCostTap();
     private final SharePlanner shares = new SharePlanner();

@@ -9,6 +9,7 @@ import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.PlayerFlightPredictor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.light.LightParallelRuntime;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
@@ -58,6 +59,57 @@ public abstract class PrtsPlayerChunkSenderMixin {
     @Shadow
     private float batchQuota;
 
+    @Shadow
+    private float desiredChunksPerTick;
+
+    @Shadow
+    private int unacknowledgedBatches;
+
+    @Shadow
+    private int maxUnacknowledgedBatches;
+
+    @Unique
+    private String prts$activeWorldId;
+
+    @Unique
+    private int prts$activePlayerId = -1;
+
+    @Unique
+    private boolean prts$directionalActive;
+
+    @Inject(method = "sendNextChunks", at = @At("HEAD"), require = 1)
+    private void prts$prepareDirectionalAdaptiveSend(ServerPlayer player, CallbackInfo ci) {
+        this.prts$directionalActive = false;
+        this.prts$activeWorldId = null;
+        this.prts$activePlayerId = -1;
+        if (player == null || !KernelSettings.chunkParallelFast()) {
+            return;
+        }
+        ServerLevel level = player.serverLevel();
+        String worldId = level.dimension().location().toString();
+        int playerId = player.getId();
+        int viewDist = Math.max(2, level.getServer().getPlayerList().getViewDistance());
+        PlayerFlightPredictor predictor = PlayerFlightPredictor.instance();
+        predictor.updatePlayer(worldId, playerId, player.getX() / 16.0, player.getZ() / 16.0,
+            viewDist, level.getGameTime());
+        double speed = predictor.speedForPlayer(worldId, playerId);
+        this.prts$activeWorldId = worldId;
+        this.prts$activePlayerId = playerId;
+        this.prts$directionalActive = speed > 0.05;
+        if (!this.memoryConnection) {
+            if (this.maxUnacknowledgedBatches < 20) {
+                this.maxUnacknowledgedBatches = 20;
+            }
+            if (this.unacknowledgedBatches < this.maxUnacknowledgedBatches - 2
+                && (speed > 0.08 || this.pendingChunks.size() >= 64)) {
+                float adaptiveFloor = (float) Math.min(64.0, Math.max(16.0, speed * 128.0));
+                if (this.desiredChunksPerTick < adaptiveFloor) {
+                    this.desiredChunksPerTick = adaptiveFloor;
+                }
+            }
+        }
+    }
+
     /**
      * @author PRTS
      * @reason Replace boxed Java Streams and Guava Comparators.least in collectChunksToSend with a
@@ -81,20 +133,36 @@ public abstract class PrtsPlayerChunkSenderMixin {
                 }
             }
             if (result.size() > 1) {
-                result.sort((a, b) -> Integer.compare(
-                    center.distanceSquared(a.getPos()), center.distanceSquared(b.getPos())));
+                if (this.prts$directionalActive && this.prts$activeWorldId != null) {
+                    String wid = this.prts$activeWorldId;
+                    int pid = this.prts$activePlayerId;
+                    PlayerFlightPredictor predictor = PlayerFlightPredictor.instance();
+                    result.sort((a, b) -> Integer.compare(
+                        predictor.scoreForPlayer(wid, pid, center.x, center.z, a.getPos().x, a.getPos().z),
+                        predictor.scoreForPlayer(wid, pid, center.x, center.z, b.getPos().x, b.getPos().z)));
+                } else {
+                    result.sort((a, b) -> Integer.compare(
+                        center.distanceSquared(a.getPos()), center.distanceSquared(b.getPos())));
+                }
             }
         } else {
             LevelChunk[] ready = new LevelChunk[size];
             int[] dists = new int[size];
             int n = 0;
+            boolean directional = this.prts$directionalActive && this.prts$activeWorldId != null;
+            String wid = this.prts$activeWorldId;
+            int pid = this.prts$activePlayerId;
+            PlayerFlightPredictor predictor = directional ? PlayerFlightPredictor.instance() : null;
             var it = this.pendingChunks.iterator();
             while (it.hasNext()) {
                 long packed = it.nextLong();
                 LevelChunk lc = chunkMap.getChunkToSend(packed);
                 if (lc != null) {
                     ready[n] = lc;
-                    dists[n] = center.distanceSquared(packed);
+                    dists[n] = directional
+                        ? predictor.scoreForPlayer(wid, pid, center.x, center.z,
+                            ChunkPos.getX(packed), ChunkPos.getZ(packed))
+                        : center.distanceSquared(packed);
                     n++;
                 }
             }
@@ -184,7 +252,7 @@ public abstract class PrtsPlayerChunkSenderMixin {
         int count = chunks.size();
         ClientboundLevelChunkWithLightPacket[] built = new ClientboundLevelChunkWithLightPacket[count];
         io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
-            io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
+            io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().ensurePool();
         if (pool != null && pool.accepting() && pool.count() >= 2) {
             // Serialize chunk packets on the synchronous WorkerPool so the server thread never
             // waits behind long-running background worldgen tasks in ChunkColdExecutor.
@@ -267,5 +335,8 @@ public abstract class PrtsPlayerChunkSenderMixin {
     @Inject(method = "sendNextChunks", at = @At("RETURN"), require = 1)
     private void prts$clearPrebuiltPackets(ServerPlayer player, CallbackInfo ci) {
         PRTS_PREBUILT.remove();
+        this.prts$directionalActive = false;
+        this.prts$activeWorldId = null;
+        this.prts$activePlayerId = -1;
     }
 }

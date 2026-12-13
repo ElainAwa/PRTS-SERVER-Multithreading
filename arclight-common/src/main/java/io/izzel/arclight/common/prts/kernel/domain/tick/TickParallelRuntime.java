@@ -559,7 +559,7 @@ public final class TickParallelRuntime {
             runModTicksOnHost(level, fluid, modSmall, ticker);
             return true;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (pool == null || !pool.accepting() || pool.count() <= 1) {
             return false;
         }
@@ -591,11 +591,6 @@ public final class TickParallelRuntime {
             return true;
         }
 
-        if (fluid && vanillaTotal >= 128) {
-            runColoredFluidTickWave(level, ownerTicks, drained, ticker, pool);
-            runModTicksOnHost(level, fluid, modTicks, ticker);
-            return true;
-        }
         int mergeRadius = fluid ? FLUID_ISLAND_MERGE_RADIUS : BLOCK_ISLAND_MERGE_RADIUS;
         List<Island<T>> islands = partitionIslands(drained, mergeRadius);
         List<ScheduledTick<T>> megaFluidTicks = null;
@@ -783,82 +778,150 @@ public final class TickParallelRuntime {
         return true;
     }
 
-    /** Breaks giant fluid mega-islands into a 4-color 2x2 pass for chunk-interior ticks (local
-     * x/z in [1,14], which only write their own chunk and read <=5 blocks so 2-chunk separation is
-     * strictly disjoint) plus a 9-color 3x3 pass for chunk-border ticks. */
+    /** Breaks giant fluid mega-islands into greedy conflict-free spatial waves: radius-1 waves for
+     * chunk-interior ticks (local x/z in [1,14], writes stay in own chunk and reads span <=5 blocks)
+     * plus radius-2 waves for chunk-border ticks. Greedy coloring packs the heaviest chunks first to
+     * minimize sequential tick barriers and thread wakeups while preserving strict disjointness. */
     @SuppressWarnings("unchecked")
     private static <T> void runColoredFluidTickWave(ServerLevel level, LevelTicks<T> ownerTicks,
                                                     List<ScheduledTick<T>> drained,
                                                     BiConsumer<BlockPos, T> ticker,
                                                     WorkerPool pool) {
-        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] interiorMaps =
-            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap[4];
-        List<ScheduledTick<T>> borderTicks = null;
+        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>> interiorByChunk = null;
+        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>> borderByChunk = null;
+        int borderTickCount = 0;
         for (int i = 0, n = drained.size(); i < n; i++) {
             ScheduledTick<T> t = drained.get(i);
             int x = t.pos().getX();
             int z = t.pos().getZ();
             int lx = x & 15;
             int lz = z & 15;
-            boolean interior = lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14;
-            if (!interior) {
-                if (borderTicks == null) {
-                    borderTicks = new ArrayList<>(Math.max(16, n >>> 2));
+            long key = ChunkPos.asLong(x >> 4, z >> 4);
+            if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14) {
+                if (interiorByChunk == null) {
+                    interiorByChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(64);
                 }
-                borderTicks.add(t);
-                continue;
-            }
-            int cx = x >> 4;
-            int cz = z >> 4;
-            long key = ChunkPos.asLong(cx, cz);
-            int color = ((cx & 1) << 1) | (cz & 1);
-            var cmap = interiorMaps[color];
-            if (cmap == null) {
-                cmap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(64);
-                interiorMaps[color] = cmap;
-            }
-            List<ScheduledTick<T>> list = cmap.get(key);
-            if (list == null) {
-                list = new ArrayList<>(8);
-                cmap.put(key, list);
-            }
-            list.add(t);
-        }
-        int totalIslands = runColorBucketGroup(level, ownerTicks, interiorMaps, ticker, pool);
-        if (borderTicks != null && !borderTicks.isEmpty()) {
-            if (borderTicks.size() >= 16) {
-                it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] borderMaps =
-                    new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap[RANDOM_TICK_COLORS];
-                for (int i = 0, mn = borderTicks.size(); i < mn; i++) {
-                    ScheduledTick<T> t = borderTicks.get(i);
-                    int cx = t.pos().getX() >> 4;
-                    int cz = t.pos().getZ() >> 4;
-                    int color = Math.floorMod(cx, 3) * 3 + Math.floorMod(cz, 3);
-                    var cmap = borderMaps[color];
-                    if (cmap == null) {
-                        cmap = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(32);
-                        borderMaps[color] = cmap;
-                    }
-                    long key = ChunkPos.asLong(cx, cz);
-                    List<ScheduledTick<T>> list = cmap.get(key);
-                    if (list == null) {
-                        list = new ArrayList<>(4);
-                        cmap.put(key, list);
-                    }
-                    list.add(t);
+                List<ScheduledTick<T>> list = interiorByChunk.get(key);
+                if (list == null) {
+                    list = new ArrayList<>(8);
+                    interiorByChunk.put(key, list);
                 }
-                totalIslands += runColorBucketGroup(level, ownerTicks, borderMaps, ticker, pool);
+                list.add(t);
             } else {
-                for (int i = 0, bn = borderTicks.size(); i < bn; i++) {
-                    ScheduledTick<T> t = borderTicks.get(i);
-                    ticker.accept(t.pos(), t.type());
+                if (borderByChunk == null) {
+                    borderByChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(32);
                 }
-                totalIslands++;
+                List<ScheduledTick<T>> list = borderByChunk.get(key);
+                if (list == null) {
+                    list = new ArrayList<>(4);
+                    borderByChunk.put(key, list);
+                }
+                list.add(t);
+                borderTickCount++;
+            }
+        }
+        int totalIslands = 0;
+        if (interiorByChunk != null && !interiorByChunk.isEmpty()) {
+            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] interiorWaves =
+                packGreedySpatialWaves(interiorByChunk, 1);
+            totalIslands += runColorBucketGroup(level, ownerTicks, interiorWaves, ticker, pool);
+        }
+        if (borderByChunk != null && !borderByChunk.isEmpty()) {
+            if (borderTickCount >= 16 && borderByChunk.size() >= 2) {
+                it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] borderWaves =
+                    packGreedySpatialWaves(borderByChunk, 2);
+                totalIslands += runColorBucketGroup(level, ownerTicks, borderWaves, ticker, pool);
+            } else {
+                var bit = it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterator(borderByChunk);
+                while (bit.hasNext()) {
+                    List<ScheduledTick<T>> list = bit.next().getValue();
+                    for (int i = 0, bn = list.size(); i < bn; i++) {
+                        ScheduledTick<T> t = list.get(i);
+                        ticker.accept(t.pos(), t.type());
+                    }
+                    totalIslands++;
+                }
             }
         }
         SCHEDULED_WAVES_PARALLEL.incrementAndGet();
         SCHEDULED_ISLANDS_EXECUTED.addAndGet(totalIslands);
         SCHEDULED_TICKS_EXECUTED.addAndGet(drained.size());
+    }
+
+    /** Packs chunks into the minimum number of pairwise conflict-free waves where no two chunks in
+     * the same wave are within Chebyshev distance {@code conflictRadius}, ordering heaviest chunks
+     * first so stragglers run concurrently in wave 0. */
+    @SuppressWarnings("unchecked")
+    static <T> it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] packGreedySpatialWaves(
+            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>> byChunk,
+            int conflictRadius) {
+        int count = byChunk.size();
+        if (count <= 1) {
+            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] single =
+                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap[1];
+            single[0] = byChunk;
+            return single;
+        }
+        long[] keys = new long[count];
+        List<ScheduledTick<T>>[] lists = new List[count];
+        Integer[] order = new Integer[count];
+        int idx = 0;
+        var chunkIt = it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterator(byChunk);
+        while (chunkIt.hasNext()) {
+            var e = chunkIt.next();
+            keys[idx] = e.getLongKey();
+            lists[idx] = e.getValue();
+            order[idx] = idx;
+            idx++;
+        }
+        java.util.Arrays.sort(order, (a, b) -> {
+            int cmp = Integer.compare(lists[b].size(), lists[a].size());
+            return cmp != 0 ? cmp : Long.compare(keys[a], keys[b]);
+        });
+        it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap assigned =
+            new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(count * 2);
+        assigned.defaultReturnValue(-1);
+        int[] waveOf = new int[count];
+        int maxWave = 0;
+        for (int oi = 0; oi < count; oi++) {
+            int slot = order[oi];
+            long ck = keys[slot];
+            int cx = ChunkPos.getX(ck);
+            int cz = ChunkPos.getZ(ck);
+            long usedMask = 0L;
+            for (int dx = -conflictRadius; dx <= conflictRadius; dx++) {
+                for (int dz = -conflictRadius; dz <= conflictRadius; dz++) {
+                    if (dx == 0 && dz == 0) {
+                        continue;
+                    }
+                    int neighborWave = assigned.get(ChunkPos.asLong(cx + dx, cz + dz));
+                    if (neighborWave >= 0 && neighborWave < 64) {
+                        usedMask |= (1L << neighborWave);
+                    }
+                }
+            }
+            int wave = Long.numberOfTrailingZeros(~usedMask);
+            if (wave >= 64) {
+                wave = maxWave;
+            }
+            assigned.put(ck, wave);
+            waveOf[slot] = wave;
+            if (wave + 1 > maxWave) {
+                maxWave = wave + 1;
+            }
+        }
+        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] waves =
+            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap[maxWave];
+        for (int i = 0; i < count; i++) {
+            int w = waveOf[i];
+            var map = waves[w];
+            if (map == null) {
+                map = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(Math.max(4, count / maxWave + 2));
+                waves[w] = map;
+            }
+            map.put(keys[i], lists[i]);
+        }
+        return waves;
     }
 
     @SuppressWarnings("unchecked")
@@ -1055,7 +1118,7 @@ public final class TickParallelRuntime {
             || ACTIVE_RANDOM_BATCH.get() != null) {
             return false;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (pool == null || !pool.accepting() || pool.count() <= 1) {
             return false;
         }
@@ -1101,7 +1164,7 @@ public final class TickParallelRuntime {
         List<LevelChunk> chunks = batch.chunks;
         int count = chunks.size();
         int speed = batch.randomTickSpeed;
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (count < MIN_PARALLEL_RANDOM_CHUNKS || speed <= 0 || pool == null
             || !pool.accepting() || pool.count() <= 4) {
             return null;
@@ -1173,7 +1236,7 @@ public final class TickParallelRuntime {
         } else {
             prepared.samplingDone.join();
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         executeSampledRandomBatch(level, prepared.worldId, prepared.samples, prepared.count, pool);
     }
 
@@ -1190,7 +1253,7 @@ public final class TickParallelRuntime {
         if (count == 0) {
             return;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (count < MIN_PARALLEL_RANDOM_CHUNKS || speed <= 0 || pool == null
             || !pool.accepting() || pool.count() <= 1) {
             for (int i = 0; i < count; i++) {
@@ -1536,12 +1599,19 @@ public final class TickParallelRuntime {
         int spins = 0;
         while (!waveDone.isDone()) {
             if (primary) {
-                OwnerReadDemand.service();
+                boolean served = OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
                 io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                     .drainWorkerSupportQueueIfHost();
                 if (!waveDone.isDone()) {
-                    Thread.onSpinWait();
+                    if (served) {
+                        spins = 0;
+                        Thread.onSpinWait();
+                    } else if (++spins < 64) {
+                        Thread.onSpinWait();
+                    } else {
+                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                    }
                 }
             } else {
                 boolean served = OwnerReadDemand.service();

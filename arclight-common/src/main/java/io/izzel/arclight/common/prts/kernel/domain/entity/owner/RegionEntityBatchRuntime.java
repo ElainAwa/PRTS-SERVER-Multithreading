@@ -143,7 +143,7 @@ public final class RegionEntityBatchRuntime {
         if (snap.prts$snapshotArray().length < MIN_BATCH_ENTITIES) {
             return false;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (pool == null || !pool.accepting() || pool.count() < 2) {
             return false;
         }
@@ -215,7 +215,7 @@ public final class RegionEntityBatchRuntime {
         if (!(tickList instanceof ServerThreadOwnerPhase.EntityTickListSnapshot snap)) {
             return null;
         }
-        WorkerPool pool = SharedRuntime.shared().pool();
+        WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (pool == null || !pool.accepting() || pool.count() < 2) {
             return null;
         }
