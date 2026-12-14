@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import io.izzel.arclight.api.ArclightPlatform;
+import io.izzel.arclight.common.bridge.core.server.level.DistanceManagerBridge;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
@@ -353,13 +354,22 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         if (!KernelSettings.chunkParallelFast() || player == null) {
             return;
         }
+        String worldId = this.prts$worldId();
+        int playerId = player.getId();
+        long gameTick = this.level.getGameTime();
         PlayerFlightPredictor.instance().updatePlayer(
-            this.prts$worldId(),
-            player.getId(),
+            worldId,
+            playerId,
             player.getX() / 16.0,
             player.getZ() / 16.0,
             this.serverViewDistance,
-            this.level.getGameTime());
+            gameTick);
+        // Level 33 reaches FULL and stops there, so the corridor does not tick blocks or entities.
+        FlightLookaheadController.instance().emitForPlayer(worldId, playerId, gameTick, null, packed -> {
+            ChunkPos pos = new ChunkPos(packed);
+            ((DistanceManagerBridge) (Object) this.getDistanceManager())
+                .bridge$addTicketAtLevel(PRTS_FLIGHT_LOOKAHEAD, pos, 33, pos);
+        });
     }
 
     @Inject(method = "onFullChunkStatusChange", at = @At("HEAD"), require = 1)
