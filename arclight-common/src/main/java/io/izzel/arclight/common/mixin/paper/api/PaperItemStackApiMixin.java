@@ -17,37 +17,6 @@ import java.util.Set;
 @Mixin(value = org.bukkit.inventory.ItemStack.class, remap = false)
 public abstract class PaperItemStackApiMixin {
 
-    public io.papermc.paper.persistence.PersistentDataContainerView getPersistentDataContainer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public org.bukkit.inventory.ItemStack withType(org.bukkit.Material arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public boolean editMeta(java.util.function.Consumer<? super org.bukkit.inventory.meta.ItemMeta> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public <M extends org.bukkit.inventory.meta.ItemMeta> boolean editMeta(
-            java.lang.Class<M> arg0, java.util.function.Consumer<? super M> arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public org.bukkit.inventory.ItemStack enchantWithLevels(int arg0, boolean arg1, java.util.Random arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public org.bukkit.inventory.ItemStack enchantWithLevels(
-            int arg0, io.papermc.paper.registry.set.RegistryKeySet<org.bukkit.enchantments.Enchantment> arg1, java.util.Random arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public net.kyori.adventure.text.event.HoverEvent<net.kyori.adventure.text.event.HoverEvent.ShowItem> asHoverEvent(
-            java.util.function.UnaryOperator<net.kyori.adventure.text.event.HoverEvent.ShowItem> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
     public Component displayName() {
         ItemStack stack = (ItemStack) (Object) this;
         if (!stack.hasItemMeta()) {
@@ -58,26 +27,6 @@ public abstract class PaperItemStackApiMixin {
             return null;
         }
         return PaperJoinMessages.read(meta.getDisplayName());
-    }
-
-    public org.bukkit.inventory.ItemStack ensureServerConversions() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public byte[] serializeAsBytes() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public java.lang.String getI18NDisplayName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public int getMaxItemUseDuration() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public int getMaxItemUseDuration(org.bukkit.entity.LivingEntity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public ItemStack asOne() {
@@ -171,30 +120,6 @@ public abstract class PaperItemStackApiMixin {
         return meta != null && meta.hasItemFlag(flag);
     }
 
-    public java.lang.String translationKey() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public io.papermc.paper.inventory.ItemRarity getRarity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public boolean isRepairableBy(org.bukkit.inventory.ItemStack arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public boolean canRepair(org.bukkit.inventory.ItemStack arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public org.bukkit.inventory.ItemStack damage(int arg0, org.bukkit.entity.LivingEntity arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public boolean isEmpty() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
     private ItemMeta metaOrThrow(String message) {
         ItemStack stack = (ItemStack) (Object) this;
         ItemMeta meta = stack.getItemMeta();
@@ -202,10 +127,5 @@ public abstract class PaperItemStackApiMixin {
             throw new IllegalStateException(message + stack.getType());
         }
         return meta;
-    }
-
-    public java.util.List<net.kyori.adventure.text.Component> computeTooltipLines(
-            io.papermc.paper.inventory.tooltip.TooltipContext arg0, org.bukkit.entity.Player arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }

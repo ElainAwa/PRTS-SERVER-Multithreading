@@ -9,12 +9,12 @@ import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = Player.class, remap = false)
 public interface PaperPlayerProfileApiMixin {
-    // Adds getPlayerProfile() on Player. A non-CraftPlayer throws, and writes are refused.
+    // Adds getPlayerProfile() on Player. A non-CraftPlayer has no profile to read.
 
     /** Returns a read-only view of this player's profile. */
     default PlayerProfile getPlayerProfile() {
         if (!(this instanceof CraftPlayer player)) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            return null;
         }
         return new PaperGameProfile(player.getProfile());
     }

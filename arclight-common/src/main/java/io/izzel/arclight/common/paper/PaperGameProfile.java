@@ -15,7 +15,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Reads a profile from the server's game profile. Writes and cache refresh throw.
+ * Reads a profile from the server's game profile.
  */
 public final class PaperGameProfile implements PlayerProfile {
 
@@ -61,6 +61,11 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
+    public void setTextures(PlayerTextures textures) {
+        this.bukkitProfile().setTextures(textures);
+    }
+
+    @Override
     public boolean isComplete() {
         return this.profile.getId() != null && this.profile.getName() != null && !this.profile.getName().isEmpty();
     }
@@ -76,68 +81,13 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
-    public String setName(String name) {
-        return unsupported();
-    }
-
-    @Override
-    public UUID setId(UUID uuid) {
-        return unsupported();
-    }
-
-    @Override
-    public void setTextures(PlayerTextures textures) {
-        unsupported();
-    }
-
-    @Override
-    public void setProperty(ProfileProperty property) {
-        unsupported();
-    }
-
-    @Override
-    public void setProperties(java.util.Collection<ProfileProperty> properties) {
-        unsupported();
-    }
-
-    @Override
-    public boolean removeProperty(String property) {
-        return unsupported();
-    }
-
-    @Override
-    public void clearProperties() {
-        unsupported();
-    }
-
-    @Override
-    public boolean completeFromCache() {
-        return unsupported();
-    }
-
-    @Override
-    public boolean completeFromCache(boolean onlineMode) {
-        return unsupported();
-    }
-
-    @Override
-    public boolean completeFromCache(boolean lookupUUID, boolean onlineMode) {
-        return unsupported();
-    }
-
-    @Override
-    public boolean complete(boolean textures) {
-        return unsupported();
-    }
-
-    @Override
-    public boolean complete(boolean textures, boolean onlineMode) {
-        return unsupported();
-    }
-
-    @Override
-    public CompletableFuture<PlayerProfile> update() {
-        return unsupported();
+    public CompletableFuture<org.bukkit.profile.PlayerProfile> update() {
+        return this.bukkitProfile().update().thenApply(updated -> {
+            if (updated instanceof CraftPlayerProfile craft) {
+                return new PaperGameProfile(craft.buildGameProfile());
+            }
+            return this;
+        });
     }
 
     private CraftPlayerProfile bukkitProfile() {
@@ -145,9 +95,5 @@ public final class PaperGameProfile implements PlayerProfile {
             this.bukkit = new CraftPlayerProfile(this.profile);
         }
         return this.bukkit;
-    }
-
-    private static <T> T unsupported() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }

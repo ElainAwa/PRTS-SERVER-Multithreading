@@ -26,22 +26,6 @@ public interface PaperItemMetaApiMixin {
         meta.setDisplayName(name == null ? null : PaperJoinMessages.write(name));
     }
 
-    public default net.md_5.bungee.api.chat.BaseComponent[] getDisplayNameComponent() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void setDisplayNameComponent(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default net.kyori.adventure.text.Component itemName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void itemName(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
     public default List<Component> lore() {
         ItemMeta meta = (ItemMeta) (Object) this;
         if (!meta.hasLore()) {
@@ -53,53 +37,5 @@ public interface PaperItemMetaApiMixin {
     public default void lore(List<? extends Component> lore) {
         ItemMeta meta = (ItemMeta) (Object) this;
         meta.setLore(PaperJoinMessages.writeLineList(lore));
-    }
-
-    public default java.util.List<net.md_5.bungee.api.chat.BaseComponent[]> getLoreComponents() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void setLoreComponents(java.util.List<net.md_5.bungee.api.chat.BaseComponent[]> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.Set<org.bukkit.Material> getCanDestroy() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void setCanDestroy(java.util.Set<org.bukkit.Material> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.Set<org.bukkit.Material> getCanPlaceOn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void setCanPlaceOn(java.util.Set<org.bukkit.Material> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.Set<com.destroystokyo.paper.Namespaced> getDestroyableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void setDestroyableKeys(java.util.Collection<com.destroystokyo.paper.Namespaced> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default java.util.Set<com.destroystokyo.paper.Namespaced> getPlaceableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default void setPlaceableKeys(java.util.Collection<com.destroystokyo.paper.Namespaced> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default boolean hasPlaceableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public default boolean hasDestroyableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }
