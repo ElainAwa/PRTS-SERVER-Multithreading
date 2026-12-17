@@ -19,6 +19,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Caches ChunkHolder ticking-chunk references and dirty-broadcast state so ServerChunkCache
  * tickChunks skips CompletableFuture.getNow(), CallbackInfoReturnable allocation, and BitSet
@@ -38,8 +39,14 @@ public abstract class PrtsChunkHolderFastMixin
     @Shadow
     public abstract CompletableFuture<ChunkResult<LevelChunk>> getTickingChunkFuture();
 
+    @Shadow
+    public abstract CompletableFuture<ChunkResult<LevelChunk>> getFullChunkFuture();
+
     @Unique
     private volatile boolean prts$dirtyBroadcast;
+
+    @Unique
+    private final AtomicBoolean prts$enqueuedForBroadcast = new AtomicBoolean();
 
     @Unique
     private volatile LevelChunk prts$cachedTickingChunk;
@@ -54,12 +61,36 @@ public abstract class PrtsChunkHolderFastMixin
         return this.prts$cachedTickingChunk;
     }
 
+    @Override
+    public void prts$clearBroadcastEnqueue() {
+        this.prts$enqueuedForBroadcast.set(false);
+    }
+
+    @Override
+    public boolean prts$tryRequeueDirtyBroadcast() {
+        return this.prts$enqueuedForBroadcast.compareAndSet(false, true);
+    }
+
+    @Override
+    public LevelChunk prts$resolveBroadcastChunk() {
+        LevelChunk ticking = this.getTickingChunk();
+        if (ticking != null) {
+            return ticking;
+        }
+        return this.getFullChunkFuture().getNow(UNLOADED_LEVEL_CHUNK).orElse(null);
+    }
+
     @Unique
     private void prts$markDirtyAndEnqueue() {
-        if (!this.prts$dirtyBroadcast) {
-            this.prts$dirtyBroadcast = true;
+        if (!KernelSettings.entityOrChunkParallelFast()) {
+            return;
+        }
+        this.prts$dirtyBroadcast = true;
+        if (this.prts$enqueuedForBroadcast.compareAndSet(false, true)) {
             if ((Object) this.playerProvider instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid.SpatialTrackerBridge stb) {
                 stb.prts$enqueueDirtyHolder((ChunkHolder) (Object) this);
+            } else {
+                this.prts$enqueuedForBroadcast.set(false);
             }
         }
     }
@@ -85,6 +116,7 @@ public abstract class PrtsChunkHolderFastMixin
             return;
         }
         this.prts$dirtyBroadcast = false;
+        this.prts$enqueuedForBroadcast.set(false);
     }
 
     /**

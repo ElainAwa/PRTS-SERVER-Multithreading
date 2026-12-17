@@ -69,10 +69,14 @@ public abstract class PrtsSurfaceRulesFastMixin {
         return cached;
     };
 
-    /** @author PRTS @reason Eliminate per-block Suppliers.memoize and lambda allocations in SurfaceRules.Context.updateY. */
+    /**
+     * @author PRTS
+     * @reason Eliminate per-block Suppliers.memoize and lambda allocations in SurfaceRules.Context.updateY.
+     *     Kept public so mods widening updateY via AccessTransformer (e.g. Structurize) do not suffer IllegalAccessError.
+     */
     @Overwrite
-    protected void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight,
-                           int blockX, int blockY, int blockZ) {
+    public void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight,
+                        int blockX, int blockY, int blockZ) {
         this.lastUpdateY++;
         this.prts$biomeX = blockX;
         this.prts$biomeY = blockY;

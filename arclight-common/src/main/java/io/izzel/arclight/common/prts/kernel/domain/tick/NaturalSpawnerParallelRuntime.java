@@ -58,6 +58,10 @@ public final class NaturalSpawnerParallelRuntime {
         boolean prts$canSpawnCategoryParallel(MobCategory classification, ChunkPos pos, int limit);
 
         void prts$prepareParallelReads(Set<EntityType<?>> spawnCostTypes);
+
+        default void prts$ensureParallelReady(Set<EntityType<?>> spawnCostTypes) {
+            prts$prepareParallelReads(spawnCostTypes);
+        }
     }
 
     /** Bridge on LocalMobCapCalculator to install parallel-computed nearby-player lists, batch-merge
@@ -71,6 +75,9 @@ public final class NaturalSpawnerParallelRuntime {
         boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos);
 
         void prts$addMobParallel(ChunkPos pos, MobCategory category);
+
+        default void prts$prepareParallelViews() {
+        }
 
         default void prts$installFlatCaps(java.util.IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> idxMap,
                                           int[] flatCounts) {
@@ -543,6 +550,9 @@ public final class NaturalSpawnerParallelRuntime {
                     batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
             }
             return;
+        }
+        if ((Object) batch.spawnState instanceof SpawnStateBridge ssb) {
+            ssb.prts$ensureParallelReady(spawnCostTypesFor(level));
         }
         String worldId = level.dimension().location().toString();
         ConcurrentLinkedQueue<Entity> pendingSpawns = new ConcurrentLinkedQueue<>();

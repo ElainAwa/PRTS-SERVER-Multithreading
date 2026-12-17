@@ -51,11 +51,17 @@ import java.util.function.BiConsumer;
  * server-thread flush of deferred schedules, broadcasts, and navigation invalidations. */
 public final class TickParallelRuntime {
 
-    /** Bridge on ChunkHolder exposing dirty-broadcast state and cached ticking chunk. */
+    /** Bridge on ChunkHolder exposing dirty-broadcast state, enqueue latch, and live broadcast chunk. */
     public interface DirtyBroadcastBridge {
         boolean prts$isDirtyBroadcast();
 
         LevelChunk prts$peekTickingChunk();
+
+        void prts$clearBroadcastEnqueue();
+
+        boolean prts$tryRequeueDirtyBroadcast();
+
+        LevelChunk prts$resolveBroadcastChunk();
     }
 
     /** Bridge implemented by the ServerLevel tick mixin for rare weather/navigation host actions. */

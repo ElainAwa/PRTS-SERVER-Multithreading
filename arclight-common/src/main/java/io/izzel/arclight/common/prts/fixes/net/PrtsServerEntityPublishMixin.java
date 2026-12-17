@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.net;
 
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import io.izzel.arclight.common.prts.kernel.domain.entity.publish.NetworkPublishRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.publish.PublishedSnapshot;
 import net.minecraft.server.level.ServerEntity;
@@ -18,7 +19,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /** Publishes committed entity snapshots into NetworkPublishRuntime at ServerEntity broadcast points
  * when position or rotation changed, and evicts removed entity snapshots on pairing teardown. */
 @Mixin(ServerEntity.class)
-public abstract class PrtsServerEntityPublishMixin {
+public abstract class PrtsServerEntityPublishMixin implements SpatialTrackerGrid.ServerEntityPassengerBridge {
 
     @Shadow
     @Final
@@ -27,6 +28,14 @@ public abstract class PrtsServerEntityPublishMixin {
     @Shadow
     @Final
     private Entity entity;
+
+    @Shadow
+    private java.util.List<Entity> lastPassengers;
+
+    @Override
+    public boolean prts$hasLastPassengers() {
+        return this.lastPassengers != null && !this.lastPassengers.isEmpty();
+    }
 
     @Unique
     private boolean prts$publishedOnce;

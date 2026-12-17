@@ -43,8 +43,6 @@ public class ArclightConnector implements IMixinConnector {
             LOGGER.warn("prts-config: {}: {}", category, problem));
         Mixins.addConfiguration("prts-fixes.mixins.json");
         Mixins.addConfiguration("prts-modsupport.mixins.json");
-        Mixins.addConfiguration("prts-performance.mixins.json");
-        // The optional layer contributes no mixin configuration: it is driven by platform events.
         LOGGER.info("mixin-load.prts");
     }
 }

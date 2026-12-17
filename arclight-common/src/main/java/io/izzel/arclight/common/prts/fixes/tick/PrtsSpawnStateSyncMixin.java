@@ -74,6 +74,16 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
     }
 
     @Override
+    public void prts$ensureParallelReady(Set<EntityType<?>> spawnCostTypes) {
+        if (this.prts$catCounts == null) {
+            this.prts$prepareParallelReads(spawnCostTypes);
+        }
+        if ((Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge) {
+            bridge.prts$prepareParallelViews();
+        }
+    }
+
+    @Override
     public boolean prts$canSpawnCategoryParallel(MobCategory classification, ChunkPos pos, int limit) {
         int cap = limit * this.spawnableChunkCount / 289;
         AtomicIntegerArray counts = this.prts$catCounts;
@@ -85,9 +95,12 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
                 return bridge.prts$canSpawnParallel(classification, pos);
             }
         }
-        synchronized (this) {
-            return this.mobCategoryCounts.getInt(classification) >= cap ? false
-                : this.localMobCapCalculator.canSpawn(classification, pos);
+        synchronized (this.localMobCapCalculator) {
+            int currentCount;
+            synchronized (this.mobCategoryCounts) {
+                currentCount = this.mobCategoryCounts.getInt(classification);
+            }
+            return currentCount >= cap ? false : this.localMobCapCalculator.canSpawn(classification, pos);
         }
     }
 
@@ -157,7 +170,7 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
         if ((Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge) {
             bridge.prts$addMobParallel(chunkPos, cat);
         } else {
-            synchronized (this) {
+            synchronized (this.localMobCapCalculator) {
                 this.localMobCapCalculator.addMob(chunkPos, cat);
             }
         }

@@ -260,7 +260,8 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         GenerationChunkHolder center = cache.get(pos.x, pos.z);
         ChunkAccess parent = center.getChunkIfPresentUnchecked(target.getParent());
         if (parent == null) {
-            throw new IllegalStateException("Parent chunk missing");
+            cir.setReturnValue(CompletableFuture.failedFuture(new IllegalStateException("Parent chunk missing")));
+            return;
         }
         if (target == ChunkStatus.STRUCTURE_STARTS) {
             this.chunkGeneratorState.ensureStructuresGenerated();
@@ -328,14 +329,31 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         try {
             CompletableFuture<?> wait = task.runUntilWait();
             while (wait != null && wait.isDone()) {
+                if (wait.isCompletedExceptionally()) {
+                    task.markForCancellation();
+                }
                 wait = task.runUntilWait();
             }
             if (wait != null) {
-                wait.thenRun(() -> this.runGenerationTask(task));
+                wait.whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        task.markForCancellation();
+                    }
+                    this.runGenerationTask(task);
+                });
             }
         } catch (Throwable thrown) {
             PRTS_LOGGER.error("Concurrent ChunkGenerationTask advancement failed for {}",
                 task.getCenter().getPos(), thrown);
+            try {
+                task.markForCancellation();
+                CompletableFuture<?> cleanupWait = task.runUntilWait();
+                if (cleanupWait != null) {
+                    cleanupWait.whenComplete((ignored, ignoredErr) -> this.runGenerationTask(task));
+                }
+            } catch (Throwable cleanup) {
+                thrown.addSuppressed(cleanup);
+            }
             throw thrown;
         }
     }

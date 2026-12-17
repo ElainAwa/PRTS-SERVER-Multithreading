@@ -27,8 +27,6 @@ public final class PrtsConfigManager {
 
     public static final String FIXES = "fixes";
     public static final String MODSUPPORT = "modsupport";
-    public static final String PERFORMANCE = "performance";
-    public static final String OPTIONAL_SERVERCORE = "optional-servercore";
     public static final String KERNEL = "kernel";
 
     private static final String VERSION = "3";
@@ -94,16 +92,10 @@ public final class PrtsConfigManager {
         ENTRIES.put(MODSUPPORT, new Entry("modsupport.yml", true, modSupportFeatures(),
             modSupportNumbers(),
             "# Mod interoperability ('auto' applies only when the matching mod is present)."));
-        ENTRIES.put(PERFORMANCE, new Entry("performance.yml", true, Map.of(),
-            "# Performance work outside parallel kernel seams."));
-        ENTRIES.put(OPTIONAL_SERVERCORE, new Entry("optional/servercore.yml", false, journalFeatures(),
-            journalNumbers(),
-            "# Optional reliable chunk-save journal (opt-in; mutually exclusive with external ServerCore)."));
         ENTRIES.put(KERNEL, new Entry("kernel.yml", false, kernelFeatures(), kernelNumbers(),
             "# Parallel kernel configuration (scheduling, tick loop, chunk pipeline, entities, lighting, network, storage)."));
 
         LAYOUTS.put("modsupport.yml", modSupportLayout());
-        LAYOUTS.put("optional/servercore.yml", journalLayout());
         LAYOUTS.put("kernel.yml", kernelLayout());
     }
 
@@ -139,14 +131,6 @@ public final class PrtsConfigManager {
                 doc("narrow-sbw-vehicle-shoot", "Send SBW shoot broadcasts only to players tracking the vehicle.")),
             section("TaCZ",
                 doc("resync-tacz-gun-state-on-respawn", "Re-send TaCZ gun state after respawn when skin refresh packets push out the initial state.")));
-    }
-
-    private static List<Section> journalLayout() {
-        return List.of(
-            section("Reliable Chunk Save Journal",
-                doc("reliable-chunk-save", "Write each flush cycle to a journal before touching region files and replay after unclean exits."),
-                doc("journal-interval-seconds", "Interval between journal flush cycles in seconds (range 5..3600)."),
-                doc("journal-chunks-per-tick", "Max chunks serialized per tick during a journal cycle (range 1..4096).")));
     }
 
     private static List<Section> kernelLayout() {
@@ -304,19 +288,6 @@ public final class PrtsConfigManager {
         numbers.put("safety-zero-effect-ticks", new IntSetting(100, 1, 6000));
         numbers.put("safety-cascade-cap", new IntSetting(3, 1, 64));
         numbers.put("exit-window-ticks", new IntSetting(20, 1, 6000));
-        return numbers;
-    }
-
-    private static Map<String, Boolean> journalFeatures() {
-        Map<String, Boolean> features = new LinkedHashMap<>();
-        features.put("reliable-chunk-save", false);
-        return features;
-    }
-
-    private static Map<String, IntSetting> journalNumbers() {
-        Map<String, IntSetting> numbers = new LinkedHashMap<>();
-        numbers.put("journal-interval-seconds", new IntSetting(30, 5, 3600));
-        numbers.put("journal-chunks-per-tick", new IntSetting(50, 1, 4096));
         return numbers;
     }
 

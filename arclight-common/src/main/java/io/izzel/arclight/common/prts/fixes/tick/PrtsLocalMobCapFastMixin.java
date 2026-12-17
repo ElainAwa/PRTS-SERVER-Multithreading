@@ -55,6 +55,25 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
     @Unique
     private static final int PRTS$CAT_LEN = MobCategory.values().length;
 
+    @Unique
+    private boolean prts$viewsPrepared;
+
+    @Override
+    public void prts$prepareParallelViews() {
+        if (this.prts$fastCapsMode || this.prts$viewsPrepared) {
+            return;
+        }
+        this.prts$viewsPrepared = true;
+        for (Long2ObjectMap.Entry<List<ServerPlayer>> entry : this.playersNearChunk.long2ObjectEntrySet()) {
+            this.prts$concurrentNear.put(entry.getLongKey(), entry.getValue());
+        }
+        for (Map.Entry<ServerPlayer, ?> entry : this.playerMobCounts.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                this.prts$concurrentPlayerCounts.put(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
     @Override
     public void prts$installFlatCaps(java.util.IdentityHashMap<ServerPlayer, Integer> idxMap, int[] flatCounts) {
         this.prts$flatPlayerIdx = idxMap;

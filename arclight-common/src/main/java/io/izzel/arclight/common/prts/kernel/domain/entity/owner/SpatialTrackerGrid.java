@@ -83,6 +83,11 @@ public final class SpatialTrackerGrid {
         java.util.Set<net.minecraft.server.network.ServerPlayerConnection> prts$seenBy();
     }
 
+    /** Bridge on ServerEntity exposing whether lastPassengers still holds a recently dismounted entity. */
+    public interface ServerEntityPassengerBridge {
+        boolean prts$hasLastPassengers();
+    }
+
     private static final class MoveStamp {
         long tick;
         double x;

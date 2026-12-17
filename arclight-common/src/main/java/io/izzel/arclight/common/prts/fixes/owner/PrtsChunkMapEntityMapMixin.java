@@ -366,7 +366,11 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                         continue;
                     }
                     Entity entity = bridge.prts$entity();
-                    if (entity == null || entity instanceof ItemFrame || entity.isVehicle()) {
+                    net.minecraft.server.level.ServerEntity se = bridge.prts$serverEntity();
+                    if (entity == null || entity instanceof ItemFrame || entity instanceof ServerPlayer
+                        || entity.isVehicle() || entity.isPassenger()
+                        || ((Object) se instanceof SpatialTrackerGrid.ServerEntityPassengerBridge pb
+                            && pb.prts$hasLastPassengers())) {
                         serialDeferred.add(tracker);
                         continue;
                     }

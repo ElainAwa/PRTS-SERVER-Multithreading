@@ -8,8 +8,6 @@ public final class PrtsSwitches {
 
     public static final String FIXES = PrtsConfigManager.FIXES;
     public static final String MODSUPPORT = PrtsConfigManager.MODSUPPORT;
-    public static final String PERFORMANCE = PrtsConfigManager.PERFORMANCE;
-    public static final String OPTIONAL_SERVERCORE = PrtsConfigManager.OPTIONAL_SERVERCORE;
     public static final String KERNEL = PrtsConfigManager.KERNEL;
 
     private PrtsSwitches() {
@@ -31,8 +29,6 @@ public final class PrtsSwitches {
         String key = switch (category) {
             case FIXES -> "arclight.prts.fixes";
             case MODSUPPORT -> "arclight.prts.modsupport";
-            case PERFORMANCE -> "arclight.prts.performance";
-            case OPTIONAL_SERVERCORE -> "arclight.prts.optional.servercore";
             case KERNEL -> "arclight.prts.kernel";
             default -> "arclight.prts." + category;
         };
@@ -45,7 +41,7 @@ public final class PrtsSwitches {
 
     private static boolean defaultEnabled(String category) {
         return switch (category) {
-            case FIXES, MODSUPPORT, PERFORMANCE -> true;
+            case FIXES, MODSUPPORT -> true;
             default -> false;
         };
     }

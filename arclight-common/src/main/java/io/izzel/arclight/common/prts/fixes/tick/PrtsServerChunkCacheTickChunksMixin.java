@@ -577,38 +577,59 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
 
     @Unique
     private void prts$flushDirtyBroadcasts() {
-        ChunkHolder[] holders = this.prts$broadcastHolders;
-        if (holders == null) {
-            if ((Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
-                java.util.concurrent.ConcurrentLinkedQueue<ChunkHolder> dirtyQueue = bridge.prts$dirtyBroadcastHolders();
-                if (dirtyQueue != null && !dirtyQueue.isEmpty()) {
-                    dirtyQueue.clear();
-                }
-            }
+        if (!KernelSettings.entityOrChunkParallelFast()) {
+            this.prts$broadcastHolders = null;
             return;
         }
+        ChunkHolder[] holders = this.prts$broadcastHolders;
         this.prts$broadcastHolders = null;
         if ((Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
             java.util.concurrent.ConcurrentLinkedQueue<ChunkHolder> dirtyQueue = bridge.prts$dirtyBroadcastHolders();
             if (dirtyQueue != null) {
-                ChunkHolder h;
-                while ((h = dirtyQueue.poll()) != null) {
-                    if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db
-                        && db.prts$isDirtyBroadcast()) {
-                        LevelChunk lc = db.prts$peekTickingChunk();
-                        if (lc != null) {
-                            h.broadcastChanges(lc);
+                int limit = dirtyQueue.size();
+                java.util.ArrayList<ChunkHolder> retry = null;
+                PrtsChunkMapAccessor mapAccessor = (PrtsChunkMapAccessor) this.chunkMap;
+                for (int i = 0; i < limit; i++) {
+                    ChunkHolder h = dirtyQueue.poll();
+                    if (h == null) {
+                        break;
+                    }
+                    if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db) {
+                        db.prts$clearBroadcastEnqueue();
+                        if (db.prts$isDirtyBroadcast()) {
+                            LevelChunk lc = db.prts$resolveBroadcastChunk();
+                            if (lc != null) {
+                                h.broadcastChanges(lc);
+                            } else if (mapAccessor.prts$visibleChunk(h.getPos().toLong()) == h) {
+                                if (retry == null) {
+                                    retry = new java.util.ArrayList<>(4);
+                                }
+                                retry.add(h);
+                            }
+                        }
+                    }
+                }
+                if (retry != null) {
+                    for (int i = 0, n = retry.size(); i < n; i++) {
+                        ChunkHolder h = retry.get(i);
+                        if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db
+                            && db.prts$isDirtyBroadcast()
+                            && db.prts$tryRequeueDirtyBroadcast()) {
+                            dirtyQueue.add(h);
                         }
                     }
                 }
                 return;
             }
         }
+        if (holders == null) {
+            return;
+        }
         for (int i = 0, n = holders.length; i < n; i++) {
             ChunkHolder h = holders[i];
             if (h != null && (Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db
                 && db.prts$isDirtyBroadcast()) {
-                LevelChunk lc = db.prts$peekTickingChunk();
+                LevelChunk lc = db.prts$resolveBroadcastChunk();
                 if (lc != null) {
                     h.broadcastChanges(lc);
                 }
