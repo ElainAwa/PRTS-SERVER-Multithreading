@@ -16,19 +16,6 @@ public final class PlayerFlightPredictor {
     private static final long STALE_TICKS = 100L;
     private static final double EMA_PREV = 0.6;
     private static final double EMA_CURR = 0.4;
-    private static final double FAST_TRAILING_PENALTY = 32_000.0;
-
-    /** Snapshot of a fast-moving player's projected forward corridor. */
-    public record FlightCorridor(
-            double originX,
-            double originZ,
-            double dirX,
-            double dirZ,
-            double speed,
-            int viewDistance,
-            int lookaheadDepth,
-            int halfWidth) {
-    }
 
     private record Trajectory(
             int playerId,
@@ -171,26 +158,6 @@ public final class PlayerFlightPredictor {
         return t == null ? 0.0 : t.speed;
     }
 
-    /** Returns the forward lookahead corridor for a fast-moving player, or null if below threshold. */
-    public FlightCorridor corridorForPlayer(String worldId, int playerId) {
-        if (worldId == null) {
-            return null;
-        }
-        WorldState state = worlds.get(worldId);
-        if (state == null) {
-            return null;
-        }
-        Trajectory t = state.tracks.get(playerId);
-        if (t == null || t.speed <= FAST_FLIGHT_SPEED) {
-            return null;
-        }
-        double inv = 1.0 / t.speed;
-        int maxDepth = Math.min(20, Math.max(8, t.viewDistance / 2));
-        int desired = (int) Math.ceil(t.speed * 20.0 * 2.5);
-        int depth = Math.max(6, Math.min(maxDepth, desired));
-        return new FlightCorridor(t.x, t.z, t.vx * inv, t.vz * inv, t.speed, t.viewDistance, depth, 4);
-    }
-
     /** Returns true when at least one player in the world is currently in fast directional flight. */
     public boolean hasFastFlight(String worldId) {
         if (worldId == null) {
@@ -256,15 +223,6 @@ public final class PlayerFlightPredictor {
             return clampScore(150_000.0 + distSq * 16.0);
         }
         return clampScore(500_000.0 + distSq * 16.0);
-    }
-
-    /** Returns the number of currently tracked players in the given world. */
-    public int trackedPlayerCount(String worldId) {
-        if (worldId == null) {
-            return 0;
-        }
-        WorldState state = worlds.get(worldId);
-        return state == null ? 0 : state.snapshot.length;
     }
 
     /**

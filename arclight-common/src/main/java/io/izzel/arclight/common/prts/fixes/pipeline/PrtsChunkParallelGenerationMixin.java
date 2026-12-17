@@ -9,7 +9,6 @@ import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkCompletionState;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkRequestWiring;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
-import io.izzel.arclight.common.prts.kernel.domain.chunk.FlightLookaheadController;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.PlayerFlightPredictor;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ByteMaps;
@@ -23,7 +22,6 @@ import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.GenerationChunkHolder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.level.TicketType;
 import net.minecraft.server.level.progress.ChunkProgressListener;
 import net.minecraft.util.StaticCache2D;
 import net.minecraft.util.thread.BlockableEventLoop;
@@ -38,7 +36,6 @@ import net.minecraft.world.level.chunk.status.WorldGenContext;
 import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import net.minecraft.world.level.chunk.storage.ChunkStorage;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
-import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import com.mojang.datafixers.DataFixer;
 import java.nio.file.Path;
 import org.slf4j.Logger;
@@ -53,7 +50,6 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import java.util.Comparator;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
@@ -75,10 +71,6 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
 
     @Unique
     private static final Logger PRTS_LOGGER = LoggerFactory.getLogger("PRTS-ChunkParallel");
-
-    @Unique
-    private static final TicketType<ChunkPos> PRTS_FLIGHT_LOOKAHEAD =
-        TicketType.create("prts_flight_lookahead", Comparator.comparingLong(ChunkPos::toLong), 12);
 
     @Shadow
     @Final
@@ -401,6 +393,5 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         String worldId = this.prts$worldId();
         ChunkParallelRuntime.instance().unloadWorld(worldId);
         PlayerFlightPredictor.instance().unloadWorld(worldId);
-        FlightLookaheadController.instance().unloadWorld(worldId);
     }
 }
