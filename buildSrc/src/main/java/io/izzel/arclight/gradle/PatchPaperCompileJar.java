@@ -11,7 +11,6 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -23,12 +22,11 @@ import java.util.jar.JarOutputStream;
 import java.util.stream.Stream;
 
 /**
- * Adjusts three Spigot classes so paper-only sources can compile against them.
+ * Adjusts Spigot classes so the remaining paper sources can compile against them.
  * The patched jar is a compile input. The runtime jar is unchanged.
  */
 public final class PatchPaperCompileJar {
 
-    private static final String OWNER = "io/papermc/paper/plugin/lifecycle/event/LifecycleEventOwner";
     private static final String UPDATE = "()Ljava/util/concurrent/CompletableFuture<+Lorg/bukkit/profile/PlayerProfile;>;";
 
     private PatchPaperCompileJar() {
@@ -121,16 +119,7 @@ public final class PatchPaperCompileJar {
         @Override
         public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
             this.name = name;
-            if ("org/bukkit/plugin/Plugin".equals(name)) {
-                List<String> list = new ArrayList<>(Arrays.asList(interfaces == null ? new String[0] : interfaces));
-                if (!list.contains(OWNER)) {
-                    list.add(OWNER);
-                }
-                interfaces = list.toArray(String[]::new);
-                if (signature != null && !signature.contains(OWNER)) {
-                    signature = signature + "L" + OWNER + ";";
-                }
-            } else if ("org/bukkit/plugin/java/PluginClassLoader".equals(name)) {
+            if ("org/bukkit/plugin/java/PluginClassLoader".equals(name)) {
                 access |= Opcodes.ACC_PUBLIC;
             }
             super.visit(version, access, name, signature, superName, interfaces);

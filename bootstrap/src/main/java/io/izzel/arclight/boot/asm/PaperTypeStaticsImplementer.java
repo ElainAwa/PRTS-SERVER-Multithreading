@@ -18,10 +18,6 @@ public class PaperTypeStaticsImplementer implements Implementer {
     private static final Forward[] METHODS = {
         method("org/bukkit/Chunk", "getChunkKey", "(Lorg/bukkit/Location;)J", "chunkKey"),
         method("org/bukkit/Chunk", "getChunkKey", "(II)J", "chunkKey"),
-        method("org/bukkit/block/Block", "getBlockKey", "(III)J", "blockKey"),
-        method("org/bukkit/block/Block", "getBlockKeyX", "(J)I", "blockKeyX"),
-        method("org/bukkit/block/Block", "getBlockKeyY", "(J)I", "blockKeyY"),
-        method("org/bukkit/block/Block", "getBlockKeyZ", "(J)I", "blockKeyZ"),
         method("org/bukkit/command/Command", "broadcastCommandMessage",
             "(Lorg/bukkit/command/CommandSender;Lnet/kyori/adventure/text/Component;)V", "commandMessage"),
         method("org/bukkit/command/Command", "broadcastCommandMessage",
@@ -29,28 +25,7 @@ public class PaperTypeStaticsImplementer implements Implementer {
         method("org/bukkit/inventory/ItemStack", "of", "(Lorg/bukkit/Material;)Lorg/bukkit/inventory/ItemStack;",
             "itemOf"),
         method("org/bukkit/inventory/ItemStack", "of", "(Lorg/bukkit/Material;I)Lorg/bukkit/inventory/ItemStack;",
-            "itemOf"),
-        method("org/bukkit/inventory/ItemStack", "empty", "()Lorg/bukkit/inventory/ItemStack;", "itemEmpty"),
-        method("org/bukkit/inventory/ItemStack", "deserializeBytes", "([B)Lorg/bukkit/inventory/ItemStack;",
-            "itemFromBytes"),
-        signed("org/bukkit/inventory/ItemStack", "serializeItemsAsBytes", "(Ljava/util/Collection;)[B",
-            "(Ljava/util/Collection<Lorg/bukkit/inventory/ItemStack;>;)[B", "itemsToBytes"),
-        method("org/bukkit/inventory/ItemStack", "serializeItemsAsBytes", "([Lorg/bukkit/inventory/ItemStack;)[B",
-            "itemsToBytes"),
-        method("org/bukkit/inventory/ItemStack", "deserializeItemsFromBytes", "([B)[Lorg/bukkit/inventory/ItemStack;",
-            "itemsFromBytes"),
-        method("org/bukkit/inventory/RecipeChoice", "empty", "()Lorg/bukkit/inventory/RecipeChoice;", "recipeEmpty"),
-        method("org/bukkit/WorldCreator", "ofNameAndKey",
-            "(Ljava/lang/String;Lorg/bukkit/NamespacedKey;)Lorg/bukkit/WorldCreator;", "worldOfNameAndKey"),
-        method("org/bukkit/WorldCreator", "ofKey", "(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/WorldCreator;",
-            "worldOfKey"),
-        method("org/bukkit/UnsafeValues", "isLegacyPlugin", "(Lorg/bukkit/plugin/Plugin;)Z", "legacyPlugin"),
-        signed("org/bukkit/plugin/EventExecutor", "create",
-            "(Ljava/lang/reflect/Method;Ljava/lang/Class;)Lorg/bukkit/plugin/EventExecutor;",
-            "(Ljava/lang/reflect/Method;Ljava/lang/Class<+Lorg/bukkit/event/Event;>;)Lorg/bukkit/plugin/EventExecutor;",
-            "eventExecutor"),
-        method("org/bukkit/event/vehicle/VehicleCollisionEvent", "getHandlerList",
-            "()Lorg/bukkit/event/HandlerList;", "vehicleHandlers")
+            "itemOf")
     };
 
     @Override

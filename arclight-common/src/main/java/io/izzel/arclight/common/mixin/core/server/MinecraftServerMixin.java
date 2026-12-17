@@ -2,7 +2,6 @@ package io.izzel.arclight.common.mixin.core.server;
 
 import com.destroystokyo.paper.event.server.ServerTickStartEvent;
 import com.mojang.datafixers.DataFixer;
-import io.izzel.arclight.api.ArclightVersion;
 import io.izzel.arclight.common.bridge.bukkit.CraftServerBridge;
 import io.izzel.arclight.common.bridge.core.command.CommandSourceBridge;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
@@ -553,6 +552,9 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
     @Inject(method = "tickServer", at = @At(value = "FIELD", opcode = Opcodes.PUTFIELD, shift = At.Shift.AFTER,
             target = "Lnet/minecraft/server/MinecraftServer;tickCount:I"))
     private void arclight$fireTickStart(CallbackInfo ci) {
+        if (this.server == null || ServerTickStartEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            return;
+        }
         this.server.getPluginManager().callEvent(new ServerTickStartEvent(this.tickCount));
     }
 
