@@ -1,10 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.net;
 
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
+import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
 import net.minecraft.CrashReport;
 import net.minecraft.ReportedException;
 import net.minecraft.network.Connection;
@@ -25,6 +30,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Supplier;
 
 /** Dispatches healthy in-play Connection.tick() waves in parallel across spatially disjoint player
  * regions while preserving exact vanilla disconnect, error-reporting, and Netty lock semantics. */
@@ -42,6 +48,68 @@ public abstract class PrtsServerConnectionParallelMixin {
     @Shadow
     @Final
     private List<Connection> connections;
+
+    @Shadow
+    @Final
+    public static Supplier<NioEventLoopGroup> SERVER_EVENT_GROUP;
+
+    @Shadow
+    @Final
+    public static Supplier<EpollEventLoopGroup> SERVER_EPOLL_EVENT_GROUP;
+
+    @Unique
+    private static final Object PRTS_EVENT_GROUP_LOCK = new Object();
+
+    @Unique
+    private static volatile EpollEventLoopGroup prts$epollGroup;
+
+    @Unique
+    private static volatile NioEventLoopGroup prts$nioGroup;
+
+    @WrapOperation(method = "startTcpServerListener",
+        at = @At(value = "INVOKE", target = "Ljava/util/function/Supplier;get()Ljava/lang/Object;"))
+    private Object prts$capNettyEventLoopGroup(Supplier<?> supplier, Operation<Object> original) {
+        if (!KernelSettings.enabled() || System.getProperty("io.netty.eventLoopThreads") != null) {
+            return original.call(supplier);
+        }
+        int capped = Math.max(4, Math.min(16, Runtime.getRuntime().availableProcessors() / 2));
+        ThreadGroup serverGroup = Thread.currentThread().getThreadGroup();
+        if (supplier == SERVER_EPOLL_EVENT_GROUP) {
+            EpollEventLoopGroup group = prts$epollGroup;
+            if (group == null) {
+                synchronized (PRTS_EVENT_GROUP_LOCK) {
+                    group = prts$epollGroup;
+                    if (group == null) {
+                        group = new EpollEventLoopGroup(capped, new ThreadFactoryBuilder()
+                            .setNameFormat("Netty Epoll Server IO #%d")
+                            .setDaemon(true)
+                            .setThreadFactory(r -> new Thread(serverGroup, r))
+                            .build());
+                        prts$epollGroup = group;
+                    }
+                }
+            }
+            return group;
+        }
+        if (supplier == SERVER_EVENT_GROUP) {
+            NioEventLoopGroup group = prts$nioGroup;
+            if (group == null) {
+                synchronized (PRTS_EVENT_GROUP_LOCK) {
+                    group = prts$nioGroup;
+                    if (group == null) {
+                        group = new NioEventLoopGroup(capped, new ThreadFactoryBuilder()
+                            .setNameFormat("Netty Server IO #%d")
+                            .setDaemon(true)
+                            .setThreadFactory(r -> new Thread(serverGroup, r))
+                            .build());
+                        prts$nioGroup = group;
+                    }
+                }
+            }
+            return group;
+        }
+        return original.call(supplier);
+    }
 
     @Inject(method = "tick()V", at = @At("HEAD"), cancellable = true)
     private void prts$parallelConnectionTicks(CallbackInfo ci) {

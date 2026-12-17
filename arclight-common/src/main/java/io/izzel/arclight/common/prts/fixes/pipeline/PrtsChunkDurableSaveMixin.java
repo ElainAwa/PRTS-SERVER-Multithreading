@@ -89,10 +89,13 @@ public abstract class PrtsChunkDurableSaveMixin {
     private static final int PRTS_SAVE_WAVE_SIZE = 256;
 
     @Unique
-    private static final int PRTS_UNLOAD_WAVE_SIZE = 8;
+    private static final int PRTS_UNLOAD_WAVE_SIZE = 32;
 
     @Unique
-    private static final int PRTS_INCREMENTAL_SAVE_CAP = 4;
+    private static final int PRTS_INCREMENTAL_SAVE_CAP = 20;
+
+    @Unique
+    private static final int PRTS_INCREMENTAL_SCAN_CAP = 4096;
 
     @Unique
     private static final ThreadLocal<ActiveSave> PRTS_ACTIVE_SAVE = new ThreadLocal<>();
@@ -333,13 +336,14 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (!KernelSettings.chunkParallelFast() || !hasMoreTime.getAsBoolean()) {
             return;
         }
-        if (this.unloadQueue.size() >= 16 || (this.level.getGameTime() & 3L) != 0L) {
-            return;
-        }
         Map<Long, CompoundTag> existing = PRTS_PREBUILT_NBT.get();
         long now = System.currentTimeMillis();
         List<ChunkAccess> dirty = new ArrayList<>(PRTS_INCREMENTAL_SAVE_CAP);
+        int scanned = 0;
         for (ChunkHolder holder : this.visibleChunkMap.values()) {
+            if (++scanned > PRTS_INCREMENTAL_SCAN_CAP) {
+                break;
+            }
             if (!holder.wasAccessibleSinceLastSave() || !holder.isReadyForSaving()) {
                 continue;
             }

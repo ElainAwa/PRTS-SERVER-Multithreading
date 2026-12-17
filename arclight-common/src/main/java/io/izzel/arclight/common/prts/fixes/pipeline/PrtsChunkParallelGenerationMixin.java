@@ -3,12 +3,14 @@ package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkCompletionState;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkRequestWiring;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.OffThreadChunkReadContext;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.PlayerFlightPredictor;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ByteMaps;
@@ -171,6 +173,21 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
                 if (opt.isPresent()) {
                     CompoundTag tag = opt.get();
                     if (isChunkDataValid(tag)) {
+                        if (KernelSettings.chunkParallelFast() && !ArclightServer.isPrimaryThread()) {
+                            try (OffThreadChunkReadContext.Scope scope = OffThreadChunkReadContext.enter()) {
+                                ChunkAccess decoded = ChunkSerializer.read(
+                                    this.level, this.poiManager, this.storageInfo(), pos, tag);
+                                OffThreadChunkReadContext.DeferredReplay replay = scope.detach();
+                                return CompletableFuture.supplyAsync(() -> {
+                                    this.level.getProfiler().incrementCounter("chunkLoad");
+                                    replay.runAll();
+                                    this.markPosition(pos, decoded.getPersistedStatus().getChunkType());
+                                    return decoded;
+                                }, this.mainThreadExecutor);
+                            } catch (Throwable ignored) {
+                                // Fall back to main-thread read for third-party serializer hooks.
+                            }
+                        }
                         return CompletableFuture.supplyAsync(() -> {
                             this.level.getProfiler().incrementCounter("chunkLoad");
                             ChunkAccess chunk = ChunkSerializer.read(

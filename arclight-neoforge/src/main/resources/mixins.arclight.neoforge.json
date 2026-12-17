@@ -82,6 +82,7 @@
     "prts.owner.MinecraftServerPrtsOwnerPhaseMixin",
     "prts.owner.PrtsChunkLoadHostEventMixin",
     "prts.owner.PrtsChunkMapHostEventMixin",
+    "prts.owner.PrtsChunkSerializerOffThreadMixin",
     "prts.owner.ServerLevelPrtsOwnerPhaseMixin",
     "neoforge.items.CombinedInvWrapperAccessor",
     "neoforge.items.RangedWrapperAccessor",

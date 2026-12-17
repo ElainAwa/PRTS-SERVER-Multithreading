@@ -133,6 +133,7 @@
     "pipeline.PrtsChunkSendReadyMixin",
     "pipeline.PrtsChunkSendDelayMixin",
     "net.PrtsOutboundAcceptanceMixin",
+    "net.PrtsCompressionFastMixin",
     "net.PrtsDestroyBlockProgressMixin",
     "net.PrtsServerEntityPublishMixin",
     "net.PrtsCommandsContractMixin",
