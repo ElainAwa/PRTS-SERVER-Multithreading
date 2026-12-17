@@ -36,7 +36,8 @@ Modded entities, block entities, and custom AI are admitted conservatively: unsa
 | 2026-12 | **Chunk, Lighting, Save & Explosion Parallelism** | Done | Parallel chunk generation, region I/O, deduplicated lighting, background saves, bit-identical worldgen optimizations, and parallel explosion raycasts/exposure |
 | 2026-12 | **Block Entities, Scheduled Ticks, Multi-World & Player Regions** | Done | Island-partitioned block/fluid scheduled ticks and random ticks, device-graph parallel block entities, concurrent multi-world ticking, and 32×32 parallel player-region moves/ticks |
 | 2026-12 | **Throughput Tuning & Heavy-Modpack Hardening** | Done | Lock-free primitive caches, zero-alloc worldgen/fluid hot paths, full-speed high-speed flight chunk loading, `minecraft:` command aliases, grouped `prts-config/`, and 200+ modpack stability hardening; 450-player 3-dim MSPT down to `40.08 ms` |
-| Up Next | **Soak Qualification, Paper API & Default-On Promotion** | Planned | Extended multi-dimension soak testing, modular Paper API compatibility, broader modpack/plugin validation, and promoting verified domains to default-on |
+| Up Next | **Soak Qualification & Default-On Promotion** | Planned | Extended multi-dimension soak testing, broader modpack/plugin validation, and promoting verified domains to default-on |
+| Planned | **Paper API & Mod/Plugin Parallelism** | Planned | Parallel tracks (order flexible): modular Paper API compatibility and per-mod/plugin lane scheduling so modded logic can run concurrently alongside the kernel |
 | Optional | **C++20 Native Acceleration & Multi-Instance Logical Server** | Optional | Optional native hot-path offload and multi-instance scaling toward 1,000+ players |
 
 ## Benchmarks
