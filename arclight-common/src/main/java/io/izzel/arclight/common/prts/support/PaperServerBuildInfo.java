@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.prts.paper.server;
+package io.izzel.arclight.common.prts.support;
 
 import io.papermc.paper.ServerBuildInfo;
 import net.kyori.adventure.key.Key;
@@ -17,7 +17,7 @@ import java.util.OptionalInt;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 
-// Paper Bukkit.setServer reads ServerBuildInfo through ServiceLoader. The API jar ships no provider.
+// ServiceLoader loads this provider directly, so it cannot live in a mixin package.
 public final class PaperServerBuildInfo implements ServerBuildInfo {
 
     private static final Key BRAND_ID = Key.key("arclight", "arclight");
