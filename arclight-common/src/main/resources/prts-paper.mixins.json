@@ -23,6 +23,7 @@
     "plugin.PaperLibraryLoaderMixin",
     "plugin.PaperJavaPluginMixin",
     "plugin.PaperCustomTimingsHandlerMixin",
+    "plugin.PaperSpigotTimingsMixin",
     "PaperBlockMenuProviderInvoker",
     "PaperCraftHumanEntityMixin",
     "PaperStandardMessengerMixin",

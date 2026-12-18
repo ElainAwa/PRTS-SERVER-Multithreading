@@ -12,7 +12,6 @@ import org.bukkit.plugin.UnknownDependencyException;
 import org.bukkit.plugin.java.JavaPluginLoader;
 import org.bukkit.plugin.java.LibraryLoader;
 import org.bukkit.plugin.java.PluginClassLoader;
-import org.spigotmc.CustomTimingsHandler;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -34,9 +33,6 @@ import java.util.logging.Level;
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(value = JavaPluginLoader.class, remap = false)
 public abstract class PaperJavaPluginLoaderMixin {
-
-    // CraftBukkit still reads this Spigot timings parent from JavaPluginLoader.
-    public static final CustomTimingsHandler pluginParentTimer = new CustomTimingsHandler("** Plugins");
 
     @Shadow @Final Server server;
     @Shadow @Final private List<PluginClassLoader> loaders;
