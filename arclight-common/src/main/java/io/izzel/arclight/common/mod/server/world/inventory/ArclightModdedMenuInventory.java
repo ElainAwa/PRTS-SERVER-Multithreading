@@ -22,4 +22,20 @@ public class ArclightModdedMenuInventory extends CraftInventory {
         ArclightServer.LOGGER.debug("Clearing everything for a modded container menu inventory");
         super.clear();
     }
+
+    @Override
+    public int close() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
+    public org.bukkit.inventory.InventoryHolder getHolder(boolean useSnapshot) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
+    public java.util.HashMap<java.lang.Integer, org.bukkit.inventory.ItemStack> removeItemAnySlot(
+        org.bukkit.inventory.ItemStack... arg0) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
 }

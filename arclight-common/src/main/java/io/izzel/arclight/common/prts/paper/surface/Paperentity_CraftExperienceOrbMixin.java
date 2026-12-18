@@ -14,7 +14,7 @@ public abstract class Paperentity_CraftExperienceOrbMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public org.bukkit.entity.ExperienceOrb$SpawnReason getSpawnReason() {
+    public org.bukkit.entity.ExperienceOrb.SpawnReason getSpawnReason() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 

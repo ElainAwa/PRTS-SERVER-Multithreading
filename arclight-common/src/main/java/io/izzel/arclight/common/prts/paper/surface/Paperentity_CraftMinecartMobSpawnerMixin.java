@@ -3,7 +3,7 @@ package io.izzel.arclight.common.prts.paper.surface;
 
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.entity.CraftMinecartMobSpawner.class, remap = false)
+@Mixin(targets = "org.bukkit.craftbukkit.v.entity.CraftMinecartMobSpawner", remap = false)
 public abstract class Paperentity_CraftMinecartMobSpawnerMixin {
 
     public boolean isActivated() {

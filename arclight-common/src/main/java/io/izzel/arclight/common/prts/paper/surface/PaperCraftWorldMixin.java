@@ -32,7 +32,7 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public double getCoordinateScale() {
-        return this.getHandle().coordinateScale();
+        return this.getHandle().dimensionType().coordinateScale();
     }
 
     public java.util.Collection getInfiniburn() {
@@ -72,7 +72,7 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public boolean isFixedTime() {
-        return this.getHandle().hasFixedTime();
+        return this.getHandle().dimensionType().hasFixedTime();
     }
 
     public boolean isVoidDamageEnabled() {

@@ -3,7 +3,7 @@ package io.izzel.arclight.common.prts.paper.surface;
 
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.scoreboard.CraftObjective.class, remap = false)
+@Mixin(targets = "org.bukkit.craftbukkit.v.scoreboard.CraftObjective", remap = false)
 public abstract class Paperscoreboard_CraftObjectiveMixin {
 
     public net.kyori.adventure.text.Component displayName() {

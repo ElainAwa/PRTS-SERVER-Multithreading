@@ -18,7 +18,7 @@ public abstract class PaperCraftServerMixin {
             org.bukkit.World arg0,
             org.bukkit.Location arg1,
             org.bukkit.generator.structure.StructureType arg2,
-            org.bukkit.map.MapCursor$Type arg3,
+            org.bukkit.map.MapCursor.Type arg3,
             int arg4,
             boolean arg5
     ) {

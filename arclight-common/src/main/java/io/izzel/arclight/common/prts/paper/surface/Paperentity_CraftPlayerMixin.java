@@ -79,7 +79,7 @@ public abstract class Paperentity_CraftPlayerMixin {
         return ((CraftPlayer) (Object) this).getLastPlayed();
     }
 
-    public org.bukkit.event.player.PlayerResourcePackStatusEvent$Status getResourcePackStatus() {
+    public org.bukkit.event.player.PlayerResourcePackStatusEvent.Status getResourcePackStatus() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
@@ -156,7 +156,7 @@ public abstract class Paperentity_CraftPlayerMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void kick(net.kyori.adventure.text.Component arg0, org.bukkit.event.player.PlayerKickEvent$Cause arg1) {
+    public void kick(net.kyori.adventure.text.Component arg0, org.bukkit.event.player.PlayerKickEvent.Cause arg1) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 

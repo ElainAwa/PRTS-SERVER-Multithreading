@@ -26,7 +26,7 @@ public abstract class Paperentity_CraftEntityMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public org.bukkit.event.entity.CreatureSpawnEvent$SpawnReason getEntitySpawnReason() {
+    public org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason getEntitySpawnReason() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
@@ -146,7 +146,7 @@ public abstract class Paperentity_CraftEntityMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public boolean spawnAt(org.bukkit.Location arg0, org.bukkit.event.entity.CreatureSpawnEvent$SpawnReason arg1) {
+    public boolean spawnAt(org.bukkit.Location arg0, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason arg1) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
@@ -156,7 +156,7 @@ public abstract class Paperentity_CraftEntityMixin {
 
     public boolean teleport(
             org.bukkit.Location arg0,
-            org.bukkit.event.player.PlayerTeleportEvent$TeleportCause arg1,
+            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
             io.papermc.paper.entity.TeleportFlag[] arg2
     ) {
         throw new UnsupportedOperationException("UNSUPPORTED");
@@ -164,7 +164,7 @@ public abstract class Paperentity_CraftEntityMixin {
 
     public java.util.concurrent.CompletableFuture teleportAsync(
             org.bukkit.Location arg0,
-            org.bukkit.event.player.PlayerTeleportEvent$TeleportCause arg1,
+            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
             io.papermc.paper.entity.TeleportFlag[] arg2
     ) {
         throw new UnsupportedOperationException("UNSUPPORTED");

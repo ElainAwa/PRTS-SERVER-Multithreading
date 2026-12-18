@@ -96,14 +96,14 @@ public abstract class Paperentity_CraftLivingEntityMixin {
 
     public org.bukkit.block.Block getTargetBlock(
             int arg0,
-            com.destroystokyo.paper.block.TargetBlockInfo$FluidMode arg1
+            com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1
     ) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public org.bukkit.block.BlockFace getTargetBlockFace(
             int arg0,
-            com.destroystokyo.paper.block.TargetBlockInfo$FluidMode arg1
+            com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1
     ) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
@@ -114,7 +114,7 @@ public abstract class Paperentity_CraftLivingEntityMixin {
 
     public com.destroystokyo.paper.block.TargetBlockInfo getTargetBlockInfo(
             int arg0,
-            com.destroystokyo.paper.block.TargetBlockInfo$FluidMode arg1
+            com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1
     ) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
@@ -139,7 +139,7 @@ public abstract class Paperentity_CraftLivingEntityMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void heal(double arg0, org.bukkit.event.entity.EntityRegainHealthEvent$RegainReason arg1) {
+    public void heal(double arg0, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason arg1) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 

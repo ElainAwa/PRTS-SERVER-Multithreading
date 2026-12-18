@@ -9,4 +9,14 @@ public class ArclightAnvilView extends CraftAnvilView {
     public ArclightAnvilView(HumanEntity player, AnvilInventory viewing, AnvilMenu container) {
         super(player, viewing, container);
     }
+
+    @Override
+    public void bypassEnchantmentLevelRestriction(boolean bypass) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
+    public boolean bypassesEnchantmentLevelRestriction() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
 }

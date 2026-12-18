@@ -6,7 +6,7 @@ import org.spongepowered.asm.mixin.Mixin;
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftEnderDragonPart.class, remap = false)
 public abstract class Paperentity_CraftEnderDragonPartMixin {
 
-    public void heal(double arg0, org.bukkit.event.entity.EntityRegainHealthEvent$RegainReason arg1) {
+    public void heal(double arg0, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason arg1) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }

@@ -34,7 +34,7 @@ public abstract class Paperinventory_CraftMetaBookSignedMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public org.bukkit.inventory.meta.BookMeta$BookMetaBuilder toBuilder() {
+    public org.bukkit.inventory.meta.BookMeta.BookMetaBuilder toBuilder() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }

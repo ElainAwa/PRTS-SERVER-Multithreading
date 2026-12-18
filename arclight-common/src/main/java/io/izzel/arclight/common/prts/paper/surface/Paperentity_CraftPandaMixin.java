@@ -6,7 +6,7 @@ import org.spongepowered.asm.mixin.Mixin;
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftPanda.class, remap = false)
 public abstract class Paperentity_CraftPandaMixin {
 
-    public org.bukkit.entity.Panda$Gene getCombinedGene() {
+    public org.bukkit.entity.Panda.Gene getCombinedGene() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 

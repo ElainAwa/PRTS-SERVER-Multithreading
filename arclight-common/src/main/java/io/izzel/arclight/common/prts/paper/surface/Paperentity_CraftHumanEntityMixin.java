@@ -6,7 +6,7 @@ import org.spongepowered.asm.mixin.Mixin;
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftHumanEntity.class, remap = false)
 public abstract class Paperentity_CraftHumanEntityMixin {
 
-    public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent$Reason arg0) {
+    public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason arg0) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 

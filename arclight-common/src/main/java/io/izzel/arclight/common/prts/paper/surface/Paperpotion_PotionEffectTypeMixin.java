@@ -14,7 +14,7 @@ public abstract class Paperpotion_PotionEffectTypeMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public org.bukkit.potion.PotionEffectType$Category getEffectCategory() {
+    public org.bukkit.potion.PotionEffectType.Category getEffectCategory() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 }
