@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.mixin.paper;
+package io.izzel.arclight.common.prts.paper.plugin;
 
 import io.izzel.arclight.common.mod.server.ArclightServer;
-import io.izzel.arclight.common.paper.PaperPluginJars;
 import org.bukkit.plugin.InvalidPluginException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPluginLoader;
@@ -16,10 +15,7 @@ import java.io.IOException;
 
 @Mixin(value = JavaPluginLoader.class, remap = false)
 public class PaperPluginLoadMixin {
-    // Skips a jar that contains paper-plugin.yml and no plugin.yml.
-    // The loader would otherwise report a missing plugin.yml and hide that refusal.
-    // loadPlugin(File) is about to open this same jar.
-    // An unsupported jar throws InvalidPluginException. A jar that cannot be read is logged and left here.
+    // A jar with only paper-plugin.yml would otherwise fail as a missing plugin.yml.
 
     @Inject(method = "loadPlugin(Ljava/io/File;)Lorg/bukkit/plugin/Plugin;", at = @At("HEAD"))
     private void arclight$refusePaperOnly(File file, CallbackInfoReturnable<Plugin> callback)
@@ -31,7 +27,6 @@ public class PaperPluginLoadMixin {
             PaperPluginJars.refusePaperOnly(file.toPath());
         } catch (IOException ex) {
             ArclightServer.LOGGER.warn("Could not read plugin jar {}, leaving it to the loader", file, ex);
-            return;
         }
     }
 }

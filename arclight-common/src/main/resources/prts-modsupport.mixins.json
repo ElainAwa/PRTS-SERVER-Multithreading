@@ -12,7 +12,6 @@
   "mixins": [
     "paper.PrtsBlockMenuProviderInvoker",
     "paper.PrtsCraftHumanEntityPaperApiMixin",
-    "paper.PrtsCraftServerPaperApiMixin",
     "plugin.PrtsCraftServerPluginLoadMixin",
     "create.PrtsCreateFunnelPickupGuardMixin",
     "create.PrtsCreateTorquePropagatorMixin",

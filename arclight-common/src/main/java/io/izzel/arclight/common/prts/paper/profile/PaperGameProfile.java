@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.paper;
+package io.izzel.arclight.common.prts.paper.profile;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;
@@ -8,15 +8,13 @@ import com.mojang.authlib.properties.Property;
 import org.bukkit.craftbukkit.v.profile.CraftPlayerProfile;
 import org.bukkit.profile.PlayerTextures;
 
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
-/**
- * Reads a profile that may omit the id or the name.
- */
 public final class PaperGameProfile implements PlayerProfile {
 
     private final CraftPlayerProfile bukkit;
@@ -35,6 +33,11 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
+    public String setName(String name) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
     public UUID getId() {
         return this.bukkit.getUniqueId();
     }
@@ -42,6 +45,11 @@ public final class PaperGameProfile implements PlayerProfile {
     @Override
     public UUID getUniqueId() {
         return this.getId();
+    }
+
+    @Override
+    public UUID setId(UUID uuid) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     @Override
@@ -64,6 +72,26 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
+    public void setProperty(ProfileProperty property) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
+    public void setProperties(Collection<ProfileProperty> properties) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
+    public boolean removeProperty(String property) {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
+    public void clearProperties() {
+        throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    @Override
     public PlayerTextures getTextures() {
         return this.bukkit.getTextures();
     }
@@ -79,6 +107,31 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
+    public boolean completeFromCache() {
+        return this.isComplete();
+    }
+
+    @Override
+    public boolean completeFromCache(boolean onlineMode) {
+        return this.isComplete();
+    }
+
+    @Override
+    public boolean completeFromCache(boolean lookupUUID, boolean onlineMode) {
+        return this.isComplete();
+    }
+
+    @Override
+    public boolean complete(boolean textures) {
+        return this.isComplete();
+    }
+
+    @Override
+    public boolean complete(boolean textures, boolean onlineMode) {
+        return this.isComplete();
+    }
+
+    @Override
     public Map<String, Object> serialize() {
         return this.bukkit.serialize();
     }
@@ -89,7 +142,7 @@ public final class PaperGameProfile implements PlayerProfile {
     }
 
     @Override
-    public CompletableFuture<org.bukkit.profile.PlayerProfile> update() {
+    public CompletableFuture<PlayerProfile> update() {
         return this.bukkit.update().thenApply(updated -> {
             if (updated instanceof CraftPlayerProfile craft) {
                 return new PaperGameProfile(craft);

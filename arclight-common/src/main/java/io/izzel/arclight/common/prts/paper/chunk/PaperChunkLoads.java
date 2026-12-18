@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.paper;
+package io.izzel.arclight.common.prts.paper.chunk;
 
 import io.izzel.arclight.common.bridge.core.world.level.chunk.LevelChunkBridge;
-import io.izzel.arclight.common.mixin.paper.PaperChunkFutureInvoker;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
@@ -14,12 +13,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Consumer;
-import java.util.logging.Level;
 
-/**
- * Starts a chunk load and completes the Bukkit result on the server thread.
- */
 public final class PaperChunkLoads {
 
     private PaperChunkLoads() {
@@ -39,8 +33,7 @@ public final class PaperChunkLoads {
         return bukkitChunk(server, started);
     }
 
-    /** Completes on the server thread after the chunk future finishes. */
-    public static CompletableFuture<Chunk> bukkitChunk(
+    private static CompletableFuture<Chunk> bukkitChunk(
             MinecraftServer server, CompletableFuture<ChunkResult<ChunkAccess>> existing) {
         if (existing == null) {
             return CompletableFuture.completedFuture(null);
@@ -75,15 +68,5 @@ public final class PaperChunkLoads {
             return null;
         }
         return ((LevelChunkBridge) chunk).bridge$getBukkitChunk();
-    }
-
-    /** Accepts the loaded chunk on the server thread and logs a callback failure. */
-    public static void whenLoaded(CompletableFuture<Chunk> future, Consumer<? super Chunk> callback) {
-        future.thenAccept(callback).exceptionally(PaperChunkLoads::logCallbackFailure);
-    }
-
-    private static Void logCallbackFailure(Throwable failure) {
-        Bukkit.getLogger().log(Level.WARNING, "Exception in chunk load callback", failure);
-        return null;
     }
 }

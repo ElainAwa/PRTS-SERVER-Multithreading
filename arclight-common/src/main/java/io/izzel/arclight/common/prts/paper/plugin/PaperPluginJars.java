@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.paper;
+package io.izzel.arclight.common.prts.paper.plugin;
 
 import org.bukkit.plugin.InvalidPluginException;
 
@@ -7,10 +7,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.jar.JarFile;
 
-/**
- * Classifies a plugin jar. A paper-plugin.yml without plugin.yml is refused.
- * The bootstrap callback is not called.
- */
 public final class PaperPluginJars {
 
     public static final String BUKKIT = "BUKKIT";

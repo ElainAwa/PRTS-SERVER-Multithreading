@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.paper;
+package io.izzel.arclight.common.prts.paper.chat;
 
 import io.papermc.paper.chat.ChatRenderer;
 import io.papermc.paper.event.player.AsyncChatEvent;
@@ -15,12 +15,6 @@ import java.util.AbstractSet;
 import java.util.Iterator;
 import java.util.Set;
 
-/**
- * Fires the paper async chat event from the legacy string event.
- * The renderer runs once for the speaking player. signedMessage is null.
- * viewers().add throws UnsupportedOperationException. Only removal is supported.
- * A plugin that also sends to viewers receives a second copy.
- */
 public final class PaperAsyncChat {
 
     private PaperAsyncChat() {
@@ -44,18 +38,18 @@ public final class PaperAsyncChat {
         }
         ChatRenderer renderer = paper.renderer() == null ? ChatRenderer.defaultRenderer() : paper.renderer();
         Component message = paper.message() == null ? Component.empty() : paper.message();
+        if (renderer instanceof ChatRenderer.Default) {
+            if (!message.equals(original)) {
+                legacy.setMessage(PaperJoinMessages.write(message));
+            }
+            return;
+        }
         Player speaker = legacy.getPlayer();
         Component rendered = renderer.render(speaker, displayName(speaker), message, new PlayerAudience(speaker));
-        if (rendered == null || !rendered.equals(original)) {
-            String text = PaperJoinMessages.write(rendered);
-            if (renderer != ChatRenderer.defaultRenderer()) {
-                // The legacy broadcast wraps the message in the format, so a full rendered line must stand alone.
-                legacy.setFormat("%2$s");
-                legacy.setMessage(text.replace("%", "%%"));
-            } else {
-                legacy.setMessage(text);
-            }
-        }
+        String text = PaperJoinMessages.write(rendered);
+        // The legacy broadcast wraps the message in the format, so a full rendered line must stand alone.
+        legacy.setFormat("%2$s");
+        legacy.setMessage(text.replace("%", "%%"));
     }
 
     private static Component component(String message) {

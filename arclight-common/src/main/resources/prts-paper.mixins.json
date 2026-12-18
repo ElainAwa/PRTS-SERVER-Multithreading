@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.izzel.arclight.common.prts.paper",
+  "target": "@env(DEFAULT)",
+  "compatibilityLevel": "JAVA_21",
+  "plugin": "io.izzel.arclight.common.mod.ArclightMixinPlugin",
+  "setSourceFile": true,
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "mixins": [
+    "chunk.PaperChunkFutureInvoker",
+    "chunk.PaperCraftWorldChunkMixin",
+    "profile.PaperCraftPlayerProfileMixin",
+    "profile.PaperCraftOfflinePlayerProfileMixin",
+    "server.PaperCraftServerMixin",
+    "server.PaperCraftAdvancementDisplayMixin",
+    "item.PaperCraftMetaItemMixin",
+    "item.PaperCraftItemFactoryMixin",
+    "plugin.PaperPluginLoadMixin"
+  ]
+}
