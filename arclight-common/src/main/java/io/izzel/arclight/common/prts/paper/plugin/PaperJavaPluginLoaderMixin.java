@@ -111,7 +111,9 @@ public abstract class PaperJavaPluginLoaderMixin {
         final PluginClassLoader loader;
         try {
             ClassLoader library = libraryLoader != null ? libraryLoader.createLoader(description) : null;
-            loader = (PluginClassLoader) paper$pluginClassLoader.invoke(description.getName(), this,
+            // MethodHandle.invoke keeps the compile-time receiver type. Pass the loader class, not this mixin.
+            JavaPluginLoader self = (JavaPluginLoader) (Object) this;
+            loader = (PluginClassLoader) paper$pluginClassLoader.invoke(description.getName(), self,
                 getClass().getClassLoader(), description, dataFolder, file, library);
         } catch (InvalidPluginException ex) {
             throw ex;
