@@ -63,6 +63,27 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
     }
 
     @Override
+    public int prts$spawnableChunkCount() {
+        return this.spawnableChunkCount;
+    }
+
+    @Override
+    public int[] prts$snapshotCategoryCounts() {
+        MobCategory[] cats = MobCategory.values();
+        int[] snap = new int[cats.length];
+        for (int i = 0; i < cats.length; i++) {
+            snap[i] = this.mobCategoryCounts.getInt(cats[i]);
+        }
+        return snap;
+    }
+
+    @Override
+    public NaturalSpawnerParallelRuntime.LocalMobCapBridge prts$localMobCapBridge() {
+        return (Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge
+            ? bridge : null;
+    }
+
+    @Override
     public void prts$prepareParallelReads(Set<EntityType<?>> spawnCostTypes) {
         this.prts$spawnCostTypes = spawnCostTypes;
         MobCategory[] cats = MobCategory.values();
@@ -92,7 +113,7 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
                 return false;
             }
             if ((Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge) {
-                return bridge.prts$canSpawnParallel(classification, pos);
+                return bridge.prts$canSpawnParallel(classification, pos, limit);
             }
         }
         synchronized (this.localMobCapCalculator) {
@@ -158,7 +179,7 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
                 this.spawnPotential.addCharge(pos, charge);
             }
         }
-        MobCategory cat = type.getCategory();
+        MobCategory cat = NaturalSpawnerParallelRuntime.classificationOf(mob);
         AtomicIntegerArray counts = this.prts$catCounts;
         if (counts != null) {
             counts.incrementAndGet(cat.ordinal());

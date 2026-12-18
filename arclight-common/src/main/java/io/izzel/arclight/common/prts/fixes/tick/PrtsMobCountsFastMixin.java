@@ -28,27 +28,55 @@ public abstract class PrtsMobCountsFastMixin implements NaturalSpawnerParallelRu
     private volatile boolean prts$atomicInitialized;
 
     @Override
+    public void prts$syncFromCounts() {
+        if (this.prts$atomicInitialized) {
+            return;
+        }
+        synchronized (this) {
+            if (this.prts$atomicInitialized) {
+                return;
+            }
+            MobCategory[] cats = MobCategory.values();
+            for (int i = 0; i < cats.length; i++) {
+                this.prts$atomicCounts.set(i, this.counts.getInt(cats[i]));
+            }
+            this.prts$atomicInitialized = true;
+        }
+    }
+
+    @Override
+    public int prts$getCount(MobCategory category) {
+        return this.prts$atomicInitialized
+            ? this.prts$atomicCounts.get(category.ordinal())
+            : this.counts.getInt(category);
+    }
+
+    @Override
     public void prts$addMany(MobCategory category, int delta) {
+        if (!this.prts$atomicInitialized) {
+            this.prts$syncFromCounts();
+        }
         if (this.counts instanceof Object2IntOpenHashMap<MobCategory> fast) {
             fast.addTo(category, delta);
         } else {
             this.counts.put(category, this.counts.getInt(category) + delta);
         }
         this.prts$atomicCounts.addAndGet(category.ordinal(), delta);
-        this.prts$atomicInitialized = true;
     }
 
     @Override
-    public boolean prts$canSpawnAtomic(MobCategory category) {
+    public boolean prts$canSpawnAtomic(MobCategory category, int limit) {
         if (this.prts$atomicInitialized) {
-            return this.prts$atomicCounts.get(category.ordinal()) < category.getMaxInstancesPerChunk();
+            return this.prts$atomicCounts.get(category.ordinal()) < limit;
         }
-        return this.counts.getOrDefault(category, 0) < category.getMaxInstancesPerChunk();
+        return this.counts.getOrDefault(category, 0) < limit;
     }
 
     @Override
     public void prts$incrementAtomic(MobCategory category) {
+        if (!this.prts$atomicInitialized) {
+            this.prts$syncFromCounts();
+        }
         this.prts$atomicCounts.incrementAndGet(category.ordinal());
-        this.prts$atomicInitialized = true;
     }
 }

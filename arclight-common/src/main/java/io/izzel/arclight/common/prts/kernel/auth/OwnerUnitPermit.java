@@ -103,6 +103,14 @@ public final class OwnerUnitPermit {
         return unit == null ? "" : unit.worldId();
     }
 
+    /** Whether the calling thread holds an exclusive dimension world-tick lease for {@code level}. */
+    public static boolean hasWorldTickLease(Object level) {
+        Unit unit = currentUnit();
+        return unit != null && unit.authorized()
+            && unit.leasedDomain().equals("world-tick:" + unit.worldId())
+            && worldOf(level, unit);
+    }
+
     /** Whether the calling unit's admitted resources cover the native surface the guard protects:
      * the same object domain the row leased, or (for server-side bookkeeping) the same world. Block
      * and menu surfaces are never covered by an object-domain unit. */

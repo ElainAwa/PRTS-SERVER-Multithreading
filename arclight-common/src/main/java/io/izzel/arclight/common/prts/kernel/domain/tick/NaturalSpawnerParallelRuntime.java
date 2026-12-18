@@ -55,6 +55,12 @@ public final class NaturalSpawnerParallelRuntime {
 
         PotentialCalculator prts$spawnPotential();
 
+        int prts$spawnableChunkCount();
+
+        int[] prts$snapshotCategoryCounts();
+
+        LocalMobCapBridge prts$localMobCapBridge();
+
         boolean prts$canSpawnCategoryParallel(MobCategory classification, ChunkPos pos, int limit);
 
         void prts$prepareParallelReads(Set<EntityType<?>> spawnCostTypes);
@@ -72,7 +78,9 @@ public final class NaturalSpawnerParallelRuntime {
         void prts$addMobsBatch(long chunkPosLong, List<net.minecraft.server.level.ServerPlayer> players,
                               int[] counts, MobCategory[] categories);
 
-        boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos);
+        boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos, int limit);
+
+        boolean prts$tryCommitLocalMob(ChunkPos pos, MobCategory category, int limit);
 
         void prts$addMobParallel(ChunkPos pos, MobCategory category);
 
@@ -86,9 +94,13 @@ public final class NaturalSpawnerParallelRuntime {
 
     /** Bridge on LocalMobCapCalculator.MobCounts for zero-boxing primitive delta additions and lock-free reads. */
     public interface MobCountsBridge {
+        void prts$syncFromCounts();
+
+        int prts$getCount(MobCategory category);
+
         void prts$addMany(MobCategory category, int delta);
 
-        boolean prts$canSpawnAtomic(MobCategory category);
+        boolean prts$canSpawnAtomic(MobCategory category, int limit);
 
         void prts$incrementAtomic(MobCategory category);
     }
@@ -97,6 +109,7 @@ public final class NaturalSpawnerParallelRuntime {
     }
 
     private static final MobCategory[] MOB_CATEGORIES = MobCategory.values();
+    private static final java.lang.invoke.MethodHandle ENTITY_GET_CLASSIFICATION = resolveGetClassification();
     private static final Object CHUNK_MISS = new Object();
     private static final int MIN_PARALLEL_STATE_ENTITIES = 256;
     private static final int MIN_PARALLEL_CHUNKS = 32;
@@ -276,7 +289,7 @@ public final class NaturalSpawnerParallelRuntime {
                     continue;
                 }
                 EntityType<?> entityType = entity.getType();
-                MobCategory cat = entityType.getCategory();
+                MobCategory cat = classificationOf(entity);
                 if (cat == MobCategory.MISC) {
                     continue;
                 }
@@ -551,8 +564,16 @@ public final class NaturalSpawnerParallelRuntime {
             }
             return;
         }
+        int[] commitCatCounts = null;
+        int commitSpawnableChunks = 0;
+        LocalMobCapBridge commitLocalCap = null;
+        int[] effectiveLimits = null;
         if ((Object) batch.spawnState instanceof SpawnStateBridge ssb) {
             ssb.prts$ensureParallelReady(spawnCostTypesFor(level));
+            commitCatCounts = ssb.prts$snapshotCategoryCounts();
+            commitSpawnableChunks = ssb.prts$spawnableChunkCount();
+            commitLocalCap = ssb.prts$localMobCapBridge();
+            effectiveLimits = resolveEffectiveLimits(level);
         }
         String worldId = level.dimension().location().toString();
         ConcurrentLinkedQueue<Entity> pendingSpawns = new ConcurrentLinkedQueue<>();
@@ -688,6 +709,11 @@ public final class NaturalSpawnerParallelRuntime {
             if (spawned.isRemoved() || level.getEntity(spawned.getUUID()) != null) {
                 continue;
             }
+            if (commitCatCounts != null && effectiveLimits != null
+                && !admitCommitSpawn(classificationOf(spawned), spawned.chunkPosition(),
+                    commitCatCounts, commitSpawnableChunks, effectiveLimits, commitLocalCap)) {
+                continue;
+            }
             ((io.izzel.arclight.common.bridge.core.world.level.WorldBridge) level)
                 .bridge$pushAddEntityReason(org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL);
             level.addFreshEntityWithPassengers(spawned);
@@ -696,6 +722,67 @@ public final class NaturalSpawnerParallelRuntime {
         if (committed > 0) {
             DEFERRED_SPAWNS_COMMITTED.addAndGet(committed);
         }
+    }
+
+    public static MobCategory classificationOf(Entity entity) {
+        if (ENTITY_GET_CLASSIFICATION != null) {
+            try {
+                MobCategory cat = (MobCategory) ENTITY_GET_CLASSIFICATION.invokeExact(entity, true);
+                if (cat != null) {
+                    return cat;
+                }
+            } catch (Throwable ignored) {
+                // Fall back to entity type category if NeoForge extension call fails.
+            }
+        }
+        return entity.getType().getCategory();
+    }
+
+    private static java.lang.invoke.MethodHandle resolveGetClassification() {
+        try {
+            return java.lang.invoke.MethodHandles.publicLookup().findVirtual(
+                Entity.class, "getClassification",
+                java.lang.invoke.MethodType.methodType(MobCategory.class, boolean.class));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean admitCommitSpawn(MobCategory cat, ChunkPos pos,
+                                    int[] commitCatCounts, int commitSpawnableChunks,
+                                    int[] effectiveLimits, LocalMobCapBridge commitLocalCap) {
+        if (cat == null || cat == MobCategory.MISC) {
+            return true;
+        }
+        int ord = cat.ordinal();
+        int limit = effectiveLimits[ord];
+        int globalCap = limit * commitSpawnableChunks / 289;
+        if (limit <= 0 || commitCatCounts[ord] >= globalCap) {
+            return false;
+        }
+        if (commitLocalCap != null && !commitLocalCap.prts$tryCommitLocalMob(pos, cat, limit)) {
+            return false;
+        }
+        commitCatCounts[ord]++;
+        return true;
+    }
+
+    private static int[] resolveEffectiveLimits(ServerLevel level) {
+        int[] limits = new int[MOB_CATEGORIES.length];
+        org.bukkit.World bukkitWorld = ((io.izzel.arclight.common.bridge.inject.InjectLevelBridge) level)
+            .bridge$getWorldOrNull();
+        for (int i = 0; i < MOB_CATEGORIES.length; i++) {
+            MobCategory cat = MOB_CATEGORIES[i];
+            int limit = cat.getMaxInstancesPerChunk();
+            org.bukkit.entity.SpawnCategory spawnCategory =
+                org.bukkit.craftbukkit.v.util.CraftSpawnCategory.toBukkit(cat);
+            if (bukkitWorld != null
+                && org.bukkit.craftbukkit.v.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
+                limit = bukkitWorld.getSpawnLimit(spawnCategory);
+            }
+            limits[i] = limit;
+        }
+        return limits;
     }
 
     public static long parallelWaves() {

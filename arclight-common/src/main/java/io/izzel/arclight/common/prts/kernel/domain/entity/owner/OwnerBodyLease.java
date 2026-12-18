@@ -426,6 +426,13 @@ public final class OwnerBodyLease {
             ThreadState state = threadState();
             if (state.current != null || state.replay != null
                 || io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.active()) {
+                // Exclusive dimension world-tick worker owns this level serially (e.g. ChunkMap.tick
+                // -> ServerEntity.sendChanges -> player.connection.teleport on vehicle dismount).
+                if (state.current == null && state.replay == null
+                    && io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.hasWorldTickLease(entity.level())) {
+                    write.run();
+                    return true;
+                }
                 // Vehicle root positioning its own passenger, or same-component interaction move:
                 // the worker already holds exclusive serialized ownership of the group.
                 if ((entity.isPassenger() && currentMatching(entity.getRootVehicle()) != null)
