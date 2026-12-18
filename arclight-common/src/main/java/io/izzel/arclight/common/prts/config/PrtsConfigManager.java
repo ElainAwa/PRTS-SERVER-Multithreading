@@ -155,6 +155,7 @@ public final class PrtsConfigManager {
                 doc("commit-budget", "Max intents drained per tick commit walk (range 1..4096)."),
                 doc("retry-budget", "Retry budget for retryable deferred intents (range 0..16).")),
             section("Metering & Tick Budgets",
+                doc("diagnostics-logging", "Emit periodic kernel evidence and [PRTS-observe] stall logs to the server console."),
                 doc("self-timers", "Enable per-class wall-time self timers."),
                 doc("share-table", "Enable time-budget share table across domains and worlds."),
                 doc("wait-registry", "Enable wait-point registry and bounded wait accounting."),
@@ -228,6 +229,7 @@ public final class PrtsConfigManager {
     private static Map<String, Boolean> kernelFeatures() {
         Map<String, Boolean> features = new LinkedHashMap<>();
         features.put("enforce-unregistered-writes", false);
+        features.put("diagnostics-logging", false);
         features.put("self-timers", true);
         features.put("share-table", true);
         features.put("wait-registry", true);

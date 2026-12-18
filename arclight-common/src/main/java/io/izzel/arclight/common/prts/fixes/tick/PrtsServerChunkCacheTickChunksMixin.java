@@ -321,15 +321,15 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                                     }
                                     ChunkPos cp = lc.getPos();
                                     long key = cp.toLong();
-                                    boolean forced = forcedTickets != null
+                                    boolean playerClose = stBridge.prts$anyPlayerCloseForSpawning(cp)
+                                        && lvl.isNaturalSpawningAllowed(cp);
+                                    boolean forced = !playerClose && forcedTickets != null
                                         && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                                    boolean canTick = (stBridge.prts$anyPlayerCloseForSpawning(cp)
-                                        && lvl.isNaturalSpawningAllowed(cp)) || forced;
-                                    if (!canTick) {
+                                    if (!playerClose && !forced) {
                                         continue;
                                     }
                                     lc.incrementInhabitedTime(inhabitedDelta);
-                                    if (spawnChunks != null && border.isWithinBounds(cp)) {
+                                    if (playerClose && spawnChunks != null && border.isWithinBounds(cp)) {
                                         spawnChunks[i] = lc;
                                     }
                                     if (randChunks != null && dm.inBlockTickingRange(key)) {
@@ -480,15 +480,15 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                                 }
                                 ChunkPos cp = lc.getPos();
                                 long key = cp.toLong();
-                                boolean forced = forcedTickets != null
+                                boolean playerClose = bridge.prts$anyPlayerCloseForSpawning(cp)
+                                    && lvl.isNaturalSpawningAllowed(cp);
+                                boolean forced = !playerClose && forcedTickets != null
                                     && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                                boolean canTick = (bridge.prts$anyPlayerCloseForSpawning(cp)
-                                    && lvl.isNaturalSpawningAllowed(cp)) || forced;
-                                if (!canTick) {
+                                if (!playerClose && !forced) {
                                     continue;
                                 }
                                 lc.incrementInhabitedTime(inhabitedDelta);
-                                if (spawnChunks != null && border.isWithinBounds(cp)) {
+                                if (playerClose && spawnChunks != null && border.isWithinBounds(cp)) {
                                     spawnChunks[i] = lc;
                                 }
                                 if (randChunks != null && dm.inBlockTickingRange(key)) {
@@ -508,12 +508,13 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                             }
                             ChunkPos cp = lc.getPos();
                             long key = cp.toLong();
-                            boolean forced = forcedTickets != null
+                            boolean playerClose = bridge.prts$anyPlayerCloseForSpawning(cp)
+                                && lvl.isNaturalSpawningAllowed(cp);
+                            boolean forced = !playerClose && forcedTickets != null
                                 && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                            if ((bridge.prts$anyPlayerCloseForSpawning(cp) && lvl.isNaturalSpawningAllowed(cp))
-                                || forced) {
+                            if (playerClose || forced) {
                                 lc.incrementInhabitedTime(inhabitedDelta);
-                                if (spawnChunks != null && border.isWithinBounds(cp)) {
+                                if (playerClose && spawnChunks != null && border.isWithinBounds(cp)) {
                                     spawnChunks[i] = lc;
                                 }
                                 if (randChunks != null && dm.inBlockTickingRange(key)) {
@@ -552,10 +553,10 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
             }
             TickParallelRuntime.PreparedRandomBatch randPrep =
                 TickParallelRuntime.startRandomTickSamplingAsync(this.level);
-            NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
             if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
                 wb.prts$joinPendingFluid();
             }
+            NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
             if (randPrep != null) {
                 TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
             } else {

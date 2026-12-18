@@ -12,6 +12,9 @@ public final class KernelSettings {
     /** Turns the write decision point into a refusing one for unregistered writers; off. */
     public static final String ENFORCE_UNREGISTERED_WRITES = "enforce-unregistered-writes";
 
+    /** Emits periodic kernel evidence and stall-attribution logs to the console; off by default. */
+    public static final String DIAGNOSTICS_LOGGING = "diagnostics-logging";
+
     public static final String SELF_TIMERS = "self-timers";
 
     public static final String SHARE_TABLE = "share-table";
@@ -271,11 +274,11 @@ public final class KernelSettings {
     }
 
     private record HotFlags(int revision, boolean kernelEnabled, boolean enforceUnregisteredWrites,
-                            boolean selfTimers, boolean shareTable, boolean waitRegistry,
-                            boolean refuseUnregisteredWaits, boolean degradeActions,
-                            boolean waitActions, boolean writePathGuard, boolean commitIntents,
-                            boolean routeUnregisteredWrites, boolean entityParallel,
-                            boolean chunkParallel, int waitBoundMs) {
+                            boolean diagnosticsLogging, boolean selfTimers, boolean shareTable,
+                            boolean waitRegistry, boolean refuseUnregisteredWaits,
+                            boolean degradeActions, boolean waitActions, boolean writePathGuard,
+                            boolean commitIntents, boolean routeUnregisteredWrites,
+                            boolean entityParallel, boolean chunkParallel, int waitBoundMs) {
     }
 
     private static volatile HotFlags hotFlagsCache;
@@ -293,6 +296,7 @@ public final class KernelSettings {
             rev,
             kernelOn,
             feature(ENFORCE_UNREGISTERED_WRITES),
+            feature(DIAGNOSTICS_LOGGING),
             feature(SELF_TIMERS),
             feature(SHARE_TABLE),
             feature(WAIT_REGISTRY),
@@ -352,6 +356,11 @@ public final class KernelSettings {
 
     public static boolean enforceUnregisteredWrites() {
         return hotFlags().enforceUnregisteredWrites;
+    }
+
+    /** Whether diagnostic console logs (busy-stall attribution and periodic evidence lines) are enabled. */
+    public static boolean diagnosticsLogging() {
+        return hotFlags().diagnosticsLogging || Boolean.getBoolean("arclight.prts.diagnosticsLogging");
     }
 
     public static boolean selfTimers() {

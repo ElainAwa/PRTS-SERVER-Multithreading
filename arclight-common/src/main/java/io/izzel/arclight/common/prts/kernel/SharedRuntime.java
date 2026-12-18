@@ -16,8 +16,9 @@ import io.izzel.arclight.common.prts.kernel.jobs.WorkAccount;
  */
 public final class SharedRuntime {
 
-    /** Leading part of every worker thread name; the pool appends the worker index. */
-    public static final String THREAD_PREFIX = "prts-worker-";
+    /** Leading part of every worker thread name; carries the server role token so mod hooks that
+     * inspect logical server thread names recognize world-owning kernel workers. */
+    public static final String THREAD_PREFIX = "prts-server-worker-";
 
     private static final long CLOSE_WAIT_MS = 250L;
 

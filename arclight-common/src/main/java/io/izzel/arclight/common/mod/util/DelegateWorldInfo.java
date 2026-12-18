@@ -214,6 +214,25 @@ public class DelegateWorldInfo extends PrimaryLevelData {
         return serverLevelData.getSpawnPos();
     }
 
+    @Override
+    public net.minecraft.world.level.dimension.end.EndDragonFight.Data endDragonFightData() {
+        ServerLevelData resolved = resolveDelegate(this.serverLevelData);
+        if (resolved instanceof WorldData worldData) {
+            return worldData.endDragonFightData();
+        }
+        return super.endDragonFightData();
+    }
+
+    @Override
+    public void setEndDragonFightData(net.minecraft.world.level.dimension.end.EndDragonFight.Data data) {
+        ServerLevelData resolved = resolveDelegate(this.serverLevelData);
+        if (resolved instanceof WorldData worldData) {
+            worldData.setEndDragonFightData(data);
+            return;
+        }
+        super.setEndDragonFightData(data);
+    }
+
 
     public static DelegateWorldInfo wrap(ServerLevelData data) {
         return new DelegateWorldInfo(worldSettings(data), generatorSettings(data), specialWorldProperty(data), lifecycle(data), data);

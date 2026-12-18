@@ -601,8 +601,20 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     @Inject(method = "save", at = @At("RETURN"))
     private void arclight$saveLevelDat(ProgressListener progress, boolean flush, boolean skipSave, CallbackInfo ci) {
+        if (skipSave) {
+            return;
+        }
         if (this.serverLevelData instanceof PrimaryLevelData worldInfo) {
             worldInfo.setWorldBorder(this.getWorldBorder().createSettings());
+            worldInfo.setCustomBossEvents(this.getServer().getCustomBossEvents().save(this.registryAccess()));
+            this.convertable.saveDataTag(this.getServer().registryAccess(), worldInfo, this.getServer().getPlayerList().getSingleplayerData());
+        } else if (this.dragonFight != null && this.getServer().getWorldData() instanceof PrimaryLevelData worldInfo) {
+            // The End uses DerivedLevelData so saveLevelData() updates root WorldData's EndDragonFight
+            // after overworld.save() already flushed level.dat; re-persist so dragon state survives restarts.
+            ServerLevel overworld = this.getServer().overworld();
+            if (overworld != null) {
+                worldInfo.setWorldBorder(overworld.getWorldBorder().createSettings());
+            }
             worldInfo.setCustomBossEvents(this.getServer().getCustomBossEvents().save(this.registryAccess()));
             this.convertable.saveDataTag(this.getServer().registryAccess(), worldInfo, this.getServer().getPlayerList().getSingleplayerData());
         }

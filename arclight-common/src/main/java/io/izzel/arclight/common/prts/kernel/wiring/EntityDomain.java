@@ -317,7 +317,13 @@ public final class EntityDomain implements KernelDomain {
         // counted when its plan is built and its intent is consumed at the next commit boundary.
         if (tick - lastEvidenceTick >= EVIDENCE_TICKS) {
             lastEvidenceTick = tick;
-            DispatchReadings.Window window = new DispatchReadings.Window(dispatchThreadsAlive(),
+            boolean emitEvidence = KernelSettings.diagnosticsLogging()
+                || PrtsEntityRescope.timed()
+                || EntityTickOwnership.live()
+                || io.izzel.arclight.common.prts.support.PrtsHostTickCalls.ARMED
+                || FRAME_MIGRATION;
+            if (emitEvidence) {
+                DispatchReadings.Window window = new DispatchReadings.Window(dispatchThreadsAlive(),
                 lastFrame.closureOk(), module.commitSegment().cursor(), module.intents().depth(),
                 module.intents().orderViolationCount(), selfEntityMs());
             EVIDENCE.info(readings.evidenceLine(dispatchArena(), window));
@@ -379,6 +385,7 @@ public final class EntityDomain implements KernelDomain {
             // two row sets apart and the verdict of their checks. Observation only.
             if (FRAME_MIGRATION) {
                 EVIDENCE.info(frames.evidenceLine());
+            }
             }
         }
         // A fork is announced on the tick it is placed, not only at the evidence cadence, so a short

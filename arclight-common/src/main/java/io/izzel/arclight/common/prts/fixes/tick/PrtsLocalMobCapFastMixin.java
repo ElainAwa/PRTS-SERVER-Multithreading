@@ -106,15 +106,29 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
 
     @Override
     public void prts$syncFlatCapsFromCommit() {
-        if (!this.prts$fastCapsMode) {
+        if (this.prts$fastCapsMode) {
+            int[] committed = this.prts$commitFlatCaps;
+            java.util.concurrent.atomic.AtomicIntegerArray flat = this.prts$flatCaps;
+            if (committed != null && flat != null) {
+                int len = Math.min(committed.length, flat.length());
+                for (int i = 0; i < len; i++) {
+                    flat.set(i, committed[i]);
+                }
+            }
             return;
         }
-        int[] committed = this.prts$commitFlatCaps;
-        java.util.concurrent.atomic.AtomicIntegerArray flat = this.prts$flatCaps;
-        if (committed != null && flat != null) {
-            int len = Math.min(committed.length, flat.length());
-            for (int i = 0; i < len; i++) {
-                flat.set(i, committed[i]);
+        java.util.IdentityHashMap<ServerPlayer, int[]> commitMap = this.prts$commitPlayerCounts;
+        if (commitMap == null || commitMap.isEmpty()) {
+            return;
+        }
+        MobCategory[] cats = MobCategory.values();
+        for (Map.Entry<ServerPlayer, int[]> entry : commitMap.entrySet()) {
+            Object mcObj = this.playerMobCounts.get(entry.getKey());
+            if (mcObj instanceof NaturalSpawnerParallelRuntime.MobCountsBridge mb) {
+                int[] arr = entry.getValue();
+                for (int c = 0; c < cats.length; c++) {
+                    mb.prts$setCount(cats[c], arr[c]);
+                }
             }
         }
     }

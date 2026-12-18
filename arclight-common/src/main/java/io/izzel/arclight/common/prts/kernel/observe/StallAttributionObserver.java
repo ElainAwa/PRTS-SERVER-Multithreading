@@ -587,12 +587,14 @@ public final class StallAttributionObserver
         while (episodes.size() > EPISODE_RING) {
             episodes.pollFirst();
         }
-        LOGGER.warn("[PRTS-observe] busy stall closed tick={} wall={}ms cpu={}ms park={}ms"
-                + " block-entities={}ms entities={}ms gc={}ms top={}", episodeEnteredTick,
-            episode.wallNanos() / 1_000_000L, episode.cpuNanos() / 1_000_000L,
-            episode.parkNanos() / 1_000_000L, episode.blockEntityNanos() / 1_000_000L,
-            episode.entityNanos() / 1_000_000L, episode.gcMillis(),
-            joinTop(episode.topTypes()));
+        if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.diagnosticsLogging()) {
+            LOGGER.warn("[PRTS-observe] busy stall closed tick={} wall={}ms cpu={}ms park={}ms"
+                    + " block-entities={}ms entities={}ms gc={}ms top={}", episodeEnteredTick,
+                episode.wallNanos() / 1_000_000L, episode.cpuNanos() / 1_000_000L,
+                episode.parkNanos() / 1_000_000L, episode.blockEntityNanos() / 1_000_000L,
+                episode.entityNanos() / 1_000_000L, episode.gcMillis(),
+                joinTop(episode.topTypes()));
+        }
         for (Cell cell : episodeCells) {
             cell.clearEpisode();
         }
@@ -626,10 +628,12 @@ public final class StallAttributionObserver
         }
         lastLiveDumpNanos = now;
         liveDumps++;
-        LOGGER.warn("[PRTS-observe] stall in progress tick attributed={}ms peak={}ms top={}",
-            liveTickWall / 1_000_000L, liveTickPeak / 1_000_000L,
-            joinTop(top(tickCells, KIND_TYPE, 5, cell -> cell.tickWall,
-                StallAttributionObserver::tickRow)));
+        if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.diagnosticsLogging()) {
+            LOGGER.warn("[PRTS-observe] stall in progress tick attributed={}ms peak={}ms top={}",
+                liveTickWall / 1_000_000L, liveTickPeak / 1_000_000L,
+                joinTop(top(tickCells, KIND_TYPE, 5, cell -> cell.tickWall,
+                    StallAttributionObserver::tickRow)));
+        }
     }
 
     public List<Row> types(boolean blockEntity, int limit) {

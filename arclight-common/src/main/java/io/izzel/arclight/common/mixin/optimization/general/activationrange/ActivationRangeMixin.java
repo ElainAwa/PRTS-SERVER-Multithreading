@@ -34,7 +34,8 @@ public class ActivationRangeMixin {
         ((EntityBridge_ActivationRange) entity).bridge$updateActivation();
     }
 
-    // Parallel zero-allocation per-player activation scan using thread-local AABBs instead of shared static boxes.
+    // Thread-safe per-player activation scan using stack-local AABBs instead of Spigot's shared
+    // static bounding boxes (which race when MultiWorldTickRuntime activates multiple dimensions).
     @Inject(method = "activateEntities", at = @At("HEAD"), cancellable = true)
     private static void prts$parallelActivateEntities(Level world, CallbackInfo ci) {
         if (!KernelSettings.entityParallel() || !(world instanceof ServerLevel serverLevel)) {
@@ -42,11 +43,8 @@ public class ActivationRangeMixin {
         }
         List<? extends Player> players = world.players();
         int playerCount = players.size();
-        if (playerCount < 16) {
-            return;
-        }
-        WorkerPool pool = SharedRuntime.shared().pool();
-        if (pool == null || !pool.accepting() || pool.count() < 2) {
+        if (playerCount == 0) {
+            ci.cancel();
             return;
         }
         SpigotWorldConfig config = ((WorldBridge) world).bridge$spigotConfig();
@@ -64,27 +62,43 @@ public class ActivationRangeMixin {
         LevelEntityGetter<Entity> entityGetter = serverLevel.getEntities();
         final int finalMaxRange = maxRange;
 
-        pool.parallelFor(playerCount, 8, (from, to) -> {
-            for (int i = from; i < to; i++) {
-                Player player = players.get(i);
-                ((EntityBridge_ActivationRange) player).bridge$markActivated(currentTick);
-                if (ignoreSpectators && player.isSpectator()) {
-                    continue;
+        WorkerPool pool = playerCount >= 16 ? SharedRuntime.shared().pool() : null;
+        if (pool != null && pool.accepting() && pool.count() >= 2) {
+            pool.parallelFor(playerCount, 8, (from, to) -> {
+                for (int i = from; i < to; i++) {
+                    prts$activateAroundPlayer(players.get(i), entityGetter, currentTick, ignoreSpectators,
+                        finalMaxRange, miscRange, raiderRange, animalRange, monsterRange);
                 }
-                AABB base = player.getBoundingBox();
-                AABB maxBB = base.inflate(finalMaxRange, 256.0D, finalMaxRange);
-                AABB miscBB = base.inflate(miscRange, 256.0D, miscRange);
-                AABB raiderBB = base.inflate(raiderRange, 256.0D, raiderRange);
-                AABB animalBB = base.inflate(animalRange, 256.0D, animalRange);
-                AABB monsterBB = base.inflate(monsterRange, 256.0D, monsterRange);
-                entityGetter.get(maxBB, entity -> {
-                    if (entity != player && entity.getBoundingBox().intersects(maxBB)) {
-                        ((EntityBridge_ActivationRange) entity).bridge$updateActivationWithBoxes(
-                            currentTick, miscBB, raiderBB, animalBB, monsterBB);
-                    }
-                });
+            });
+        } else {
+            for (int i = 0; i < playerCount; i++) {
+                prts$activateAroundPlayer(players.get(i), entityGetter, currentTick, ignoreSpectators,
+                    finalMaxRange, miscRange, raiderRange, animalRange, monsterRange);
+            }
+        }
+        ci.cancel();
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private static void prts$activateAroundPlayer(Player player, LevelEntityGetter<Entity> entityGetter,
+                                                  int currentTick, boolean ignoreSpectators,
+                                                  int maxRange, int miscRange, int raiderRange,
+                                                  int animalRange, int monsterRange) {
+        ((EntityBridge_ActivationRange) player).bridge$markActivated(currentTick);
+        if (ignoreSpectators && player.isSpectator()) {
+            return;
+        }
+        AABB base = player.getBoundingBox();
+        AABB maxBB = base.inflate(maxRange, 256.0D, maxRange);
+        AABB miscBB = base.inflate(miscRange, 256.0D, miscRange);
+        AABB raiderBB = base.inflate(raiderRange, 256.0D, raiderRange);
+        AABB animalBB = base.inflate(animalRange, 256.0D, animalRange);
+        AABB monsterBB = base.inflate(monsterRange, 256.0D, monsterRange);
+        entityGetter.get(maxBB, entity -> {
+            if (entity != player && entity.getBoundingBox().intersects(maxBB)) {
+                ((EntityBridge_ActivationRange) entity).bridge$updateActivationWithBoxes(
+                    currentTick, miscBB, raiderBB, animalBB, monsterBB);
             }
         });
-        ci.cancel();
     }
 }

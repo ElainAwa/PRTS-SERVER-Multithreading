@@ -113,6 +113,9 @@ public final class NaturalSpawnerParallelRuntime {
         boolean prts$canSpawnAtomic(MobCategory category, int limit);
 
         void prts$incrementAtomic(MobCategory category);
+
+        default void prts$setCount(MobCategory category, int count) {
+        }
     }
 
     private record ChargeSample(BlockPos pos, double charge) {

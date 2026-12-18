@@ -46,9 +46,7 @@ public abstract class PrtsMobCountsFastMixin implements NaturalSpawnerParallelRu
 
     @Override
     public int prts$getCount(MobCategory category) {
-        return this.prts$atomicInitialized
-            ? this.prts$atomicCounts.get(category.ordinal())
-            : this.counts.getInt(category);
+        return this.counts.getInt(category);
     }
 
     @Override
@@ -78,5 +76,13 @@ public abstract class PrtsMobCountsFastMixin implements NaturalSpawnerParallelRu
             this.prts$syncFromCounts();
         }
         this.prts$atomicCounts.incrementAndGet(category.ordinal());
+    }
+
+    @Override
+    public void prts$setCount(MobCategory category, int count) {
+        this.counts.put(category, count);
+        if (this.prts$atomicInitialized) {
+            this.prts$atomicCounts.set(category.ordinal(), count);
+        }
     }
 }

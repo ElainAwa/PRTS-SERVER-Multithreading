@@ -71,8 +71,8 @@ public final class WorkerPool {
         public final int[] chunkCacheSlotGen = new int[16];
         volatile boolean retired;
 
-        PrtsWorkerThread(Runnable target, String name) {
-            super(target, name);
+        PrtsWorkerThread(ThreadGroup group, Runnable target, String name) {
+            super(group, target, name);
         }
 
         @Override
@@ -203,12 +203,24 @@ public final class WorkerPool {
         return pool;
     }
 
+    private static final ThreadGroup SERVER_THREAD_GROUP = resolveServerThreadGroup();
+
+    private static ThreadGroup resolveServerThreadGroup() {
+        try {
+            Class<?> sided = Class.forName("net.neoforged.fml.util.thread.SidedThreadGroups");
+            Object group = sided.getField("SERVER").get(null);
+            return group instanceof ThreadGroup tg ? tg : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private void start() {
         // The tick thread's priority is the ceiling: a worker must never preempt it.
         int priority = Math.min(Thread.NORM_PRIORITY, currentPriority());
         ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
         for (int index = 0; index < spec.count(); index++) {
-            Thread thread = new PrtsWorkerThread(this::work, spec.namePrefix() + index);
+            Thread thread = new PrtsWorkerThread(SERVER_THREAD_GROUP, this::work, spec.namePrefix() + index);
             if (contextClassLoader != null) {
                 thread.setContextClassLoader(contextClassLoader);
             }
