@@ -90,14 +90,6 @@ public class PaperBukkitStaticsImplementer implements Implementer {
         return new Forward(name, descriptor, null, null, false);
     }
 
-    private static Forward signed(String name, String descriptor, String signature) {
-        return new Forward(name, descriptor, signature, null, false);
-    }
-
-    private static Forward throwing(String name, String descriptor, String exception) {
-        return new Forward(name, descriptor, null, new String[]{exception}, false);
-    }
-
     private static Forward varargs(String name, String descriptor) {
         return new Forward(name, descriptor, null, null, true);
     }

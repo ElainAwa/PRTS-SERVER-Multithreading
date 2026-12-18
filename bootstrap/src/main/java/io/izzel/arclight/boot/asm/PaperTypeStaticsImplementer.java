@@ -77,10 +77,6 @@ public class PaperTypeStaticsImplementer implements Implementer {
         return new Forward(owner, name, descriptor, null, helper);
     }
 
-    private static Forward signed(String owner, String name, String descriptor, String signature, String helper) {
-        return new Forward(owner, name, descriptor, signature, helper);
-    }
-
     private record Forward(String owner, String name, String descriptor, String signature, String helper) {
     }
 }

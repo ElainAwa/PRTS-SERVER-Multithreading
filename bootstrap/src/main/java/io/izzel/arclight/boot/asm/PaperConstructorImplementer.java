@@ -21,7 +21,6 @@ public class PaperConstructorImplementer implements Implementer {
     private static final Added[] ADDED = {
         added("org/bukkit/event/block/BlockPhysicsEvent",
             "(Lorg/bukkit/block/Block;Lorg/bukkit/block/data/BlockData;III)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -35,7 +34,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/block/data/BlockData;Lorg/bukkit/block/Block;)V"),
         added("org/bukkit/event/block/SignChangeEvent",
             "(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;Ljava/util/List;Lorg/bukkit/block/sign/Side;)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -47,7 +45,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/entity/Player;[Ljava/lang/String;Lorg/bukkit/block/sign/Side;)V"),
         added("org/bukkit/event/block/SignChangeEvent",
             "(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Player;Ljava/util/List;)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -58,7 +55,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/entity/Player;[Ljava/lang/String;)V"),
         added("org/bukkit/event/entity/EntityBreakDoorEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/block/Block;Lorg/bukkit/block/data/BlockData;)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -67,7 +63,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/block/Block;Lorg/bukkit/block/data/BlockData;)V"),
         added("org/bukkit/event/entity/EntityShootBowEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/entity/Entity;F)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -82,7 +77,6 @@ public class PaperConstructorImplementer implements Implementer {
         added("org/bukkit/event/entity/EntityShootBowEvent",
             "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/ItemStack;"
             + "Lorg/bukkit/entity/Entity;F)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -96,7 +90,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lorg/bukkit/inventory/EquipmentSlot;FZ)V"),
         added("org/bukkit/event/player/PlayerEvent",
             "(Lorg/bukkit/entity/Player;Z)V",
-            true,
             "ALOAD 0",
             "ILOAD 2",
             "INVOKESPECIAL org/bukkit/event/Event.<init> (Z)V",
@@ -105,7 +98,6 @@ public class PaperConstructorImplementer implements Implementer {
             "PUTFIELD org/bukkit/event/player/PlayerEvent.player Lorg/bukkit/entity/Player;"),
         added("org/bukkit/event/player/PlayerJoinEvent",
             "(Lorg/bukkit/entity/Player;Lnet/kyori/adventure/text/Component;)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -117,7 +109,6 @@ public class PaperConstructorImplementer implements Implementer {
             "(Lorg/bukkit/entity/Player;Ljava/lang/String;Ljava/net/InetAddress;"
             + "Lorg/bukkit/event/player/PlayerLoginEvent$Result;Lnet/kyori/adventure/text/Component;"
             + "Ljava/net/InetAddress;)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -132,7 +123,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Ljava/lang/String;Ljava/net/InetAddress;)V"),
         added("org/bukkit/event/server/BroadcastMessageEvent",
             "(Lnet/kyori/adventure/text/Component;Ljava/util/Set;)V",
-            true,
             "ALOAD 0",
             "ICONST_0",
             "ALOAD 1",
@@ -141,7 +131,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Ljava/util/Set;)V"),
         added("org/bukkit/event/server/BroadcastMessageEvent",
             "(ZLnet/kyori/adventure/text/Component;Ljava/util/Set;)V",
-            true,
             "ALOAD 0",
             "ILOAD 1",
             "ALOAD 2",
@@ -152,7 +141,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "(ZLjava/lang/String;Ljava/util/Set;)V"),
         added("org/bukkit/event/server/ServerListPingEvent",
             "(Ljava/net/InetAddress;Lnet/kyori/adventure/text/Component;II)V",
-            true,
             "ALOAD 0",
             "LDC \"\"",
             "ALOAD 1",
@@ -163,7 +151,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Lnet/kyori/adventure/text/Component;II)V"),
         added("org/bukkit/event/server/ServerListPingEvent",
             "(Ljava/lang/String;Ljava/net/InetAddress;Lnet/kyori/adventure/text/Component;II)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "ALOAD 2",
@@ -176,7 +163,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "Ljava/net/InetAddress;Ljava/lang/String;II)V"),
         added("org/bukkit/Vibration",
             "(Lorg/bukkit/Vibration$Destination;I)V",
-            true,
             "ALOAD 0",
             "NEW org/bukkit/Location",
             "DUP",
@@ -190,7 +176,6 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/Vibration.<init> (Lorg/bukkit/Location;Lorg/bukkit/Vibration$Destination;I)V"),
         added("org/bukkit/attribute/AttributeModifier",
             "(Lorg/bukkit/NamespacedKey;DLorg/bukkit/attribute/AttributeModifier$Operation;)V",
-            true,
             "ALOAD 0",
             "ALOAD 1",
             "DLOAD 2",
@@ -200,7 +185,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "DLorg/bukkit/attribute/AttributeModifier$Operation;Lorg/bukkit/inventory/EquipmentSlotGroup;)V"),
         added("org/bukkit/map/MapCursor",
             "(BBBBZLnet/kyori/adventure/text/Component;)V",
-            true,
             "ALOAD 0",
             "ILOAD 1",
             "ILOAD 2",
@@ -213,7 +197,6 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/map/MapCursor.<init> (BBBBZLjava/lang/String;)V"),
         added("org/bukkit/map/MapCursor",
             "(BBBLorg/bukkit/map/MapCursor$Type;ZLnet/kyori/adventure/text/Component;)V",
-            true,
             "ALOAD 0",
             "ILOAD 1",
             "ILOAD 2",
@@ -227,7 +210,6 @@ public class PaperConstructorImplementer implements Implementer {
             + "ZLjava/lang/String;)V"),
         added("org/bukkit/plugin/UnknownDependencyException",
             "(Ljava/util/Collection;Ljava/lang/String;)V",
-            true,
             "ALOAD 0",
             "LDC \", \"",
             "ALOAD 1",
@@ -239,7 +221,6 @@ public class PaperConstructorImplementer implements Implementer {
             "INVOKESPECIAL org/bukkit/plugin/UnknownDependencyException.<init> (Ljava/lang/String;)V"),
         added("org/bukkit/plugin/messaging/ChannelNameTooLongException",
             "(ILjava/lang/String;)V",
-            true,
             "ALOAD 0",
             "GETSTATIC org/bukkit/plugin/messaging/Messenger.MAX_CHANNEL_SIZE I",
             "ILOAD 1",
@@ -284,17 +265,7 @@ public class PaperConstructorImplementer implements Implementer {
             }
             max = Math.max(max, stack);
         }
-        if (added.builds) {
-            code.add(new InsnNode(Opcodes.RETURN));
-        } else {
-            code.add(new TypeInsnNode(Opcodes.NEW, "java/lang/UnsupportedOperationException"));
-            code.add(new InsnNode(Opcodes.DUP));
-            code.add(new LdcInsnNode("UNSUPPORTED"));
-            code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/lang/UnsupportedOperationException", "<init>",
-                "(Ljava/lang/String;)V", false));
-            code.add(new InsnNode(Opcodes.ATHROW));
-            max = Math.max(max, stack + 3);
-        }
+        code.add(new InsnNode(Opcodes.RETURN));
         method.maxStack = max;
         method.maxLocals = Type.getArgumentsAndReturnSizes(added.descriptor) >> 2;
         return method;
@@ -429,11 +400,11 @@ public class PaperConstructorImplementer implements Implementer {
         return new Member(ownerName.substring(0, dot), ownerName.substring(dot + 1), descriptor);
     }
 
-    private static Added added(String owner, String descriptor, boolean builds, String... steps) {
-        return new Added(owner, descriptor, builds, steps);
+    private static Added added(String owner, String descriptor, String... steps) {
+        return new Added(owner, descriptor, steps);
     }
 
-    private record Added(String owner, String descriptor, boolean builds, String... steps) {
+    private record Added(String owner, String descriptor, String... steps) {
     }
 
     private record Member(String owner, String name, String descriptor) {
