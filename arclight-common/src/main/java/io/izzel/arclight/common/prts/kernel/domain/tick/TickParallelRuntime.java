@@ -978,10 +978,11 @@ public final class TickParallelRuntime {
             CompletableFuture<Void> waveDone = new CompletableFuture<>();
             Thread hostThread = Thread.currentThread();
             boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
-            int workers = primary ? Math.min(pool.count(), chunkCount - 1)
+            int workers = primary ? Math.min(pool.count(), chunkCount)
                 : Math.min(Math.max(12, pool.count() - 3), chunkCount - 1);
+            int submitted = 0;
             for (int w = 0; w < workers; w++) {
-                pool.submitHighPriorityGeneric(ignored -> {
+                WorkerPool.GenericHandle h = pool.submitHighPriorityGeneric(ignored -> {
                     WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
                     boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
                     boolean enteredPermit = !OwnerUnitPermit.authorized();
@@ -1024,46 +1025,22 @@ public final class TickParallelRuntime {
                         }
                     }
                 }, NO_CANCEL);
+                if (h != null) {
+                    submitted++;
+                }
             }
             if (primary) {
-                int doneLocal = 0;
-                try {
-                    int slot;
-                    while (true) {
-                        OwnerReadDemand.service();
-                        OwnerHostEventDispatch.service();
-                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                            .drainWorkerSupportQueueIfHost();
-                        slot = cursor.getAndIncrement();
-                        if (slot >= chunkCount) {
-                            break;
-                        }
-                        boolean enteredPermit = !OwnerUnitPermit.authorized();
-                        boolean enteredBody = !OwnerBodyMarker.active();
-                        if (enteredPermit) {
-                            OwnerUnitPermit.enter(worldId);
-                            OwnerUnitPermit.bindLease("fluid-color:" + worldId);
-                        }
-                        if (enteredBody) {
-                            OwnerBodyMarker.enter();
-                        }
-                        try {
-                            runIslandBody(level, "fluid_tick", passIslands[slot],
-                                scopes[slot], ticker, failures, slot);
-                        } finally {
-                            if (enteredBody) {
-                                OwnerBodyMarker.exit();
-                            }
-                            if (enteredPermit) {
-                                OwnerUnitPermit.exit();
-                            }
-                            doneLocal++;
+                // Primary server thread must never bind a worker Scope while pumping host calls,
+                // otherwise any escalated setBlock/destroyBlock/getBlockEntity runs inline and recurses.
+                if (submitted == 0) {
+                    for (int i = 0; i < chunkCount; i++) {
+                        List<ScheduledTick<T>> list = passIslands[i].ticks;
+                        for (int j = 0, n = list.size(); j < n; j++) {
+                            ScheduledTick<T> t = list.get(j);
+                            ticker.accept(t.pos(), t.type());
                         }
                     }
-                } finally {
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
-                    }
+                    waveDone.complete(null);
                 }
             } else {
                 WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;

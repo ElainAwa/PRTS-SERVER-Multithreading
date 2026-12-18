@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -22,7 +23,7 @@ public abstract class PrtsOwnerLivingCombatMixin {
         at = @At("HEAD"), cancellable = true)
     private void prts$gateCrossComponentHurt(DamageSource source, float amount,
                                              CallbackInfoReturnable<Boolean> cir) {
-        if (!OwnerWorkerSideEffects.active()) {
+        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
             return;
         }
         LivingEntity self = (LivingEntity) (Object) this;
@@ -38,7 +39,7 @@ public abstract class PrtsOwnerLivingCombatMixin {
         at = @At("HEAD"), cancellable = true)
     private void prts$gateCrossComponentAddEffect(MobEffectInstance effect, Entity source,
                                                   CallbackInfoReturnable<Boolean> cir) {
-        if (!OwnerWorkerSideEffects.active()) {
+        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
             return;
         }
         LivingEntity self = (LivingEntity) (Object) this;

@@ -27,7 +27,7 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
     private void prts$gateWorkerSetBlock(BlockPos pos, BlockState state, int flags,
                                          int recursionLeft,
                                          CallbackInfoReturnable<Boolean> cir) {
-        if (!((Object) this instanceof ServerLevel)) {
+        if (!((Object) this instanceof ServerLevel) || !OwnerHostEventDispatch.active()) {
             return;
         }
         if (OwnerWorkerSideEffects.active()) {
@@ -72,7 +72,7 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
     private void prts$gateWorkerDestroyBlock(BlockPos pos, boolean dropBlock, Entity entity,
                                              int recursionLeft,
                                              CallbackInfoReturnable<Boolean> cir) {
-        if (!((Object) this instanceof ServerLevel)) {
+        if (!((Object) this instanceof ServerLevel) || !OwnerHostEventDispatch.active()) {
             return;
         }
         if (OwnerWorkerSideEffects.active()) {
@@ -136,6 +136,9 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         }
         if (!self.getBlockState(pos).hasBlockEntity()) {
             cir.setReturnValue(null);
+            return;
+        }
+        if (!OwnerHostEventDispatch.active()) {
             return;
         }
         BlockPos immutable = pos.immutable();

@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.fixes.owner;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import net.minecraft.world.ticks.LevelTicks;
 import net.minecraft.world.ticks.ScheduledTick;
@@ -17,7 +18,7 @@ public abstract class PrtsOwnerLevelTicksMixin<T> {
     @WrapMethod(method = "schedule(Lnet/minecraft/world/ticks/ScheduledTick;)V")
     @SuppressWarnings("unchecked")
     private void prts$gateWorkerScheduleTick(ScheduledTick<T> tick, Operation<Void> original) {
-        if (!OwnerWorkerSideEffects.active()) {
+        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
             original.call(tick);
             return;
         }

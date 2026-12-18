@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -26,7 +27,7 @@ public abstract class PrtsOwnerServerLevelSpawnMixin {
         }
         ServerLevel self = (ServerLevel) (Object) this;
         CreatureSpawnEvent.SpawnReason reason = OwnerWorkerSideEffects.takeSpawnReason();
-        if (hasSpawnEventListeners()) {
+        if (hasSpawnEventListeners() && OwnerHostEventDispatch.active()) {
             boolean added = Boolean.TRUE.equals(OwnerWorkerSideEffects.runOnHost(() -> {
                 if (reason != null) {
                     ((WorldBridge) self).bridge$pushAddEntityReason(reason);
@@ -50,7 +51,7 @@ public abstract class PrtsOwnerServerLevelSpawnMixin {
         }
         ServerLevel self = (ServerLevel) (Object) this;
         CreatureSpawnEvent.SpawnReason reason = OwnerWorkerSideEffects.takeSpawnReason();
-        if (hasSpawnEventListeners()) {
+        if (hasSpawnEventListeners() && OwnerHostEventDispatch.active()) {
             boolean added = Boolean.TRUE.equals(OwnerWorkerSideEffects.runOnHost(() -> {
                 if (reason != null) {
                     ((WorldBridge) self).bridge$pushAddEntityReason(reason);

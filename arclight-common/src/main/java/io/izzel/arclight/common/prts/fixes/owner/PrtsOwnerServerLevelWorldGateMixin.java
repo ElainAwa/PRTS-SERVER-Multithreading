@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase;
 import net.minecraft.core.BlockPos;
@@ -36,7 +37,7 @@ public abstract class PrtsOwnerServerLevelWorldGateMixin {
                                         ParticleOptions largeExplosionParticles,
                                         Holder<SoundEvent> explosionSound,
                                         CallbackInfoReturnable<Explosion> cir) {
-        if (!OwnerWorkerSideEffects.active()) {
+        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;
@@ -50,7 +51,7 @@ public abstract class PrtsOwnerServerLevelWorldGateMixin {
         at = @At("HEAD"), cancellable = true)
     private void prts$gateWorkerBlockEvent(BlockPos pos, Block block, int param1, int param2,
                                            CallbackInfo ci) {
-        if (!OwnerWorkerSideEffects.active()) {
+        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;

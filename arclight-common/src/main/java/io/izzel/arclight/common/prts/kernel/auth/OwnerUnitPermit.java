@@ -146,9 +146,11 @@ public final class OwnerUnitPermit {
         }
         if ("net/minecraft/world/level/block/state/BlockBehaviour".equals(ownerClass)
             && (unit.leasedDomain().startsWith("tick-island:")
+                || unit.leasedDomain().startsWith("tick-wave:")
                 || unit.leasedDomain().startsWith("random-chunk:")
                 || unit.leasedDomain().startsWith("be-component:")
-                || unit.leasedDomain().startsWith("fluid-overlap:"))) {
+                || unit.leasedDomain().startsWith("fluid-overlap:")
+                || unit.leasedDomain().startsWith("fluid-color:"))) {
             return arguments.length > 2 && worldOf(arguments[2], unit);
         }
         if (unit.leasedDomain().equals("natural-spawn:" + unit.worldId())

@@ -297,7 +297,8 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             cir.setReturnValue(true);
             return;
         }
-        if (!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active()) {
+        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active())
+            || !OwnerHostEventDispatch.active()) {
             return;
         }
         if (TickParallelRuntime.active()) {
@@ -317,7 +318,8 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
                                       ParticleOptions largeExplosionParticles,
                                       Holder<SoundEvent> explosionSound,
                                       CallbackInfoReturnable<Explosion> cir) {
-        if (!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active()) {
+        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active())
+            || !OwnerHostEventDispatch.active()) {
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;

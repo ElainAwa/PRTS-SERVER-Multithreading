@@ -20,7 +20,7 @@ public abstract class PrtsHopperParallelGuardMixin {
         at = @At("HEAD"), cancellable = true)
     private static void prts$guardGroundItemPickup(Container container, ItemEntity itemEntity,
                                                    CallbackInfoReturnable<Boolean> cir) {
-        if (!BlockEntityParallelRuntime.active()) {
+        if (!BlockEntityParallelRuntime.active() || !OwnerHostEventDispatch.active()) {
             return;
         }
         cir.setReturnValue(Boolean.TRUE.equals(
