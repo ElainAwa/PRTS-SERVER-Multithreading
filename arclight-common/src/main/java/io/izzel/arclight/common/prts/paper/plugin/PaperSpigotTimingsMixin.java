@@ -12,7 +12,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 
 // CraftBukkit still reads JavaPluginLoader.pluginParentTimer. Paper's loader class does not declare that field.
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
-@Mixin(targets = "org.bukkit.craftbukkit.v.SpigotTimings", remap = false)
+@Mixin(value = org.bukkit.craftbukkit.v.SpigotTimings.class, remap = false)
 public abstract class PaperSpigotTimingsMixin {
 
     @Unique
