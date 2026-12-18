@@ -12,8 +12,10 @@ public interface ChatRenderer {
 
     Component render(Player source, Component sourceDisplayName, Component message, Audience viewer);
 
+    ChatRenderer DEFAULT = (source, sourceDisplayName, message, viewer) -> message;
+
     static ChatRenderer defaultRenderer() {
-        return (source, sourceDisplayName, message, viewer) -> message;
+        return DEFAULT;
     }
 
     static ChatRenderer viewerUnaware(ViewerUnaware renderer) {

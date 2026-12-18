@@ -47,7 +47,14 @@ public final class PaperAsyncChat {
         Player speaker = legacy.getPlayer();
         Component rendered = renderer.render(speaker, displayName(speaker), message, new PlayerAudience(speaker));
         if (rendered == null || !rendered.equals(original)) {
-            legacy.setMessage(PaperJoinMessages.write(rendered));
+            String text = PaperJoinMessages.write(rendered);
+            if (renderer != ChatRenderer.defaultRenderer()) {
+                // The legacy broadcast wraps the message in the format, so a full rendered line must stand alone.
+                legacy.setFormat("%2$s");
+                legacy.setMessage(text.replace("%", "%%"));
+            } else {
+                legacy.setMessage(text);
+            }
         }
     }
 
