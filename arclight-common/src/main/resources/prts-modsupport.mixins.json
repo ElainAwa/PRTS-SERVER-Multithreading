@@ -22,8 +22,6 @@
     "minecolonies.PrtsMineColoniesDiscoverMixin",
     "minecolonies.PrtsMineColoniesColonyTickMixin",
     "paper.PrtsPaperBukkitApiMixin",
-    "paper.PrtsPaperHumanEntityApiMixin",
-    "paper.PrtsPaperServerApiMixin",
     "sable.PrtsSableBeltCallbackMixin",
     "sable.PrtsSableFragileCallbackMixin",
     "sable.PrtsSablePhysicsPipelineMixin",

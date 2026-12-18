@@ -44,6 +44,9 @@ fabric-permissions-api = '0.3.1'
 spigot-reversion = '4344'
 bukkit-api = 'v1_21_R1'
 spigot-api = '1.21.1-R0.1-SNAPSHOT'
+paper-api = '1.21.1-R0.1-SNAPSHOT'
+adventure = '4.17.0'
+examination = '1.3.0'
 bungeecord-chat-api = '1.20-R0.2'
 jline = '2.12.1'
 terminal-console-appender = '1.2.0'
@@ -75,6 +78,12 @@ specialsource = { module = 'net.md-5:SpecialSource', version.ref = 'special-sour
 # subProjects (arclight-common, and other in platforms)
 minecraft = { module = 'com.mojang:minecraft', version.ref = 'minecraft' }
 spigot-api = { module = 'org.spigotmc:spigot-api', version.ref = 'spigot-api' }
+paper-api = { module = 'io.papermc.paper:paper-api', version.ref = 'paper-api' }
+adventure-api = { module = 'net.kyori:adventure-api', version.ref = 'adventure' }
+adventure-key = { module = 'net.kyori:adventure-key', version.ref = 'adventure' }
+adventure-text-serializer-legacy = { module = 'net.kyori:adventure-text-serializer-legacy', version.ref = 'adventure' }
+examination-api = { module = 'net.kyori:examination-api', version.ref = 'examination' }
+examination-string = { module = 'net.kyori:examination-string', version.ref = 'examination' }
 bungeecord-chat = { module = 'net.md-5:bungeecord-chat', version.ref = 'bungeecord-chat-api' }
 snakeyaml = { module = 'org.yaml:snakeyaml', version.ref = 'snakeyaml' }
 mysql-connectorj = { module = 'com.mysql:mysql-connector-j', version.ref = 'mysql-connector-j' }
@@ -111,3 +120,4 @@ lorenz = ['lorenz-core', 'lorenz-proguard', 'lorenz-tiny']
 log4j = ['log4j-api', 'log4j-core', 'log4j-jul']
 spigot-shade = ['spigot-api', 'bungeecord-chat']
 spigot-runtime = ['spigot-api', 'snakeyaml', 'mysql-connectorj', 'bungeecord-chat']
+paper-shade = ['paper-api', 'bungeecord-chat', 'adventure-api', 'adventure-key', 'adventure-text-serializer-legacy', 'examination-api', 'examination-string']
