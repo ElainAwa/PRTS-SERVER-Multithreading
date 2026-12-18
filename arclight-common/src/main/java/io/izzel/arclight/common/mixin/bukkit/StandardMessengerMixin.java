@@ -19,7 +19,6 @@ import org.spongepowered.asm.mixin.injection.*;
 import org.bukkit.plugin.messaging.StandardMessenger;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-import org.objectweb.asm.Opcodes;
 
 import java.util.*;
 
@@ -35,29 +34,6 @@ public abstract class StandardMessengerMixin implements Messenger, MessengerBrid
 
     @Unique
     private SetMultimap<Plugin, ResourceLocation> arclight$crossSend;
-
-    // Spigot inlines the channel limit as 64. Paper reads a field that is not a compile-time constant.
-    @ModifyConstant(
-            method = "validateAndCorrectChannel",
-            constant = @Constant(intValue = 64),
-            require = 0
-    )
-    private static int arclight$modifyMaxChannelSize(int original) {
-        return 256;
-    }
-
-    @Redirect(
-            method = "validateAndCorrectChannel",
-            at = @At(
-                    value = "FIELD",
-                    target = "Lorg/bukkit/plugin/messaging/Messenger;MAX_CHANNEL_SIZE:I",
-                    opcode = Opcodes.GETSTATIC
-            ),
-            require = 0
-    )
-    private static int arclight$paperMaxChannelSize() {
-        return 256;
-    }
 
     @Override
     public ArclightPluginChannel<?> arclight$getAndCheckCrossSend(Plugin src, ResourceLocation channel) {

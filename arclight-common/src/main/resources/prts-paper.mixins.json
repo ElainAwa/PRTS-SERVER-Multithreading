@@ -21,6 +21,7 @@
     "plugin.PaperPluginLoadMixin",
     "PaperBlockMenuProviderInvoker",
     "PaperCraftHumanEntityMixin",
+    "PaperStandardMessengerMixin",
     "event.PaperItemPickupAttemptMixin",
     "surface.Paperadvancement_CraftAdvancementMixin",
     "surface.Paperattribute_CraftAttributeInstanceMixin",
