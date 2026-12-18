@@ -59,6 +59,9 @@ public final class NaturalSpawnerParallelRuntime {
 
         int[] prts$snapshotCategoryCounts();
 
+        default void prts$restoreCategoryCounts(int[] counts) {
+        }
+
         LocalMobCapBridge prts$localMobCapBridge();
 
         boolean prts$canSpawnCategoryParallel(MobCategory classification, ChunkPos pos, int limit);
@@ -80,11 +83,18 @@ public final class NaturalSpawnerParallelRuntime {
 
         boolean prts$canSpawnParallel(MobCategory category, ChunkPos pos, int limit);
 
+        default boolean prts$canSpawnWithLimit(MobCategory category, ChunkPos pos, int limit) {
+            return prts$canSpawnParallel(category, pos, limit);
+        }
+
         boolean prts$tryCommitLocalMob(ChunkPos pos, MobCategory category, int limit);
 
         void prts$addMobParallel(ChunkPos pos, MobCategory category);
 
         default void prts$prepareParallelViews() {
+        }
+
+        default void prts$syncFlatCapsFromCommit() {
         }
 
         default void prts$installFlatCaps(java.util.IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> idxMap,
@@ -240,13 +250,31 @@ public final class NaturalSpawnerParallelRuntime {
                 (Object) level.getChunkSource().chunkMap).prts$trackerGrid()
             : null;
         IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> flatPlayerIdx = null;
+        double[] playerX = null;
+        double[] playerZ = null;
+        boolean[] playerSpectator = null;
+        int playerCount = 0;
         int flatCapLen = 0;
         if (fastCapBridge != null && fastGrid != null) {
             List<net.minecraft.server.level.ServerPlayer> players = level.players();
             int pCount = players.size();
+            playerCount = pCount;
             flatPlayerIdx = new IdentityHashMap<>(Math.max(16, pCount * 2));
+            int viewDist = level.getServer() != null ? level.getServer().getPlayerList().getViewDistance() : 10;
+            if (pCount <= 64) {
+                playerX = new double[pCount];
+                playerZ = new double[pCount];
+                playerSpectator = new boolean[pCount];
+            }
             for (int p = 0; p < pCount; p++) {
-                flatPlayerIdx.put(players.get(p), p);
+                net.minecraft.server.level.ServerPlayer sp = players.get(p);
+                flatPlayerIdx.put(sp, p);
+                fastGrid.syncEntity(sp, viewDist);
+                if (playerX != null) {
+                    playerX[p] = sp.getX();
+                    playerZ[p] = sp.getZ();
+                    playerSpectator[p] = sp.isSpectator();
+                }
             }
             flatCapLen = pCount * MOB_CATEGORIES.length;
         } else {
@@ -359,6 +387,10 @@ public final class NaturalSpawnerParallelRuntime {
         if (fastParallelCaps) {
             final IdentityHashMap<net.minecraft.server.level.ServerPlayer, Integer> pIdxMap = flatPlayerIdx;
             final io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid grid = fastGrid;
+            final double[] livePx = playerX;
+            final double[] livePz = playerZ;
+            final boolean[] liveSpec = playerSpectator;
+            final int livePCount = playerCount;
             final int totalFlat = flatCapLen;
             int[][] slotPlayerCaps = new int[usedSlots][];
             if (totalFlat > 0) {
@@ -371,18 +403,41 @@ public final class NaturalSpawnerParallelRuntime {
                         int[] localCaps = new int[totalFlat];
                         slotPlayerCaps[s] = localCaps;
                         var it = Long2ObjectMaps.fastIterator(cm);
-                        while (it.hasNext()) {
-                            var entry = it.next();
-                            int[] counts = entry.getValue();
-                            grid.forEachNearPlayerCloseForSpawning(entry.getLongKey(), sp -> {
-                                Integer pIdx = pIdxMap.get(sp);
-                                if (pIdx != null) {
-                                    int base = pIdx * catLen;
-                                    for (int c = 0; c < catLen; c++) {
-                                        localCaps[base + c] += counts[c];
+                        if (livePx != null) {
+                            while (it.hasNext()) {
+                                var entry = it.next();
+                                long ck = entry.getLongKey();
+                                double mx = (ChunkPos.getX(ck) << 4) + 8;
+                                double mz = (ChunkPos.getZ(ck) << 4) + 8;
+                                int[] counts = entry.getValue();
+                                for (int p = 0; p < livePCount; p++) {
+                                    if (liveSpec[p]) {
+                                        continue;
+                                    }
+                                    double dx = mx - livePx[p];
+                                    double dz = mz - livePz[p];
+                                    if (dx * dx + dz * dz < 16384.0D) {
+                                        int base = p * catLen;
+                                        for (int c = 0; c < catLen; c++) {
+                                            localCaps[base + c] += counts[c];
+                                        }
                                     }
                                 }
-                            });
+                            }
+                        } else {
+                            while (it.hasNext()) {
+                                var entry = it.next();
+                                int[] counts = entry.getValue();
+                                grid.forEachNearPlayerCloseForSpawning(entry.getLongKey(), sp -> {
+                                    Integer pIdx = pIdxMap.get(sp);
+                                    if (pIdx != null) {
+                                        int base = pIdx * catLen;
+                                        for (int c = 0; c < catLen; c++) {
+                                            localCaps[base + c] += counts[c];
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                 });
@@ -623,7 +678,11 @@ public final class NaturalSpawnerParallelRuntime {
                 try {
                     sliceRunner.run(start, end);
                 } catch (Throwable thrown) {
-                    failedSlices[start / grain] = true;
+                    int sFrom = start / grain;
+                    int sTo = Math.min(totalSlices - 1, Math.max(sFrom, (end - 1) / grain));
+                    for (int s = sFrom; s <= sTo; s++) {
+                        failedSlices[s] = true;
+                    }
                     firstFailure.compareAndSet(null, thrown);
                 }
             });
@@ -684,22 +743,6 @@ public final class NaturalSpawnerParallelRuntime {
                 }
             }
         }
-        Throwable workerFailure = firstFailure.get();
-        if (workerFailure != null) {
-            ArclightServer.LOGGER.warn("Parallel natural spawn slice fell back to serial after worker exception",
-                workerFailure);
-            for (int s = 0; s < totalSlices; s++) {
-                if (!failedSlices[s]) {
-                    continue;
-                }
-                int from = s * grain;
-                int to = Math.min(count, from + grain);
-                for (int i = from; i < to; i++) {
-                    NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
-                        batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
-                }
-            }
-        }
         PARALLEL_WAVES.incrementAndGet();
         CHUNKS_PROBED_PARALLEL.addAndGet(count);
 
@@ -721,6 +764,31 @@ public final class NaturalSpawnerParallelRuntime {
         }
         if (committed > 0) {
             DEFERRED_SPAWNS_COMMITTED.addAndGet(committed);
+        }
+
+        // Reconcile SpawnState and LocalMobCapCalculator to exact post-commit totals before
+        // running any failed slice serially so fallback cannot overshoot global or local caps.
+        if ((Object) batch.spawnState instanceof SpawnStateBridge ssb && commitCatCounts != null) {
+            ssb.prts$restoreCategoryCounts(commitCatCounts);
+        }
+        if (commitLocalCap != null) {
+            commitLocalCap.prts$syncFlatCapsFromCommit();
+        }
+        Throwable workerFailure = firstFailure.get();
+        if (workerFailure != null) {
+            ArclightServer.LOGGER.warn("Parallel natural spawn slice fell back to serial after worker exception",
+                workerFailure);
+            for (int s = 0; s < totalSlices; s++) {
+                if (!failedSlices[s]) {
+                    continue;
+                }
+                int from = s * grain;
+                int to = Math.min(count, from + grain);
+                for (int i = from; i < to; i++) {
+                    NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
+                        batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
+                }
+            }
         }
     }
 

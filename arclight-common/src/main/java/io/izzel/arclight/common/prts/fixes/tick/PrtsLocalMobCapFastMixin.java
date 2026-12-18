@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap;
 import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
@@ -100,6 +102,118 @@ public abstract class PrtsLocalMobCapFastMixin implements NaturalSpawnerParallel
         this.prts$flatCaps = new java.util.concurrent.atomic.AtomicIntegerArray(flatCounts);
         this.prts$commitFlatCaps = flatCounts.clone();
         this.prts$fastCapsMode = true;
+    }
+
+    @Override
+    public void prts$syncFlatCapsFromCommit() {
+        if (!this.prts$fastCapsMode) {
+            return;
+        }
+        int[] committed = this.prts$commitFlatCaps;
+        java.util.concurrent.atomic.AtomicIntegerArray flat = this.prts$flatCaps;
+        if (committed != null && flat != null) {
+            int len = Math.min(committed.length, flat.length());
+            for (int i = 0; i < len; i++) {
+                flat.set(i, committed[i]);
+            }
+        }
+    }
+
+    @Override
+    public boolean prts$canSpawnWithLimit(MobCategory category, ChunkPos pos, int limit) {
+        if (limit <= 0) {
+            return false;
+        }
+        if (this.prts$fastCapsMode) {
+            long key = pos.toLong();
+            List<ServerPlayer> players = this.prts$concurrentNear.get(key);
+            if (players == null) {
+                players = this.chunkMap.getPlayersCloseForSpawning(pos);
+                this.prts$concurrentNear.put(key, players);
+            }
+            int ord = category.ordinal();
+            java.util.IdentityHashMap<ServerPlayer, Integer> idxMap = this.prts$flatPlayerIdx;
+            java.util.concurrent.atomic.AtomicIntegerArray caps = this.prts$flatCaps;
+            java.util.IdentityHashMap<ServerPlayer, int[]> extra = this.prts$commitPlayerCounts;
+            for (int i = 0, n = players.size(); i < n; i++) {
+                ServerPlayer sp = players.get(i);
+                Integer pIdx = idxMap.get(sp);
+                if (pIdx != null) {
+                    if (caps.get(pIdx * PRTS$CAT_LEN + ord) < limit) {
+                        return true;
+                    }
+                } else {
+                    int[] arr = extra != null ? extra.get(sp) : null;
+                    if (arr == null || arr[ord] < limit) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        List<ServerPlayer> players = this.playersNearChunk.computeIfAbsent(pos.toLong(),
+            k -> this.chunkMap.getPlayersCloseForSpawning(pos));
+        for (int i = 0, n = players.size(); i < n; i++) {
+            Object mcObj = this.playerMobCounts.get(players.get(i));
+            if (mcObj == null) {
+                return true;
+            }
+            if (mcObj instanceof NaturalSpawnerParallelRuntime.MobCountsBridge mb
+                && mb.prts$getCount(category) < limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Keep vanilla LocalMobCapCalculator.canSpawn/addMob consistent when fastCapsMode bypasses playerMobCounts.
+    @WrapMethod(method = "canSpawn(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/world/level/ChunkPos;)Z")
+    private boolean prts$wrapFastCanSpawn(MobCategory category, ChunkPos pos, Operation<Boolean> original) {
+        if (this.prts$fastCapsMode) {
+            return prts$canSpawnWithLimit(category, pos, category.getMaxInstancesPerChunk());
+        }
+        return original.call(category, pos);
+    }
+
+    @WrapMethod(method = "addMob(Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/entity/MobCategory;)V")
+    private void prts$wrapFastAddMob(ChunkPos pos, MobCategory category, Operation<Void> original) {
+        if (!this.prts$fastCapsMode) {
+            original.call(pos, category);
+            return;
+        }
+        long key = pos.toLong();
+        List<ServerPlayer> players = this.prts$concurrentNear.get(key);
+        if (players == null) {
+            players = this.chunkMap.getPlayersCloseForSpawning(pos);
+            this.prts$concurrentNear.put(key, players);
+        }
+        int ord = category.ordinal();
+        java.util.IdentityHashMap<ServerPlayer, Integer> idxMap = this.prts$flatPlayerIdx;
+        java.util.concurrent.atomic.AtomicIntegerArray caps = this.prts$flatCaps;
+        int[] commitCaps = this.prts$commitFlatCaps;
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer sp = players.get(i);
+            Integer pIdx = idxMap.get(sp);
+            if (pIdx != null) {
+                int slot = pIdx * PRTS$CAT_LEN + ord;
+                caps.incrementAndGet(slot);
+                if (commitCaps != null && slot < commitCaps.length) {
+                    commitCaps[slot]++;
+                }
+            } else {
+                java.util.IdentityHashMap<ServerPlayer, int[]> extra = this.prts$commitPlayerCounts;
+                if (extra == null) {
+                    extra = new java.util.IdentityHashMap<>(8);
+                    this.prts$commitPlayerCounts = extra;
+                }
+                int[] arr = extra.get(sp);
+                if (arr == null) {
+                    arr = new int[PRTS$CAT_LEN];
+                    extra.put(sp, arr);
+                }
+                arr[ord]++;
+            }
+        }
     }
 
     @Override

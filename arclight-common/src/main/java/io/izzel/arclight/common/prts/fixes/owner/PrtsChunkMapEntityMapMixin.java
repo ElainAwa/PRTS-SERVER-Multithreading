@@ -695,6 +695,15 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     @org.spongepowered.asm.mixin.Overwrite
     boolean anyPlayerCloseEnoughForSpawning(ChunkPos chunkPos) {
         if (KernelSettings.entityOrChunkParallelFast()) {
+            List<ServerPlayer> allPlayers = this.level.players();
+            if (allPlayers.size() <= 32) {
+                for (int i = 0, n = allPlayers.size(); i < n; i++) {
+                    if (this.playerIsCloseEnoughForSpawning(allPlayers.get(i), chunkPos)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             return this.prts$trackerGrid.anyNearPlayerCloseForSpawning(chunkPos);
         }
         if (!this.getDistanceManager().hasPlayersNearby(chunkPos.toLong())) {
@@ -714,6 +723,21 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     private void prts$fastPlayersCloseForSpawning(ChunkPos chunkPos,
                                                   CallbackInfoReturnable<List<ServerPlayer>> cir) {
         if (!KernelSettings.entityOrChunkParallelFast()) {
+            return;
+        }
+        List<ServerPlayer> allPlayers = this.level.players();
+        if (allPlayers.size() <= 32) {
+            List<ServerPlayer> result = null;
+            for (int i = 0, n = allPlayers.size(); i < n; i++) {
+                ServerPlayer player = allPlayers.get(i);
+                if (this.playerIsCloseEnoughForSpawning(player, chunkPos)) {
+                    if (result == null) {
+                        result = new ArrayList<>(2);
+                    }
+                    result.add(player);
+                }
+            }
+            cir.setReturnValue(result == null ? java.util.Collections.emptyList() : result);
             return;
         }
         @SuppressWarnings("unchecked")

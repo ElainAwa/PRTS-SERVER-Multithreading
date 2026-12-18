@@ -78,6 +78,26 @@ public abstract class PrtsSpawnStateSyncMixin implements NaturalSpawnerParallelR
     }
 
     @Override
+    public void prts$restoreCategoryCounts(int[] counts) {
+        if (counts == null) {
+            return;
+        }
+        MobCategory[] cats = MobCategory.values();
+        int len = Math.min(cats.length, counts.length);
+        synchronized (this.mobCategoryCounts) {
+            for (int i = 0; i < len; i++) {
+                this.mobCategoryCounts.put(cats[i], counts[i]);
+            }
+        }
+        AtomicIntegerArray arr = this.prts$catCounts;
+        if (arr != null) {
+            for (int i = 0; i < len; i++) {
+                arr.set(i, counts[i]);
+            }
+        }
+    }
+
+    @Override
     public NaturalSpawnerParallelRuntime.LocalMobCapBridge prts$localMobCapBridge() {
         return (Object) this.localMobCapCalculator instanceof NaturalSpawnerParallelRuntime.LocalMobCapBridge bridge
             ? bridge : null;
