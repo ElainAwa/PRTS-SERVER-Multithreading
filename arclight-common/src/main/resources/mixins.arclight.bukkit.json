@@ -52,6 +52,7 @@
     "event.EntityDamageEventMixin",
     "inventory.CraftItemStackMixin",
     "plugin.JavaPluginLoaderMixin",
+    "plugin.JavaPluginLoaderConstructorMixin",
     "plugin.JavaPluginMixin",
     "plugin.LibraryLoaderMixin",
     "plugin.PluginClassLoaderMixin",
