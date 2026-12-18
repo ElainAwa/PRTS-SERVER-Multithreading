@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Ported from the FeudalKings fork of Arclight, commit e195f79e06113774502c4986da0b3e63150f1455; see THIRD-PARTY.md. */
-package io.izzel.arclight.common.prts.modsupport.paper;
+package io.izzel.arclight.common.prts.paper.event;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
@@ -18,18 +18,15 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/**
- * Fires the attempt-pickup event at the head of the pickup, before the pickup logic, so the
- * upstream path is untouched unless a listener cancels.
- */
+// Fires before pickup so a listener can cancel without changing the vanilla path.
 @Mixin(ItemEntity.class)
-public abstract class PrtsItemPickupAttemptMixin {
+public abstract class PaperItemPickupAttemptMixin {
 
     @Shadow
     private int pickupDelay;
 
     @Inject(method = "playerTouch", at = @At("HEAD"), cancellable = true)
-    private void prts$fireAttemptPickup(Player player, CallbackInfo ci) {
+    private void paper$fireAttemptPickup(Player player, CallbackInfo ci) {
         if (!(player instanceof ServerPlayer serverPlayer) || this.pickupDelay > 0) {
             return;
         }

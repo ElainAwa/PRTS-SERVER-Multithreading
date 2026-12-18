@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Ported from the FeudalKings fork of Arclight, commit a349fffb97b9678b20b65a0eb1f290cc7912606f; see THIRD-PARTY.md. */
-package io.izzel.arclight.common.prts.modsupport.paper;
+package io.izzel.arclight.common.prts.paper;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.MenuProvider;
@@ -11,8 +11,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
 @Mixin(BlockBehaviour.class)
-public interface PrtsBlockMenuProviderInvoker {
+public interface PaperBlockMenuProviderInvoker {
 
     @Invoker("getMenuProvider")
-    MenuProvider prts$getMenuProvider(BlockState state, Level level, BlockPos pos);
+    MenuProvider paper$getMenuProvider(BlockState state, Level level, BlockPos pos);
 }

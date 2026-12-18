@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Ported from the FeudalKings fork of Arclight, commit a349fffb97b9678b20b65a0eb1f290cc7912606f; see THIRD-PARTY.md. */
-package io.izzel.arclight.common.prts.modsupport.paper;
+package io.izzel.arclight.common.prts.paper;
 
 import io.izzel.arclight.common.bridge.core.world.inventory.AbstractContainerMenuBridge;
 import net.minecraft.core.BlockPos;
@@ -16,38 +16,35 @@ import org.spongepowered.asm.mixin.Mixin;
 
 import java.lang.reflect.Field;
 
-/**
- * Implements the Paper inventory-opening methods for a player. Each opens the vanilla menu
- * provider of the addressed work block and returns the Bukkit view of the opened menu.
- */
+// Opens the vanilla menu of the addressed work block and returns the Bukkit view.
 @Mixin(value = CraftHumanEntity.class, remap = false)
-public abstract class PrtsCraftHumanEntityPaperApiMixin {
+public abstract class PaperCraftHumanEntityMixin {
 
     public InventoryView openAnvil(Location location, boolean force) {
-        return this.prts$openInventory(location, force, Material.ANVIL);
+        return this.paper$openInventory(location, force, Material.ANVIL);
     }
 
     public InventoryView openCartographyTable(Location location, boolean force) {
-        return this.prts$openInventory(location, force, Material.CARTOGRAPHY_TABLE);
+        return this.paper$openInventory(location, force, Material.CARTOGRAPHY_TABLE);
     }
 
     public InventoryView openGrindstone(Location location, boolean force) {
-        return this.prts$openInventory(location, force, Material.GRINDSTONE);
+        return this.paper$openInventory(location, force, Material.GRINDSTONE);
     }
 
     public InventoryView openLoom(Location location, boolean force) {
-        return this.prts$openInventory(location, force, Material.LOOM);
+        return this.paper$openInventory(location, force, Material.LOOM);
     }
 
     public InventoryView openSmithingTable(Location location, boolean force) {
-        return this.prts$openInventory(location, force, Material.SMITHING_TABLE);
+        return this.paper$openInventory(location, force, Material.SMITHING_TABLE);
     }
 
     public InventoryView openStonecutter(Location location, boolean force) {
-        return this.prts$openInventory(location, force, Material.STONECUTTER);
+        return this.paper$openInventory(location, force, Material.STONECUTTER);
     }
 
-    private InventoryView prts$openInventory(Location location, boolean force, Material material) {
+    private InventoryView paper$openInventory(Location location, boolean force, Material material) {
         org.spigotmc.AsyncCatcher.catchOp("open" + material);
         CraftHumanEntity self = (CraftHumanEntity) (Object) this;
         if (!(self.getHandle() instanceof ServerPlayer handle)) {
@@ -67,14 +64,14 @@ public abstract class PrtsCraftHumanEntityPaperApiMixin {
             default -> throw new IllegalArgumentException("Unsupported inventory block: " + material);
         };
         BlockPos position = new BlockPos(target.getBlockX(), target.getBlockY(), target.getBlockZ());
-        MenuProvider provider = ((PrtsBlockMenuProviderInvoker) block)
-            .prts$getMenuProvider(handle.level().getBlockState(position), handle.level(), position);
+        MenuProvider provider = ((PaperBlockMenuProviderInvoker) block)
+            .paper$getMenuProvider(handle.level().getBlockState(position), handle.level(), position);
         handle.openMenu(provider);
-        prts$setCheckReachable(handle, !force);
+        paper$setCheckReachable(handle, !force);
         return ((AbstractContainerMenuBridge) handle.containerMenu).bridge$getBukkitView();
     }
 
-    private static void prts$setCheckReachable(ServerPlayer handle, boolean checkReachable) {
+    private static void paper$setCheckReachable(ServerPlayer handle, boolean checkReachable) {
         try {
             Field field = handle.containerMenu.getClass().getField("checkReachable");
             field.setBoolean(handle.containerMenu, checkReachable);

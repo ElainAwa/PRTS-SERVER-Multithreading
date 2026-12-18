@@ -17,7 +17,8 @@ PARTIAL
 - Player display name and list name read or rewrite the existing strings. Last seen reads last played. Connection state reads the current connection.
 - Offline last seen reads last played. An offline wrapper reports connected when a live player object exists.
 - A jar that has only paper-plugin.yml is refused.
-- HumanEntity work-block inventory openers and the pickup-attempt event stay on the existing implementations.
+- HumanEntity work-block inventory openers and the pickup-attempt event use the paper-api classes.
+- paper-api supplies PlayerAttemptPickupItemEvent and Bukkit.getMinecraftVersion().
 
 NOT_SUPPORTED
 - Other paper-api methods added on Craft classes throw UnsupportedOperationException.
