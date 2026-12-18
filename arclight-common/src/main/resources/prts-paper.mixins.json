@@ -22,6 +22,7 @@
     "plugin.PaperJavaPluginLoaderMixin",
     "plugin.PaperLibraryLoaderMixin",
     "plugin.PaperJavaPluginMixin",
+    "plugin.PaperSimplePluginManagerMixin",
     "plugin.PaperCustomTimingsHandlerMixin",
     "plugin.PaperSpigotTimingsMixin",
     "PaperSimpleCommandMapMixin",
