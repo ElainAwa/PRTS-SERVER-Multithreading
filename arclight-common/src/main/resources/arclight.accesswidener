@@ -174,8 +174,7 @@ accessible class net/minecraft/world/entity/Interaction$PlayerAction
 accessible field net/minecraft/world/level/Level thunderLevel F
 accessible field net/minecraft/world/level/Level thread Ljava/lang/Thread;
 accessible field net/minecraft/world/level/Level rainLevel F
-accessible field net/minecraft/world/level/Level dimension Lnet/minecraft/resources/ResourceKey;
-mutable field net/minecraft/world/level/Level dimension Lnet/minecraft/resources/ResourceKey;
+# Keep Level.dimension private so Rhino/KubeJS resolves level.dimension to LevelKJS.kjs$getDimension().
 accessible field net/minecraft/world/level/Level levelData Lnet/minecraft/world/level/storage/WritableLevelData;
 # TODO accessible method net/minecraft/world/level/Level m_142425_ (Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;)Ljava/util/List;
 accessible method net/minecraft/world/level/Level getEntities ()Lnet/minecraft/world/level/entity/LevelEntityGetter;

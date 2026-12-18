@@ -281,7 +281,8 @@ public abstract class PlayerListMixin implements PlayerListBridge {
     public ServerPlayer respawn(ServerPlayer playerIn, boolean flag, Entity.RemovalReason removalReason, PlayerRespawnEvent.RespawnReason respawnReason, Location location) {
         if (respawnReason == null && location != null) {
             // TODO
-            if (bridge$platform$onTravelToDimension(playerIn, ((CraftWorld) location.getWorld()).getHandle().dimension)) {
+            // Use public dimension() accessor so Level.dimension stays private for scripting compat.
+            if (bridge$platform$onTravelToDimension(playerIn, ((CraftWorld) location.getWorld()).getHandle().dimension())) {
                 return null;
             }
         }
@@ -341,7 +342,7 @@ public abstract class PlayerListMixin implements PlayerListBridge {
             this.playersByUUID.put(playerIn.getUUID(), playerIn);
         }
         playerIn.setHealth(playerIn.getHealth());
-        bridge$platform$onPlayerChangedDimension(playerIn, ((CraftWorld) fromWorld).getHandle().dimension, serverWorld.dimension);
+        bridge$platform$onPlayerChangedDimension(playerIn, ((CraftWorld) fromWorld).getHandle().dimension(), serverWorld.dimension());
         if (!flag) {
             BlockPos blockposition = BlockPos.containing(dimensiontransition.pos());
             BlockState iblockdata = serverWorld.getBlockState(blockposition);
