@@ -2,7 +2,6 @@
 package io.izzel.arclight.common.paper;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
-import com.mojang.authlib.GameProfile;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
@@ -11,6 +10,7 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.command.CommandMap;
 import org.bukkit.craftbukkit.v.CraftServer;
+import org.bukkit.craftbukkit.v.profile.CraftPlayerProfile;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -72,15 +72,15 @@ public final class PaperBukkitStatics {
     }
 
     public static PlayerProfile createProfile(UUID uuid) {
-        return new PaperGameProfile(new GameProfile(uuid, ""));
+        return new PaperGameProfile(new CraftPlayerProfile(uuid, null));
     }
 
     public static PlayerProfile createProfile(String name) {
-        return new PaperGameProfile(new GameProfile(null, name));
+        return new PaperGameProfile(new CraftPlayerProfile(null, name));
     }
 
     public static PlayerProfile createProfile(UUID uuid, String name) {
-        return new PaperGameProfile(new GameProfile(uuid, name));
+        return new PaperGameProfile(new CraftPlayerProfile(uuid, name));
     }
 
     public static int getCurrentTick() {

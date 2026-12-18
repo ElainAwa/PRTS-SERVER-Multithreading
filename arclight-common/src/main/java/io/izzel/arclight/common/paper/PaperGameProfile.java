@@ -15,25 +15,28 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Reads a profile from the server's game profile.
+ * Reads a profile that may omit the id or the name.
  */
 public final class PaperGameProfile implements PlayerProfile {
 
-    private final GameProfile profile;
-    private CraftPlayerProfile bukkit;
+    private final CraftPlayerProfile bukkit;
 
     public PaperGameProfile(GameProfile profile) {
-        this.profile = profile;
+        this(new CraftPlayerProfile(profile));
+    }
+
+    public PaperGameProfile(CraftPlayerProfile profile) {
+        this.bukkit = profile;
     }
 
     @Override
     public String getName() {
-        return this.profile.getName();
+        return this.bukkit.getName();
     }
 
     @Override
     public UUID getId() {
-        return this.profile.getId();
+        return this.bukkit.getUniqueId();
     }
 
     @Override
@@ -43,8 +46,12 @@ public final class PaperGameProfile implements PlayerProfile {
 
     @Override
     public Set<ProfileProperty> getProperties() {
+        GameProfile profile = this.completeProfile();
+        if (profile == null) {
+            return Set.of();
+        }
         Set<ProfileProperty> properties = new HashSet<>();
-        for (Property property : this.profile.getProperties().values()) {
+        for (Property property : profile.getProperties().values()) {
             properties.add(new ProfileProperty(property.name(), property.value(), property.signature()));
         }
         return Set.copyOf(properties);
@@ -52,48 +59,50 @@ public final class PaperGameProfile implements PlayerProfile {
 
     @Override
     public boolean hasProperty(String property) {
-        return this.profile.getProperties().containsKey(property);
+        GameProfile profile = this.completeProfile();
+        return profile != null && profile.getProperties().containsKey(property);
     }
 
     @Override
     public PlayerTextures getTextures() {
-        return this.bukkitProfile().getTextures();
+        return this.bukkit.getTextures();
     }
 
     @Override
     public void setTextures(PlayerTextures textures) {
-        this.bukkitProfile().setTextures(textures);
+        this.bukkit.setTextures(textures);
     }
 
     @Override
     public boolean isComplete() {
-        return this.profile.getId() != null && this.profile.getName() != null && !this.profile.getName().isEmpty();
+        return this.bukkit.isComplete();
     }
 
     @Override
     public Map<String, Object> serialize() {
-        return this.bukkitProfile().serialize();
+        return this.bukkit.serialize();
     }
 
     @Override
     public PlayerProfile clone() {
-        return new PaperGameProfile(this.profile);
+        return new PaperGameProfile(this.bukkit.clone());
     }
 
     @Override
     public CompletableFuture<org.bukkit.profile.PlayerProfile> update() {
-        return this.bukkitProfile().update().thenApply(updated -> {
+        return this.bukkit.update().thenApply(updated -> {
             if (updated instanceof CraftPlayerProfile craft) {
-                return new PaperGameProfile(craft.buildGameProfile());
+                return new PaperGameProfile(craft);
             }
             return this;
         });
     }
 
-    private CraftPlayerProfile bukkitProfile() {
-        if (this.bukkit == null) {
-            this.bukkit = new CraftPlayerProfile(this.profile);
+    // buildGameProfile constructs GameProfile, which rejects a missing id or name.
+    private GameProfile completeProfile() {
+        if (this.bukkit.getUniqueId() == null || this.bukkit.getName() == null) {
+            return null;
         }
-        return this.bukkit;
+        return this.bukkit.buildGameProfile();
     }
 }
