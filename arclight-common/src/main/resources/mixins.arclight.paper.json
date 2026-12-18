@@ -13,6 +13,7 @@
     "PaperJoinMessageMixin",
     "PaperPlayerProfileApiMixin",
     "PaperPluginLoadMixin",
+    "PaperChunkFutureInvoker",
     "PaperWorldChunkApiMixin",
     "api/PaperChunkApiMixin",
     "api/PaperServerApiMixin",

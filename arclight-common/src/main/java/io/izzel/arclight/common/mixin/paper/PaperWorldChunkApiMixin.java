@@ -2,9 +2,6 @@
 package io.izzel.arclight.common.mixin.paper;
 
 import io.izzel.arclight.common.paper.PaperChunkLoads;
-import net.minecraft.server.level.ServerChunkCache;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -32,10 +29,7 @@ public interface PaperWorldChunkApiMixin {
         if (!(this instanceof CraftWorld world)) {
             return CompletableFuture.completedFuture(null);
         }
-        ServerLevel level = world.getHandle();
-        ServerChunkCache cache = level.getChunkSource();
-        return PaperChunkLoads.bukkitChunk(
-            cache.getChunkFuture(x, z, ChunkStatus.FULL, PaperChunkLoads.generationFlag(generate)));
+        return PaperChunkLoads.load(world.getHandle(), x, z, generate);
     }
 
     default void getChunkAtAsync(int x, int z, World.ChunkLoadCallback callback) {
