@@ -29,8 +29,9 @@ constitutes the prominent notice required by GPL-3.0.
 | **Fabric Loader / Fabric API** | Fabric platform support (retained, not part of the verified build) | Apache-2.0 |
 | **Bukkit / Spigot API** (SpigotMC) | Plugin API | GPL-3.0 |
 | **Paper API** (PaperMC) | Plugin API. The NeoForge runtime uses `io.papermc.paper:paper-api:1.21.1-R0.1-SNAPSHOT`. Upstream: <https://github.com/PaperMC/Paper> | MIT (Paper as a whole is GPL-3.0; the authors of this part elected MIT in Paper's `LICENSE.md`) |
-| **Adventure** (Kyori) | Text types for chat and join messages. Version 4.17.0 comes in with paper-api and is shaded into the NeoForge mod jar | MIT |
+| **Adventure** (Kyori) | Text types for chat and join messages. paper-api uses 4.17.0, shaded into the NeoForge mod jar | MIT |
 | **Examination** (Kyori) | Adventure's examination API. Version 1.3.0 comes in with paper-api and is shaded into the NeoForge mod jar | MIT |
+| **option** (Kyori) | Option library used by the Adventure JSON serializer. Version 1.0.0, shaded into the NeoForge mod jar | MIT |
 | **TerminalConsoleAppender** (Mojang) | Console ANSI support | LGPL-2.1 |
 | **JLine** | Terminal handling | BSD-3-Clause |
 | **Jansi** (fusesource) | Windows terminal ANSI | Apache-2.0 |
@@ -60,7 +61,7 @@ constitutes the prominent notice required by GPL-3.0.
 The texts below are the `license.txt` files from the Adventure `v4.17.0` and Examination `v1.3.0`
 release tags. The build copies this document to `META-INF/THIRD-PARTY.md` inside the nested `common.jar`.
 
-Adventure 4.17.0 (`adventure-api`, `adventure-key`, `adventure-text-serializer-legacy`):
+Adventure 4.17.0 (`adventure-api`, `adventure-key`, `adventure-text-serializer-legacy`, `adventure-text-serializer-gson`, `adventure-text-serializer-json`, `adventure-text-serializer-plain`, `adventure-text-minimessage`, `adventure-text-logger-slf4j`):
 
 ```
 MIT License

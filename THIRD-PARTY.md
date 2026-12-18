@@ -28,8 +28,9 @@
 | **Fabric Loader / Fabric API** | Fabric 平台支持（保留，未参与本次构建验证） | Apache-2.0 |
 | **Bukkit / Spigot API** (SpigotMC) | 插件 API | GPL-3.0 |
 | **Paper API** (PaperMC) | 插件 API。NeoForge 运行时使用 `io.papermc.paper:paper-api:1.21.1-R0.1-SNAPSHOT`。上游：<https://github.com/PaperMC/Paper> | MIT（Paper 仓库整体为 GPL-3.0；这部分作者已按 Paper 的 `LICENSE.md` 选择 MIT） |
-| **Adventure** (Kyori) | 聊天与加入消息的文本类型。由 paper-api 带入 4.17.0，打进 NeoForge 模组 jar | MIT |
+| **Adventure** (Kyori) | 聊天与加入消息的文本类型。paper-api 使用 4.17.0，打进 NeoForge 模组 jar | MIT |
 | **Examination** (Kyori) | Adventure 的检查 API。由 paper-api 带入 1.3.0，打进 NeoForge 模组 jar | MIT |
+| **option** (Kyori) | Adventure JSON 序列化器使用的选项库。版本 1.0.0，打进 NeoForge 模组 jar | MIT |
 | **TerminalConsoleAppender** (Mojang) | 控制台 ANSI 支持 | LGPL-2.1 |
 | **JLine** | 终端处理 | BSD-3-Clause |
 | **Jansi** (fusesource) | Windows 终端 ANSI | Apache-2.0 |
@@ -56,7 +57,7 @@
 下列全文分别取自 Adventure `v4.17.0` 与 Examination `v1.3.0` 发布标签中的 `license.txt`。
 构建把本文档放进内嵌 `common.jar` 的 `META-INF/THIRD-PARTY.md`。
 
-Adventure 4.17.0（`adventure-api`、`adventure-key`、`adventure-text-serializer-legacy`）：
+Adventure 4.17.0（`adventure-api`、`adventure-key`、`adventure-text-serializer-legacy`、`adventure-text-serializer-gson`、`adventure-text-serializer-json`、`adventure-text-serializer-plain`、`adventure-text-minimessage`、`adventure-text-logger-slf4j`）：
 
 ```
 MIT License

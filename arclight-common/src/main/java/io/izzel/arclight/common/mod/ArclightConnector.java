@@ -20,11 +20,13 @@ public class ArclightConnector implements IMixinConnector {
         Mixins.addConfiguration("mixins.arclight.creeperlate.json");
         Mixins.addConfiguration("mixins.arclight.core.json");
         Mixins.addConfiguration("mixins.arclight.bukkit.json");
-        Mixins.addConfiguration("prts-paper.mixins.json");
         switch (ArclightPlatform.current()) {
             case VANILLA -> Mixins.addConfiguration("mixins.arclight.vanilla.json");
             case FORGE -> Mixins.addConfiguration("mixins.arclight.forge.json");
-            case NEOFORGE -> Mixins.addConfiguration("mixins.arclight.neoforge.json");
+            case NEOFORGE -> {
+                Mixins.addConfiguration("mixins.arclight.neoforge.json");
+                Mixins.addConfiguration("prts-paper.mixins.json");
+            }
         }
         LOGGER.info("mixin-load.core");
         Mixins.addConfiguration("mixins.arclight.impl.optimization.json");
