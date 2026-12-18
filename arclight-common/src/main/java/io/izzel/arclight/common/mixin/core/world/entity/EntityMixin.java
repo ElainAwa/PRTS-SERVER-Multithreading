@@ -658,8 +658,14 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
 
     @Inject(method = "saveWithoutId", at = @At(value = "INVOKE", shift = At.Shift.AFTER, ordinal = 0, target = "Lnet/minecraft/nbt/CompoundTag;putUUID(Ljava/lang/String;Ljava/util/UUID;)V"))
     public void arclight$writeWithoutTypeId$CraftBukkitNBT(CompoundTag compound, CallbackInfoReturnable<CompoundTag> cir) {
-        compound.putLong("WorldUUIDLeast", ((WorldBridge) this.level()).bridge$getWorld().getUID().getLeastSignificantBits());
-        compound.putLong("WorldUUIDMost", ((WorldBridge) this.level()).bridge$getWorld().getUID().getMostSignificantBits());
+        // Synthetic mod Levels (such as virtual projectile test worlds) have no CraftWorld.
+        Level level = this.level();
+        CraftWorld craftWorld = level == null ? null : ((InjectLevelBridge) level).bridge$getWorldOrNull();
+        if (craftWorld != null) {
+            UUID worldUid = craftWorld.getUID();
+            compound.putLong("WorldUUIDLeast", worldUid.getLeastSignificantBits());
+            compound.putLong("WorldUUIDMost", worldUid.getMostSignificantBits());
+        }
         compound.putInt("Bukkit.updateLevel", CURRENT_LEVEL);
         compound.putInt("Spigot.ticksLived", this.tickCount);
         if (!this.persist) {
