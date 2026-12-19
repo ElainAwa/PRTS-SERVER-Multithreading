@@ -23,7 +23,9 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
     }
 
     public org.bukkit.inventory.ItemStack createEmptyStack() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        // Paper ItemStack treats AIR as this empty Craft stack instead of constructing through ItemType.
+        return org.bukkit.craftbukkit.v.inventory.CraftItemStack.asCraftMirror(
+            net.minecraft.world.item.ItemStack.EMPTY);
     }
 
     public io.papermc.paper.plugin.lifecycle.event.LifecycleEventManager createPluginLifecycleEventManager(

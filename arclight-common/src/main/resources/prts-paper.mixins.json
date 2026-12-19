@@ -19,6 +19,7 @@
     "server.PaperCraftAdvancementDisplayMixin",
     "item.PaperCraftMetaItemMixin",
     "item.PaperCraftItemFactoryMixin",
+    "item.PaperCraftItemTypeMixin",
     "plugin.PaperPluginLoadMixin",
     "plugin.PaperJavaPluginLoaderMixin",
     "plugin.PaperLibraryLoaderMixin",
