@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.paper.profile;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.mojang.authlib.GameProfile;
+import io.izzel.arclight.common.prts.support.PaperGameProfile;
 import io.papermc.paper.persistence.PersistentDataContainerView;
 import org.bukkit.craftbukkit.v.entity.CraftPlayer;
 import org.bukkit.persistence.PersistentDataHolder;

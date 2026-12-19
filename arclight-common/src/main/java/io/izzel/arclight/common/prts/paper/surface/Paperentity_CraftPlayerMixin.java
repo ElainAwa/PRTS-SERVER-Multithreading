@@ -2,8 +2,8 @@
 package io.izzel.arclight.common.prts.paper.surface;
 
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
-import io.izzel.arclight.common.prts.paper.adventure.PaperAdventure;
-import io.izzel.arclight.common.prts.paper.chat.PaperJoinMessages;
+import io.izzel.arclight.common.prts.support.PaperAdventure;
+import io.izzel.arclight.common.prts.support.PaperJoinMessages;
 import net.kyori.adventure.text.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.level.ServerPlayer;

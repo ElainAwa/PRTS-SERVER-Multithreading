@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.paper.plugin;
 
 import io.izzel.arclight.common.mod.server.ArclightServer;
+import io.izzel.arclight.common.prts.support.PaperPluginJars;
 import org.bukkit.plugin.InvalidPluginException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPluginLoader;

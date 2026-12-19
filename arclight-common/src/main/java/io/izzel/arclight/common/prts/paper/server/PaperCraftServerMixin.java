@@ -3,8 +3,8 @@ package io.izzel.arclight.common.prts.paper.server;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
-import io.izzel.arclight.common.prts.paper.chat.PaperJoinMessages;
-import io.izzel.arclight.common.prts.paper.profile.PaperGameProfile;
+import io.izzel.arclight.common.prts.support.PaperGameProfile;
+import io.izzel.arclight.common.prts.support.PaperJoinMessages;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.minecraft.server.dedicated.DedicatedServer;

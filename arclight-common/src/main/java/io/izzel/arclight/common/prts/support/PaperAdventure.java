@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.prts.paper.adventure;
+package io.izzel.arclight.common.prts.support;
 
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;

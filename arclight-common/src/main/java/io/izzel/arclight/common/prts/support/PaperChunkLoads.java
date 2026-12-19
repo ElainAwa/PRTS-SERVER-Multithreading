@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-package io.izzel.arclight.common.prts.paper.chunk;
+package io.izzel.arclight.common.prts.support;
 
 import io.izzel.arclight.common.bridge.core.world.level.chunk.LevelChunkBridge;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
+import io.izzel.arclight.common.prts.paper.chunk.PaperChunkFutureInvoker;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
