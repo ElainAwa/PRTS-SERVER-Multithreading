@@ -7,10 +7,13 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class Paperplugin_PluginBaseMixin {
 
     public io.papermc.paper.plugin.lifecycle.event.LifecycleEventManager getLifecycleManager() {
+        if ((Object) this instanceof org.bukkit.plugin.java.JavaPlugin plugin) {
+            return plugin.getLifecycleManager();
+        }
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public io.papermc.paper.plugin.configuration.PluginMeta getPluginMeta() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return ((org.bukkit.plugin.Plugin) this).getDescription();
     }
 }
