@@ -150,6 +150,11 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
         return ((JavaPluginLoaderBridge)(Object) loader).arclight$server().getLogger();
     }
 
+    @Override
+    public org.bukkit.plugin.PluginLoader arclight$pluginLoader() {
+        return loader;
+    }
+
     public PluginClassLoaderMixin(URL[] urls) {
         super(urls);
     }
