@@ -43,7 +43,9 @@ public abstract class JavaPluginLoaderConstructorMixin {
         method = "loadPlugin",
         at = @At(
             value = "NEW",
-            target = "(Lorg/bukkit/plugin/java/JavaPluginLoader;Ljava/lang/ClassLoader;Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/io/File;Ljava/io/File;Ljava/lang/ClassLoader;)Lorg/bukkit/plugin/java/PluginClassLoader;"
+            target = "(Lorg/bukkit/plugin/java/JavaPluginLoader;Ljava/lang/ClassLoader;"
+                + "Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/io/File;Ljava/io/File;"
+                + "Ljava/lang/ClassLoader;)Lorg/bukkit/plugin/java/PluginClassLoader;"
         )
     )
     @Coerce

@@ -19,11 +19,13 @@ import java.util.logging.Logger;
 public abstract class PaperJavaPluginMixin {
 
     @Redirect(
-        method = "init(Lorg/bukkit/plugin/PluginLoader;Lorg/bukkit/Server;Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/io/File;Ljava/io/File;Ljava/lang/ClassLoader;)V",
+        method = "init(Lorg/bukkit/plugin/PluginLoader;Lorg/bukkit/Server;"
+            + "Lorg/bukkit/plugin/PluginDescriptionFile;Ljava/io/File;Ljava/io/File;Ljava/lang/ClassLoader;)V",
         remap = false,
         at = @At(
             value = "INVOKE",
-            target = "Lcom/destroystokyo/paper/utils/PaperPluginLogger;getLogger(Lorg/bukkit/plugin/PluginDescriptionFile;)Ljava/util/logging/Logger;"
+            target = "Lcom/destroystokyo/paper/utils/PaperPluginLogger;"
+                + "getLogger(Lorg/bukkit/plugin/PluginDescriptionFile;)Ljava/util/logging/Logger;"
         )
     )
     private Logger paper$pluginLogger(PluginDescriptionFile description) {
