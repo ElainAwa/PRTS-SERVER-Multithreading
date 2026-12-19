@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.support;
 
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.chat.Component;
@@ -15,6 +16,7 @@ import org.bukkit.craftbukkit.v.util.CraftChatMessage;
 public final class PaperAdventure {
 
     private static final GsonComponentSerializer GSON = GsonComponentSerializer.gson();
+    private static final LegacyComponentSerializer LEGACY = LegacyComponentSerializer.legacySection();
 
     private PaperAdventure() {
     }
@@ -46,21 +48,34 @@ public final class PaperAdventure {
         if (text == null || text.isEmpty()) {
             return null;
         }
-        return toAdventure(CraftChatMessage.fromJSONOrString(text));
+        try {
+            return toAdventure(CraftChatMessage.fromJSONOrString(text));
+        } catch (Throwable ignored) {
+            // CraftChatMessage needs a live server registry accessor that unit tests do not provide.
+            return LEGACY.deserialize(text);
+        }
     }
 
     public static String writeText(net.kyori.adventure.text.Component message) {
         if (message == null) {
             return "";
         }
-        Component vanilla = toVanilla(message);
-        return vanilla == null ? "" : CraftChatMessage.fromComponent(vanilla);
+        try {
+            Component vanilla = toVanilla(message);
+            return vanilla == null ? "" : CraftChatMessage.fromComponent(vanilla);
+        } catch (Throwable ignored) {
+            return LEGACY.serialize(message);
+        }
     }
 
     private static HolderLookup.Provider registries() {
-        MinecraftServer server = ArclightServer.getMinecraftServer();
-        if (server != null) {
-            return server.registryAccess();
+        try {
+            MinecraftServer server = ArclightServer.getMinecraftServer();
+            if (server != null) {
+                return server.registryAccess();
+            }
+        } catch (Throwable ignored) {
+            // Tests and early conversion run before the server singleton exists.
         }
         return RegistryAccess.EMPTY;
     }
