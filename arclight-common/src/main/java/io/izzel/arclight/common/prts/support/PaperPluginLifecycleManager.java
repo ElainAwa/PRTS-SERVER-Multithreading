@@ -7,9 +7,7 @@ import org.bukkit.plugin.Plugin;
 
 import java.util.function.BooleanSupplier;
 
-/**
- * Lets a Bukkit plugin finish construction without firing Paper lifecycle events.
- */
+/** Allows a Bukkit plugin to finish construction without firing Paper lifecycle events. */
 public final class PaperPluginLifecycleManager implements LifecycleEventManager<Plugin> {
 
     private final BooleanSupplier registrationOpen;
