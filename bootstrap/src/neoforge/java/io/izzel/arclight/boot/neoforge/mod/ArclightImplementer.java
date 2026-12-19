@@ -54,6 +54,9 @@ public class ArclightImplementer implements ILaunchPluginService {
         this.implementers.put("switch", SwitchTableFixer.INSTANCE);
         this.implementers.put("async", AsyncCatcher.INSTANCE);
         this.implementers.put("enum", new EnumDefinalizer());
+        this.implementers.put("paperBukkit", new PaperBukkitStaticsImplementer());
+        this.implementers.put("paperTypes", new PaperTypeStaticsImplementer());
+        this.implementers.put("paperConstructors", new PaperConstructorImplementer());
         this.implementers.put("prtsNavSpan", new io.izzel.arclight.boot.asm.PrtsNavSpanSuccessor());
         this.implementers.put("prtsAiStepLooting", new io.izzel.arclight.boot.asm.PrtsMobAiStepLooting());
         this.implementers.put("prtsLivingTickTail",
