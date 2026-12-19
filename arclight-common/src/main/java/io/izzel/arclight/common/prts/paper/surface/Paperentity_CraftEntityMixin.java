@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperTeleports;
+import org.bukkit.craftbukkit.v.entity.CraftEntity;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftEntity.class, remap = false)
@@ -167,7 +169,8 @@ public abstract class Paperentity_CraftEntityMixin {
             org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
             io.papermc.paper.entity.TeleportFlag[] arg2
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        // PaperLib calls the two-argument default, which lands here.
+        return PaperTeleports.teleportAsync((CraftEntity) (Object) this, arg0, arg1);
     }
 
     public boolean wouldCollideUsing(org.bukkit.util.BoundingBox arg0) {
