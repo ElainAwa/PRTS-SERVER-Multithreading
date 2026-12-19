@@ -280,7 +280,7 @@ public final class TickParallelRuntime {
 
     private static final int MIN_PARALLEL_TICKS = 8;
     private static final int MIN_PARALLEL_RANDOM_CHUNKS = 32;
-    private static final int FLUID_ISLAND_MERGE_RADIUS = 1;
+    private static final int FLUID_ISLAND_MERGE_RADIUS = 2;
     private static final int BLOCK_ISLAND_MERGE_RADIUS = 3;
     private static final int RANDOM_TICK_COLORS = 9;
     private static final int MIN_COLOR_PARALLEL_CHUNKS = 12;
@@ -308,10 +308,6 @@ public final class TickParallelRuntime {
                 ticker.accept(t.pos(), t.type());
             }
         };
-        if (fluid && (Object) level instanceof MultiWorldTickRuntime.WorldTickBridge bridge
-            && bridge.prts$tryDeferAsyncFluidAction(body)) {
-            return;
-        }
         MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
             body.run();
             return null;
@@ -829,7 +825,7 @@ public final class TickParallelRuntime {
         int totalIslands = 0;
         if (interiorByChunk != null && !interiorByChunk.isEmpty()) {
             it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>>[] interiorWaves =
-                packGreedySpatialWaves(interiorByChunk, 1);
+                packGreedySpatialWaves(interiorByChunk, 2);
             totalIslands += runColorBucketGroup(level, ownerTicks, interiorWaves, ticker, pool);
         }
         if (borderByChunk != null && !borderByChunk.isEmpty()) {
@@ -1625,7 +1621,7 @@ public final class TickParallelRuntime {
                     }
                 }
             } else {
-                boolean served = OwnerReadDemand.service();
+                boolean served = OwnerReadDemand.serviceOwnedByCurrentThread();
                 if (!waveDone.isDone()) {
                     if (served || ++spins < 32) {
                         Thread.onSpinWait();

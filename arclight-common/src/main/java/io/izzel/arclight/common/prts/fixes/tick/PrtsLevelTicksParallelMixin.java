@@ -103,6 +103,7 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
             if (trigger > gameTime) {
                 entry.setValue(trigger);
             } else if (this.tickCheck.test(chunkPos)) {
+                it.remove();
                 this.containersToTick.add(container);
             } else {
                 // Non-entity-ticking border chunk: recheck in 20 ticks instead of every tick.

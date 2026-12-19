@@ -50,12 +50,6 @@ public final class MultiWorldTickRuntime {
         void prts$runParallelEntitiesOffHost(int serverTick);
 
         boolean prts$activationAlreadyDone(int serverTick);
-
-        boolean prts$hasPendingFluid();
-
-        void prts$joinPendingFluid();
-
-        boolean prts$tryDeferAsyncFluidAction(Runnable action);
     }
 
     private static final GenericCancel NO_CANCEL = new GenericCancel() {
@@ -208,25 +202,34 @@ public final class MultiWorldTickRuntime {
         Thread caller = Thread.currentThread();
         boolean callerOwnsChunk = (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb
             && cb.prts$chunkMainThread() == caller;
-        return OwnerHostEventDispatch.callOnHost(() -> {
-            Thread host = Thread.currentThread();
-            Thread priorLevel = callerOwnsChunk && (Object) level instanceof LevelThreadBridge lb
-                ? lb.prts$swapLevelThread(host) : null;
-            Thread priorChunk = callerOwnsChunk
-                && (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb
-                ? cb.prts$swapChunkMainThread(host) : null;
-            try {
-                return action.get();
-            } finally {
-                if (priorChunk != null
-                    && (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb) {
-                    cb.prts$swapChunkMainThread(priorChunk);
-                }
-                if (priorLevel != null && (Object) level instanceof LevelThreadBridge lb) {
-                    lb.prts$swapLevelThread(priorLevel);
-                }
+        Thread hostThread = callerOwnsChunk && level.getServer() != null
+            ? level.getServer().getRunningThread() : null;
+        Thread priorLevel = null;
+        Thread priorChunk = null;
+        if (callerOwnsChunk && hostThread != null) {
+            // Release worker cache ownership before parking on the host so the worker never
+            // touches the chunk cache concurrently while the host executes the action.
+            OwnerReadDemand.serviceFor(level.getChunkSource());
+            if ((Object) level instanceof LevelThreadBridge lb) {
+                priorLevel = lb.prts$swapLevelThread(hostThread);
             }
-        });
+            if ((Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb) {
+                priorChunk = cb.prts$swapChunkMainThread(hostThread);
+                OwnerReadDemand.noteCacheOwnerExited(caller);
+            }
+        }
+        try {
+            return OwnerHostEventDispatch.callOnHost(action);
+        } finally {
+            if (priorChunk != null
+                && (Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb) {
+                cb.prts$swapChunkMainThread(priorChunk);
+                OwnerReadDemand.noteCacheOwnerEntered(caller);
+            }
+            if (priorLevel != null && (Object) level instanceof LevelThreadBridge lb) {
+                lb.prts$swapLevelThread(priorLevel);
+            }
+        }
     }
 
     /** Awaits this dimension's asynchronous parallel world core right before ServerLevel.tick runs. */
@@ -282,6 +285,7 @@ public final class MultiWorldTickRuntime {
         }
         if ((Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb) {
             priorChunkThread = cb.prts$swapChunkMainThread(self);
+            OwnerReadDemand.noteCacheOwnerEntered(self);
         }
         OwnerUnitPermit.enter(worldId);
         OwnerUnitPermit.bindLease("world-tick:" + worldId);
@@ -299,7 +303,10 @@ public final class MultiWorldTickRuntime {
                 wt.clearChunkCache();
             }
             if ((Object) level.getChunkSource() instanceof ChunkCacheThreadBridge cb && priorChunkThread != null) {
+                OwnerReadDemand.serviceFor(level.getChunkSource());
                 cb.prts$swapChunkMainThread(priorChunkThread);
+                OwnerReadDemand.noteCacheOwnerExited(self);
+                java.util.concurrent.locks.LockSupport.unpark(priorChunkThread);
             }
             if ((Object) level instanceof LevelThreadBridge lb && priorLevelThread != null) {
                 lb.prts$swapLevelThread(priorLevelThread);

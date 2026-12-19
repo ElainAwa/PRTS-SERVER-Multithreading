@@ -11,6 +11,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime;
 import io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
@@ -19,6 +20,8 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(LevelChunk.class)
@@ -66,6 +69,17 @@ public abstract class PrtsLevelChunkMutationMixin {
                 thrown.addSuppressed(cleanup);
             }
             throw thrown;
+        }
+    }
+
+    @Inject(
+        method = "setBlockState(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;",
+        at = @At("RETURN"),
+        require = 1)
+    private void prts$bumpDirtyRevisionOnBlockChange(BlockPos pos, BlockState state, boolean isMoving,
+                                                     CallbackInfoReturnable<BlockState> cir) {
+        if (cir.getReturnValue() != null) {
+            ((SaveParallelRuntime.DirtyRevision) this).prts$markDirtyRevision();
         }
     }
 }

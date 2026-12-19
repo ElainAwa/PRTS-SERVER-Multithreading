@@ -113,11 +113,16 @@ public final class PlayerRegionParallelRuntime {
         @Override
         protected Boolean computeValue(Class<?> type) {
             for (Class<?> c = type; c != null && c != BlockBehaviour.class; c = c.getSuperclass()) {
+                if (!c.getName().startsWith("net.minecraft.")) {
+                    return Boolean.FALSE;
+                }
                 try {
                     c.getDeclaredMethod("entityInside",
                         BlockState.class, Level.class, net.minecraft.core.BlockPos.class, Entity.class);
                     return Boolean.FALSE;
                 } catch (NoSuchMethodException ignored) {
+                } catch (Throwable ignored) {
+                    return Boolean.FALSE;
                 }
             }
             return Boolean.TRUE;
@@ -127,11 +132,16 @@ public final class PlayerRegionParallelRuntime {
     private static final ClassValue<Boolean> PURE_STEP_ON = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
+            for (Class<?> c = type; c != null && c != Block.class; c = c.getSuperclass()) {
+                if (!c.getName().startsWith("net.minecraft.")) {
+                    return Boolean.FALSE;
+                }
+            }
             try {
                 return type.getMethod("stepOn",
                     Level.class, net.minecraft.core.BlockPos.class, BlockState.class, Entity.class)
                     .getDeclaringClass() == Block.class;
-            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable ignored) {
                 return Boolean.FALSE;
             }
         }
@@ -172,12 +182,20 @@ public final class PlayerRegionParallelRuntime {
 
     /** Returns true when the block class inherits BlockBehaviour.entityInside without overriding it. */
     public static boolean isPureEntityInsideBlock(Block block) {
-        return block != null && PURE_ENTITY_INSIDE.get(block.getClass());
+        return block != null && isPureEntityInsideType(block.getClass());
     }
 
     /** Returns true when the block class inherits Block.stepOn without overriding it. */
     public static boolean isPureStepOnBlock(Block block) {
-        return block != null && PURE_STEP_ON.get(block.getClass());
+        return block != null && isPureStepOnType(block.getClass());
+    }
+
+    static boolean isPureEntityInsideType(Class<?> type) {
+        return type != null && PURE_ENTITY_INSIDE.get(type);
+    }
+
+    static boolean isPureStepOnType(Class<?> type) {
+        return type != null && PURE_STEP_ON.get(type);
     }
 
     /** Batches an eligible intra-chunk move packet for parallel execution when entityParallel is on. */

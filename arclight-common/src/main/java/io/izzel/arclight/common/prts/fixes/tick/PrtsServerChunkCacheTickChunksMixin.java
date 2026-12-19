@@ -231,24 +231,18 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                 return java.util.Collections.emptyList();
             }
         }
-        try {
-            if (KernelSettings.entityOrChunkParallelFast()
-                && (Object) map instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
-                ChunkHolder[] cachedRaw = bridge.prts$tickingHoldersArray();
-                if (cachedRaw != null && cachedRaw.length > 0) {
-                    return java.util.Arrays.asList(cachedRaw);
-                }
-                Iterable<ChunkHolder> live = bridge.prts$tickingHolders();
-                if (live.iterator().hasNext()) {
-                    return live;
-                }
+        if (KernelSettings.entityOrChunkParallelFast()
+            && (Object) map instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
+            ChunkHolder[] cachedRaw = bridge.prts$tickingHoldersArray();
+            if (cachedRaw != null && cachedRaw.length > 0) {
+                return java.util.Arrays.asList(cachedRaw);
             }
-            return original.call(map);
-        } finally {
-            if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
-                wb.prts$joinPendingFluid();
+            Iterable<ChunkHolder> live = bridge.prts$tickingHolders();
+            if (live.iterator().hasNext()) {
+                return live;
             }
         }
+        return original.call(map);
     }
 
     @Inject(method = "tickChunks()V", at = @At("HEAD"))
@@ -546,16 +540,9 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                         }
                     }
                 }
-            } else {
-                if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
-                    wb.prts$joinPendingFluid();
-                }
             }
             TickParallelRuntime.PreparedRandomBatch randPrep =
                 TickParallelRuntime.startRandomTickSamplingAsync(this.level);
-            if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
-                wb.prts$joinPendingFluid();
-            }
             NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
             if (randPrep != null) {
                 TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
@@ -676,9 +663,6 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         this.prts$preSpawnChunks = null;
         this.prts$preRandChunks = null;
         this.prts$flushDirtyBroadcasts();
-        if ((Object) this.level instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb) {
-            wb.prts$joinPendingFluid();
-        }
         this.prts$joinPendingTracker();
         NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level);
         TickParallelRuntime.finishRandomTickBatch(this.level);

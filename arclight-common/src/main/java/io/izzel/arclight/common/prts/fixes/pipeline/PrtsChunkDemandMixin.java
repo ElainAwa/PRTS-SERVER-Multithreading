@@ -208,10 +208,14 @@ public abstract class PrtsChunkDemandMixin {
                 return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                     .await((ServerChunkCache) (Object) this, x, z, status, blocking);
             }
-            if (KernelSettings.chunkParallelFast()) {
+            boolean workerOwnedMain =
+                mainThread instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread;
+            boolean primaryOnSwappedMain =
+                io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+            if (KernelSettings.chunkParallelFast() || workerOwnedMain || primaryOnSwappedMain) {
                 // Serve already-generated chunks lock-free from the immutable visibleChunkMap
-                // snapshot so off-thread worldgen queries (e.g. structure predicates) avoid
-                // bouncing to the main thread.
+                // snapshot so off-thread worldgen queries and host-escalated callbacks avoid
+                // bouncing to the owning thread.
                 long chunkPos = ChunkPos.asLong(x, z);
                 ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap)
                     .prts$visibleChunk(chunkPos);
@@ -221,6 +225,12 @@ public abstract class PrtsChunkDemandMixin {
                         return present;
                     }
                 }
+            }
+            if (workerOwnedMain || primaryOnSwappedMain) {
+                // MultiWorldTickRuntime bound mainThread to a world worker that pumps
+                // OwnerReadDemand while parked in nested waves or host calls, not mainThreadProcessor.
+                return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                    .await((ServerChunkCache) (Object) this, x, z, status, blocking);
             }
             return CompletableFuture.supplyAsync(
                 () -> this.getChunk(x, z, status, blocking), prts$mainLoop()).join();
@@ -304,7 +314,8 @@ public abstract class PrtsChunkDemandMixin {
                 }
                 return null;
             }
-            if (io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.chunkDemand()) {
+            if (io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.chunkDemand()
+                || io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()) {
                 long chunkPos = ChunkPos.asLong(x, z);
                 ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap).prts$visibleChunk(chunkPos);
                 if (holder == null) {

@@ -107,8 +107,23 @@ public abstract class PrtsIOWorkerConcurrentMixin {
     private final ThreadLocal<Long> prts$activeStoreGen = new ThreadLocal<>();
 
     @Unique
+    private volatile String prts$cachedStorageKey;
+
+    @Unique
     private String prts$storageKey() {
-        return this.storage.info().level() + ":" + this.storage.info().type();
+        String key = this.prts$cachedStorageKey;
+        if (key == null) {
+            synchronized (this) {
+                key = this.prts$cachedStorageKey;
+                if (key == null) {
+                    var info = this.storage.info();
+                    String dim = info.dimension() == null ? "unknown" : info.dimension().location().toString();
+                    key = SaveParallelRuntime.nextStorageKey(info.level(), dim, info.type());
+                    this.prts$cachedStorageKey = key;
+                }
+            }
+        }
+        return key;
     }
 
     @Unique
@@ -344,6 +359,9 @@ public abstract class PrtsIOWorkerConcurrentMixin {
         CompletableFuture<?>[] pending = this.prts$inFlightWrites.toArray(new CompletableFuture[0]);
         if (pending.length > 0) {
             CompletableFuture.allOf(pending).handle((ignored, error) -> null).join();
+        }
+        if (this.prts$cachedStorageKey != null) {
+            SaveParallelRuntime.instance().unloadWorld(this.prts$cachedStorageKey);
         }
     }
 }

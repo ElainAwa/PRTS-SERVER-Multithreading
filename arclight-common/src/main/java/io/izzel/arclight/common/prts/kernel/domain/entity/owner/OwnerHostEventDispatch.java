@@ -16,10 +16,10 @@ import java.util.function.Supplier;
  * events that need the host thread take this path; the worker never dispatches a plugin event itself. */
 public final class OwnerHostEventDispatch {
 
-    private record Request(Event event, CompletableFuture<Void> future) {
+    private record Request(Event event, Thread waiter, CompletableFuture<Void> future) {
     }
 
-    private record Call(Supplier<Object> action, CompletableFuture<Object> future) {
+    private record Call(Supplier<Object> action, Thread waiter, CompletableFuture<Object> future) {
     }
 
     private static final ConcurrentLinkedQueue<Request> REQUESTS = new ConcurrentLinkedQueue<>();
@@ -35,7 +35,7 @@ public final class OwnerHostEventDispatch {
         hostThread = thread;
     }
 
-    private static boolean isPrimaryHostThread() {
+    static boolean isPrimaryHostThread() {
         Thread host = hostThread;
         return host != null && Thread.currentThread() == host;
     }
@@ -55,12 +55,12 @@ public final class OwnerHostEventDispatch {
             Bukkit.getPluginManager().callEvent(event);
             return;
         }
-        Request request = new Request(event, new CompletableFuture<>());
+        Request request = new Request(event, Thread.currentThread(), new CompletableFuture<>());
         REQUESTS.add(request);
         wakeHost();
         StageCounters.note("ownerHostEvent");
         try {
-            request.future().join();
+            awaitWorkerFuture(request.future());
         } catch (CompletionException failure) {
             Throwable cause = failure.getCause();
             if (cause instanceof RuntimeException runtimeFailure) {
@@ -88,11 +88,11 @@ public final class OwnerHostEventDispatch {
         Call call = new Call(() -> {
             action.run();
             return null;
-        }, new CompletableFuture<>());
+        }, Thread.currentThread(), new CompletableFuture<>());
         CALLS.add(call);
         wakeHost();
         try {
-            call.future().join();
+            awaitWorkerFuture(call.future());
         } catch (CompletionException failure) {
             Throwable cause = failure.getCause();
             if (cause instanceof RuntimeException runtimeFailure) {
@@ -118,11 +118,11 @@ public final class OwnerHostEventDispatch {
         if (!OwnerUnitPermit.eventShape() || ON_HOST.get() || isPrimaryHostThread()) {
             return action.get();
         }
-        Call call = new Call((Supplier<Object>) action, new CompletableFuture<>());
+        Call call = new Call((Supplier<Object>) action, Thread.currentThread(), new CompletableFuture<>());
         CALLS.add(call);
         wakeHost();
         try {
-            return (T) call.future().join();
+            return (T) awaitWorkerFuture(call.future());
         } catch (CompletionException failure) {
             Throwable cause = failure.getCause();
             if (cause instanceof RuntimeException runtimeFailure) {
@@ -153,6 +153,8 @@ public final class OwnerHostEventDispatch {
                 request.future().complete(null);
             } catch (Throwable failure) {
                 request.future().completeExceptionally(failure);
+            } finally {
+                unparkWaiter(request.waiter());
             }
         }
         Call call;
@@ -162,6 +164,8 @@ public final class OwnerHostEventDispatch {
                 call.future().complete(call.action().get());
             } catch (Throwable failure) {
                 call.future().completeExceptionally(failure);
+            } finally {
+                unparkWaiter(call.waiter());
             }
         }
         // A nested service (called from inside a host call) must restore the outer host scope, not
@@ -177,7 +181,33 @@ public final class OwnerHostEventDispatch {
         CALLS.add(new Call(() -> {
             action.run();
             return null;
-        }, new CompletableFuture<>()));
+        }, null, new CompletableFuture<>()));
+    }
+
+    private static <T> T awaitWorkerFuture(CompletableFuture<T> future) {
+        if (OwnerReadDemand.isThreadOwningAnyCache(Thread.currentThread())) {
+            int spins = 0;
+            while (!future.isDone()) {
+                boolean served = OwnerReadDemand.serviceOwnedByCurrentThread();
+                if (!future.isDone()) {
+                    if (served) {
+                        spins = 0;
+                        Thread.onSpinWait();
+                    } else if (++spins < 64) {
+                        Thread.onSpinWait();
+                    } else {
+                        LockSupport.parkNanos(25_000L);
+                    }
+                }
+            }
+        }
+        return future.join();
+    }
+
+    private static void unparkWaiter(Thread waiter) {
+        if (waiter != null && waiter != Thread.currentThread()) {
+            LockSupport.unpark(waiter);
+        }
     }
 
     private static void wakeHost() {

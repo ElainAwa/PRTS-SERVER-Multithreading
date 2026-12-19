@@ -292,11 +292,6 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;
-        if ((Object) this instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.WorldTickBridge wb
-            && wb.prts$tryDeferAsyncFluidAction(() -> self.addFreshEntity(entity))) {
-            cir.setReturnValue(true);
-            return;
-        }
         if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active())
             || !OwnerHostEventDispatch.active()) {
             return;

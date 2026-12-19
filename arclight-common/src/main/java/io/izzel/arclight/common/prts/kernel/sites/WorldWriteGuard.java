@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.kernel.sites;
 import io.izzel.arclight.common.prts.kernel.auth.HolderKind;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerToken;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.auth.WriteAttempt;
 import io.izzel.arclight.common.prts.kernel.auth.WriteAuthority;
 import io.izzel.arclight.common.prts.kernel.auth.WriteLedger;
@@ -479,6 +480,9 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         if (!active && !rightsActive()) {
             return PASS;
         }
+        if (Thread.currentThread() != serverThread && OwnerUnitPermit.allowsBlockWrite(levelRef)) {
+            return PASS;
+        }
         if (Thread.currentThread() != serverThread || !serverHolder.registered()) {
             return JUDGE;
         }
@@ -497,6 +501,16 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
 
     private int classifyBlockWrite(Object levelRef, WriteControlledSlots.WritePosition position) {
         if (!active && !rightsActive()) {
+            return PASS;
+        }
+        if (Thread.currentThread() != serverThread && OwnerUnitPermit.allowsBlockWrite(levelRef)) {
+            counters.noteAttempt(WritePath.BLOCK_WRITE, ThreadOrigin.WORKER, HolderKind.KERNEL);
+            counters.noteVerdict(WritePath.BLOCK_WRITE, ThreadOrigin.WORKER, HolderKind.KERNEL,
+                WriteDisposition.GRANT);
+            ArrivalWriteTap arrival = arrivalTap;
+            if (arrival != null) {
+                arrival.writeAtLevel(levelRef);
+            }
             return PASS;
         }
         if (Thread.currentThread() == serverThread && serverHolder.registered()) {
@@ -566,6 +580,12 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
     public boolean admitBlockWriteLazy(Object levelRef, String worldId,
                                        Supplier<PrtsWorldWriteTaps.DeferredWrite> deferredSupplier) {
         if (!active && !rightsActive()) {
+            return true;
+        }
+        if (Thread.currentThread() != serverThread && OwnerUnitPermit.allowsBlockWrite(levelRef)) {
+            counters.noteAttempt(WritePath.BLOCK_WRITE, ThreadOrigin.WORKER, HolderKind.KERNEL);
+            counters.noteVerdict(WritePath.BLOCK_WRITE, ThreadOrigin.WORKER, HolderKind.KERNEL,
+                WriteDisposition.GRANT);
             return true;
         }
         PendingWrite pw = pending.get();

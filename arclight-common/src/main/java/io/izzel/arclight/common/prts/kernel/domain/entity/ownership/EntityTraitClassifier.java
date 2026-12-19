@@ -144,7 +144,13 @@ public final class EntityTraitClassifier {
 
     private static boolean overrides(Class<?> type, String name) {
         for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
-            for (Method method : current.getDeclaredMethods()) {
+            Method[] methods;
+            try {
+                methods = current.getDeclaredMethods();
+            } catch (Throwable failed) {
+                return true;
+            }
+            for (Method method : methods) {
                 if (!method.isSynthetic() && method.getName().equals(name)) {
                     return true;
                 }

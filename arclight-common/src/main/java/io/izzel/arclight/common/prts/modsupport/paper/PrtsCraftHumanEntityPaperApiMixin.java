@@ -78,9 +78,9 @@ public abstract class PrtsCraftHumanEntityPaperApiMixin {
         try {
             Field field = handle.containerMenu.getClass().getField("checkReachable");
             field.setBoolean(handle.containerMenu, checkReachable);
-        } catch (ReflectiveOperationException ignored) {
-            // Field contributed by the platform container-menu patch; when it is missing the menu
-            // keeps its default reachability check.
+        } catch (Throwable ignored) {
+            // Field contributed by the platform container-menu patch; when missing or unresolvable
+            // on a modded menu, keep its default reachability check.
         }
     }
 }

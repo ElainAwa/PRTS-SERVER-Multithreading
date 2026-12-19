@@ -22,7 +22,7 @@ public final class OwnerReadDemand {
     /** One demand with the identity a later continuation checks; no generation rejection here yet. */
     record Request(String worldId, long holderGeneration, String consumerSegment, long logicalTick,
                    int position, ServerChunkCache cache, int x, int z, ChunkStatus status,
-                   boolean blocking, CompletableFuture<ChunkAccess> future) {
+                   boolean blocking, Thread waiter, CompletableFuture<ChunkAccess> future) {
     }
 
     private static final ConcurrentHashMap<ServerChunkCache, ConcurrentLinkedQueue<Request>> BY_CACHE =
@@ -30,8 +30,33 @@ public final class OwnerReadDemand {
     private static final ConcurrentLinkedQueue<Request> NULL_CACHE_REQUESTS =
         new ConcurrentLinkedQueue<>();
     private static final AtomicInteger PENDING_COUNT = new AtomicInteger();
+    private static final ConcurrentHashMap<Thread, AtomicInteger> NON_PRIMARY_CACHE_OWNERS =
+        new ConcurrentHashMap<>();
 
     private OwnerReadDemand() {
+    }
+
+    /** Records that a non-primary world worker now owns a ServerChunkCache mainThread binding. */
+    public static void noteCacheOwnerEntered(Thread thread) {
+        if (thread != null) {
+            NON_PRIMARY_CACHE_OWNERS.computeIfAbsent(thread, ignored -> new AtomicInteger())
+                .incrementAndGet();
+        }
+    }
+
+    /** Releases one ServerChunkCache ownership count for a non-primary world worker. */
+    public static void noteCacheOwnerExited(Thread thread) {
+        if (thread == null) {
+            return;
+        }
+        NON_PRIMARY_CACHE_OWNERS.computeIfPresent(thread, (ignored, count) ->
+            count.decrementAndGet() <= 0 ? null : count);
+    }
+
+    /** Fast check for whether {@code thread} currently owns any swapped ServerChunkCache. */
+    public static boolean isThreadOwningAnyCache(Thread thread) {
+        return thread != null && !NON_PRIMARY_CACHE_OWNERS.isEmpty()
+            && NON_PRIMARY_CACHE_OWNERS.containsKey(thread);
     }
 
     /** Removes per-cache request queue state when a dimension unloads. */
@@ -64,8 +89,45 @@ public final class OwnerReadDemand {
                 .CHUNK_DEMAND);
         Request request = enqueue(cache, x, z, status, blocking, worldId, holderGeneration,
             consumerSegment, logicalTick, position);
+        CompletableFuture<ChunkAccess> future = request.future();
+        Thread current = Thread.currentThread();
+        if (isPrimaryHostThread()) {
+            // Host thread may wait on a world-owner worker while servicing an escalated callback;
+            // keep pumping host events and owned chunk demands to prevent H <-> W AB-BA deadlocks.
+            int spins = 0;
+            while (!future.isDone()) {
+                boolean served = service();
+                OwnerHostEventDispatch.service();
+                ServerThreadOwnerPhase.drainWorkerSupportQueueIfHost();
+                if (!future.isDone()) {
+                    if (served) {
+                        spins = 0;
+                        Thread.onSpinWait();
+                    } else if (++spins < 64) {
+                        Thread.onSpinWait();
+                    } else {
+                        LockSupport.parkNanos(25_000L);
+                    }
+                }
+            }
+        } else if (isThreadOwningAnyCache(current)) {
+            int spins = 0;
+            while (!future.isDone()) {
+                boolean served = serviceOwnedByCurrentThread();
+                if (!future.isDone()) {
+                    if (served) {
+                        spins = 0;
+                        Thread.onSpinWait();
+                    } else if (++spins < 64) {
+                        Thread.onSpinWait();
+                    } else {
+                        LockSupport.parkNanos(25_000L);
+                    }
+                }
+            }
+        }
         try {
-            return request.future().join();
+            return future.join();
         } catch (java.util.concurrent.CompletionException failure) {
             Throwable cause = failure.getCause();
             if (cause instanceof RuntimeException runtimeFailure) {
@@ -84,7 +146,7 @@ public final class OwnerReadDemand {
                            String consumerSegment, long logicalTick, int position) {
         Request request = new Request(worldId == null ? "" : worldId, holderGeneration,
             consumerSegment == null ? "" : consumerSegment, logicalTick, position, cache, x, z,
-            status, blocking, new CompletableFuture<>());
+            status, blocking, Thread.currentThread(), new CompletableFuture<>());
         if (cache == null) {
             NULL_CACHE_REQUESTS.add(request);
         } else {
@@ -151,6 +213,17 @@ public final class OwnerReadDemand {
         return PENDING_COUNT.get() > 0;
     }
 
+    private static boolean isPrimaryHostThread() {
+        if (OwnerHostEventDispatch.isPrimaryHostThread()) {
+            return true;
+        }
+        try {
+            return io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean isStrictlyOwnedBy(ServerChunkCache cache, Thread thread) {
         if ((Object) cache instanceof io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.ChunkCacheThreadBridge bridge) {
             return bridge.prts$chunkMainThread() == thread;
@@ -180,6 +253,11 @@ public final class OwnerReadDemand {
                     request.status(), request.blocking()));
             } catch (Throwable failure) {
                 request.future().completeExceptionally(failure);
+            } finally {
+                Thread waiter = request.waiter();
+                if (waiter != null && waiter != Thread.currentThread()) {
+                    LockSupport.unpark(waiter);
+                }
             }
         }
         return served;

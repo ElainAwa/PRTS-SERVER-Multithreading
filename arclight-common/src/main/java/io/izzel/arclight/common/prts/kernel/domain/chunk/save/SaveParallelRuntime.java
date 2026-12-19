@@ -70,6 +70,7 @@ public final class SaveParallelRuntime {
     }
 
     private static final SaveParallelRuntime INSTANCE = new SaveParallelRuntime();
+    private static final AtomicLong STORAGE_INSTANCE_SEQ = new AtomicLong();
 
     private final ConcurrentHashMap<String, WorldSaveState> worlds = new ConcurrentHashMap<>();
     private final AtomicLong savesStarted = new AtomicLong();
@@ -83,6 +84,19 @@ public final class SaveParallelRuntime {
 
     public static SaveParallelRuntime instance() {
         return INSTANCE;
+    }
+
+    /** Builds an isolated save-state key scoped to level, dimension, storage type, and worker instance. */
+    public static String storageKey(String level, String dimension, String type, long instanceId) {
+        String lvl = level == null ? "" : level;
+        String dim = dimension == null || dimension.isEmpty() ? "unknown" : dimension;
+        String kind = type == null ? "" : type;
+        return lvl + ":" + dim + ":" + kind + "#" + instanceId;
+    }
+
+    /** Allocates a fresh isolated save-state key for one IOWorker instance. */
+    public static String nextStorageKey(String level, String dimension, String type) {
+        return storageKey(level, dimension, type, STORAGE_INSTANCE_SEQ.incrementAndGet());
     }
 
     private WorldSaveState world(String worldId) {

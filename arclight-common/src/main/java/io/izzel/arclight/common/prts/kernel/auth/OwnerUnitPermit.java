@@ -111,6 +111,24 @@ public final class OwnerUnitPermit {
             && worldOf(level, unit);
     }
 
+    /** Whether the calling thread holds an admitted parallel block-write lease covering {@code level}.
+     * Only exclusive world-tick workers and spatially partitioned tick/random/BE waves hold direct
+     * block-write leases; entity-state workers and undeclared threads are refused here. */
+    public static boolean allowsBlockWrite(Object level) {
+        Unit unit = currentUnit();
+        if (unit == null || !unit.authorized() || unit.leasedDomain().isEmpty()) {
+            return false;
+        }
+        String lease = unit.leasedDomain();
+        boolean blockLease = lease.equals("world-tick:" + unit.worldId())
+            || lease.startsWith("tick-island:")
+            || lease.startsWith("tick-wave:")
+            || lease.startsWith("fluid-color:")
+            || lease.startsWith("random-chunk:")
+            || lease.startsWith("be-component:");
+        return blockLease && worldOf(level, unit);
+    }
+
     /** Whether the calling unit's admitted resources cover the native surface the guard protects:
      * the same object domain the row leased, or (for server-side bookkeeping) the same world. Block
      * and menu surfaces are never covered by an object-domain unit. */
@@ -149,7 +167,6 @@ public final class OwnerUnitPermit {
                 || unit.leasedDomain().startsWith("tick-wave:")
                 || unit.leasedDomain().startsWith("random-chunk:")
                 || unit.leasedDomain().startsWith("be-component:")
-                || unit.leasedDomain().startsWith("fluid-overlap:")
                 || unit.leasedDomain().startsWith("fluid-color:"))) {
             return arguments.length > 2 && worldOf(arguments[2], unit);
         }

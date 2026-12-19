@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
@@ -11,7 +13,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -22,21 +26,23 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Level.class)
 public abstract class PrtsOwnerLevelBlockWriteMixin {
 
-    @Inject(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z",
-        at = @At("HEAD"), cancellable = true)
-    private void prts$gateWorkerSetBlock(BlockPos pos, BlockState state, int flags,
-                                         int recursionLeft,
-                                         CallbackInfoReturnable<Boolean> cir) {
+    @Shadow
+    @Final
+    private Thread thread;
+
+    // Wrap outside PrtsLevelStructureGrowCaptureMixin so entity-worker and cross-island writes
+    // escalate to the host thread before WorldWriteGuard evaluates section/thread ownership.
+    @WrapMethod(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z")
+    private boolean prts$gateWorkerSetBlock(BlockPos pos, BlockState state, int flags,
+                                            int recursionLeft, Operation<Boolean> original) {
         if (!((Object) this instanceof ServerLevel) || !OwnerHostEventDispatch.active()) {
-            return;
+            return original.call(pos, state, flags, recursionLeft);
         }
         if (OwnerWorkerSideEffects.active()) {
             Level self = (Level) (Object) this;
             BlockPos immutable = pos.immutable();
-            boolean changed = Boolean.TRUE.equals(
+            return Boolean.TRUE.equals(
                 OwnerWorkerSideEffects.runOnHost(() -> self.setBlock(immutable, state, flags, recursionLeft)));
-            cir.setReturnValue(changed);
-            return;
         }
         if (TickParallelRuntime.active()) {
             Level self = (Level) (Object) this;
@@ -46,11 +52,10 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
             if (escalate) {
                 TickParallelRuntime.noteHostEscalation();
                 BlockPos immutable = pos.immutable();
-                boolean changed = Boolean.TRUE.equals(
+                return Boolean.TRUE.equals(
                     OwnerHostEventDispatch.callOnHost(() -> self.setBlock(immutable, state, flags, recursionLeft)));
-                cir.setReturnValue(changed);
             }
-            return;
+            return original.call(pos, state, flags, recursionLeft);
         }
         BlockEntityParallelRuntime.Scope beScope = BlockEntityParallelRuntime.current();
         if (beScope != null) {
@@ -60,11 +65,11 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
             boolean escalate = !beScope.exclusivelyOwnsChunk(self, pos) || !sameBeBlock;
             if (escalate) {
                 BlockPos immutable = pos.immutable();
-                boolean changed = Boolean.TRUE.equals(
+                return Boolean.TRUE.equals(
                     OwnerHostEventDispatch.callOnHost(() -> self.setBlock(immutable, state, flags, recursionLeft)));
-                cir.setReturnValue(changed);
             }
         }
+        return original.call(pos, state, flags, recursionLeft);
     }
 
     @Inject(method = "destroyBlock(Lnet/minecraft/core/BlockPos;ZLnet/minecraft/world/entity/Entity;I)Z",
@@ -120,6 +125,16 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         boolean tickWorker = !entityWorker && TickParallelRuntime.active();
         boolean beWorker = !entityWorker && !tickWorker && BlockEntityParallelRuntime.active();
         if (!entityWorker && !tickWorker && !beWorker) {
+            if (io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()
+                && Thread.currentThread() != this.thread) {
+                Level self = (Level) (Object) this;
+                if (self.isOutsideBuildHeight(pos)) {
+                    cir.setReturnValue(null);
+                } else {
+                    cir.setReturnValue(self.getChunkAt(pos).getBlockEntity(
+                        pos, net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.IMMEDIATE));
+                }
+            }
             return;
         }
         Level self = (Level) (Object) this;
