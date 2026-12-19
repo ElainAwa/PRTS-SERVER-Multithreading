@@ -1,21 +1,30 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.chat;
 
+import io.izzel.arclight.common.prts.paper.adventure.PaperAdventure;
 import io.papermc.paper.chat.ChatRenderer;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.audience.MessageType;
 import net.kyori.adventure.identity.Identity;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
+import org.bukkit.craftbukkit.v.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.plugin.PluginManager;
 
 import java.util.AbstractSet;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 public final class PaperAsyncChat {
+
+    private static final Map<AsyncPlayerChatEvent, CustomChat> CUSTOM =
+        Collections.synchronizedMap(new WeakHashMap<>());
 
     private PaperAsyncChat() {
     }
@@ -32,6 +41,7 @@ public final class PaperAsyncChat {
     }
 
     public static void apply(AsyncPlayerChatEvent legacy, Component original, AsyncChatEvent paper) {
+        CUSTOM.remove(legacy);
         if (paper.isCancelled()) {
             legacy.setCancelled(true);
             return;
@@ -40,16 +50,42 @@ public final class PaperAsyncChat {
         Component message = paper.message() == null ? Component.empty() : paper.message();
         if (renderer instanceof ChatRenderer.Default) {
             if (!message.equals(original)) {
+                // The legacy broadcast still wraps this body in the existing format.
                 legacy.setMessage(PaperJoinMessages.write(message));
             }
             return;
         }
+        CUSTOM.put(legacy, new CustomChat(renderer, displayName(legacy.getPlayer()), message));
+    }
+
+    /**
+     * Sends a custom renderer result as vanilla components.
+     *
+     * @return true when the string broadcast must be skipped
+     */
+    public static boolean deliverCustom(AsyncPlayerChatEvent legacy, Set<Player> recipients) {
+        CustomChat custom = CUSTOM.remove(legacy);
+        if (custom == null) {
+            return false;
+        }
+        if (legacy.isCancelled()) {
+            return true;
+        }
         Player speaker = legacy.getPlayer();
-        Component rendered = renderer.render(speaker, displayName(speaker), message, new PlayerAudience(speaker));
-        String text = PaperJoinMessages.write(rendered);
-        // The legacy broadcast wraps the message in the format, so a full rendered line must stand alone.
-        legacy.setFormat("%2$s");
-        legacy.setMessage(text.replace("%", "%%"));
+        Component consoleLine = null;
+        for (Player viewer : recipients) {
+            Component rendered = custom.renderer.render(speaker, custom.displayName, custom.message, viewer);
+            send(viewer, rendered);
+            if (consoleLine == null) {
+                consoleLine = rendered;
+            }
+        }
+        if (consoleLine == null) {
+            consoleLine = custom.renderer.render(speaker, custom.displayName, custom.message,
+                Bukkit.getConsoleSender());
+        }
+        Bukkit.getConsoleSender().sendMessage(PaperJoinMessages.write(consoleLine));
+        return true;
     }
 
     private static Component component(String message) {
@@ -61,7 +97,19 @@ public final class PaperAsyncChat {
         if (player == null) {
             return Component.empty();
         }
+        if (player instanceof CraftPlayer) {
+            Component adventure = player.displayName();
+            return adventure == null ? Component.empty() : adventure;
+        }
         return component(player.getDisplayName());
+    }
+
+    private static void send(Player player, Component message) {
+        if (player instanceof CraftPlayer craft) {
+            craft.getHandle().sendSystemMessage(PaperAdventure.toVanilla(message));
+            return;
+        }
+        player.sendMessage(PaperJoinMessages.write(message));
     }
 
     private static Set<Audience> viewers(Set<Player> players) {
@@ -111,6 +159,19 @@ public final class PaperAsyncChat {
         return candidate;
     }
 
+    private static final class CustomChat {
+
+        private final ChatRenderer renderer;
+        private final Component displayName;
+        private final Component message;
+
+        private CustomChat(ChatRenderer renderer, Component displayName, Component message) {
+            this.renderer = renderer;
+            this.displayName = displayName;
+            this.message = message;
+        }
+    }
+
     private static final class PlayerAudience implements Audience {
 
         private final Player player;
@@ -124,7 +185,7 @@ public final class PaperAsyncChat {
             if (this.player == null) {
                 return;
             }
-            this.player.sendMessage(PaperJoinMessages.write(message));
+            send(this.player, message);
         }
     }
 }

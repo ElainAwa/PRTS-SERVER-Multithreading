@@ -1160,6 +1160,9 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                         if (queueEvent.isCancelled()) {
                             return null;
                         }
+                        if (PaperAsyncChat.deliverCustom(event, queueEvent.getRecipients())) {
+                            return null;
+                        }
                         String message = String.format(queueEvent.getFormat(), queueEvent.getPlayer().getDisplayName(), queueEvent.getMessage());
                         if (((LazyPlayerSet) queueEvent.getRecipients()).isLazy()) {
                             if (!org.spigotmc.SpigotConfig.bungee && originalFormat.equals(queueEvent.getFormat()) && originalMessage.equals(queueEvent.getMessage()) && queueEvent.getPlayer().getName().equalsIgnoreCase(queueEvent.getPlayer().getDisplayName())) { // Spigot
@@ -1195,6 +1198,9 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                 }
             }
             if (event.isCancelled()) {
+                return;
+            }
+            if (PaperAsyncChat.deliverCustom(event, event.getRecipients())) {
                 return;
             }
 
