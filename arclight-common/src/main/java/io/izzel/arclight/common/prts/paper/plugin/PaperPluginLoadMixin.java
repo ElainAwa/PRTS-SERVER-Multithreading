@@ -15,7 +15,7 @@ import java.io.IOException;
 
 @Mixin(value = JavaPluginLoader.class, remap = false)
 public class PaperPluginLoadMixin {
-    // A jar with only paper-plugin.yml would otherwise fail as a missing plugin.yml.
+    // Bootstrap and custom Paper loaders are outside the Bukkit plugin loader used here.
 
     @Inject(method = "loadPlugin(Ljava/io/File;)Lorg/bukkit/plugin/Plugin;", at = @At("HEAD"))
     private void arclight$refusePaperOnly(File file, CallbackInfoReturnable<Plugin> callback)

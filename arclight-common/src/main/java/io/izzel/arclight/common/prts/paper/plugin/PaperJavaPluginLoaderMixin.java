@@ -23,6 +23,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -38,8 +39,15 @@ public abstract class PaperJavaPluginLoaderMixin {
     @Shadow @Final private List<PluginClassLoader> loaders;
     @Shadow @Final private LibraryLoader libraryLoader;
 
-    @Shadow
-    public abstract PluginDescriptionFile getPluginDescription(File file) throws InvalidDescriptionException;
+    // Paper-only jars have no plugin.yml, so the Bukkit description is built from paper-plugin.yml.
+    @Overwrite
+    public PluginDescriptionFile getPluginDescription(File file) throws InvalidDescriptionException {
+        try {
+            return PaperPluginJars.description(file.toPath());
+        } catch (IOException ex) {
+            throw new InvalidDescriptionException(ex);
+        }
+    }
 
     @Unique
     private MethodHandle paper$pluginClassLoader;
