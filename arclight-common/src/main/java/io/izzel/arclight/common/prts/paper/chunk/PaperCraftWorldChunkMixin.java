@@ -18,10 +18,7 @@ public abstract class PaperCraftWorldChunkMixin {
     public abstract net.minecraft.server.level.ServerLevel getHandle();
 
     public CompletableFuture<Chunk> getChunkAtAsync(int x, int z, boolean generate, boolean urgent) {
-        if (urgent) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
-        }
-        return PaperChunkLoads.load(this.getHandle(), x, z, generate);
+        return PaperChunkLoads.load(this.getHandle(), x, z, generate, urgent);
     }
 
     public int getEntityCount() {
