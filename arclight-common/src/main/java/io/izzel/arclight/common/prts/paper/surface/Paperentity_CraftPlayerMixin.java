@@ -3,7 +3,6 @@ package io.izzel.arclight.common.prts.paper.surface;
 
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.prts.support.PaperAdventure;
-import io.izzel.arclight.common.prts.support.PaperJoinMessages;
 import net.kyori.adventure.text.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.level.ServerPlayer;
@@ -36,12 +35,12 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public Component displayName() {
-        Component name = PaperJoinMessages.read(((CraftPlayer) (Object) this).getDisplayName());
+        Component name = PaperAdventure.readText(((CraftPlayer) (Object) this).getDisplayName());
         return name == null ? Component.empty() : name;
     }
 
     public void displayName(Component arg0) {
-        ((CraftPlayer) (Object) this).setDisplayName(arg0 == null ? null : PaperJoinMessages.write(arg0));
+        ((CraftPlayer) (Object) this).setDisplayName(arg0 == null ? null : PaperAdventure.writeText(arg0));
     }
 
     public boolean getAffectsSpawning() {

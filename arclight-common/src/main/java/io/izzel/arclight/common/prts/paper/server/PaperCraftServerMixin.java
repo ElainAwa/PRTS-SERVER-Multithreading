@@ -3,9 +3,9 @@ package io.izzel.arclight.common.prts.paper.server;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
+import io.izzel.arclight.common.prts.support.PaperAdventure;
 import io.izzel.arclight.common.prts.support.PaperGameEventTag;
 import io.izzel.arclight.common.prts.support.PaperGameProfile;
-import io.izzel.arclight.common.prts.support.PaperJoinMessages;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import net.kyori.adventure.key.Key;
@@ -20,18 +20,24 @@ import org.bukkit.GameEvent;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.command.CommandMap;
+import org.bukkit.command.CommandSender;
 import org.bukkit.craftbukkit.v.CraftServer;
+import org.bukkit.craftbukkit.v.entity.CraftPlayer;
 import org.bukkit.craftbukkit.v.profile.CraftPlayerProfile;
 import org.bukkit.craftbukkit.v.util.CraftNamespacedKey;
 import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.event.server.BroadcastMessageEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.permissions.Permissible;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 @Mixin(value = CraftServer.class, remap = false)
@@ -59,31 +65,55 @@ public abstract class PaperCraftServerMixin {
     }
 
     public int broadcast(Component message) {
-        return Bukkit.getServer().broadcastMessage(PaperJoinMessages.write(message));
+        return this.broadcast(message, org.bukkit.Server.BROADCAST_CHANNEL_USERS);
     }
 
     public int broadcast(Component message, String permission) {
-        return Bukkit.getServer().broadcast(PaperJoinMessages.write(message), permission);
+        Component outgoing = message == null ? Component.empty() : message;
+        Set<CommandSender> recipients = new HashSet<>();
+        for (Permissible permissible : Bukkit.getPluginManager().getPermissionSubscriptions(permission)) {
+            if (permissible instanceof CommandSender sender && sender.hasPermission(permission)) {
+                recipients.add(sender);
+            }
+        }
+        BroadcastMessageEvent event = new BroadcastMessageEvent(!Bukkit.isPrimaryThread(), outgoing, recipients);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled()) {
+            return 0;
+        }
+        outgoing = event.message() == null ? Component.empty() : event.message();
+        net.minecraft.network.chat.Component vanilla = PaperAdventure.toVanilla(outgoing);
+        String text = PaperAdventure.writeText(outgoing);
+        for (CommandSender recipient : recipients) {
+            if (recipient instanceof CraftPlayer player) {
+                player.getHandle().sendSystemMessage(vanilla);
+            } else {
+                recipient.sendMessage(text);
+            }
+        }
+        return recipients.size();
     }
 
     public Inventory createInventory(InventoryHolder holder, InventoryType type, Component title) {
-        return Bukkit.getServer().createInventory(holder, type, PaperJoinMessages.write(title));
+        return Bukkit.getServer().createInventory(holder, type, PaperAdventure.writeText(title));
     }
 
     public Inventory createInventory(InventoryHolder holder, int size, Component title) {
-        return Bukkit.getServer().createInventory(holder, size, PaperJoinMessages.write(title));
+        return Bukkit.getServer().createInventory(holder, size, PaperAdventure.writeText(title));
     }
 
     public Component motd() {
-        return PaperJoinMessages.read(Bukkit.getServer().getMotd());
+        Component read = PaperAdventure.readText(Bukkit.getServer().getMotd());
+        return read == null ? Component.empty() : read;
     }
 
     public void motd(Component motd) {
-        ((CraftServer) (Object) this).setMotd(PaperJoinMessages.write(motd));
+        ((CraftServer) (Object) this).setMotd(PaperAdventure.writeText(motd));
     }
 
     public Component shutdownMessage() {
-        return PaperJoinMessages.read(Bukkit.getServer().getShutdownMessage());
+        Component read = PaperAdventure.readText(Bukkit.getServer().getShutdownMessage());
+        return read == null ? Component.empty() : read;
     }
 
     public double[] getTPS() {

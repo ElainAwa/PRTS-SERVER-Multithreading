@@ -1170,11 +1170,12 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                                 return null;
                             }
                             for (ServerPlayer recipient : server.getPlayerList().players) {
-                                ((ServerPlayerBridge) recipient).bridge$getBukkitEntity().sendMessage(player.getUUID(), message);
+                                PaperAsyncChat.sendFormatted(
+                                    ((ServerPlayerBridge) recipient).bridge$getBukkitEntity(), message);
                             }
                         } else {
                             for (Player player2 : queueEvent.getRecipients()) {
-                                player2.sendMessage(thisPlayer.getUniqueId(), message);
+                                PaperAsyncChat.sendFormatted(player2, message);
                             }
                         }
                         Bukkit.getConsoleSender().sendMessage(message);
@@ -1212,11 +1213,11 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                 }
 
                 for (ServerPlayer recipient : server.getPlayerList().players) {
-                    ((ServerPlayerBridge) recipient).bridge$getBukkitEntity().sendMessage(player.getUUID(), s);
+                    PaperAsyncChat.sendFormatted(((ServerPlayerBridge) recipient).bridge$getBukkitEntity(), s);
                 }
             } else {
                 for (Player recipient : event.getRecipients()) {
-                    recipient.sendMessage(player.getUUID(), s);
+                    PaperAsyncChat.sendFormatted(recipient, s);
                 }
             }
             Bukkit.getConsoleSender().sendMessage(s);

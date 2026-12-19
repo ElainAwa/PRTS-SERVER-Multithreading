@@ -9,6 +9,7 @@ import net.kyori.adventure.identity.Identity;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.v.entity.CraftPlayer;
+import org.bukkit.craftbukkit.v.util.CraftChatMessage;
 import org.bukkit.entity.Player;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.plugin.PluginManager;
@@ -50,7 +51,7 @@ public final class PaperAsyncChat {
         if (renderer instanceof ChatRenderer.Default) {
             if (!message.equals(original)) {
                 // The legacy broadcast still wraps this body in the existing format.
-                legacy.setMessage(PaperJoinMessages.write(message));
+                legacy.setMessage(PaperAdventure.writeText(message));
             }
             return;
         }
@@ -83,12 +84,20 @@ public final class PaperAsyncChat {
             consoleLine = custom.renderer.render(speaker, custom.displayName, custom.message,
                 Bukkit.getConsoleSender());
         }
-        Bukkit.getConsoleSender().sendMessage(PaperJoinMessages.write(consoleLine));
+        Bukkit.getConsoleSender().sendMessage(PaperAdventure.writeText(consoleLine));
         return true;
     }
 
+    public static void sendFormatted(Player recipient, String formatted) {
+        if (recipient instanceof CraftPlayer craft) {
+            craft.getHandle().sendSystemMessage(CraftChatMessage.fromJSONOrString(formatted));
+            return;
+        }
+        recipient.sendMessage(formatted);
+    }
+
     private static Component component(String message) {
-        Component read = PaperJoinMessages.read(message);
+        Component read = PaperAdventure.readText(message);
         return read == null ? Component.empty() : read;
     }
 
@@ -100,7 +109,8 @@ public final class PaperAsyncChat {
             Component adventure = player.displayName();
             return adventure == null ? Component.empty() : adventure;
         }
-        return component(player.getDisplayName());
+        Component named = PaperAdventure.readText(player.getDisplayName());
+        return named == null ? Component.empty() : named;
     }
 
     private static void send(Player player, Component message) {
@@ -108,7 +118,7 @@ public final class PaperAsyncChat {
             craft.getHandle().sendSystemMessage(PaperAdventure.toVanilla(message));
             return;
         }
-        player.sendMessage(PaperJoinMessages.write(message));
+        player.sendMessage(PaperAdventure.writeText(message));
     }
 
     private static Set<Audience> viewers(Set<Player> players) {
