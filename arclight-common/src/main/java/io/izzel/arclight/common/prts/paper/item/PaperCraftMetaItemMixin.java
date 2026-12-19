@@ -1,50 +1,63 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.item;
 
-import io.izzel.arclight.common.prts.paper.chat.PaperJoinMessages;
+import io.izzel.arclight.common.prts.paper.adventure.PaperAdventure;
 import net.kyori.adventure.text.Component;
 import org.bukkit.craftbukkit.v.inventory.CraftMetaItem;
-import org.bukkit.inventory.meta.ItemMeta;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 
+import java.util.ArrayList;
 import java.util.List;
 
 @Mixin(value = CraftMetaItem.class, remap = false)
 public abstract class PaperCraftMetaItemMixin {
 
+    @Shadow
+    private net.minecraft.network.chat.Component displayName;
+
+    @Shadow
+    private net.minecraft.network.chat.Component itemName;
+
+    @Shadow
+    private List<net.minecraft.network.chat.Component> lore;
+
     public Component displayName() {
-        ItemMeta meta = (ItemMeta) (Object) this;
-        if (!meta.hasDisplayName()) {
-            return null;
-        }
-        return PaperJoinMessages.read(meta.getDisplayName());
+        return PaperAdventure.toAdventure(this.displayName);
     }
 
     public void displayName(Component name) {
-        ((ItemMeta) (Object) this).setDisplayName(name == null ? null : PaperJoinMessages.write(name));
+        this.displayName = PaperAdventure.toVanilla(name);
     }
 
     public List<Component> lore() {
-        ItemMeta meta = (ItemMeta) (Object) this;
-        if (!meta.hasLore()) {
+        if (this.lore == null) {
             return null;
         }
-        return PaperJoinMessages.readLines(meta.getLore());
+        List<Component> read = new ArrayList<>(this.lore.size());
+        for (net.minecraft.network.chat.Component line : this.lore) {
+            read.add(PaperAdventure.toAdventure(line));
+        }
+        return read;
     }
 
     public void lore(List<? extends Component> lore) {
-        ((ItemMeta) (Object) this).setLore(PaperJoinMessages.writeLineList(lore));
+        if (lore == null) {
+            this.lore = null;
+            return;
+        }
+        List<net.minecraft.network.chat.Component> written = new ArrayList<>(lore.size());
+        for (Component line : lore) {
+            written.add(PaperAdventure.toVanilla(line));
+        }
+        this.lore = written;
     }
 
     public Component itemName() {
-        ItemMeta meta = (ItemMeta) (Object) this;
-        if (!meta.hasItemName()) {
-            return null;
-        }
-        return PaperJoinMessages.read(meta.getItemName());
+        return PaperAdventure.toAdventure(this.itemName);
     }
 
     public void itemName(Component name) {
-        ((ItemMeta) (Object) this).setItemName(name == null ? null : PaperJoinMessages.write(name));
+        this.itemName = PaperAdventure.toVanilla(name);
     }
 }

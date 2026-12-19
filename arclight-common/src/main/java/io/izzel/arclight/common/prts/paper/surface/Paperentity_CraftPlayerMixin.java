@@ -1,12 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
+import io.izzel.arclight.common.prts.paper.adventure.PaperAdventure;
 import io.izzel.arclight.common.prts.paper.chat.PaperJoinMessages;
 import net.kyori.adventure.text.Component;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.craftbukkit.v.entity.CraftPlayer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+
+import java.lang.reflect.Field;
 
 @Mixin(value = CraftPlayer.class, remap = false)
 public abstract class Paperentity_CraftPlayerMixin {
@@ -189,12 +194,43 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public Component playerListName() {
-        Component read = PaperJoinMessages.read(((CraftPlayer) (Object) this).getPlayerListName());
+        net.minecraft.network.chat.Component listName = listName(this.getHandle());
+        if (listName == null) {
+            return Component.text(((CraftPlayer) (Object) this).getName());
+        }
+        Component read = PaperAdventure.toAdventure(listName);
         return read == null ? Component.empty() : read;
     }
 
     public void playerListName(Component arg0) {
-        ((CraftPlayer) (Object) this).setPlayerListName(arg0 == null ? null : PaperJoinMessages.write(arg0));
+        ServerPlayer handle = this.getHandle();
+        listName(handle, arg0 == null ? null : PaperAdventure.toVanilla(arg0));
+        ClientboundPlayerInfoUpdatePacket packet = new ClientboundPlayerInfoUpdatePacket(
+            ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME, handle);
+        CraftPlayer self = (CraftPlayer) (Object) this;
+        for (ServerPlayer player : handle.server.getPlayerList().getPlayers()) {
+            if (((ServerPlayerBridge) player).bridge$getBukkitEntity().canSee(self)) {
+                player.connection.send(packet);
+            }
+        }
+    }
+
+    private static net.minecraft.network.chat.Component listName(ServerPlayer handle) {
+        try {
+            // The list name field is contributed by the player mixin, so the compile-time type lacks it.
+            return (net.minecraft.network.chat.Component) handle.getClass().getField("listName").get(handle);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Player list name is not available", e);
+        }
+    }
+
+    private static void listName(ServerPlayer handle, net.minecraft.network.chat.Component listName) {
+        try {
+            Field field = handle.getClass().getField("listName");
+            field.set(handle, listName);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Player list name is not available", e);
+        }
     }
 
     public void removeAdditionalChatCompletions(java.util.Collection arg0) {
