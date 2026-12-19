@@ -30,19 +30,22 @@ public final class PaperPluginJars {
 
     public static String classify(Path jar) throws IOException {
         try (JarFile file = new JarFile(jar.toFile())) {
+            JarEntry paper = file.getJarEntry("paper-plugin.yml");
+            // A plugin.yml beside paper-plugin.yml must not hide bootstrapper or loader metadata.
+            if (paper != null) {
+                Map<?, ?> meta = loadYaml(file, paper);
+                if (present(meta, "bootstrapper") || bootstrapDependencies(meta)) {
+                    return PAPER_BOOTSTRAPPER;
+                }
+                if (present(meta, "loader")) {
+                    return PAPER_PLUGIN_LOADER;
+                }
+            }
             if (file.getJarEntry("plugin.yml") != null) {
                 return BUKKIT;
             }
-            JarEntry paper = file.getJarEntry("paper-plugin.yml");
             if (paper == null) {
                 return NOT_A_PLUGIN;
-            }
-            Map<?, ?> meta = loadYaml(file, paper);
-            if (present(meta, "bootstrapper") || bootstrapDependencies(meta)) {
-                return PAPER_BOOTSTRAPPER;
-            }
-            if (present(meta, "loader")) {
-                return PAPER_PLUGIN_LOADER;
             }
             return PAPER;
         }
@@ -57,24 +60,26 @@ public final class PaperPluginJars {
 
     public static PluginDescriptionFile description(Path jar) throws IOException, InvalidDescriptionException {
         try (JarFile file = new JarFile(jar.toFile())) {
+            JarEntry paper = file.getJarEntry("paper-plugin.yml");
+            if (paper != null) {
+                Map<?, ?> meta = loadYaml(file, paper);
+                if (present(meta, "bootstrapper") || bootstrapDependencies(meta)) {
+                    throw new InvalidDescriptionException(PAPER_BOOTSTRAPPER);
+                }
+                if (present(meta, "loader")) {
+                    throw new InvalidDescriptionException(PAPER_PLUGIN_LOADER);
+                }
+            }
             JarEntry bukkit = file.getJarEntry("plugin.yml");
             if (bukkit != null) {
                 try (InputStream stream = file.getInputStream(bukkit)) {
                     return new PluginDescriptionFile(stream);
                 }
             }
-            JarEntry paper = file.getJarEntry("paper-plugin.yml");
             if (paper == null) {
                 throw new InvalidDescriptionException("Jar does not contain plugin.yml");
             }
-            Map<?, ?> meta = loadYaml(file, paper);
-            if (present(meta, "bootstrapper") || bootstrapDependencies(meta)) {
-                throw new InvalidDescriptionException(PAPER_BOOTSTRAPPER);
-            }
-            if (present(meta, "loader")) {
-                throw new InvalidDescriptionException(PAPER_PLUGIN_LOADER);
-            }
-            return new PluginDescriptionFile(new StringReader(bukkitYaml(meta)));
+            return new PluginDescriptionFile(new StringReader(bukkitYaml(loadYaml(file, paper))));
         }
     }
 
