@@ -1,26 +1,34 @@
 package io.izzel.arclight.common.mod.server.entity;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
+import com.destroystokyo.paper.profile.ProfileProperty;
 import com.mojang.authlib.GameProfile;
-import io.izzel.arclight.common.bridge.core.world.inventory.AbstractContainerMenuBridge;
-import io.izzel.arclight.common.prts.paper.PaperBlockMenuProviderInvoker;
-import io.izzel.arclight.common.prts.paper.chat.PaperJoinMessages;
-import io.izzel.arclight.common.prts.paper.profile.PaperGameProfile;
+import com.mojang.authlib.properties.Property;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.MenuProvider;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.craftbukkit.v.CraftServer;
 import org.bukkit.craftbukkit.v.entity.CraftPlayer;
+import org.bukkit.craftbukkit.v.profile.CraftPlayerProfile;
 import org.bukkit.inventory.InventoryView;
+import org.bukkit.profile.PlayerTextures;
 
 import java.lang.reflect.Field;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 public class ArclightFakePlayer extends CraftPlayer {
+
+    private static final LegacyComponentSerializer LEGACY = LegacyComponentSerializer.legacySection();
 
     public ArclightFakePlayer(CraftServer server, ServerPlayer entity) {
         super(server, entity);
@@ -38,7 +46,8 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public PlayerProfile getPlayerProfile() {
-        return new PaperGameProfile(this.getProfile());
+        // Paper helpers already depend on Craft bridges, so this class cannot import them.
+        return new FakePlayerProfile(this.getProfile());
     }
 
     @Override
@@ -123,13 +132,13 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public Component displayName() {
-        Component name = PaperJoinMessages.read(this.getDisplayName());
+        Component name = readLegacy(this.getDisplayName());
         return name == null ? Component.empty() : name;
     }
 
     @Override
     public void displayName(Component arg0) {
-        this.setDisplayName(arg0 == null ? null : PaperJoinMessages.write(arg0));
+        this.setDisplayName(arg0 == null ? null : writeLegacy(arg0));
     }
 
     @Override
@@ -599,13 +608,13 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public Component playerListName() {
-        Component read = PaperJoinMessages.read(this.getPlayerListName());
+        Component read = readLegacy(this.getPlayerListName());
         return read == null ? Component.empty() : read;
     }
 
     @Override
     public void playerListName(Component arg0) {
-        this.setPlayerListName(arg0 == null ? null : PaperJoinMessages.write(arg0));
+        this.setPlayerListName(arg0 == null ? null : writeLegacy(arg0));
     }
 
     @Override
@@ -950,21 +959,16 @@ public class ArclightFakePlayer extends CraftPlayer {
         if (!force && target.getBlock().getType() != material) {
             return null;
         }
-        Block block = switch (material) {
-            case ANVIL -> Blocks.ANVIL;
-            case CARTOGRAPHY_TABLE -> Blocks.CARTOGRAPHY_TABLE;
-            case GRINDSTONE -> Blocks.GRINDSTONE;
-            case LOOM -> Blocks.LOOM;
-            case SMITHING_TABLE -> Blocks.SMITHING_TABLE;
-            case STONECUTTER -> Blocks.STONECUTTER;
+        switch (material) {
+            case ANVIL, CARTOGRAPHY_TABLE, GRINDSTONE, LOOM, SMITHING_TABLE, STONECUTTER -> {
+            }
             default -> throw new IllegalArgumentException("Unsupported inventory block: " + material);
-        };
+        }
         BlockPos position = new BlockPos(target.getBlockX(), target.getBlockY(), target.getBlockZ());
-        MenuProvider provider = ((PaperBlockMenuProviderInvoker) block)
-            .paper$getMenuProvider(handle.level().getBlockState(position), handle.level(), position);
+        MenuProvider provider = handle.level().getBlockState(position).getMenuProvider(handle.level(), position);
         handle.openMenu(provider);
         setCheckReachable(handle, !force);
-        return ((AbstractContainerMenuBridge) handle.containerMenu).bridge$getBukkitView();
+        return bukkitView(handle.containerMenu);
     }
 
     private static void setCheckReachable(ServerPlayer handle, boolean checkReachable) {
@@ -1042,5 +1046,173 @@ public class ArclightFakePlayer extends CraftPlayer {
         org.bukkit.DyeColor arg2,
         boolean arg3) {
         throw new UnsupportedOperationException("UNSUPPORTED");
+    }
+
+    private static Component readLegacy(String message) {
+        if (message == null || message.isEmpty()) {
+            return null;
+        }
+        return LEGACY.deserialize(message);
+    }
+
+    private static String writeLegacy(Component message) {
+        if (message == null) {
+            return "";
+        }
+        return LEGACY.serialize(message);
+    }
+
+    private static InventoryView bukkitView(AbstractContainerMenu menu) {
+        try {
+            // Mixin adds getBukkitView to the menu class; the compile-time type does not declare it.
+            return (InventoryView) menu.getClass().getMethod("getBukkitView").invoke(menu);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Opened menu has no Bukkit view", e);
+        }
+    }
+
+    // Paper's profile adapter lives in a package that already depends on Craft bridges.
+    private static final class FakePlayerProfile implements PlayerProfile {
+
+        private final CraftPlayerProfile bukkit;
+
+        private FakePlayerProfile(GameProfile profile) {
+            this.bukkit = new CraftPlayerProfile(profile);
+        }
+
+        private FakePlayerProfile(CraftPlayerProfile profile) {
+            this.bukkit = profile;
+        }
+
+        @Override
+        public String getName() {
+            return this.bukkit.getName();
+        }
+
+        @Override
+        public String setName(String name) {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+
+        @Override
+        public UUID getId() {
+            return this.bukkit.getUniqueId();
+        }
+
+        @Override
+        public UUID getUniqueId() {
+            return this.getId();
+        }
+
+        @Override
+        public UUID setId(UUID uuid) {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+
+        @Override
+        public Set<ProfileProperty> getProperties() {
+            GameProfile profile = this.completeProfile();
+            if (profile == null) {
+                return Set.of();
+            }
+            Set<ProfileProperty> properties = new HashSet<>();
+            for (Property property : profile.getProperties().values()) {
+                properties.add(new ProfileProperty(property.name(), property.value(), property.signature()));
+            }
+            return Set.copyOf(properties);
+        }
+
+        @Override
+        public boolean hasProperty(String property) {
+            GameProfile profile = this.completeProfile();
+            return profile != null && profile.getProperties().containsKey(property);
+        }
+
+        @Override
+        public void setProperty(ProfileProperty property) {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+
+        @Override
+        public void setProperties(Collection<ProfileProperty> properties) {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+
+        @Override
+        public boolean removeProperty(String property) {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+
+        @Override
+        public void clearProperties() {
+            throw new UnsupportedOperationException("UNSUPPORTED");
+        }
+
+        @Override
+        public PlayerTextures getTextures() {
+            return this.bukkit.getTextures();
+        }
+
+        @Override
+        public void setTextures(PlayerTextures textures) {
+            this.bukkit.setTextures(textures);
+        }
+
+        @Override
+        public boolean isComplete() {
+            return this.bukkit.isComplete();
+        }
+
+        @Override
+        public boolean completeFromCache() {
+            return this.isComplete();
+        }
+
+        @Override
+        public boolean completeFromCache(boolean onlineMode) {
+            return this.isComplete();
+        }
+
+        @Override
+        public boolean completeFromCache(boolean lookupUUID, boolean onlineMode) {
+            return this.isComplete();
+        }
+
+        @Override
+        public boolean complete(boolean textures) {
+            return this.isComplete();
+        }
+
+        @Override
+        public boolean complete(boolean textures, boolean onlineMode) {
+            return this.isComplete();
+        }
+
+        @Override
+        public Map<String, Object> serialize() {
+            return this.bukkit.serialize();
+        }
+
+        @Override
+        public PlayerProfile clone() {
+            return new FakePlayerProfile(this.bukkit.clone());
+        }
+
+        @Override
+        public CompletableFuture<PlayerProfile> update() {
+            return this.bukkit.update().thenApply(updated -> {
+                if (updated instanceof CraftPlayerProfile craft) {
+                    return new FakePlayerProfile(craft);
+                }
+                return this;
+            });
+        }
+
+        private GameProfile completeProfile() {
+            if (this.bukkit.getUniqueId() == null || this.bukkit.getName() == null) {
+                return null;
+            }
+            return this.bukkit.buildGameProfile();
+        }
     }
 }
