@@ -27,6 +27,7 @@
     "CraftInventoryViewMixin",
     "CraftItemFactoryMixin",
     "CraftItemStackMixin",
+    "ItemStackCloneMixin",
     "CraftLegacyLegacyMixin",
     "CraftLegacyUtilMixin",
     "CraftMetaItemMixin",

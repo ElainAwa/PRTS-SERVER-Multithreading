@@ -12,8 +12,6 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
-import java.lang.reflect.Method;
-
 @Mixin(value = CraftItemStack.class, remap = false)
 public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack implements CraftItemStackBridge {
 
@@ -56,12 +54,12 @@ public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack
     @Overwrite
     public CraftItemStack clone() {
         try {
-            CraftItemStack copy = (CraftItemStack) ARCLIGHT$OBJECT_CLONE.invoke(this);
+            CraftItemStack copy = (CraftItemStack) ((ItemStackCloneMixin) (Object) this).arclight$objectClone();
             if (this.handle != null) {
                 ((CraftItemStackMixin) (Object) copy).handle = this.handle.copy();
             }
             return copy;
-        } catch (ReflectiveOperationException exception) {
+        } catch (CloneNotSupportedException exception) {
             throw new IllegalStateException("Unable to clone CraftItemStack", exception);
         }
     }
@@ -69,20 +67,6 @@ public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack
     // Paper ItemStack.isEmpty reads craftDelegate, which CraftItemStack does not set.
     public boolean isEmpty() {
         return this.handle == null || this.handle.isEmpty();
-    }
-
-    @Unique
-    private static final Method ARCLIGHT$OBJECT_CLONE = arclight$objectClone();
-
-    @Unique
-    private static Method arclight$objectClone() {
-        try {
-            Method method = Object.class.getDeclaredMethod("clone");
-            method.setAccessible(true);
-            return method;
-        } catch (ReflectiveOperationException exception) {
-            throw new ExceptionInInitializerError(exception);
-        }
     }
 
     @Unique
