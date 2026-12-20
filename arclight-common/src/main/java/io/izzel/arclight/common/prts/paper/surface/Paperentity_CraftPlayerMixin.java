@@ -24,7 +24,8 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public java.lang.Iterable activeBossBars() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        // Adventure boss bars are not shown on this server, so the active set stays empty.
+        return java.util.Set.of();
     }
 
     public void addAdditionalChatCompletions(java.util.Collection completions) {

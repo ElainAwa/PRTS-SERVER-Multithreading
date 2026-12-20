@@ -4,7 +4,6 @@ package io.izzel.arclight.common.prts.support;
 import io.papermc.paper.plugin.lifecycle.event.LifecycleEventManager;
 import io.papermc.paper.plugin.lifecycle.event.handler.configuration.LifecycleEventHandlerConfiguration;
 import org.bukkit.plugin.Plugin;
-import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.function.BooleanSupplier;
 
@@ -13,10 +12,10 @@ import java.util.function.BooleanSupplier;
  */
 public final class PaperPluginLifecycleManager implements LifecycleEventManager<Plugin> {
 
-    private final JavaPlugin plugin;
+    private final Plugin plugin;
     private final BooleanSupplier registrationOpen;
 
-    public PaperPluginLifecycleManager(JavaPlugin plugin, BooleanSupplier registrationOpen) {
+    public PaperPluginLifecycleManager(Plugin plugin, BooleanSupplier registrationOpen) {
         this.plugin = plugin;
         this.registrationOpen = registrationOpen;
     }

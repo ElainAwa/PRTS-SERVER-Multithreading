@@ -2,6 +2,7 @@ package io.izzel.arclight.common.mod.server.world.inventory;
 
 import com.google.common.base.Preconditions;
 import io.izzel.arclight.common.mod.server.ArclightServer;
+import io.izzel.arclight.common.prts.support.PaperInventories;
 import net.minecraft.world.Container;
 import org.bukkit.craftbukkit.v.inventory.CraftInventory;
 import org.bukkit.inventory.ItemStack;
@@ -25,17 +26,18 @@ public class ArclightModdedMenuInventory extends CraftInventory {
 
     @Override
     public int close() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperInventories.close(this);
     }
 
     @Override
     public org.bukkit.inventory.InventoryHolder getHolder(boolean useSnapshot) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        // Craft block entities on this server do not expose a snapshot holder.
+        return this.getHolder();
     }
 
     @Override
     public java.util.HashMap<java.lang.Integer, org.bukkit.inventory.ItemStack> removeItemAnySlot(
         org.bukkit.inventory.ItemStack... arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperInventories.removeItemAnySlot(this, arg0);
     }
 }

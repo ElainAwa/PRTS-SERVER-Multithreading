@@ -57,7 +57,8 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.lang.Iterable<? extends net.kyori.adventure.bossbar.BossBar> activeBossBars() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        // Adventure boss bars are not shown on this server, so the active set stays empty.
+        return java.util.Set.of();
     }
 
     @Override
