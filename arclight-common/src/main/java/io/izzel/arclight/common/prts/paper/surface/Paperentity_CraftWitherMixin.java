@@ -1,32 +1,38 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperWithers;
+import org.bukkit.craftbukkit.v.entity.CraftWither;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftWither.class, remap = false)
 public abstract class Paperentity_CraftWitherMixin {
 
+    private CraftWither self() {
+        return (CraftWither) (Object) this;
+    }
+
     public boolean canTravelThroughPortals() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWithers.canTravelThroughPortals(this.self());
     }
 
     public void enterInvulnerabilityPhase() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWithers.enterInvulnerabilityPhase(this.self());
     }
 
     public int getInvulnerableTicks() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWithers.getInvulnerableTicks(this.self());
     }
 
     public boolean isCharged() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWithers.isCharged(this.self());
     }
 
     public void setCanTravelThroughPortals(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWithers.setCanTravelThroughPortals(this.self(), arg0);
     }
 
     public void setInvulnerableTicks(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWithers.setInvulnerableTicks(this.self(), arg0);
     }
 }

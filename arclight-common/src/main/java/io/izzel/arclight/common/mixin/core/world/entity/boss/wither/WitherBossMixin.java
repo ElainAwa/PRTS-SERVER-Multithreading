@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.world.entity.boss.wither;
 
+import io.izzel.arclight.common.bridge.core.world.entity.boss.wither.WitherBossBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.PathfinderMobMixin;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
@@ -17,12 +18,32 @@ import org.bukkit.event.entity.EntityRemoveEvent;
 import org.bukkit.event.entity.EntityTargetEvent;
 import org.bukkit.event.entity.ExplosionPrimeEvent;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(WitherBoss.class)
-public abstract class WitherBossMixin extends PathfinderMobMixin {
+public abstract class WitherBossMixin extends PathfinderMobMixin implements WitherBossBridge {
+
+    @Unique
+    private boolean arclight$canTravelThroughPortals;
+
+    @Override
+    public boolean bridge$canTravelThroughPortals() {
+        return this.arclight$canTravelThroughPortals;
+    }
+
+    @Override
+    public void bridge$setCanTravelThroughPortals(boolean canPortal) {
+        this.arclight$canTravelThroughPortals = canPortal;
+    }
+
+    @Inject(method = "canUsePortal", cancellable = true, at = @At("HEAD"))
+    private void arclight$canTravelThroughPortals(boolean allowPassengers, CallbackInfoReturnable<Boolean> cir) {
+        cir.setReturnValue(this.arclight$canTravelThroughPortals);
+    }
 
     @Inject(method = "checkDespawn", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/boss/wither/WitherBoss;discard()V"))
     private void arclight$despawn(CallbackInfo ci) {
