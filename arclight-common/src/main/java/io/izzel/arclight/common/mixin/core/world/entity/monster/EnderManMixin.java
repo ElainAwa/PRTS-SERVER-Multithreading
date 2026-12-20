@@ -28,6 +28,24 @@ public abstract class EnderManMixin extends PathfinderMobMixin implements EnderM
     @Shadow @Final private static ResourceLocation SPEED_MODIFIER_ATTACKING_ID;
     // @formatter:on
 
+    @Shadow
+    protected abstract boolean teleport();
+
+    @Override
+    public void bridge$setCreepy(boolean creepy) {
+        this.entityData.set(DATA_CREEPY, creepy);
+    }
+
+    @Override
+    public void bridge$setHasBeenStaredAt(boolean hasBeenStaredAt) {
+        this.entityData.set(DATA_STARED_AT, hasBeenStaredAt);
+    }
+
+    @Override
+    public boolean bridge$teleport() {
+        return this.teleport();
+    }
+
     @Override
     public void bridge$updateTarget(LivingEntity livingEntity) {
         AttributeInstance modifiableattributeinstance = this.getAttribute(Attributes.MOVEMENT_SPEED);
