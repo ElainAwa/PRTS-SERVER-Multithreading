@@ -25,7 +25,6 @@ import net.minecraft.world.item.ItemCooldowns;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.CakeBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
@@ -49,7 +48,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.Slice;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -158,24 +156,6 @@ public abstract class ServerPlayerGameModeMixin implements ServerPlayerGameModeB
     @Inject(method = "handleBlockBreakAction", at = @At(value = "CONSTANT", args = "stringValue=aborted destroying"))
     private void arclight$abortBlockBreak(BlockPos blockPos, ServerboundPlayerActionPacket.Action action, Direction direction, int i, int j, CallbackInfo ci) {
         CraftEventFactory.callBlockDamageAbortEvent(this.player, blockPos, this.player.getInventory().getSelected());
-    }
-
-    @Redirect(
-        method = "destroyBlock",
-        at = @At(
-            value = "INVOKE",
-            target = "Lnet/minecraft/world/level/block/Block;popExperience("
-                + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;I)V"
-        )
-    )
-    private void arclight$blockBreakExperience(Block block, ServerLevel level, BlockPos pos, int amount) {
-        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.push(
-            org.bukkit.entity.ExperienceOrb.SpawnReason.BLOCK_BREAK, this.player, null);
-        try {
-            block.popExperience(level, pos, amount);
-        } finally {
-            io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.pop();
-        }
     }
 
     @Inject(method = "destroyBlock", at = @At("RETURN"))

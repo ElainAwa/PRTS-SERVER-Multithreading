@@ -95,6 +95,33 @@ public abstract class BlockMixin extends BlockBehaviourMixin implements BlockBri
         return this.bridge$tryDropExperience(world, blockPos, itemStack, UniformInt.of(1, 5));
     }
 
+    // Player breaks drop experience from playerDestroy, not from destroyBlock.
+    @Inject(method = "playerDestroy", at = @At("HEAD"))
+    private void arclight$pushBlockBreakSpawn(
+        Level level,
+        Player player,
+        BlockPos pos,
+        BlockState state,
+        BlockEntity blockEntity,
+        ItemStack tool,
+        CallbackInfo ci
+    ) {
+        PaperExperienceOrbSpawns.push(org.bukkit.entity.ExperienceOrb.SpawnReason.BLOCK_BREAK, player, null);
+    }
+
+    @Inject(method = "playerDestroy", at = @At("RETURN"))
+    private void arclight$popBlockBreakSpawn(
+        Level level,
+        Player player,
+        BlockPos pos,
+        BlockState state,
+        BlockEntity blockEntity,
+        ItemStack tool,
+        CallbackInfo ci
+    ) {
+        PaperExperienceOrbSpawns.pop();
+    }
+
     @Inject(method = "playerDestroy", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/player/Player;causeFoodExhaustion(F)V"))
     private void arclight$reason(Level p_49827_, Player player, BlockPos p_49829_, BlockState p_49830_, BlockEntity p_49831_, ItemStack p_49832_, CallbackInfo ci) {
         ((PlayerBridge) player).bridge$pushExhaustReason(EntityExhaustionEvent.ExhaustionReason.BLOCK_MINED);
