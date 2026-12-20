@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.entity.animal.horse;
 
 import io.izzel.arclight.common.bridge.core.world.IInventoryBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.animal.horse.AbstractHorseBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.animal.AnimalMixin;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.SimpleContainer;
@@ -29,9 +30,28 @@ import java.util.Arrays;
 import java.util.List;
 
 @Mixin(AbstractHorse.class)
-public abstract class AbstractHorseMixin extends AnimalMixin {
+public abstract class AbstractHorseMixin extends AnimalMixin implements AbstractHorseBridge {
 
     public int maxDomestication;
+
+    @Shadow
+    private static int FLAG_OPEN_MOUTH;
+
+    @Shadow
+    protected abstract boolean getFlag(int flag);
+
+    @Shadow
+    protected abstract void setFlag(int flag, boolean value);
+
+    @Override
+    public boolean bridge$isMouthOpen() {
+        return this.getFlag(FLAG_OPEN_MOUTH);
+    }
+
+    @Override
+    public void bridge$setMouthOpen(boolean open) {
+        this.setFlag(FLAG_OPEN_MOUTH, open);
+    }
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void arclight$init(EntityType<? extends AbstractHorse> type, Level worldIn, CallbackInfo ci) {

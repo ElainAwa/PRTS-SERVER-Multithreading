@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
 import io.izzel.arclight.common.prts.support.PaperEntities;
+import io.izzel.arclight.common.prts.support.PaperHorses;
 import io.izzel.arclight.common.prts.support.PaperLivingEntities;
 import io.izzel.arclight.common.prts.support.PaperMobs;
 
@@ -29,7 +30,7 @@ public class ArclightModHorse extends CraftAbstractHorse {
 
     @Override
     public void setEating(boolean eating) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperHorses.setEating(this, eating);
     }
 
     @Override
@@ -298,12 +299,12 @@ public class ArclightModHorse extends CraftAbstractHorse {
 
     @Override
     public boolean isEating() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHorses.isEating(this);
     }
 
     @Override
     public boolean isEatingGrass() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHorses.isEatingGrass(this);
     }
 
     @Override
@@ -363,7 +364,7 @@ public class ArclightModHorse extends CraftAbstractHorse {
 
     @Override
     public boolean isRearing() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHorses.isRearing(this);
     }
 
     @Override
@@ -468,7 +469,7 @@ public class ArclightModHorse extends CraftAbstractHorse {
 
     @Override
     public void setEatingGrass(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperHorses.setEatingGrass(this, arg0);
     }
 
     @Override
@@ -513,7 +514,7 @@ public class ArclightModHorse extends CraftAbstractHorse {
 
     @Override
     public void setRearing(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperHorses.setRearing(this, arg0);
     }
 
     @Override
@@ -597,7 +598,7 @@ public class ArclightModHorse extends CraftAbstractHorse {
 
     @Override
     public java.util.UUID getOwnerUniqueId() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return this.getOwnerUUID();
     }
 
     @Override
