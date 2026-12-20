@@ -29,7 +29,12 @@ public final class PaperPluginLifecycleManager implements LifecycleEventManager<
         PaperLifecycleEventRunner.INSTANCE.register(this.plugin, handler);
     }
 
+    public static void fireCommands() {
+        PaperLifecycleEventRunner.INSTANCE.firePluginCommands();
+    }
+
     public static void unregister(Plugin plugin) {
         PaperLifecycleEventRunner.INSTANCE.unregister(plugin);
+        PaperBrigadierCommands.INSTANCE.unregister(plugin);
     }
 }

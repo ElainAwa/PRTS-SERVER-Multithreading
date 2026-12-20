@@ -28,5 +28,8 @@ final class PaperReloadableRegistrarEvent<R extends Registrar> implements Reload
     }
 
     void setOwner(LifecycleEventOwner owner) {
+        if (this.registrar instanceof PaperBrigadierCommands commands) {
+            commands.setCurrentOwner(owner != null && this.ownerClass.isInstance(owner) ? owner : null);
+        }
     }
 }

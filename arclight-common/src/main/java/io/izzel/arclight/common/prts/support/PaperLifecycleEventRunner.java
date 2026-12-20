@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.support;
 
+import io.papermc.paper.command.brigadier.Commands;
 import io.papermc.paper.plugin.lifecycle.event.LifecycleEvent;
 import io.papermc.paper.plugin.lifecycle.event.LifecycleEventOwner;
+import io.papermc.paper.plugin.lifecycle.event.registrar.ReloadableRegistrarEvent;
+import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
@@ -17,6 +20,7 @@ final class PaperLifecycleEventRunner {
     private static final Logger LOGGER = Logger.getLogger("PaperLifecycle");
 
     private final List<Object> eventTypes = new ArrayList<>();
+    private boolean commandsFired;
 
     private PaperLifecycleEventRunner() {
     }
@@ -41,6 +45,18 @@ final class PaperLifecycleEventRunner {
             return;
         }
         throw new IllegalArgumentException("Unknown lifecycle handler configuration: " + configuration);
+    }
+
+    void firePluginCommands() {
+        ReloadableRegistrarEvent.Cause cause = this.commandsFired
+                ? ReloadableRegistrarEvent.Cause.RELOAD
+                : ReloadableRegistrarEvent.Cause.INITIAL;
+        this.commandsFired = true;
+        PaperBrigadierCommands.INSTANCE.prepareFire();
+        PaperReloadableRegistrarEvent<Commands> event =
+                new PaperReloadableRegistrarEvent<>(PaperBrigadierCommands.INSTANCE, Plugin.class, cause);
+        this.call(LifecycleEvents.COMMANDS, event, Plugin.class);
+        PaperBrigadierCommands.INSTANCE.invalidate();
     }
 
     void unregister(Plugin plugin) {

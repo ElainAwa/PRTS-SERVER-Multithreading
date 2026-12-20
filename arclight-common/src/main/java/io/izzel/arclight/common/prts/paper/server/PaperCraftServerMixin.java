@@ -30,10 +30,12 @@ import org.bukkit.event.server.BroadcastMessageEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.permissions.Permissible;
+import org.bukkit.plugin.PluginLoadOrder;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.HashSet;
@@ -142,6 +144,14 @@ public abstract class PaperCraftServerMixin {
 
     public io.papermc.paper.datapack.DatapackManager getDatapackManager() {
         return new io.izzel.arclight.common.prts.support.PaperDatapackManager(this.getServer().getPackRepository());
+    }
+
+    // Paper fires command registration after every plugin has finished enabling.
+    @Inject(method = "enablePlugins", at = @At("RETURN"), remap = false)
+    private void paper$commandsLifecycle(PluginLoadOrder order, CallbackInfo ci) {
+        if (order == PluginLoadOrder.POSTWORLD) {
+            io.izzel.arclight.common.prts.support.PaperPluginLifecycleManager.fireCommands();
+        }
     }
 
     // CraftBukkit getTag does not know Paper's game-event registry, and Tag.<clinit> asks for those tags.

@@ -7,6 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class Papercommand_ServerCommandSenderMixin {
 
     public net.kyori.adventure.text.Component name() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return net.kyori.adventure.text.Component.text(
+                ((org.bukkit.command.CommandSender) (Object) this).getName());
     }
 }
