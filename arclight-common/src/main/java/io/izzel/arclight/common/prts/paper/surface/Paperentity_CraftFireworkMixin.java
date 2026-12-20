@@ -17,7 +17,7 @@ public abstract class Paperentity_CraftFireworkMixin {
     }
 
     public java.util.UUID getSpawningEntity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperFireworks.getSpawningEntity(this.self());
     }
 
     public int getTicksFlown() {

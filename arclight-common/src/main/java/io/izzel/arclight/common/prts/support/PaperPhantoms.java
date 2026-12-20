@@ -12,6 +12,10 @@ public final class PaperPhantoms {
     private PaperPhantoms() {
     }
 
+    public static java.util.UUID getSpawningEntity(CraftPhantom phantom) {
+        return ((PhantomBridge) phantom.getHandle()).bridge$getSpawningEntity();
+    }
+
     public static boolean shouldBurnInDay(CraftPhantom phantom) {
         return ((PhantomBridge) phantom.getHandle()).bridge$shouldBurnInDay();
     }

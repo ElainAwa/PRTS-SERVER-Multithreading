@@ -29,6 +29,10 @@ public final class PaperFireworks {
         bridge.bridge$setFireworkItem(item);
     }
 
+    public static java.util.UUID getSpawningEntity(CraftFirework firework) {
+        return ((FireworkRocketEntityBridge) firework.getHandle()).bridge$getSpawningEntity();
+    }
+
     public static int getTicksFlown(CraftFirework firework) {
         return firework.getLife();
     }

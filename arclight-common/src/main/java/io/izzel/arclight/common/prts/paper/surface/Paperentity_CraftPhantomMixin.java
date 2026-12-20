@@ -18,7 +18,7 @@ public abstract class Paperentity_CraftPhantomMixin {
     }
 
     public java.util.UUID getSpawningEntity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPhantoms.getSpawningEntity(this.self());
     }
 
     public void setAnchorLocation(Location arg0) {

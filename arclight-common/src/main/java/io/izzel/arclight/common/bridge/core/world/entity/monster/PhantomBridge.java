@@ -18,4 +18,11 @@ public interface PhantomBridge {
 
     default void bridge$setAnchorPoint(BlockPos anchorPoint) {
     }
+
+    default java.util.UUID bridge$getSpawningEntity() {
+        return null;
+    }
+
+    default void bridge$setSpawningEntity(java.util.UUID spawningEntity) {
+    }
 }
