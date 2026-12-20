@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
 import io.izzel.arclight.common.prts.support.PaperEntities;
+import io.izzel.arclight.common.prts.support.PaperHumanEntities;
 import io.izzel.arclight.common.prts.support.PaperLivingEntities;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
@@ -110,7 +111,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperHumanEntities.closeInventory(this, arg0);
     }
 
     @Override
@@ -226,7 +227,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public org.bukkit.entity.FishHook getFishHook() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.getFishHook(this);
     }
 
     @Override
@@ -458,7 +459,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean isDeeplySleeping() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.isDeeplySleeping(this);
     }
 
     @Override
@@ -632,12 +633,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public org.bukkit.entity.Entity releaseLeftShoulderEntity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.releaseLeftShoulderEntity(this);
     }
 
     @Override
     public org.bukkit.entity.Entity releaseRightShoulderEntity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.releaseRightShoulderEntity(this);
     }
 
     @Override
@@ -743,7 +744,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setHurtDirection(float arg0) {
-        PaperLivingEntities.setHurtDirection(this, arg0);
+        PaperHumanEntities.setHurtDirection(this, arg0);
     }
 
     @Override

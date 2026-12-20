@@ -5,8 +5,10 @@ import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Unit;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.Entity;
 import org.bukkit.craftbukkit.v.entity.CraftHumanEntity;
 import org.bukkit.event.entity.EntityExhaustionEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 
 public interface PlayerBridge extends LivingEntityBridge {
 
@@ -24,4 +26,12 @@ public interface PlayerBridge extends LivingEntityBridge {
     default boolean bridge$platform$mayfly() {
         return ((Player) this).getAbilities().mayfly;
     }
+
+    void bridge$setHurtDir(float hurtDir);
+
+    Entity bridge$releaseShoulderEntity(boolean left);
+
+    void bridge$pushInventoryCloseReason(InventoryCloseEvent.Reason reason);
+
+    InventoryCloseEvent.Reason bridge$takeInventoryCloseReason();
 }

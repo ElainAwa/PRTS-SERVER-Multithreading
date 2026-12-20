@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperHumanEntities;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -17,12 +18,16 @@ public abstract class Paperentity_CraftHumanEntityMixin {
     @Shadow
     public abstract Player getHandle();
 
-    public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftHumanEntity self() {
+        return (CraftHumanEntity) (Object) this;
+    }
+
+    public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason reason) {
+        PaperHumanEntities.closeInventory(this.self(), reason);
     }
 
     public org.bukkit.entity.FishHook getFishHook() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.getFishHook(this.self());
     }
 
     public Location getPotentialBedLocation() {
@@ -42,22 +47,22 @@ public abstract class Paperentity_CraftHumanEntityMixin {
     }
 
     public boolean isDeeplySleeping() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.isDeeplySleeping(this.self());
     }
 
-    public void openSign(org.bukkit.block.Sign arg0, org.bukkit.block.sign.Side arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void openSign(org.bukkit.block.Sign sign, org.bukkit.block.sign.Side side) {
+        PaperHumanEntities.openSign(this.self(), sign, side);
     }
 
     public org.bukkit.entity.Entity releaseLeftShoulderEntity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.releaseLeftShoulderEntity(this.self());
     }
 
     public org.bukkit.entity.Entity releaseRightShoulderEntity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.releaseRightShoulderEntity(this.self());
     }
 
-    public void setHurtDirection(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setHurtDirection(float hurtDirection) {
+        PaperHumanEntities.setHurtDirection(this.self(), hurtDirection);
     }
 }
