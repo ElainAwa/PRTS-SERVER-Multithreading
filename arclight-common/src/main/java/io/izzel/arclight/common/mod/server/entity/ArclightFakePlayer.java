@@ -1028,12 +1028,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public int getProtocolVersion() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getProtocolVersion(this);
     }
 
     @Override
     public java.net.InetSocketAddress getVirtualHost() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getVirtualHost(this);
     }
 
     @Override

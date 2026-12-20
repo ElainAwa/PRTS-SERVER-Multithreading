@@ -41,7 +41,22 @@ public abstract class ServerHandshakePacketListenerImplMixin {
     @Inject(method = "handleIntention", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/handshake/ClientIntentionPacket;intention()Lnet/minecraft/network/protocol/handshake/ClientIntent;"))
     private void arclight$setHostName(ClientIntentionPacket packet, CallbackInfo ci) {
         // TODO
-        ((ConnectionBridge) this.connection).bridge$setHostname(packet.hostName() + ":" + packet.port());
+        ConnectionBridge bridge = (ConnectionBridge) this.connection;
+        bridge.bridge$setHostname(packet.hostName() + ":" + packet.port());
+        bridge.bridge$setProtocolVersion(packet.protocolVersion());
+        bridge.bridge$setVirtualHost(virtualHost(packet.hostName(), packet.port()));
+    }
+
+    private static java.net.InetSocketAddress virtualHost(String host, int port) {
+        int length = host.length();
+        int marker = host.indexOf('\0');
+        if (marker >= 0) {
+            length = marker;
+        }
+        if (length > 0 && host.charAt(length - 1) == '.') {
+            length--;
+        }
+        return java.net.InetSocketAddress.createUnresolved(host.substring(0, length), port);
     }
 
     @Inject(method = "beginLogin", cancellable = true, at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/network/Connection;setupOutboundProtocol(Lnet/minecraft/network/ProtocolInfo;)V"))

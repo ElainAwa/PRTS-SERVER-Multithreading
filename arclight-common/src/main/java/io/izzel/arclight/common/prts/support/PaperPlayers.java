@@ -477,6 +477,22 @@ public final class PaperPlayers {
         return null;
     }
 
+    public static int getProtocolVersion(CraftPlayer player) {
+        if (player.getHandle().connection == null) {
+            return -1;
+        }
+        return ((io.izzel.arclight.common.bridge.core.network.ConnectionBridge)
+            player.getHandle().connection.connection).bridge$getProtocolVersion();
+    }
+
+    public static java.net.InetSocketAddress getVirtualHost(CraftPlayer player) {
+        if (player.getHandle().connection == null) {
+            return null;
+        }
+        return ((io.izzel.arclight.common.bridge.core.network.ConnectionBridge)
+            player.getHandle().connection.connection).bridge$getVirtualHost();
+    }
+
     public static String getClientBrandName(CraftPlayer player) {
         if (player.getHandle().connection == null) {
             return null;

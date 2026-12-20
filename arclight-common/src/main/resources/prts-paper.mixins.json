@@ -86,6 +86,7 @@
     "surface.PaperCraftChunkMixin",
     "surface.PaperCraftOfflinePlayerMixin",
     "surface.PaperCraftRaidMixin",
+    "surface.PaperCraftRegistryMixin",
     "surface.PaperCraftRegionAccessorMixin",
     "surface.PaperCraftServerLinks_CraftServerLinkMixin",
     "surface.PaperCraftServerLinksMixin",

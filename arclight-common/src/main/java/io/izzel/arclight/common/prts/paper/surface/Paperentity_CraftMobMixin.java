@@ -21,7 +21,7 @@ public abstract class Paperentity_CraftMobMixin {
     }
 
     public com.destroystokyo.paper.entity.Pathfinder getPathfinder() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getPathfinder(this.self());
     }
 
     public int getPossibleExperienceReward() {

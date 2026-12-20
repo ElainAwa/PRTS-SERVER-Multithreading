@@ -25,4 +25,18 @@ public interface ConnectionBridge {
 
     default void bridge$setClientBrand(String brand) {
     }
+
+    default int bridge$getProtocolVersion() {
+        return -1;
+    }
+
+    default void bridge$setProtocolVersion(int protocolVersion) {
+    }
+
+    default java.net.InetSocketAddress bridge$getVirtualHost() {
+        return null;
+    }
+
+    default void bridge$setVirtualHost(java.net.InetSocketAddress virtualHost) {
+    }
 }

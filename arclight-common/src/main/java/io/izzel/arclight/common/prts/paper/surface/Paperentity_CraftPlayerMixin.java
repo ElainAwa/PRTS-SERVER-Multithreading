@@ -72,6 +72,14 @@ public abstract class Paperentity_CraftPlayerMixin {
         return PaperPlayers.getExperiencePointsNeededForNextLevel(this.self());
     }
 
+    public int getProtocolVersion() {
+        return PaperPlayers.getProtocolVersion(this.self());
+    }
+
+    public java.net.InetSocketAddress getVirtualHost() {
+        return PaperPlayers.getVirtualHost(this.self());
+    }
+
     public java.net.InetSocketAddress getHAProxyAddress() {
         return PaperPlayers.getHAProxyAddress(this.self());
     }

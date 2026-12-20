@@ -86,6 +86,10 @@ public final class PaperMobs {
         mob.setSeed(seed);
     }
 
+    public static com.destroystokyo.paper.entity.Pathfinder getPathfinder(CraftMob mob) {
+        return PaperPathfinders.get(mob);
+    }
+
     private static Mob handle(CraftMob mob) {
         return (Mob) mob.getHandle();
     }

@@ -3,16 +3,24 @@ package io.izzel.arclight.common.prts.support;
 
 import com.google.common.base.Preconditions;
 import io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge;
+import io.izzel.arclight.common.bridge.core.world.level.ExplosionBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.papermc.paper.math.Position;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
+import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists;
+import net.minecraft.world.level.biome.TheEndBiomeSource;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -24,6 +32,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Raid;
+import org.bukkit.World;
 import org.bukkit.block.Biome;
 import org.bukkit.craftbukkit.v.CraftFluidCollisionMode;
 import org.bukkit.craftbukkit.v.CraftParticle;
@@ -65,17 +74,34 @@ public final class PaperWorlds {
             boolean setFire,
             boolean breakBlocks
     ) {
+        return createExplosion(world, source, location, power, setFire, breakBlocks, false);
+    }
+
+    public static boolean createExplosion(
+            CraftWorld world,
+            Entity source,
+            Location location,
+            float power,
+            boolean setFire,
+            boolean breakBlocks,
+            boolean excludeSourceFromDamage
+    ) {
         Preconditions.checkArgument(location != null, "Location is null");
         Preconditions.checkArgument(world.equals(location.getWorld()), "Location not in world");
-        return world.createExplosion(
-            location.getX(),
-            location.getY(),
-            location.getZ(),
-            power,
-            setFire,
-            breakBlocks,
-            source
-        );
+        ExplosionBridge.PAPER_EXCLUDE_SOURCE.set(excludeSourceFromDamage);
+        try {
+            return world.createExplosion(
+                location.getX(),
+                location.getY(),
+                location.getZ(),
+                power,
+                setFire,
+                breakBlocks,
+                source
+            );
+        } finally {
+            ExplosionBridge.PAPER_EXCLUDE_SOURCE.remove();
+        }
     }
 
     public static Location findLightningRod(CraftWorld world, Location location) {
@@ -340,5 +366,59 @@ public final class PaperWorlds {
                 return possibleBiomes;
             }
         };
+    }
+
+    public static BiomeProvider vanillaBiomeProvider(WorldInfo worldInfo) {
+        MinecraftServer server = ((org.bukkit.craftbukkit.v.CraftServer) org.bukkit.Bukkit.getServer()).getServer();
+        net.minecraft.core.RegistryAccess registries = server.registryAccess();
+        World.Environment environment = worldInfo.getEnvironment();
+        BiomeSource biomeSource;
+        RandomState randomState;
+        if (environment == World.Environment.NETHER) {
+            biomeSource = MultiNoiseBiomeSource.createFromPreset(
+                registries.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
+                    .getOrThrow(MultiNoiseBiomeSourceParameterLists.NETHER)
+            );
+            randomState = randomState(registries, NoiseGeneratorSettings.NETHER, worldInfo.getSeed());
+        } else if (environment == World.Environment.THE_END) {
+            biomeSource = TheEndBiomeSource.create(registries.lookupOrThrow(Registries.BIOME));
+            randomState = randomState(registries, NoiseGeneratorSettings.END, worldInfo.getSeed());
+        } else {
+            biomeSource = MultiNoiseBiomeSource.createFromPreset(
+                registries.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
+                    .getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD)
+            );
+            randomState = randomState(registries, NoiseGeneratorSettings.OVERWORLD, worldInfo.getSeed());
+        }
+        var sampler = randomState.sampler();
+        List<Biome> possible = new ArrayList<>();
+        for (var holder : biomeSource.possibleBiomes()) {
+            possible.add(CraftBiome.minecraftHolderToBukkit(holder));
+        }
+        List<Biome> possibleBiomes = List.copyOf(possible);
+        BiomeSource source = biomeSource;
+        return new BiomeProvider() {
+            @Override
+            public Biome getBiome(WorldInfo info, int x, int y, int z) {
+                return CraftBiome.minecraftHolderToBukkit(source.getNoiseBiome(x >> 2, y >> 2, z >> 2, sampler));
+            }
+
+            @Override
+            public List<Biome> getBiomes(WorldInfo info) {
+                return possibleBiomes;
+            }
+        };
+    }
+
+    private static RandomState randomState(
+            net.minecraft.core.RegistryAccess registries,
+            net.minecraft.resources.ResourceKey<NoiseGeneratorSettings> settings,
+            long seed
+    ) {
+        return RandomState.create(
+            registries.registryOrThrow(Registries.NOISE_SETTINGS).getOrThrow(settings),
+            registries.lookupOrThrow(Registries.NOISE),
+            seed
+        );
     }
 }

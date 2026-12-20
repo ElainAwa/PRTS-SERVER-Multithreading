@@ -31,6 +31,10 @@ public final class PaperGameProfile implements PlayerProfile {
         this.bukkit = profile;
     }
 
+    public PaperGameProfile(java.util.UUID uniqueId, String name) {
+        this(new CraftPlayerProfile(uniqueId, name));
+    }
+
     @Override
     public String getName() {
         return this.bukkit.getName();

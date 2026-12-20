@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.world.entity.npc;
 
+import io.izzel.arclight.common.bridge.core.world.entity.npc.AbstractVillagerBridge;
 import io.izzel.arclight.common.bridge.core.world.item.trading.MerchantBridge;
 import io.izzel.arclight.common.bridge.core.world.IInventoryBridge;
 import io.izzel.arclight.common.bridge.core.world.item.trading.MerchantOfferBridge;
@@ -27,9 +28,16 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(net.minecraft.world.entity.npc.AbstractVillager.class)
-public abstract class AbstractVillagerMixin extends PathfinderMobMixin implements MerchantBridge {
+public abstract class AbstractVillagerMixin extends PathfinderMobMixin
+    implements MerchantBridge, AbstractVillagerBridge {
 
     @Shadow @Final private SimpleContainer inventory;
+
+    @Shadow
+    protected MerchantOffers offers;
+
+    @Shadow
+    protected abstract void updateTrades();
 
     @Shadow
     protected abstract void addOffersFromItemListings(
@@ -48,6 +56,12 @@ public abstract class AbstractVillagerMixin extends PathfinderMobMixin implement
     @Override
     public CraftMerchant bridge$getCraftMerchant() {
         return (craftMerchant == null) ? craftMerchant = new CraftAbstractVillager(((CraftServer) Bukkit.getServer()), (net.minecraft.world.entity.npc.AbstractVillager) (Object) this) : craftMerchant;
+    }
+
+    @Override
+    public void bridge$resetOffers() {
+        this.offers = new MerchantOffers();
+        this.updateTrades();
     }
 
     @Redirect(method = "addOffersFromItemListings", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/trading/MerchantOffers;add(Ljava/lang/Object;)Z"))

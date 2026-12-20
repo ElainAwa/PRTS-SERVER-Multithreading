@@ -76,7 +76,7 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
     }
 
     public io.papermc.paper.registry.tag.Tag getTag(io.papermc.paper.registry.tag.TagKey arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getTag(arg0);
     }
 
     public java.lang.String getTimingsServerName() {

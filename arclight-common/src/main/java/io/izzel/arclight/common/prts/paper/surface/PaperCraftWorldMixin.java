@@ -26,7 +26,7 @@ public abstract class PaperCraftWorldMixin {
             boolean arg4,
             boolean arg5
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.createExplosion(this.self(), arg0, arg1, arg2, arg3, arg4, arg5);
     }
 
     public org.bukkit.Location findLightningRod(org.bukkit.Location arg0) {

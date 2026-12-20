@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
 import io.izzel.arclight.common.prts.support.PaperEntities;
+import io.izzel.arclight.common.prts.support.PaperMinecarts;
 
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -37,7 +38,7 @@ public class ArclightModMinecart extends CraftMinecart {
 
     @Override
     public org.bukkit.Material getMinecartMaterial() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMinecarts.getMinecartMaterial(this);
     }
 
     @Override

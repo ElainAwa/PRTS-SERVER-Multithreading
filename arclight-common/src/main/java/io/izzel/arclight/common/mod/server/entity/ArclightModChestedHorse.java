@@ -172,7 +172,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public com.destroystokyo.paper.entity.Pathfinder getPathfinder() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getPathfinder(this);
     }
 
     @Override

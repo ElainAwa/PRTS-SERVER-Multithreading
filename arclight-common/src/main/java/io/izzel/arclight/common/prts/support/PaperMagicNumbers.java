@@ -171,6 +171,11 @@ public final class PaperMagicNumbers {
         return null;
     }
 
+    public static io.papermc.paper.registry.tag.Tag getTag(io.papermc.paper.registry.tag.TagKey tag) {
+        var registry = io.papermc.paper.registry.RegistryAccess.registryAccess().getRegistry(tag.registryKey());
+        return registry.getTag(tag);
+    }
+
     public static String getStatisticCriteriaKey(Statistic statistic) {
         if (statistic.getType() != Statistic.Type.UNTYPED) {
             return "minecraft.custom:minecraft." + statistic.getKey().getKey();

@@ -48,7 +48,9 @@ import org.bukkit.potion.PotionEffect;
 import org.bukkit.util.Vector;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -73,6 +75,14 @@ public final class PaperSimpleApis {
             return null;
         }
         return "data:image/png;base64," + new String(Base64.getEncoder().encode(cache.value), StandardCharsets.UTF_8);
+    }
+
+    public static byte[] serializePersistentBytes(CraftPersistentDataContainer container) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (DataOutputStream data = new DataOutputStream(output)) {
+            NbtIo.write(container.toTagCompound(), data);
+        }
+        return output.toByteArray();
     }
 
     public static void readPersistentBytes(CraftPersistentDataContainer container, byte[] bytes, boolean clear)
