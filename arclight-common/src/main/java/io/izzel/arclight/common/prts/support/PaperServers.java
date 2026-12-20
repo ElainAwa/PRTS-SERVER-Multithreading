@@ -6,6 +6,7 @@ import com.google.common.base.Preconditions;
 import com.mojang.authlib.GameProfile;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import io.izzel.arclight.common.bridge.core.server.dedicated.DedicatedServerBridge;
+import com.destroystokyo.paper.entity.ai.MobGoals;
 import io.papermc.paper.ban.BanListType;
 import io.papermc.paper.math.Position;
 import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
@@ -51,6 +52,7 @@ public final class PaperServers {
     private static final String DEFAULT_PERMISSION_MESSAGE =
         "I'm sorry, but you do not have permission to perform this command. "
             + "Please contact the server administrators if you believe that this is in error.";
+    private static final MobGoals MOB_GOALS = new PaperMobGoals();
 
     private PaperServers() {
     }
@@ -252,6 +254,10 @@ public final class PaperServers {
     public static boolean isOwnedByCurrentRegion(Entity entity) {
         Preconditions.checkArgument(entity != null, "entity cannot be null");
         return isOwnedByCurrentRegion();
+    }
+
+    public static MobGoals mobGoals() {
+        return MOB_GOALS;
     }
 
     public static boolean reloadCommandAliases(CraftServer server) {

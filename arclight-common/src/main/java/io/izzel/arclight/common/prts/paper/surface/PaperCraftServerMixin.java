@@ -59,7 +59,7 @@ public abstract class PaperCraftServerMixin {
     }
 
     public com.destroystokyo.paper.entity.ai.MobGoals getMobGoals() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.mobGoals();
     }
 
     public org.bukkit.OfflinePlayer getOfflinePlayerIfCached(java.lang.String arg0) {
