@@ -215,8 +215,9 @@ public final class PaperMagicNumbers {
     public static int nextEntityId() {
         try {
             if (nextEntityId == null) {
-                // Mixin-added static methods are not visible to javac, so the remapped counter is reached by name.
-                nextEntityId = net.minecraft.world.entity.Entity.class.getMethod("arclight$nextEntityId");
+                // Mixin-added static methods are not visible to javac, and a merged static method stays private.
+                nextEntityId = net.minecraft.world.entity.Entity.class.getDeclaredMethod("arclight$nextEntityId");
+                nextEntityId.setAccessible(true);
             }
             return (Integer) nextEntityId.invoke(null);
         } catch (ReflectiveOperationException ex) {

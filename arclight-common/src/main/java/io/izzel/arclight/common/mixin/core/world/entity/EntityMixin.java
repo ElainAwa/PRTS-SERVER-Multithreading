@@ -1264,8 +1264,9 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         this.setRot(yaw, pitch);
     }
 
+    // Mixin rejects a non-private static method merged onto the target class.
     @Unique
-    public static int arclight$nextEntityId() {
+    private static int arclight$nextEntityId() {
         return ENTITY_COUNTER.incrementAndGet();
     }
 
