@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.entity.projectile;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.projectile.AbstractArrowBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.player.InventoryBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.mixin.Decorate;
@@ -27,7 +28,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(net.minecraft.world.entity.projectile.AbstractArrow.class)
-public abstract class AbstractArrowMixin extends ProjectileMixin {
+public abstract class AbstractArrowMixin extends ProjectileMixin implements AbstractArrowBridge {
 
     // @formatter:off
     @Shadow public boolean inGround;
@@ -36,7 +37,24 @@ public abstract class AbstractArrowMixin extends ProjectileMixin {
     @Shadow public net.minecraft.world.entity.projectile.AbstractArrow.Pickup pickup;
     @Shadow protected abstract ItemStack getPickupItem();
     @Shadow public ItemStack pickupItemStack;
+    @Shadow private int life;
+    @Shadow private net.minecraft.sounds.SoundEvent soundEvent;
     // @formatter:on
+
+    @Override
+    public int bridge$getLife() {
+        return this.life;
+    }
+
+    @Override
+    public void bridge$setLife(int life) {
+        this.life = life;
+    }
+
+    @Override
+    public net.minecraft.sounds.SoundEvent bridge$getSoundEvent() {
+        return this.soundEvent;
+    }
 
     @Decorate(method = "onHitEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;igniteForSeconds(F)V"))
     private void arclight$fireShot(Entity entity, float seconds) throws Throwable {
