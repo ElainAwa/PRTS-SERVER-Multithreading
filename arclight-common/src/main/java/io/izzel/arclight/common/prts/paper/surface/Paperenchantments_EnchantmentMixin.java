@@ -1,72 +1,82 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperEnchantments;
+import org.bukkit.enchantments.Enchantment;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.enchantments.Enchantment.class, remap = false)
 public abstract class Paperenchantments_EnchantmentMixin {
 
+    private Enchantment self() {
+        return (Enchantment) (Object) this;
+    }
+
     public net.kyori.adventure.text.Component description() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.description(this.self());
     }
 
     public net.kyori.adventure.text.Component displayName(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.displayName(this.self(), arg0);
     }
 
     public java.util.Set getActiveSlotGroups() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getActiveSlotGroups(this.self());
     }
 
     public int getAnvilCost() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getAnvilCost(this.self());
     }
 
     public float getDamageIncrease(int arg0, org.bukkit.entity.EntityCategory arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        throw new UnsupportedOperationException(
+            "Enchantments are based on complex effect maps since 1.21, cannot compute a simple damage increase"
+        );
     }
 
     public float getDamageIncrease(int arg0, org.bukkit.entity.EntityType arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        throw new UnsupportedOperationException(
+            "Enchantments are based on complex effect maps since 1.21, cannot compute a simple damage increase"
+        );
     }
 
     public io.papermc.paper.registry.set.RegistryKeySet getExclusiveWith() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getExclusiveWith(this.self());
     }
 
     public int getMaxModifiedCost(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getMaxModifiedCost(this.self(), arg0);
     }
 
     public int getMinModifiedCost(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getMinModifiedCost(this.self(), arg0);
     }
 
     public io.papermc.paper.registry.set.RegistryKeySet getPrimaryItems() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getPrimaryItems(this.self());
     }
 
     public io.papermc.paper.enchantments.EnchantmentRarity getRarity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        throw new UnsupportedOperationException("Enchantments don't have a rarity anymore in 1.20.5+.");
     }
 
     public io.papermc.paper.registry.set.RegistryKeySet getSupportedItems() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getSupportedItems(this.self());
     }
 
     public int getWeight() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.getWeight(this.self());
     }
 
     public boolean isDiscoverable() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.isDiscoverable(this.self());
     }
 
     public boolean isTradeable() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.isTradeable(this.self());
     }
 
     public java.lang.String translationKey() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEnchantments.translationKey(this.self());
     }
 }
