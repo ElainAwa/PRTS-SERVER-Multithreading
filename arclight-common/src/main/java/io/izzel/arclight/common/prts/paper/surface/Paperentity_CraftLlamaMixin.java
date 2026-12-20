@@ -1,32 +1,39 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperLlamas;
+import org.bukkit.craftbukkit.v.entity.CraftLlama;
+import org.bukkit.entity.Llama;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftLlama.class, remap = false)
 public abstract class Paperentity_CraftLlamaMixin {
 
-    public org.bukkit.entity.Llama getCaravanHead() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftLlama self() {
+        return (CraftLlama) (Object) this;
     }
 
-    public org.bukkit.entity.Llama getCaravanTail() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public Llama getCaravanHead() {
+        return PaperLlamas.getCaravanHead(this.self());
+    }
+
+    public Llama getCaravanTail() {
+        return PaperLlamas.getCaravanTail(this.self());
     }
 
     public boolean hasCaravanTail() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLlamas.hasCaravanTail(this.self());
     }
 
     public boolean inCaravan() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLlamas.inCaravan(this.self());
     }
 
-    public void joinCaravan(org.bukkit.entity.Llama arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void joinCaravan(Llama arg0) {
+        PaperLlamas.joinCaravan(this.self(), arg0);
     }
 
     public void leaveCaravan() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLlamas.leaveCaravan(this.self());
     }
 }
