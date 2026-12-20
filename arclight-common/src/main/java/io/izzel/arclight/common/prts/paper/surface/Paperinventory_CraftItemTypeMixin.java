@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperSimpleApis;
+import org.bukkit.craftbukkit.v.inventory.CraftItemType;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.inventory.CraftItemType.class, remap = false)
 public abstract class Paperinventory_CraftItemTypeMixin {
 
+    private CraftItemType<?> self() {
+        return (CraftItemType<?>) (Object) this;
+    }
+
     public com.google.common.collect.Multimap getDefaultAttributeModifiers() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperSimpleApis.defaultAttributes(this.self());
     }
 
     public org.bukkit.inventory.ItemRarity getItemRarity() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperSimpleApis.itemRarity(this.self());
     }
 }

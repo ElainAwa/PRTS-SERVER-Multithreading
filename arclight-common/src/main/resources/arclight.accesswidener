@@ -28,6 +28,7 @@ accessible class net/minecraft/server/MinecraftServer$ReloadableResources
 accessible class net/minecraft/world/level/block/ComposterBlock$EmptyContainer
 accessible class net/minecraft/world/entity/monster/SpellcasterIllager$IllagerSpell
 mutable field net/minecraft/world/level/block/entity/BeehiveBlockEntity stored Ljava/util/List;
+accessible field net/minecraft/world/level/block/entity/BeehiveBlockEntity stored Ljava/util/List;
 accessible class net/minecraft/server/dedicated/DedicatedServerProperties$WorldDimensionData
 # Arclight 1.21
 accessible field net/minecraft/core/component/DataComponentPatch map Lit/unimi/dsi/fastutil/objects/Reference2ObjectMap;
@@ -302,9 +303,11 @@ accessible method net/minecraft/world/entity/monster/Shulker setRawPeekAmount (I
 accessible method net/minecraft/world/entity/monster/Shulker setAttachFace (Lnet/minecraft/core/Direction;)V
 accessible field net/minecraft/world/level/block/entity/BedBlockEntity color Lnet/minecraft/world/item/DyeColor;
 accessible field net/minecraft/world/level/block/entity/BaseContainerBlockEntity name Lnet/minecraft/network/chat/Component;
+accessible field net/minecraft/world/level/block/entity/BannerBlockEntity name Lnet/minecraft/network/chat/Component;
 accessible field net/minecraft/world/level/block/entity/BaseContainerBlockEntity lockKey Lnet/minecraft/world/LockCode;
 accessible class net/minecraft/server/network/ServerGamePacketListenerImpl$EntityInteraction
 accessible field net/minecraft/world/entity/ExperienceOrb value I
+accessible method net/minecraft/world/entity/Mob getEquipmentDropChance (Lnet/minecraft/world/entity/EquipmentSlot;)F
 accessible field net/minecraft/world/entity/monster/hoglin/Hoglin cannotBeHunted Z
 accessible field net/minecraft/world/entity/monster/hoglin/Hoglin timeInOverworld I
 accessible method net/minecraft/world/entity/monster/hoglin/Hoglin isImmuneToZombification ()Z

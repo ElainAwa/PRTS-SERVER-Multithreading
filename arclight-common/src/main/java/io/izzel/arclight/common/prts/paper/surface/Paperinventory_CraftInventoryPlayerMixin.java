@@ -7,10 +7,10 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class Paperinventory_CraftInventoryPlayerMixin {
 
     public float getDropChance(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return 1.0F;
     }
 
     public void setDropChance(org.bukkit.inventory.EquipmentSlot arg0, float arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        throw new UnsupportedOperationException("Cannot set drop chance for PlayerInventory");
     }
 }
