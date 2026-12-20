@@ -35,6 +35,11 @@ public final class OwnerHostEventDispatch {
         hostThread = thread;
     }
 
+    /** Returns true once the primary tick thread is bound and ready to relay worker Bukkit events. */
+    public static boolean hasBoundHostThread() {
+        return hostThread != null;
+    }
+
     static boolean isPrimaryHostThread() {
         Thread host = hostThread;
         return host != null && Thread.currentThread() == host;

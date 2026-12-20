@@ -125,6 +125,20 @@ public abstract class LevelChunkMixin extends ChunkAccessMixin implements LevelC
         if (server == null) {
             return;
         }
+        if (this.level instanceof ServerLevel
+            && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                .deferChunkLifecycleIfInWave(this::loadCallback)) {
+            return;
+        }
+        if (this.level instanceof ServerLevel serverLevel
+            && !io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()) {
+            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.runOnHostWithLevel(
+                serverLevel, () -> {
+                    this.loadCallback();
+                    return null;
+                });
+            return;
+        }
         org.bukkit.World world = ((io.izzel.arclight.common.bridge.inject.InjectLevelBridge) this.level).bridge$getWorldOrNull();
         if (!ChunkHookCompat.runChunkEventHook(world, "load", () -> this.arclight$loadChunkEvents(world))) {
             return;
@@ -156,8 +170,21 @@ public abstract class LevelChunkMixin extends ChunkAccessMixin implements LevelC
     }
 
     public void unloadCallback() {
+        if (this.level instanceof ServerLevel sl) {
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime
+                .evictChunk(sl, ((LevelChunk) (Object) this).getPos().toLong());
+        }
         org.bukkit.Server server = Bukkit.getServer();
         if (server == null) {
+            return;
+        }
+        if (this.level instanceof ServerLevel serverLevel
+            && !io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()) {
+            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.runOnHostWithLevel(
+                serverLevel, () -> {
+                    this.unloadCallback();
+                    return null;
+                });
             return;
         }
         org.bukkit.World world = ((io.izzel.arclight.common.bridge.inject.InjectLevelBridge) this.level).bridge$getWorldOrNull();

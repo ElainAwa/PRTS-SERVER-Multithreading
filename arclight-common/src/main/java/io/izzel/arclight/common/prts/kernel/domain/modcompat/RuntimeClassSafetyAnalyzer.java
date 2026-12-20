@@ -1,0 +1,493 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.modcompat;
+
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+import java.io.InputStream;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Read-only runtime ASM bytecode safety prover cached per class via ClassValue. Walks each
+ * third-party class hierarchy up to core Minecraft classes (plus depth-1 static helper callees)
+ * to distinguish stateless-local classes from stateful or host-only mod classes without mutating
+ * bytecode or maintaining per-mod hardcoded lists. */
+public final class RuntimeClassSafetyAnalyzer {
+
+    /** Proven static-state safety classification for one third-party class. */
+    public enum SafetyTier {
+        /** No non-clinit static writes, no non-concurrent static collection mutations, and no
+         * hazardous I/O, threading, reflection, or synchronous Bukkit calls. */
+        LOCAL_STATELESS,
+        /** Mutates static fields/collections or bytecode could not be inspected; requires lane
+         * serialization (L1_LANE) for entities/BEs and stays conservative for vanilla AI. */
+        MOD_STATEFUL,
+        /** Performs hazardous host-only I/O, threading, reflective field writes, or Bukkit calls. */
+        UNSAFE_HOST
+    }
+
+    /** Cached analysis result for one loaded class. */
+    public record Profile(SafetyTier tier, boolean writesStatic, boolean mutatesStaticCollection,
+                          boolean hazardous, boolean bytecodeMissing) {
+        public boolean isStatelessLocal() {
+            return tier == SafetyTier.LOCAL_STATELESS;
+        }
+    }
+
+    /** Snapshot of runtime class-analysis counters for diagnostics. */
+    public record Stats(int analyzedClasses, int statelessClasses, int statefulClasses, int unsafeClasses) {
+    }
+
+    private static final int ASM_API = Opcodes.ASM9;
+    private static final int MAX_SUPER_DEPTH = 16;
+    private static final int MAX_STATIC_CALLEES_PER_CLASS = 24;
+
+    private record MethodRef(String owner, String name, String desc) {
+    }
+
+    private record MethodEffect(boolean writesStatic, boolean mutatesStaticCol, boolean hazardous) {
+        static final MethodEffect CLEAN = new MethodEffect(false, false, false);
+    }
+
+    private static final Set<String> COLLECTION_MUTATORS = Set.of(
+        "put", "putIfAbsent", "putAll", "remove", "clear", "add", "addAll",
+        "set", "offer", "poll", "push", "pop", "compute", "computeIfAbsent", "merge", "replace");
+
+    private static final Set<String> NON_CONCURRENT_COLLECTION_OWNERS = Set.of(
+        "java/util/Map", "java/util/HashMap", "java/util/LinkedHashMap", "java/util/TreeMap",
+        "java/util/IdentityHashMap", "java/util/WeakHashMap", "java/util/EnumMap",
+        "java/util/List", "java/util/ArrayList", "java/util/LinkedList",
+        "java/util/Set", "java/util/HashSet", "java/util/LinkedHashSet", "java/util/TreeSet",
+        "java/util/Collection", "java/util/Queue", "java/util/Deque", "java/util/ArrayDeque",
+        "it/unimi/dsi/fastutil/longs/Long2ObjectMap", "it/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap",
+        "it/unimi/dsi/fastutil/longs/Long2IntMap", "it/unimi/dsi/fastutil/longs/Long2IntOpenHashMap",
+        "it/unimi/dsi/fastutil/longs/LongOpenHashSet", "it/unimi/dsi/fastutil/longs/LongSet",
+        "it/unimi/dsi/fastutil/ints/Int2ObjectMap", "it/unimi/dsi/fastutil/ints/Int2ObjectOpenHashMap",
+        "it/unimi/dsi/fastutil/objects/Object2IntOpenHashMap",
+        "it/unimi/dsi/fastutil/objects/Object2ObjectOpenHashMap",
+        "it/unimi/dsi/fastutil/objects/ObjectOpenHashSet");
+
+    private static final AtomicInteger ANALYZED_COUNT = new AtomicInteger();
+    private static final AtomicInteger STATELESS_COUNT = new AtomicInteger();
+    private static final AtomicInteger STATEFUL_COUNT = new AtomicInteger();
+    private static final AtomicInteger UNSAFE_COUNT = new AtomicInteger();
+
+    private static final ConcurrentHashMap<String, SingleClassScan> CALLEE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, java.util.Map<String, MethodEffect>> CALLEE_METHOD_CACHE =
+        new ConcurrentHashMap<>();
+
+    private static final ClassValue<Profile> PROFILE_CACHE = new ClassValue<>() {
+        @Override
+        protected Profile computeValue(Class<?> type) {
+            return computeProfile(type);
+        }
+    };
+
+    private RuntimeClassSafetyAnalyzer() {
+    }
+
+    /** Returns the cached static-safety profile for {@code type}. */
+    public static Profile analyze(Class<?> type) {
+        if (type == null || isTrustedCoreClassName(type.getName())) {
+            return new Profile(SafetyTier.LOCAL_STATELESS, false, false, false, false);
+        }
+        return PROFILE_CACHE.get(type);
+    }
+
+    /** Returns true iff {@code type} is proven free of mutable static state and hazardous calls. */
+    public static boolean isStatelessLocal(Class<?> type) {
+        return analyze(type).isStatelessLocal();
+    }
+
+    /** Returns diagnostic counters for runtime class safety analysis. */
+    public static Stats stats() {
+        return new Stats(
+            ANALYZED_COUNT.get(),
+            STATELESS_COUNT.get(),
+            STATEFUL_COUNT.get(),
+            UNSAFE_COUNT.get());
+    }
+
+    private static Profile computeProfile(Class<?> type) {
+        boolean writesStatic = false;
+        boolean mutatesCol = false;
+        boolean hazardous = false;
+        boolean missing = false;
+        Set<MethodRef> externalStaticCallees = null;
+
+        Class<?> cur = type;
+        int depth = 0;
+        while (cur != null && cur != Object.class && depth < MAX_SUPER_DEPTH) {
+            String name = cur.getName();
+            if (isTrustedCoreClassName(name)) {
+                break;
+            }
+            SingleClassScan scan = scanLoadedClass(cur);
+            if (scan == null) {
+                missing = true;
+            } else {
+                writesStatic |= scan.writesStatic;
+                mutatesCol |= scan.mutatesStaticCol;
+                hazardous |= scan.hazardous;
+                if (!scan.externalStaticCallees.isEmpty()) {
+                    if (externalStaticCallees == null) {
+                        externalStaticCallees = new HashSet<>(4);
+                    }
+                    externalStaticCallees.addAll(scan.externalStaticCallees);
+                }
+            }
+            cur = cur.getSuperclass();
+            depth++;
+        }
+
+        // Depth-1 method-level interprocedural check on third-party static helper calls so unrelated
+        // init/registration methods on a helper class do not cause false MOD_STATEFUL demotions.
+        if (!hazardous && !writesStatic && !mutatesCol && !missing && externalStaticCallees != null) {
+            ClassLoader loader = type.getClassLoader();
+            int checked = 0;
+            for (MethodRef callee : externalStaticCallees) {
+                if (checked >= MAX_STATIC_CALLEES_PER_CLASS) {
+                    writesStatic = true;
+                    break;
+                }
+                checked++;
+                MethodEffect eff = inspectCalleeMethod(loader, callee);
+                if (eff == null) {
+                    missing = true;
+                } else {
+                    writesStatic |= eff.writesStatic;
+                    mutatesCol |= eff.mutatesStaticCol;
+                    hazardous |= eff.hazardous;
+                }
+                if (hazardous) {
+                    break;
+                }
+            }
+        }
+
+        SafetyTier tier;
+        if (hazardous) {
+            tier = SafetyTier.UNSAFE_HOST;
+            UNSAFE_COUNT.incrementAndGet();
+        } else if (writesStatic || mutatesCol || missing) {
+            tier = SafetyTier.MOD_STATEFUL;
+            STATEFUL_COUNT.incrementAndGet();
+        } else {
+            tier = SafetyTier.LOCAL_STATELESS;
+            STATELESS_COUNT.incrementAndGet();
+        }
+        ANALYZED_COUNT.incrementAndGet();
+        return new Profile(tier, writesStatic, mutatesCol, hazardous, missing);
+    }
+
+    private static SingleClassScan scanLoadedClass(Class<?> type) {
+        ClassLoader cl = type.getClassLoader();
+        String internalName = type.getName().replace('.', '/');
+        return scanByInternalName(cl, internalName);
+    }
+
+    private static SingleClassScan scanByInternalName(ClassLoader loader, String internalName) {
+        if (internalName == null || internalName.isEmpty()) {
+            return null;
+        }
+        if (isTrustedCoreInternalName(internalName)) {
+            return SingleClassScan.CLEAN;
+        }
+        SingleClassScan cached = CALLEE_CACHE.get(internalName);
+        if (cached != null) {
+            return cached == SingleClassScan.MISSING ? null : cached;
+        }
+        byte[] bytes = readClassBytes(loader, internalName);
+        if (bytes == null) {
+            CALLEE_CACHE.put(internalName, SingleClassScan.MISSING);
+            return null;
+        }
+        SingleClassScan scanned = scanBytes(bytes, internalName);
+        CALLEE_CACHE.put(internalName, scanned == null ? SingleClassScan.MISSING : scanned);
+        return scanned;
+    }
+
+    private static MethodEffect inspectCalleeMethod(ClassLoader loader, MethodRef ref) {
+        if (ref == null || ref.owner() == null || ref.owner().isEmpty()) {
+            return null;
+        }
+        if (isTrustedCoreInternalName(ref.owner())) {
+            return MethodEffect.CLEAN;
+        }
+        java.util.Map<String, MethodEffect> methods = CALLEE_METHOD_CACHE.get(ref.owner());
+        if (methods == null) {
+            byte[] bytes = readClassBytes(loader, ref.owner());
+            if (bytes == null) {
+                CALLEE_METHOD_CACHE.put(ref.owner(), java.util.Map.of());
+                return null;
+            }
+            methods = scanClassMethods(bytes);
+            CALLEE_METHOD_CACHE.put(ref.owner(), methods == null ? java.util.Map.of() : methods);
+        }
+        if (methods == null || methods.isEmpty()) {
+            return null;
+        }
+        MethodEffect eff = methods.get(ref.name() + ref.desc());
+        if (eff != null) {
+            return eff;
+        }
+        // Inherited static method or interface default: conservatively aggregate class scan.
+        SingleClassScan fallback = scanByInternalName(loader, ref.owner());
+        if (fallback == null) {
+            return null;
+        }
+        return new MethodEffect(fallback.writesStatic, fallback.mutatesStaticCol, fallback.hazardous);
+    }
+
+    private static java.util.Map<String, MethodEffect> scanClassMethods(byte[] bytes) {
+        try {
+            ClassReader reader = new ClassReader(bytes);
+            java.util.HashMap<String, MethodEffect> map = new java.util.HashMap<>();
+            reader.accept(new ClassVisitor(ASM_API) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    if ("<clinit>".equals(name)) {
+                        return null;
+                    }
+                    String key = name + descriptor;
+                    return new MethodVisitor(ASM_API) {
+                        private boolean wStatic;
+                        private boolean mCol;
+                        private boolean haz;
+                        private boolean loadedCol;
+                        private boolean loadedArr;
+
+                        @Override
+                        public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
+                            if (opcode == Opcodes.PUTSTATIC) {
+                                wStatic = true;
+                            } else if (opcode == Opcodes.GETSTATIC) {
+                                if (isNonConcurrentCollectionDescriptor(fDesc)) {
+                                    loadedCol = true;
+                                } else if (fDesc != null && fDesc.startsWith("[")) {
+                                    loadedArr = true;
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void visitInsn(int opcode) {
+                            if (loadedArr && opcode >= Opcodes.IASTORE && opcode <= Opcodes.SASTORE) {
+                                mCol = true;
+                            }
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mName,
+                                                    String mDesc, boolean isInterface) {
+                            if (isHazardousCall(owner, mName)) {
+                                haz = true;
+                            }
+                            if (loadedCol
+                                    && NON_CONCURRENT_COLLECTION_OWNERS.contains(owner)
+                                    && COLLECTION_MUTATORS.contains(mName)) {
+                                mCol = true;
+                            }
+                        }
+
+                        @Override
+                        public void visitEnd() {
+                            map.put(key, (wStatic || mCol || haz)
+                                ? new MethodEffect(wStatic, mCol, haz)
+                                : MethodEffect.CLEAN);
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            return map;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] readClassBytes(ClassLoader loader, String internalName) {
+        String res = internalName + ".class";
+        try (InputStream is = loader != null
+                ? loader.getResourceAsStream(res)
+                : ClassLoader.getSystemResourceAsStream(res)) {
+            if (is == null) {
+                return null;
+            }
+            return is.readAllBytes();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static SingleClassScan scanBytes(byte[] bytes, String selfInternalName) {
+        try {
+            ClassReader reader = new ClassReader(bytes);
+            ScannerVisitor visitor = new ScannerVisitor(selfInternalName);
+            reader.accept(visitor, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            return visitor.build();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isTrustedCoreClassName(String dotName) {
+        return dotName.startsWith("net.minecraft.")
+            || dotName.startsWith("io.izzel.arclight.")
+            || dotName.startsWith("java.")
+            || dotName.startsWith("javax.")
+            || dotName.startsWith("jdk.")
+            || dotName.startsWith("com.mojang.")
+            || dotName.startsWith("it.unimi.dsi.")
+            || dotName.startsWith("com.google.")
+            || dotName.startsWith("org.apache.")
+            || dotName.startsWith("org.slf4j.")
+            || dotName.startsWith("net.neoforged.");
+    }
+
+    private static boolean isTrustedCoreInternalName(String internal) {
+        return internal.startsWith("net/minecraft/")
+            || internal.startsWith("io/izzel/arclight/")
+            || internal.startsWith("java/")
+            || internal.startsWith("javax/")
+            || internal.startsWith("jdk/")
+            || internal.startsWith("com/mojang/")
+            || internal.startsWith("it/unimi/dsi/")
+            || internal.startsWith("com/google/")
+            || internal.startsWith("org/apache/")
+            || internal.startsWith("org/slf4j/")
+            || internal.startsWith("net/neoforged/")
+            || ModIdentityResolver.isWhitelistedSharedLibrary(null, internal.replace('/', '.'));
+    }
+
+    private static boolean isHazardousCall(String owner, String name) {
+        if (owner == null) {
+            return false;
+        }
+        if (owner.startsWith("java/nio/file/Files")
+                || owner.equals("java/io/FileOutputStream")
+                || owner.equals("java/io/FileWriter")
+                || owner.equals("java/io/RandomAccessFile")
+                || owner.startsWith("java/net/Socket")
+                || owner.startsWith("java/net/ServerSocket")
+                || owner.startsWith("java/net/http/")
+                || owner.equals("java/lang/ProcessBuilder")
+                || owner.equals("java/util/concurrent/Executors")) {
+            return true;
+        }
+        if (owner.equals("java/lang/Thread") && ("start".equals(name) || "<init>".equals(name))) {
+            return true;
+        }
+        if (owner.equals("java/lang/reflect/Field") && name != null && name.startsWith("set")) {
+            return true;
+        }
+        if (owner.equals("org/bukkit/plugin/PluginManager") && "callEvent".equals(name)) {
+            return true;
+        }
+        return owner.equals("org/bukkit/Bukkit") && "dispatchCommand".equals(name);
+    }
+
+    private static boolean isNonConcurrentCollectionDescriptor(String desc) {
+        if (desc == null || !desc.startsWith("L") || !desc.endsWith(";")) {
+            return false;
+        }
+        String internal = desc.substring(1, desc.length() - 1);
+        return NON_CONCURRENT_COLLECTION_OWNERS.contains(internal);
+    }
+
+    static final class SingleClassScan {
+        static final SingleClassScan CLEAN = new SingleClassScan(false, false, false, Set.of());
+        static final SingleClassScan MISSING = new SingleClassScan(true, false, false, Set.of());
+
+        final boolean writesStatic;
+        final boolean mutatesStaticCol;
+        final boolean hazardous;
+        final Set<MethodRef> externalStaticCallees;
+
+        SingleClassScan(boolean writesStatic, boolean mutatesStaticCol,
+                        boolean hazardous, Set<MethodRef> externalStaticCallees) {
+            this.writesStatic = writesStatic;
+            this.mutatesStaticCol = mutatesStaticCol;
+            this.hazardous = hazardous;
+            this.externalStaticCallees = externalStaticCallees;
+        }
+    }
+
+    private static final class ScannerVisitor extends ClassVisitor {
+        private final String selfInternalName;
+        private boolean writesStatic;
+        private boolean mutatesStaticCol;
+        private boolean hazardous;
+        private Set<MethodRef> externalStaticCallees;
+
+        ScannerVisitor(String selfInternalName) {
+            super(ASM_API);
+            this.selfInternalName = selfInternalName == null ? "" : selfInternalName;
+        }
+
+        @Override
+        public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                         String signature, String[] exceptions) {
+            if ("<clinit>".equals(name)) {
+                return null;
+            }
+            return new MethodVisitor(ASM_API) {
+                private boolean loadedStaticCollection;
+                private boolean loadedStaticArray;
+
+                @Override
+                public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
+                    if (opcode == Opcodes.PUTSTATIC) {
+                        writesStatic = true;
+                    } else if (opcode == Opcodes.GETSTATIC) {
+                        if (isNonConcurrentCollectionDescriptor(fDesc)) {
+                            loadedStaticCollection = true;
+                        } else if (fDesc != null && fDesc.startsWith("[")) {
+                            loadedStaticArray = true;
+                        }
+                    }
+                }
+
+                @Override
+                public void visitInsn(int opcode) {
+                    if (loadedStaticArray && opcode >= Opcodes.IASTORE && opcode <= Opcodes.SASTORE) {
+                        mutatesStaticCol = true;
+                    }
+                }
+
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String mName,
+                                            String mDesc, boolean isInterface) {
+                    if (isHazardousCall(owner, mName)) {
+                        hazardous = true;
+                    }
+                    if (loadedStaticCollection
+                            && NON_CONCURRENT_COLLECTION_OWNERS.contains(owner)
+                            && COLLECTION_MUTATORS.contains(mName)) {
+                        mutatesStaticCol = true;
+                    }
+                    if (opcode == Opcodes.INVOKESTATIC
+                            && owner != null
+                            && !owner.equals(selfInternalName)
+                            && !isTrustedCoreInternalName(owner)) {
+                        if (externalStaticCallees == null) {
+                            externalStaticCallees = new HashSet<>(4);
+                        }
+                        if (externalStaticCallees.size() <= MAX_STATIC_CALLEES_PER_CLASS) {
+                            externalStaticCallees.add(new MethodRef(owner, mName, mDesc));
+                        }
+                    }
+                }
+            };
+        }
+
+        SingleClassScan build() {
+            return new SingleClassScan(writesStatic, mutatesStaticCol, hazardous,
+                externalStaticCallees == null ? Set.of() : Set.copyOf(externalStaticCallees));
+        }
+    }
+}

@@ -38,6 +38,14 @@ public abstract class PrtsEntityWaitSiteMixin {
             original.call(x, y, z);
             return;
         }
+        if (io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active()
+            && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.active()) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
+                original.call(x, y, z);
+                return null;
+            });
+            return;
+        }
         Entity self = (Entity) (Object) this;
         PrtsWaitSites.begin(PrtsWaitSites.ENTITY_SET_POS_RAW);
         try {

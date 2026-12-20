@@ -564,6 +564,9 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
     }
 
     @Unique
+    private final java.util.ArrayList<ChunkHolder> prts$dirtyRetryScratch = new java.util.ArrayList<>(16);
+
+    @Unique
     private void prts$flushDirtyBroadcasts() {
         if (!KernelSettings.entityOrChunkParallelFast()) {
             this.prts$broadcastHolders = null;
@@ -575,7 +578,8 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
             java.util.concurrent.ConcurrentLinkedQueue<ChunkHolder> dirtyQueue = bridge.prts$dirtyBroadcastHolders();
             if (dirtyQueue != null) {
                 int limit = dirtyQueue.size();
-                java.util.ArrayList<ChunkHolder> retry = null;
+                java.util.ArrayList<ChunkHolder> retry = this.prts$dirtyRetryScratch;
+                retry.clear();
                 PrtsChunkMapAccessor mapAccessor = (PrtsChunkMapAccessor) this.chunkMap;
                 for (int i = 0; i < limit; i++) {
                     ChunkHolder h = dirtyQueue.poll();
@@ -589,24 +593,20 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                             if (lc != null) {
                                 h.broadcastChanges(lc);
                             } else if (mapAccessor.prts$visibleChunk(h.getPos().toLong()) == h) {
-                                if (retry == null) {
-                                    retry = new java.util.ArrayList<>(4);
-                                }
                                 retry.add(h);
                             }
                         }
                     }
                 }
-                if (retry != null) {
-                    for (int i = 0, n = retry.size(); i < n; i++) {
-                        ChunkHolder h = retry.get(i);
-                        if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db
-                            && db.prts$isDirtyBroadcast()
-                            && db.prts$tryRequeueDirtyBroadcast()) {
-                            dirtyQueue.add(h);
-                        }
+                for (int i = 0, n = retry.size(); i < n; i++) {
+                    ChunkHolder h = retry.get(i);
+                    if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db
+                        && db.prts$isDirtyBroadcast()
+                        && db.prts$tryRequeueDirtyBroadcast()) {
+                        dirtyQueue.add(h);
                     }
                 }
+                retry.clear();
                 return;
             }
         }

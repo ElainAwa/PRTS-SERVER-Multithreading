@@ -76,6 +76,8 @@ public final class PrtsEntityOwnershipEvents {
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                 .setPreBatch(PrtsEntityOwnershipEvents::isSoloPreListener,
                     PrtsEntityOwnershipEvents::recordFastPreBatch);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setPreDispatcher(PrtsEntityOwnershipEvents::dispatchPreAllowed);
             net.neoforged.bus.ListenerList preList = listenerListOf(EntityTickEvent.Pre.class);
             net.neoforged.bus.ListenerList postList = listenerListOf(EntityTickEvent.Post.class);
             java.util.Set<net.neoforged.bus.api.EventListener> beforePre = snapshotListeners(preList);
@@ -93,6 +95,16 @@ public final class PrtsEntityOwnershipEvents {
             subscribed = false;
         }
         bindingDiagnostic();
+    }
+
+    /** Direct Pre dispatch for region-batched entity waves: returns true when the entity tick is
+     * not canceled by any NeoForge {@link EntityTickEvent.Pre} listener. */
+    private static boolean dispatchPreAllowed(net.minecraft.world.entity.Entity entity) {
+        if (isSoloPreListener()) {
+            ENTITY_PRE.increment();
+            return true;
+        }
+        return !EventHooks.fireEntityTickPre(entity).isCanceled();
     }
 
     /** Direct post replay: skips event object allocation and bus dispatch when PRTS is the only

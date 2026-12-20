@@ -5,11 +5,19 @@ import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityAdmissionPolicy;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase;
 import io.izzel.arclight.common.prts.kernel.domain.graph.IncrementalGraphEngine;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.AdaptiveFootprintRegistry;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModDomain;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModIdentityResolver;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -123,20 +131,80 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
+    private static final class CachedModWave {
+        final TickingBlockEntity[] tickers;
+        final ModTopologyWaveRuntime.PreparedWave boundedWave;
+        final ModTopologyWaveRuntime.PreparedWave laneWave;
+        final TickingBlockEntity[] inlineTickers;
+        final long mutationEpoch;
+        final int ruleVersion;
+        final long circuitVersion;
+        final long adaptiveVersion;
+        final long builtAtTick;
+        final long lastMutationTick;
+
+        CachedModWave(TickingBlockEntity[] tickers,
+                      ModTopologyWaveRuntime.PreparedWave boundedWave,
+                      ModTopologyWaveRuntime.PreparedWave laneWave,
+                      TickingBlockEntity[] inlineTickers,
+                      long mutationEpoch, int ruleVersion, long circuitVersion,
+                      long adaptiveVersion, long builtAtTick, long lastMutationTick) {
+            this.tickers = tickers;
+            this.boundedWave = boundedWave;
+            this.laneWave = laneWave;
+            this.inlineTickers = inlineTickers;
+            this.mutationEpoch = mutationEpoch;
+            this.ruleVersion = ruleVersion;
+            this.circuitVersion = circuitVersion;
+            this.adaptiveVersion = adaptiveVersion;
+            this.builtAtTick = builtAtTick;
+            this.lastMutationTick = lastMutationTick;
+        }
+
+        boolean matches(List<TickingBlockEntity> live, long epoch, int ruleVer,
+                        long circuitVer, long adaptiveVer, long gameTime) {
+            if (this.mutationEpoch != epoch
+                || this.ruleVersion != ruleVer
+                || this.circuitVersion != circuitVer
+                || this.adaptiveVersion != adaptiveVer) {
+                return false;
+            }
+            long refreshWindow = (gameTime - this.lastMutationTick) < 40L ? 10L : 40L;
+            if (gameTime - this.builtAtTick >= refreshWindow || gameTime < this.builtAtTick) {
+                return false;
+            }
+            TickingBlockEntity[] snap = this.tickers;
+            int n = live.size();
+            if (snap.length != n) {
+                return false;
+            }
+            for (int i = 0; i < n; i++) {
+                if (snap[i] != live.get(i)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
     private static final class WorldGraphState {
         final String worldId;
         final IncrementalGraphEngine graph = new IncrementalGraphEngine();
         final ConcurrentHashMap<Long, Long> generations = new ConcurrentHashMap<>();
         final Set<Long> deviceNodes = ConcurrentHashMap.newKeySet();
+        final AtomicLong mutationEpoch = new AtomicLong(1L);
         long lastComputedRevision = -1L;
         long ordinal;
         Map<Long, Long> cachedComponents = Map.of();
+        CachedModWave cachedModWave;
+        long lastMutationTick = Long.MIN_VALUE;
 
         WorldGraphState(String worldId) {
             this.worldId = worldId;
         }
 
         long bumpGeneration(long posLong) {
+            mutationEpoch.incrementAndGet();
             return generations.merge(posLong, 1L, Long::sum);
         }
 
@@ -149,6 +217,7 @@ public final class BlockEntityParallelRuntime {
             if (!deviceNodes.add(posLong)) {
                 return;
             }
+            mutationEpoch.incrementAndGet();
             graph.addNode(posLong);
             for (Direction dir : Direction.values()) {
                 long neighbor = pos.relative(dir).asLong();
@@ -160,6 +229,7 @@ public final class BlockEntityParallelRuntime {
 
         void removeDeviceNode(long posLong) {
             if (deviceNodes.remove(posLong)) {
+                mutationEpoch.incrementAndGet();
                 graph.removeNode(posLong);
             }
         }
@@ -183,6 +253,7 @@ public final class BlockEntityParallelRuntime {
     }
 
     private static final int MIN_PARALLEL_BES = 8;
+    private static final int MIN_MOD_LANE_WAVE_UNITS = 16;
 
     private static final GenericCancel NO_CANCEL = new GenericCancel() {
         @Override
@@ -230,6 +301,40 @@ public final class BlockEntityParallelRuntime {
     private static final AtomicInteger NON_WORKER_SCOPES = new AtomicInteger();
     private static final ThreadLocal<Scope> FALLBACK_SCOPE = new ThreadLocal<>();
 
+    private static final class ClassifyCache {
+        final long[] keys = new long[2048];
+        final int[] gens = new int[2048];
+        final byte[] states = new byte[2048];
+    }
+
+    private static final class PartitionScratch {
+        final Long2IntOpenHashMap netToFirst = new Long2IntOpenHashMap(256);
+        final Long2IntOpenHashMap cellToFirst = new Long2IntOpenHashMap(256);
+        int[] parent = new int[256];
+        int[] rootToGroup = new int[256];
+
+        PartitionScratch() {
+            netToFirst.defaultReturnValue(-1);
+            cellToFirst.defaultReturnValue(-1);
+        }
+
+        void prepare(int n) {
+            netToFirst.clear();
+            cellToFirst.clear();
+            if (parent.length < n) {
+                int next = Math.max(n, parent.length * 2);
+                parent = new int[next];
+                rootToGroup = new int[next];
+            }
+        }
+    }
+
+    private static final ThreadLocal<ClassifyCache> BE_CLASSIFY_CACHE =
+        ThreadLocal.withInitial(ClassifyCache::new);
+    private static final AtomicInteger BE_CLASSIFY_GEN = new AtomicInteger(1);
+    private static final ThreadLocal<PartitionScratch> PARTITION_SCRATCH =
+        ThreadLocal.withInitial(PartitionScratch::new);
+
     private static final AtomicLong PARALLEL_WAVES = new AtomicLong();
     private static final AtomicLong PARALLEL_COMPONENTS = new AtomicLong();
     private static final AtomicLong PARALLEL_BES_EXECUTED = new AtomicLong();
@@ -237,13 +342,41 @@ public final class BlockEntityParallelRuntime {
     private static final AtomicLong STALE_IDENTITY_REFUSED = new AtomicLong();
     private static final AtomicLong CIRCUIT_BREAKER_DEMOTIONS = new AtomicLong();
 
+    static {
+        ModTopologyWaveRuntime.installCooperativePump(() -> {
+            boolean primary = false;
+            try {
+                primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+            } catch (Throwable ignored) {
+            }
+            if (primary) {
+                boolean served = OwnerReadDemand.service();
+                OwnerHostEventDispatch.service();
+                ServerThreadOwnerPhase.drainWorkerSupportQueueIfHost();
+                return served;
+            }
+            return OwnerReadDemand.serviceOwnedByCurrentThread();
+        });
+        ModTopologyWaveRuntime.installWaveDeferralHooks(
+            OwnerReadDemand::enterWaveDeferral,
+            OwnerReadDemand::exitWaveDeferral);
+        EntityAdmissionPolicy.setQuarantineListener((type, cause) -> {
+            String classKey = "cls:" + type.getName();
+            ModCircuitBreaker.recordFailure(classKey, ModDomain.Kind.ENTITY, ModDomain.Tier.L1_LANE, cause);
+        });
+        io.izzel.arclight.common.prts.kernel.observe.KernelCommandExtension
+            .registerModCompatSupplier(ModTopologyRuleRegistry::diagnosticLines);
+    }
+
     private BlockEntityParallelRuntime() {
     }
 
     /** Evicts per-world device graph state when a dynamic world unloads. */
     public static void evictWorld(ServerLevel level) {
         if (level != null) {
-            WORLDS.remove(level.dimension().location().toString());
+            String worldId = level.dimension().location().toString();
+            WORLDS.remove(worldId);
+            AdaptiveFootprintRegistry.evictWorld(worldId);
         }
     }
 
@@ -342,16 +475,14 @@ public final class BlockEntityParallelRuntime {
         if (n == 0) {
             return List.of();
         }
-        int[] parent = new int[n];
+        PartitionScratch scratch = PARTITION_SCRATCH.get();
+        scratch.prepare(n);
+        int[] parent = scratch.parent;
         for (int i = 0; i < n; i++) {
             parent[i] = i;
         }
-        // 1. Merge entries sharing a DEVICE_TRANSFER_NETWORK component id
-        Long2IntOpenHashMap netToFirst = new Long2IntOpenHashMap(Math.min(n, 256));
-        netToFirst.defaultReturnValue(-1);
-        // 2. Also merge entries within a 2-block neighborhood (covers double chests & adjacent hoppers)
-        Long2IntOpenHashMap cellToFirst = new Long2IntOpenHashMap(Math.min(n, 256));
-        cellToFirst.defaultReturnValue(-1);
+        Long2IntOpenHashMap netToFirst = scratch.netToFirst;
+        Long2IntOpenHashMap cellToFirst = scratch.cellToFirst;
 
         for (int i = 0; i < n; i++) {
             Entry e = entries.get(i);
@@ -386,8 +517,8 @@ public final class BlockEntityParallelRuntime {
             }
         }
 
-        int[] rootToGroup = new int[n];
-        Arrays.fill(rootToGroup, -1);
+        int[] rootToGroup = scratch.rootToGroup;
+        Arrays.fill(rootToGroup, 0, n, -1);
         List<List<Entry>> groups = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             int root = find(parent, i);
@@ -450,9 +581,16 @@ public final class BlockEntityParallelRuntime {
             // 0 = removed, 1 = keep non-ticking/idle, 2 = compat ticking, 3 = parallel ticking
             byte[] flags = new byte[total];
             BlockEntity[] resolvedBes = new BlockEntity[total];
+            int gen = BE_CLASSIFY_GEN.incrementAndGet();
+            if (gen == 0) {
+                gen = BE_CLASSIFY_GEN.incrementAndGet();
+            }
+            final int waveGen = gen;
             pool.parallelFor(total, 64, (from, to) -> {
-                long[] cacheKeys = new long[2048];
-                byte[] cacheState = new byte[2048];
+                ClassifyCache cc = BE_CLASSIFY_CACHE.get();
+                long[] cacheKeys = cc.keys;
+                int[] cacheGens = cc.gens;
+                byte[] cacheState = cc.states;
                 for (int i = from; i < to; i++) {
                     TickingBlockEntity ticker = snap[i];
                     if (ticker == null || ticker.isRemoved()) {
@@ -462,11 +600,12 @@ public final class BlockEntityParallelRuntime {
                     long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                     int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 2047;
                     boolean ticking;
-                    if (cacheKeys[slot] == chunkKey && cacheState[slot] != 0) {
+                    if (cacheGens[slot] == waveGen && cacheKeys[slot] == chunkKey) {
                         ticking = cacheState[slot] == 1;
                     } else {
                         ticking = level.shouldTickBlocksAt(pos);
                         cacheKeys[slot] = chunkKey;
+                        cacheGens[slot] = waveGen;
                         cacheState[slot] = (byte) (ticking ? 1 : 2);
                     }
                     if (!ticking) {
@@ -565,9 +704,7 @@ public final class BlockEntityParallelRuntime {
             for (int i = 0, n = parallelEntries.size(); i < n; i++) {
                 parallelEntries.get(i).ticker().tick();
             }
-            for (int i = 0, n = compatTickers.size(); i < n; i++) {
-                compatTickers.get(i).tick();
-            }
+            runCompatOrModWave(level, state, compatTickers);
             return true;
         }
 
@@ -576,9 +713,7 @@ public final class BlockEntityParallelRuntime {
             for (int i = 0, n = parallelEntries.size(); i < n; i++) {
                 parallelEntries.get(i).ticker().tick();
             }
-            for (int i = 0, n = compatTickers.size(); i < n; i++) {
-                compatTickers.get(i).tick();
-            }
+            runCompatOrModWave(level, state, compatTickers);
             return true;
         }
 
@@ -623,6 +758,7 @@ public final class BlockEntityParallelRuntime {
             scopes[i] = new Scope(level, exclusive, compPositions[i]);
         }
 
+        final long vanillaWaveEpoch = state.mutationEpoch.get();
         List<TickingBlockEntity> retries = new ArrayList<>(4);
         String worldId = level.dimension().location().toString();
         AtomicInteger cursor = new AtomicInteger(0);
@@ -635,8 +771,8 @@ public final class BlockEntityParallelRuntime {
                 int doneLocal = 0;
                 int idx;
                 while ((idx = cursor.getAndAdd(1)) < compCount) {
-                    runComponentOnWorker(level, worldId, state, components.get(idx), scopes[idx],
-                        retries);
+                    runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
+                        components.get(idx), scopes[idx], retries);
                     doneLocal++;
                 }
                 if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
@@ -671,18 +807,190 @@ public final class BlockEntityParallelRuntime {
                 }
             }
         }
-        for (int i = 0, n = compatTickers.size(); i < n; i++) {
-            TickingBlockEntity compat = compatTickers.get(i);
-            if (!compat.isRemoved()) {
-                compat.tick();
-            }
-        }
-        COMPAT_BES_EXECUTED.addAndGet(compatTickers.size());
+        runCompatOrModWave(level, state, compatTickers);
         return true;
     }
 
+    private static void runCompatOrModWave(ServerLevel level, WorldGraphState state,
+                                           List<TickingBlockEntity> compatTickers) {
+        int count = compatTickers.size();
+        if (count == 0) {
+            return;
+        }
+        if (!KernelSettings.modParallel() || count < 2) {
+            for (int i = 0; i < count; i++) {
+                TickingBlockEntity compat = compatTickers.get(i);
+                if (!compat.isRemoved()) {
+                    compat.tick();
+                }
+            }
+            COMPAT_BES_EXECUTED.addAndGet(count);
+            return;
+        }
+        long gameTime = level.getGameTime();
+        long epoch = state.mutationEpoch.get();
+        int ruleVer = ModTopologyRuleRegistry.version();
+        long circuitVer = ModCircuitBreaker.version();
+        long adaptiveVer = AdaptiveFootprintRegistry.version();
+
+        CachedModWave cached = state.cachedModWave;
+        if (cached != null && cached.matches(compatTickers, epoch, ruleVer, circuitVer, adaptiveVer, gameTime)) {
+            executeCachedModWave(level, cached);
+            COMPAT_BES_EXECUTED.addAndGet(count);
+            return;
+        }
+        if (cached == null || cached.mutationEpoch != epoch) {
+            state.lastMutationTick = gameTime;
+        }
+
+        String worldId = level.dimension().location().toString();
+        Map<Long, Long> deviceComponents = null;
+        List<ModTopologyWaveRuntime.WorkUnit> boundedUnits = new ArrayList<>(count);
+        List<ModTopologyWaveRuntime.WorkUnit> laneUnits = null;
+        List<TickingBlockEntity> laneTickers = null;
+        List<TickingBlockEntity> inlineTickers = null;
+        TickingBlockEntity[] snapshot = new TickingBlockEntity[count];
+        for (int i = 0; i < count; i++) {
+            TickingBlockEntity ticker = compatTickers.get(i);
+            snapshot[i] = ticker;
+            if (ticker == null || ticker.isRemoved()) {
+                continue;
+            }
+            BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+            if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                if (inlineTickers == null) {
+                    inlineTickers = new ArrayList<>(8);
+                }
+                inlineTickers.add(ticker);
+                continue;
+            }
+            BlockPos pos = ticker.getPos();
+            long posLong = pos.asLong();
+            long expectedGen = state.currentGeneration(posLong);
+            long spatialComp = Long.MIN_VALUE;
+            if (state.deviceNodes.contains(posLong)) {
+                if (deviceComponents == null) {
+                    deviceComponents = state.components();
+                }
+                spatialComp = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
+            }
+            ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
+                be, worldId, pos, spatialComp, ModDomain.Kind.BLOCK_ENTITY);
+            if (!res.tier().allowsParallelWave()) {
+                if (inlineTickers == null) {
+                    inlineTickers = new ArrayList<>(8);
+                }
+                inlineTickers.add(ticker);
+                continue;
+            }
+            long[] seedChunk = buildBlockEntitySeedChunks(pos, res.footprintRadius());
+            String circuitKey = res.circuitKey();
+            final long expectedEpoch = epoch;
+            ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
+                worldId, circuitKey, ModDomain.Kind.BLOCK_ENTITY, res.tier(),
+                res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                () -> {
+                    if (!ticker.isRemoved() && !be.isRemoved()
+                        && (state.mutationEpoch.get() == expectedEpoch
+                            || state.currentGeneration(posLong) == expectedGen)) {
+                        ticker.tick();
+                    }
+                });
+            if (res.tier() == ModDomain.Tier.L1_LANE) {
+                if (laneUnits == null) {
+                    laneUnits = new ArrayList<>(32);
+                    laneTickers = new ArrayList<>(32);
+                }
+                laneUnits.add(unit);
+                laneTickers.add(ticker);
+            } else {
+                boundedUnits.add(unit);
+            }
+        }
+
+        ModTopologyWaveRuntime.PreparedWave boundedWave = boundedUnits.isEmpty()
+            ? null : ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
+        ModTopologyWaveRuntime.PreparedWave laneWave = null;
+        if (laneUnits != null && !laneUnits.isEmpty()) {
+            if (boundedWave != null) {
+                List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
+                List<ModTopologyWaveRuntime.WorkUnit> mergeableLane =
+                    ModTopologyWaveRuntime.extractNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
+                if (!mergeableLane.isEmpty()) {
+                    boundedUnits.addAll(mergeableLane);
+                    boundedWave = ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
+                }
+                if (!deferredLane.isEmpty()) {
+                    laneWave = ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
+                }
+            } else if (laneUnits.size() < MIN_MOD_LANE_WAVE_UNITS) {
+                if (inlineTickers == null) {
+                    inlineTickers = laneTickers;
+                } else {
+                    inlineTickers.addAll(laneTickers);
+                }
+            } else {
+                laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
+            }
+        }
+        TickingBlockEntity[] inlineArr = inlineTickers == null || inlineTickers.isEmpty()
+            ? null : inlineTickers.toArray(new TickingBlockEntity[0]);
+
+        CachedModWave built = new CachedModWave(snapshot, boundedWave, laneWave, inlineArr,
+            epoch, ruleVer, circuitVer, adaptiveVer, gameTime, state.lastMutationTick);
+        state.cachedModWave = built;
+        executeCachedModWave(level, built);
+        COMPAT_BES_EXECUTED.addAndGet(count);
+    }
+
+    /** Computes minimal chunk seeds for one block entity: interior radius-0 BEs claim only their
+     * own chunk, while chunk-border BEs (x&15 or z&15 at 0/15) additionally seed only the
+     * adjacent chunk(s) across the touched border so disjoint lines stay in separate islands. */
+    static long[] buildBlockEntitySeedChunks(BlockPos pos, int radius) {
+        int cx = pos.getX() >> 4;
+        int cz = pos.getZ() >> 4;
+        long own = ChunkPos.asLong(cx, cz);
+        if (radius > 0) {
+            return new long[]{own};
+        }
+        int lx = pos.getX() & 15;
+        int lz = pos.getZ() & 15;
+        int dx = lx == 0 ? -1 : (lx == 15 ? 1 : 0);
+        int dz = lz == 0 ? -1 : (lz == 15 ? 1 : 0);
+        if (dx == 0 && dz == 0) {
+            return new long[]{own};
+        }
+        if (dx != 0 && dz != 0) {
+            return new long[]{
+                own,
+                ChunkPos.asLong(cx + dx, cz),
+                ChunkPos.asLong(cx, cz + dz),
+                ChunkPos.asLong(cx + dx, cz + dz)
+            };
+        }
+        return new long[]{own, ChunkPos.asLong(cx + dx, cz + dz)};
+    }
+
+    private static void executeCachedModWave(ServerLevel level, CachedModWave wave) {
+        if (wave.boundedWave != null) {
+            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave);
+        }
+        if (wave.laneWave != null) {
+            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.laneWave);
+        }
+        TickingBlockEntity[] inline = wave.inlineTickers;
+        if (inline != null) {
+            for (int i = 0; i < inline.length; i++) {
+                TickingBlockEntity ticker = inline[i];
+                if (!ticker.isRemoved()) {
+                    ticker.tick();
+                }
+            }
+        }
+    }
+
     private static void runComponentOnWorker(ServerLevel level, String worldId, WorldGraphState state,
-                                             List<Entry> group, Scope scope,
+                                             long expectedEpoch, List<Entry> group, Scope scope,
                                              List<TickingBlockEntity> retries) {
         WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
         Scope priorScope = bind(scope);
@@ -699,7 +1007,8 @@ public final class BlockEntityParallelRuntime {
             for (int i = 0, n = group.size(); i < n; i++) {
                 Entry entry = group.get(i);
                 if (entry.ticker().isRemoved() || entry.blockEntity().isRemoved()
-                    || state.currentGeneration(entry.posLong()) != entry.expectedGeneration()) {
+                    || (state.mutationEpoch.get() != expectedEpoch
+                        && state.currentGeneration(entry.posLong()) != entry.expectedGeneration())) {
                     STALE_IDENTITY_REFUSED.incrementAndGet();
                     continue;
                 }
@@ -779,23 +1088,41 @@ public final class BlockEntityParallelRuntime {
 
     private static void pumpHostUntilDone(CompletableFuture<Void> waveDone) {
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
-        while (!waveDone.isDone()) {
+        Thread waiter = Thread.currentThread();
+        waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
+        OwnerReadDemand.enterWaveDeferral();
+        try {
+            int spins = 0;
+            while (!waveDone.isDone()) {
+                boolean served = false;
+                if (primary) {
+                    served = OwnerReadDemand.service();
+                    OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueueIfHost();
+                } else {
+                    served = OwnerReadDemand.serviceOwnedByCurrentThread();
+                }
+                if (!waveDone.isDone()) {
+                    if (served) {
+                        spins = 0;
+                        Thread.onSpinWait();
+                    } else if (++spins < 64) {
+                        Thread.onSpinWait();
+                    } else {
+                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                    }
+                }
+            }
+            waveDone.join();
             if (primary) {
                 OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
                 io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                     .drainWorkerSupportQueueIfHost();
             }
-            if (!waveDone.isDone()) {
-                Thread.onSpinWait();
-            }
-        }
-        waveDone.join();
-        if (primary) {
-            OwnerReadDemand.service();
-            OwnerHostEventDispatch.service();
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                .drainWorkerSupportQueueIfHost();
+        } finally {
+            OwnerReadDemand.exitWaveDeferral();
         }
     }
 

@@ -1,12 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.be;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -44,12 +49,32 @@ public abstract class PrtsLevelTickBlockEntitiesParallelMixin {
         at = @At("HEAD"), cancellable = true)
     private void prts$deferParallelComparatorUpdate(BlockPos pos, Block block, CallbackInfo ci) {
         BlockEntityParallelRuntime.Scope scope = BlockEntityParallelRuntime.current();
-        if (scope == null) {
+        if (scope != null) {
+            Level self = (Level) (Object) this;
+            BlockPos immutable = pos.immutable();
+            scope.deferPostAction(() -> self.updateNeighbourForOutputSignal(immutable, block));
+            ci.cancel();
             return;
         }
-        Level self = (Level) (Object) this;
-        BlockPos immutable = pos.immutable();
-        scope.deferPostAction(() -> self.updateNeighbourForOutputSignal(immutable, block));
-        ci.cancel();
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            Level self = (Level) (Object) this;
+            BlockPos immutable = pos.immutable();
+            modScope.deferPostAction(() -> self.updateNeighbourForOutputSignal(immutable, block));
+            ci.cancel();
+        }
+    }
+
+    // Vanilla checks hasChunkAt for the 1-block neighbor but omits it on the 2-block comparator
+    // probe across a solid conductor, which otherwise synchronously loads/generates cold chunks.
+    @WrapOperation(method = "updateNeighbourForOutputSignal(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V",
+        at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+            ordinal = 1))
+    private BlockState prts$skipColdChunkOutputSignal(Level self, BlockPos pos, Operation<BlockState> original) {
+        if (self instanceof ServerLevel && !self.hasChunkAt(pos)) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        return original.call(self, pos);
     }
 }

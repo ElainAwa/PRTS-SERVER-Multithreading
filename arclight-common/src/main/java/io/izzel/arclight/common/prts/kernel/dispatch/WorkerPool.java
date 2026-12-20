@@ -52,6 +52,7 @@ public final class WorkerPool {
         public Object ownerSideEffects;
         public Object tickParallelScope;
         public Object beParallelScope;
+        public Object modWaveScope;
         public Object captureTickingBlockEntity;
         public Object captureTickingLevel;
         public Object captureTickingPos;
@@ -825,7 +826,7 @@ public final class WorkerPool {
             && lease.segment().equals(slot.segment());
     }
 
-    private static final long ADAPTIVE_SPIN_NANOS = 300_000L;
+    private static final long ADAPTIVE_SPIN_NANOS = 50_000L;
     private static final long WIDE_POOL_SPIN_NANOS = 15_000L;
     private static final long OVERSUBSCRIBED_SPIN_NANOS = 10_000L;
 

@@ -181,8 +181,24 @@ public final class ChunkRegionLockTable {
             }
         }
         if (woken != null) {
+            Throwable firstFailure = null;
             for (Granted granted : woken) {
-                granted.callback.run(granted.lease);
+                try {
+                    granted.callback.run(granted.lease);
+                } catch (Throwable thrown) {
+                    granted.lease.close();
+                    if (firstFailure == null) {
+                        firstFailure = thrown;
+                    } else {
+                        firstFailure.addSuppressed(thrown);
+                    }
+                }
+            }
+            if (firstFailure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (firstFailure instanceof Error error) {
+                throw error;
             }
         }
     }

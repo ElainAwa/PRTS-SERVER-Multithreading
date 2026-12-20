@@ -11,6 +11,9 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModDomain;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.random.SharedStream;
 import io.izzel.arclight.common.prts.kernel.random.StreamKey;
@@ -300,6 +303,43 @@ public final class TickParallelRuntime {
                                               List<ScheduledTick<T>> modTicks,
                                               BiConsumer<BlockPos, T> ticker) {
         if (modTicks == null || modTicks.isEmpty()) {
+            return;
+        }
+        if (KernelSettings.modParallel() && !fluid && modTicks.size() >= 2) {
+            String worldId = level.dimension().location().toString();
+            List<ModTopologyWaveRuntime.WorkUnit> modUnits = new ArrayList<>(modTicks.size());
+            List<ScheduledTick<T>> l0Ticks = null;
+            for (int i = 0, n = modTicks.size(); i < n; i++) {
+                ScheduledTick<T> t = modTicks.get(i);
+                ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
+                    t.type(), worldId, t.pos(), Long.MIN_VALUE, ModDomain.Kind.SCHEDULED_TICK);
+                if (!res.tier().allowsParallelWave()) {
+                    if (l0Ticks == null) {
+                        l0Ticks = new ArrayList<>(4);
+                    }
+                    l0Ticks.add(t);
+                    continue;
+                }
+                long[] seed = new long[]{ChunkPos.asLong(t.pos().getX() >> 4, t.pos().getZ() >> 4)};
+                modUnits.add(new ModTopologyWaveRuntime.WorkUnit(
+                    worldId, res.laneGroupId(), ModDomain.Kind.SCHEDULED_TICK, res.tier(),
+                    res.topologyKey(), res.processMutexKey(), seed, res.footprintRadius(),
+                    () -> ticker.accept(t.pos(), t.type())));
+            }
+            if (!modUnits.isEmpty()) {
+                ModTopologyWaveRuntime.runWave(level, ModDomain.Kind.SCHEDULED_TICK, modUnits);
+            }
+            if (l0Ticks == null || l0Ticks.isEmpty()) {
+                return;
+            }
+            final List<ScheduledTick<T>> remainingHost = l0Ticks;
+            MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
+                for (int i = 0, n = remainingHost.size(); i < n; i++) {
+                    ScheduledTick<T> t = remainingHost.get(i);
+                    ticker.accept(t.pos(), t.type());
+                }
+                return null;
+            });
             return;
         }
         Runnable body = () -> {
@@ -948,6 +988,22 @@ public final class TickParallelRuntime {
                 totalIslands++;
                 continue;
             }
+            if (chunkCount == 2) {
+                int tickSum = 0;
+                for (List<ScheduledTick<T>> l : cmap.values()) {
+                    tickSum += l.size();
+                }
+                if (tickSum <= 6) {
+                    for (List<ScheduledTick<T>> l : cmap.values()) {
+                        for (int i = 0, n = l.size(); i < n; i++) {
+                            ScheduledTick<T> t = l.get(i);
+                            ticker.accept(t.pos(), t.type());
+                        }
+                    }
+                    totalIslands += chunkCount;
+                    continue;
+                }
+            }
             Island<T>[] passIslands = new Island[chunkCount];
             Scope[] scopes = new Scope[chunkCount];
             Throwable[] failures = new Throwable[chunkCount];
@@ -1393,6 +1449,24 @@ public final class TickParallelRuntime {
                     }
                     continue;
                 }
+                while (!waveDone.isDone()) {
+                    OwnerReadDemand.service();
+                    OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueueIfHost();
+                    int idx = cursor.getAndAdd(1);
+                    if (idx >= bSize) {
+                        break;
+                    }
+                    try {
+                        runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
+                            failures, idx);
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            waveDone.complete(null);
+                        }
+                    }
+                }
                 if (!waveDone.isDone()) {
                     pumpHostUntilDone(waveDone);
                 }
@@ -1409,12 +1483,16 @@ public final class TickParallelRuntime {
 
         if (mainThreadSamples != null) {
             final List<ChunkSample> hostSamples = mainThreadSamples;
-            MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
-                for (int i = 0, n = hostSamples.size(); i < n; i++) {
-                    executeSampleOnServerThread(level, hostSamples.get(i), false);
-                }
-                return null;
-            });
+            if (KernelSettings.modParallel()) {
+                dispatchRandomMainOrModWave(level, hostSamples);
+            } else {
+                MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
+                    for (int i = 0, n = hostSamples.size(); i < n; i++) {
+                        executeSampleOnServerThread(level, hostSamples.get(i), false);
+                    }
+                    return null;
+                });
+            }
         }
 
         RANDOM_BATCHES_PARALLEL.incrementAndGet();
@@ -1430,6 +1508,11 @@ public final class TickParallelRuntime {
         long chunkKey = cp.toLong();
         SharedStream rng = streams.get(chunkKey);
         if (rng == null) {
+            if (streams.size() > 32_768) {
+                var fresh = new io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap<SharedStream>();
+                RANDOM_STREAMS.replace(worldId, streams, fresh);
+                streams = fresh;
+            }
             rng = streams.computeIfAbsent(chunkKey,
                 () -> new SharedStream(StreamKey.of(seed, worldId, worldId, "random_tick", chunkKey)));
         }
@@ -1560,6 +1643,67 @@ public final class TickParallelRuntime {
         }
     }
 
+    private static void dispatchRandomMainOrModWave(ServerLevel level, List<ChunkSample> samples) {
+        String worldId = level.dimension().location().toString();
+        List<ModTopologyWaveRuntime.WorkUnit> modUnits = null;
+        List<RandomHit> l0Hits = null;
+        for (int i = 0, n = samples.size(); i < n; i++) {
+            List<RandomHit> hits = samples.get(i).mainThreadHits;
+            if (hits == null) {
+                continue;
+            }
+            for (int j = 0, m = hits.size(); j < m; j++) {
+                RandomHit hit = hits.get(j);
+                BlockPos pos = new BlockPos(hit.x(), hit.y(), hit.z());
+                BlockState state = level.getBlockState(pos);
+                Block block = state.getBlock();
+                if (!state.hasBlockEntity() && !isVanillaTickType(block) && hit.blockTick() && !hit.fluidTick()) {
+                    ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
+                        block, worldId, pos, Long.MIN_VALUE, ModDomain.Kind.RANDOM_TICK);
+                    if (res.tier().allowsParallelWave()) {
+                        if (modUnits == null) {
+                            modUnits = new ArrayList<>(8);
+                        }
+                        long[] seed = new long[]{ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4)};
+                        modUnits.add(new ModTopologyWaveRuntime.WorkUnit(
+                            worldId, res.laneGroupId(), ModDomain.Kind.RANDOM_TICK, res.tier(),
+                            res.topologyKey(), res.processMutexKey(), seed, res.footprintRadius(),
+                            () -> executeSingleRandomHit(level, hit)));
+                        continue;
+                    }
+                }
+                if (l0Hits == null) {
+                    l0Hits = new ArrayList<>(4);
+                }
+                l0Hits.add(hit);
+            }
+        }
+        if (modUnits != null && !modUnits.isEmpty()) {
+            ModTopologyWaveRuntime.runWave(level, ModDomain.Kind.RANDOM_TICK, modUnits);
+        }
+        if (l0Hits != null && !l0Hits.isEmpty()) {
+            final List<RandomHit> hostHits = l0Hits;
+            MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
+                executeHits(level, hostHits);
+                return null;
+            });
+        }
+    }
+
+    private static void executeSingleRandomHit(ServerLevel level, RandomHit hit) {
+        BlockPos pos = new BlockPos(hit.x(), hit.y(), hit.z());
+        BlockState state = level.getBlockState(pos);
+        net.minecraft.util.RandomSource rand = level.getRandom();
+        if (hit.blockTick() && state.isRandomlyTicking()) {
+            ArclightCaptures.captureTickingBlock(level, pos);
+            try {
+                state.randomTick(level, pos, rand);
+            } finally {
+                ArclightCaptures.resetTickingBlock();
+            }
+        }
+    }
+
     private static void executeSampleOnServerThread(ServerLevel level, ChunkSample sample,
                                                     boolean parallelList) {
         List<RandomHit> hits = parallelList ? sample.parallelHits : sample.mainThreadHits;
@@ -1603,40 +1747,47 @@ public final class TickParallelRuntime {
 
     private static void pumpHostUntilDone(CompletableFuture<Void> waveDone) {
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
-        int spins = 0;
-        while (!waveDone.isDone()) {
-            if (primary) {
-                boolean served = OwnerReadDemand.service();
-                OwnerHostEventDispatch.service();
-                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                    .drainWorkerSupportQueueIfHost();
-                if (!waveDone.isDone()) {
-                    if (served) {
-                        spins = 0;
-                        Thread.onSpinWait();
-                    } else if (++spins < 64) {
-                        Thread.onSpinWait();
-                    } else {
-                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+        Thread waiter = Thread.currentThread();
+        waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
+        OwnerReadDemand.enterWaveDeferral();
+        try {
+            int spins = 0;
+            while (!waveDone.isDone()) {
+                if (primary) {
+                    boolean served = OwnerReadDemand.service();
+                    OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueueIfHost();
+                    if (!waveDone.isDone()) {
+                        if (served) {
+                            spins = 0;
+                            Thread.onSpinWait();
+                        } else if (++spins < 64) {
+                            Thread.onSpinWait();
+                        } else {
+                            java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                        }
                     }
-                }
-            } else {
-                boolean served = OwnerReadDemand.serviceOwnedByCurrentThread();
-                if (!waveDone.isDone()) {
-                    if (served || ++spins < 32) {
-                        Thread.onSpinWait();
-                    } else {
-                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                } else {
+                    boolean served = OwnerReadDemand.serviceOwnedByCurrentThread();
+                    if (!waveDone.isDone()) {
+                        if (served || ++spins < 32) {
+                            Thread.onSpinWait();
+                        } else {
+                            java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                        }
                     }
                 }
             }
-        }
-        waveDone.join();
-        OwnerReadDemand.service();
-        if (primary) {
-            OwnerHostEventDispatch.service();
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                .drainWorkerSupportQueueIfHost();
+            waveDone.join();
+            OwnerReadDemand.service();
+            if (primary) {
+                OwnerHostEventDispatch.service();
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                    .drainWorkerSupportQueueIfHost();
+            }
+        } finally {
+            OwnerReadDemand.exitWaveDeferral();
         }
     }
 
@@ -1702,6 +1853,18 @@ public final class TickParallelRuntime {
 
     public static long hostBoundaryEscalations() {
         return HOST_BOUNDARY_ESCALATIONS.get();
+    }
+
+    /** Evicts one unloaded chunk's deterministic random-tick RNG stream so long-running worlds
+     * do not retain streams for explored chunks after unload. */
+    public static void evictChunk(ServerLevel level, long chunkPosLong) {
+        if (level == null) {
+            return;
+        }
+        var streams = RANDOM_STREAMS.get(level.dimension().location().toString());
+        if (streams != null) {
+            streams.remove(chunkPosLong);
+        }
     }
 
     /** Clears per-world stream/mutex caches on world unload or test reset. */

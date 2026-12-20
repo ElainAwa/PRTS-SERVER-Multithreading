@@ -137,6 +137,7 @@ public final class ServerThreadOwnerPhase {
     private static volatile java.util.function.IntConsumer soloPostBatchRecorder;
     private static volatile java.util.function.BooleanSupplier soloPreCheck;
     private static volatile java.util.function.IntConsumer soloPreBatchRecorder;
+    private static volatile java.util.function.Predicate<net.minecraft.world.entity.Entity> preDispatcher;
     private static final Map<String, LevelPhase> REUSABLE_PHASES = new LinkedHashMap<>();
 
     private ServerThreadOwnerPhase() {
@@ -1160,12 +1161,48 @@ public final class ServerThreadOwnerPhase {
         soloPreBatchRecorder = recordBatch;
     }
 
-    /** Opens a fast host-loop defer session for this level when PRTS is the sole Pre listener,
-     * no retained components or isolated actors exist, and no activation/observation hooks need
-     * per-entity wrapper entry. Returns null when the vanilla host loop must run directly. */
+    /** Binds the platform Pre event dispatcher returning true when the entity tick is not canceled. */
+    public static void setPreDispatcher(
+            java.util.function.Predicate<net.minecraft.world.entity.Entity> dispatcher) {
+        preDispatcher = dispatcher;
+    }
+
+    static boolean isSoloPreListener() {
+        java.util.function.BooleanSupplier preCheck = soloPreCheck;
+        return preCheck != null && preCheck.getAsBoolean();
+    }
+
+    static boolean isSoloPostListener() {
+        java.util.function.BooleanSupplier postCheck = soloPostCheck;
+        return postCheck != null && postCheck.getAsBoolean();
+    }
+
+    static boolean hasPreAndPostDispatchers() {
+        return preDispatcher != null && postReplay != null;
+    }
+
+    static boolean dispatchRegionBatchPreAllowed(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Predicate<net.minecraft.world.entity.Entity> dispatcher = preDispatcher;
+        return dispatcher != null && dispatcher.test(entity);
+    }
+
+    static void dispatchRegionBatchPost(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Consumer<net.minecraft.world.entity.Entity> replay = postReplay;
+        if (replay != null) {
+            replay.accept(entity);
+        }
+    }
+
+    static void recordRegionBatchPostCount(int count) {
+        java.util.function.IntConsumer recorder = soloPostBatchRecorder;
+        if (recorder != null && count > 0) {
+            recorder.accept(count);
+        }
+    }
+
     /** Whether the current tick and world satisfy all safety gates for region-batched entity
-     * execution (sole Pre listener, full owner gate enabled, no isolated/retained obligations,
-     * no diagnostic trace or ownership capture active). */
+     * execution (either sole Pre/Post listeners or bound platform Pre/Post dispatchers, full owner
+     * gate enabled, no isolated/retained obligations, no diagnostic trace or ownership capture). */
     static boolean isFastRegionBatchSafe(ServerLevel level) {
         if (level == null || level.getClass() != ServerLevel.class
             || level.tickRateManager().isFrozen()
@@ -1180,14 +1217,18 @@ public final class ServerThreadOwnerPhase {
             return false;
         }
         var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
-        if (module == null || module.owners().hasAnyIsolated()
-            || !OwnerFullGate.fullEnabled(module.ownerSyncListeners().admission())
-            || !io.izzel.arclight.common.prts.kernel.decision.EventChainAdmission.rowAdmissible(
-                module.ownerSyncListeners().admission())) {
+        if (module == null || module.owners().hasAnyIsolated()) {
             return false;
         }
-        java.util.function.BooleanSupplier preCheck = soloPreCheck;
-        return preCheck != null && preCheck.getAsBoolean();
+        // RegionEntityBatchRuntime workers hold OwnerUnitPermit (eventShape=true), so any Bukkit
+        // plugin listener triggered off-thread is relayed synchronously to the primary server
+        // thread via OwnerHostEventDispatch while the wave loop services host channels.
+        boolean eventAdmitted = OwnerFullGate.fullEnabled(module.ownerSyncListeners().admission())
+            || OwnerHostEventDispatch.hasBoundHostThread();
+        if (!eventAdmitted) {
+            return false;
+        }
+        return (isSoloPreListener() && isSoloPostListener()) || hasPreAndPostDispatchers();
     }
 
     static boolean areRegionBatchSegmentsAdmitted() {

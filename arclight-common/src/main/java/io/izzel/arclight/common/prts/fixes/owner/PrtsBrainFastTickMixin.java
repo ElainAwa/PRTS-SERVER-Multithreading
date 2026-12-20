@@ -116,6 +116,10 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
 
     @Unique
     private volatile boolean prts$hasNonVanillaAi;
+    @Unique
+    private int prts$aiCheckVersion;
+    @Unique
+    private boolean prts$cachedUntrustedAi;
 
     @Unique
     private boolean prts$hasNonVanillaSensors;
@@ -171,25 +175,35 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         if (!this.prts$hasNonVanillaAi) {
             return false;
         }
+        int ver = EntityAdmissionPolicy.aiPolicyVersion();
+        if (this.prts$aiCheckVersion == ver) {
+            return this.prts$cachedUntrustedAi;
+        }
+        boolean untrusted = false;
         if (this.sensors != null) {
             for (Sensor<? super E> sensor : this.sensors.values()) {
                 if (sensor != null && !EntityAdmissionPolicy.isTrustedAiClass(sensor.getClass())) {
-                    return true;
+                    untrusted = true;
+                    break;
                 }
             }
         }
-        if (this.availableBehaviorsByPriority != null) {
+        if (!untrusted && this.availableBehaviorsByPriority != null) {
+            outer:
             for (Map<Activity, Set<BehaviorControl<? super E>>> byAct : this.availableBehaviorsByPriority.values()) {
                 for (Set<BehaviorControl<? super E>> controls : byAct.values()) {
                     for (BehaviorControl<? super E> control : controls) {
                         if (control != null && !EntityAdmissionPolicy.isTrustedAiClass(control.getClass())) {
-                            return true;
+                            untrusted = true;
+                            break outer;
                         }
                     }
                 }
             }
         }
-        return false;
+        this.prts$cachedUntrustedAi = untrusted;
+        this.prts$aiCheckVersion = ver;
+        return untrusted;
     }
 
     @Override
@@ -362,11 +376,12 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
                                               CallbackInfo ci) {
         this.prts$allDirty = true;
         this.prts$activeDirty = true;
-        if (!this.prts$hasNonVanillaAi && tasks != null) {
+        if (tasks != null) {
             for (int i = 0; i < tasks.size(); i++) {
                 BehaviorControl<? super E> control = tasks.get(i).getSecond();
                 if (control != null && !EntityAdmissionPolicy.isCoreVanillaAiClass(control.getClass())) {
                     this.prts$hasNonVanillaAi = true;
+                    this.prts$aiCheckVersion = 0;
                     break;
                 }
             }
@@ -378,6 +393,7 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         this.prts$allDirty = true;
         this.prts$activeDirty = true;
         this.prts$hasNonVanillaAi = this.prts$hasNonVanillaSensors;
+        this.prts$aiCheckVersion = 0;
     }
 
     @Inject(method = "setActiveActivity", at = @At("TAIL"))

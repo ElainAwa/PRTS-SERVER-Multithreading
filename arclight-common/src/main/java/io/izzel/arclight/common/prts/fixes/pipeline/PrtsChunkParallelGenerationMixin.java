@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.pipeline;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.mod.server.ArclightServer;
@@ -19,6 +22,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ChunkGenerationTask;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ChunkTaskPriorityQueueSorter;
 import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.GenerationChunkHolder;
@@ -341,6 +345,18 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
         }
     }
 
+    @WrapOperation(method = "runGenerationTask", require = 1,
+        at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter;message(Lnet/minecraft/server/level/GenerationChunkHolder;Ljava/lang/Runnable;)Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter$Message;"))
+    private ChunkTaskPriorityQueueSorter.Message<Runnable> prts$guardVanillaGenerationTask(
+            GenerationChunkHolder center, Runnable body,
+            Operation<ChunkTaskPriorityQueueSorter.Message<Runnable>> original,
+            @Local(argsOnly = true) ChunkGenerationTask task) {
+        // Vanilla uses wait.thenRun without catch, leaving holder.task and pending futures stuck
+        // forever on exceptional completion or synchronous step failure.
+        return original.call(center, (Runnable) () -> this.prts$advanceGenerationTask(task));
+    }
+
     @Unique
     private void prts$advanceGenerationTask(ChunkGenerationTask task) {
         try {
@@ -360,8 +376,8 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
                 });
             }
         } catch (Throwable thrown) {
-            PRTS_LOGGER.error("Concurrent ChunkGenerationTask advancement failed for {}",
-                task.getCenter().getPos(), thrown);
+            PRTS_LOGGER.error("ChunkGenerationTask advancement failed for {} (target={})",
+                task.getCenter().getPos(), task.targetStatus, thrown);
             try {
                 task.markForCancellation();
                 CompletableFuture<?> cleanupWait = task.runUntilWait();
@@ -370,6 +386,13 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
                 }
             } catch (Throwable cleanup) {
                 thrown.addSuppressed(cleanup);
+            }
+            try {
+                if ((Object) task.getCenter() instanceof ChunkParallelRuntime.HolderGeneration holderGen) {
+                    holderGen.prts$failIncompleteStatus(task.targetStatus);
+                }
+            } catch (Throwable failErr) {
+                thrown.addSuppressed(failErr);
             }
             throw thrown;
         }

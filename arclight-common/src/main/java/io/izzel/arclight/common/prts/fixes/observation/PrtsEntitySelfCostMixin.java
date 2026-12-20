@@ -26,16 +26,15 @@ public abstract class PrtsEntitySelfCostMixin {
     private long prts$entityStartedAt;
 
     @Unique
-    private long prts$entityCpuStartedAt;
+    private long prts$entityCpuStartedAt = -1L;
 
     @Inject(method = "tickNonPassenger", at = @At("HEAD"))
     private void prts$openEntityTick(Entity entity, CallbackInfo ci) {
         boolean attribution = PrtsEntityCosts.installed();
         if (attribution || PrtsSelfCosts.installed()) {
             prts$entityStartedAt = System.nanoTime();
-            if (attribution) {
-                prts$entityCpuStartedAt = PrtsCpuClock.now();
-            }
+            prts$entityCpuStartedAt = (attribution && PrtsEntityCosts.meterCpu())
+                ? PrtsCpuClock.now() : -1L;
         }
     }
 
@@ -53,8 +52,9 @@ public abstract class PrtsEntitySelfCostMixin {
             PrtsSelfCosts.entityRow(worldId, entity.getClass().getSimpleName(), wall);
         }
         if (attribution) {
-            PrtsEntityCosts.entityTick(entity, level, worldId, wall,
-                PrtsCpuClock.since(prts$entityCpuStartedAt));
+            long cpuNanos = prts$entityCpuStartedAt >= 0L
+                ? PrtsCpuClock.since(prts$entityCpuStartedAt) : -1L;
+            PrtsEntityCosts.entityTick(entity, level, worldId, wall, cpuNanos);
         }
     }
 }

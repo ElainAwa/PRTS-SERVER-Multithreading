@@ -97,7 +97,8 @@ public abstract class PrtsBlockEntityTickCostMixin {
             return;
         }
         long startedAt = System.nanoTime();
-        long cpuStartedAt = report ? PrtsCpuClock.now() : -1L;
+        long cpuStartedAt = (report && PrtsBlockEntityCosts.meterCpu())
+            ? PrtsCpuClock.now() : -1L;
         try {
             original.call(ticker);
         } finally {
@@ -107,7 +108,7 @@ public abstract class PrtsBlockEntityTickCostMixin {
             }
             if (report) {
                 String worldId = level.dimension().location().toString();
-                long cpuNanos = PrtsCpuClock.since(cpuStartedAt);
+                long cpuNanos = cpuStartedAt >= 0L ? PrtsCpuClock.since(cpuStartedAt) : -1L;
                 PrtsBlockEntityCosts.blockEntityTick(ticker, level, worldId, wallNanos, cpuNanos);
                 BlockEntityAttribution.noteTick(ticker, level, worldId, wallNanos, cpuNanos);
             }

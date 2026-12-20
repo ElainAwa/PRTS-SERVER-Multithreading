@@ -1,0 +1,615 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.modcompat;
+
+import io.izzel.arclight.common.prts.kernel.KernelModule;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.ChunkPos;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.file.YamlConfiguration;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Declarative rule registry and MethodHandle extractor backing tier B (rule-driven L1.5 topology
+ * extraction for Create/AE2/MineColonies/Mekanism/RS and their addons) and tier A (zero-adapter
+ * spatial auto-partitioning for stateless-static local mod machines). */
+public final class ModTopologyRuleRegistry {
+
+    /** Declarative rule mapping a base class or package prefix to a topology key and footprint halo. */
+    public record Rule(String ruleId, String baseClassName, String packagePrefix,
+                       String[] accessorChain, String keyPrefix, int footprintRadius,
+                       boolean crossDimension, String fixedKey, ModDomain.Tier tier) {
+    }
+
+    /** Resolved scheduling assignment for one live mod object (BlockEntity, Entity, or hub unit). */
+    public record Resolution(ModDomain.Tier tier, String modId, String laneGroupId,
+                             String circuitKey, String topologyKey, String processMutexKey,
+                             int footprintRadius, boolean crossDimension) {
+        public Resolution(ModDomain.Tier tier, String modId, String laneGroupId,
+                          String topologyKey, String processMutexKey,
+                          int footprintRadius, boolean crossDimension) {
+            this(tier, modId, laneGroupId, laneGroupId, topologyKey, processMutexKey,
+                footprintRadius, crossDimension);
+        }
+    }
+
+    private static final class CompiledAccessor {
+        final String step;
+        final MethodHandle handle;
+
+        CompiledAccessor(String step, MethodHandle handle) {
+            this.step = step;
+            this.handle = handle;
+        }
+    }
+
+    private static final class CompiledBinding {
+        final Rule rule;
+        final String modId;
+        final String classCircuitKey;
+        final boolean spatialAuto;
+        final boolean unsafeHost;
+        final CompiledAccessor[] chain;
+
+        CompiledBinding(Rule rule, String modId, String classCircuitKey,
+                        boolean spatialAuto, boolean unsafeHost, CompiledAccessor[] chain) {
+            this.rule = rule;
+            this.modId = modId;
+            this.classCircuitKey = classCircuitKey;
+            this.spatialAuto = spatialAuto;
+            this.unsafeHost = unsafeHost;
+            this.chain = chain;
+        }
+    }
+
+    private static final CopyOnWriteArrayList<Rule> RULES = new CopyOnWriteArrayList<>();
+    private static final Set<String> SPATIAL_AUTO_PREFIXES = ConcurrentHashMap.newKeySet();
+    private static final AtomicLong IDENTITY_SEQ = new AtomicLong(1L);
+    private static final java.util.WeakHashMap<Object, Long> OBJECT_IDS = new java.util.WeakHashMap<>();
+    private static final AtomicInteger VERSION = new AtomicInteger(1);
+
+    private static final class CachedEntry {
+        final int version;
+        final CompiledBinding binding;
+
+        CachedEntry(int version, CompiledBinding binding) {
+            this.version = version;
+            this.binding = binding;
+        }
+    }
+
+    private static final ClassValue<CachedEntry> BINDING_CACHE = new ClassValue<>() {
+        @Override
+        protected CachedEntry computeValue(Class<?> type) {
+            return new CachedEntry(VERSION.get(), compileBinding(type));
+        }
+    };
+
+    public static final Path DEFAULT_TOPOLOGY_YAML = Paths.get("prts-config", "mod-topology.yml");
+
+    static {
+        registerBuiltInRules();
+        reloadFromYaml(DEFAULT_TOPOLOGY_YAML);
+        KernelModule.registerPolicyRefreshHook(() -> reloadFromYaml(DEFAULT_TOPOLOGY_YAML));
+    }
+
+    /** Loads optional operator-supplied topology rules, safe shared libraries, spatial-auto prefixes,
+     * and hard L0 pins from {@code yamlPath} when present; never creates or modifies files. */
+    public static void reloadFromYaml(Path yamlPath) {
+        if (yamlPath == null || !Files.isRegularFile(yamlPath)) {
+            return;
+        }
+        try {
+            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(yamlPath.toFile());
+            for (String lib : yaml.getStringList("safe-shared-libraries")) {
+                ModIdentityResolver.addSafeLibrary(lib);
+            }
+            for (String prefix : yaml.getStringList("spatial-auto-prefixes")) {
+                registerSpatialAutoPrefix(prefix);
+            }
+            for (String pinned : yaml.getStringList("l0-pinned-mods")) {
+                ModCircuitBreaker.pinToMainThread(pinned);
+            }
+            for (String plugin : yaml.getStringList("admitted-plugins")) {
+                ModEventAndPluginRouter.admitPlugin(plugin);
+            }
+            ConfigurationSection rulesSec = yaml.getConfigurationSection("rules");
+            if (rulesSec != null) {
+                for (String ruleId : rulesSec.getKeys(false)) {
+                    ConfigurationSection rs = rulesSec.getConfigurationSection(ruleId);
+                    if (rs == null) {
+                        continue;
+                    }
+                    String baseClass = rs.getString("base-class", "");
+                    String pkgPrefix = rs.getString("package-prefix", "");
+                    List<String> chainList = rs.getStringList("accessor-chain");
+                    String keyPrefix = rs.getString("key-prefix", ruleId);
+                    int radius = Math.max(0, Math.min(2, rs.getInt("footprint-radius", 1)));
+                    boolean crossDim = rs.getBoolean("cross-dimension", false);
+                    String fixedKey = rs.getString("fixed-key", "");
+                    ModDomain.Tier tier = parseTier(rs.getString("tier", "L1_5_TOPOLOGY"));
+                    registerRule(new Rule(ruleId, baseClass, pkgPrefix,
+                        chainList.toArray(new String[0]), keyPrefix, radius, crossDim, fixedKey, tier));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static ModDomain.Tier parseTier(String raw) {
+        if (raw == null) {
+            return ModDomain.Tier.L1_5_TOPOLOGY;
+        }
+        try {
+            return ModDomain.Tier.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException ignored) {
+            return ModDomain.Tier.L1_5_TOPOLOGY;
+        }
+    }
+
+    private ModTopologyRuleRegistry() {
+    }
+
+    private static void registerBuiltInRules() {
+        // Create trains/signals share a cross-dimension TrackGraph: isolate on one dedicated L1 lane.
+        RULES.add(new Rule(
+            "create-trains", "", "com.simibubi.create.content.trains.",
+            new String[0], "create:trains", 1, true, "create:trains", ModDomain.Tier.L1_LANE));
+        // Create kinetic network covers Create core + all kinetic addons inheriting KineticBlockEntity.
+        // Connected machines already merge via their shared KineticNetwork id + border-adjacent seeds.
+        RULES.add(new Rule(
+            "create-kinetics", "com.simibubi.create.content.kinetics.base.KineticBlockEntity", "",
+            new String[]{"network"}, "create:kinetic", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create chunk-local processing, fluid, steam engine, crusher, and local item logistics BEs
+        // use optimistic radius 0 with chunk-border adjacency seeds; AdaptiveFootprintRegistry
+        // auto-expands on any cross-island write.
+        RULES.add(new Rule(
+            "create-steam-engine", "", "com.simibubi.create.content.kinetics.steamEngine.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-crusher", "", "com.simibubi.create.content.kinetics.crusher.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-processing", "", "com.simibubi.create.content.processing.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-fluids", "", "com.simibubi.create.content.fluids.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-depot", "", "com.simibubi.create.content.logistics.depot.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-chute", "", "com.simibubi.create.content.logistics.chute.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-funnel", "", "com.simibubi.create.content.logistics.funnel.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-tunnel", "", "com.simibubi.create.content.logistics.tunnel.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-vault", "", "com.simibubi.create.content.logistics.vault.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create schematicannons place blocks across a blueprint region: isolate on a dedicated L1 lane.
+        RULES.add(new Rule(
+            "create-schematicannon", "", "com.simibubi.create.content.schematics.cannon.",
+            new String[0], "create:schematicannon", 2, false, "create:schematicannon", ModDomain.Tier.L1_LANE));
+        // Lootr containers mutate shared fastutil data maps during server ticks: keep on one lane.
+        RULES.add(new Rule(
+            "lootr-be", "", "noobanidus.mods.lootr.common.block.entity.",
+            new String[0], "lootr:be", 0, false, "lootr:be", ModDomain.Tier.L1_LANE));
+        // Create contraption entities carry private ContraptionWorld state per entity instance.
+        RULES.add(new Rule(
+            "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
+            new String[]{"getId()"}, "create:contraption", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // MineColonies buildings and citizens share the same colony topology key as Colony.onWorldTick.
+        RULES.add(new Rule(
+            "minecolonies-building", "com.minecolonies.api.tileentities.AbstractTileEntityColonyBuilding", "",
+            new String[]{"getColonyId()"}, "minecolonies:colony", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "minecolonies-citizen", "com.minecolonies.api.entity.citizen.AbstractEntityCitizen", "",
+            new String[]{"getCitizenColonyHandler()", "getColonyId()"},
+            "minecolonies:colony", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // AE2 networked block entities share an IGrid across chunks and quantum-linked dimensions.
+        RULES.add(new Rule(
+            "ae2-grid-be", "appeng.blockentity.grid.AENetworkedBlockEntity", "",
+            new String[]{"getMainNode()", "getGrid()"},
+            "ae2:grid", 1, true, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Mekanism transmitters expose their DynamicNetwork via getTransmitter().getTransmitterNetwork().
+        RULES.add(new Rule(
+            "mekanism-transmitter", "mekanism.common.tile.transmitter.TileEntityTransmitter", "",
+            new String[]{"getTransmitter()", "getTransmitterNetwork()"},
+            "mekanism:net", 1, true, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Refined Storage network nodes share one Network across connected cables/storages.
+        RULES.add(new Rule(
+            "refinedstorage-node", "com.refinedmods.refinedstorage.common.api.support.network.NetworkNodeContainerProvider", "",
+            new String[]{"getContainer()", "getNode()", "getNetwork()"},
+            "rs:net", 1, true, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // FunctionalStorage ender drawers share cross-dimension frequency inventory.
+        RULES.add(new Rule(
+            "functionalstorage-ender", "com.buuz135.functionalstorage.block.tile.EnderDrawerTile", "",
+            new String[]{"getFrequency()"},
+            "functionalstorage:ender", 1, true, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // FunctionalStorage controllers and linked drawers share the controller BlockPos key.
+        RULES.add(new Rule(
+            "functionalstorage-controller", "com.buuz135.functionalstorage.block.tile.StorageControllerTile", "",
+            new String[]{"getBlockPos()"},
+            "functionalstorage:ctrl", 2, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "functionalstorage-drawer", "com.buuz135.functionalstorage.block.tile.ControllableDrawerTile", "",
+            new String[]{"getControllerPos()"},
+            "functionalstorage:ctrl", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+    }
+
+    /** Monotonic version bumped whenever rules or spatial-auto prefixes change. */
+    public static int version() {
+        return VERSION.get();
+    }
+
+    /** Registers a custom declarative topology rule (for operator configs, adapters, or tests). */
+    public static void registerRule(Rule rule) {
+        if (rule == null) {
+            return;
+        }
+        RULES.add(0, rule);
+        VERSION.incrementAndGet();
+    }
+
+    /** Marks a package/class prefix as proven free of cross-instance mutable static writes so its
+     * block entities qualify for tier A zero-adapter spatial auto-partitioning. */
+    public static void registerSpatialAutoPrefix(String classOrPackagePrefix) {
+        if (classOrPackagePrefix != null && !classOrPackagePrefix.isBlank()) {
+            SPATIAL_AUTO_PREFIXES.add(classOrPackagePrefix.trim());
+            VERSION.incrementAndGet();
+        }
+    }
+
+    /** Returns a cached per-class circuit-breaker key so faults demote only the offending class
+     * rather than serializing all healthy classes in the same mod. */
+    public static String circuitKeyOf(Object instance) {
+        if (instance == null) {
+            return "unknown";
+        }
+        Class<?> type = instance.getClass();
+        CachedEntry cached = BINDING_CACHE.get(type);
+        CompiledBinding binding = cached.version == VERSION.get() ? cached.binding : compileBinding(type);
+        return binding.classCircuitKey;
+    }
+
+    /** Resolves tier, topology key, process mutex key, and halo radius for one live mod object. */
+    public static Resolution resolve(Object instance, String worldId, BlockPos pos,
+                                     long spatialComponentId, ModDomain.Kind domain) {
+        if (instance == null) {
+            return new Resolution(ModDomain.Tier.L0_MAIN, "unknown", "unknown", "unknown", "", "", 0, false);
+        }
+        Class<?> type = instance.getClass();
+        CachedEntry cached = BINDING_CACHE.get(type);
+        CompiledBinding binding = cached.version == VERSION.get() ? cached.binding : compileBinding(type);
+
+        String modId = binding.modId;
+        String laneGroup = ModIdentityResolver.laneGroupOfMod(modId);
+        String classKey = binding.classCircuitKey;
+        if (binding.unsafeHost
+                || ModCircuitBreaker.isHardPinnedL0(modId)
+                || ModCircuitBreaker.isHardPinnedL0(laneGroup)) {
+            return new Resolution(ModDomain.Tier.L0_MAIN, modId, laneGroup, classKey, "", "", 0, false);
+        }
+
+        if (binding.rule != null) {
+            Rule r = binding.rule;
+            ModDomain.Tier effective = ModCircuitBreaker.effectiveTier(classKey, domain, r.tier());
+            effective = ModCircuitBreaker.effectiveTier(r.ruleId(), domain, effective);
+            effective = ModCircuitBreaker.effectiveTier(laneGroup, domain, effective);
+            if (effective == ModDomain.Tier.L0_MAIN) {
+                return new Resolution(ModDomain.Tier.L0_MAIN, modId, laneGroup, classKey, "", "", 0, r.crossDimension());
+            }
+            if (effective == ModDomain.Tier.L1_LANE) {
+                String mutex = r.fixedKey().isEmpty() ? "lane:" + laneGroup : "lane:" + r.fixedKey();
+                return new Resolution(ModDomain.Tier.L1_LANE, modId, laneGroup, classKey,
+                    mutex, mutex, Math.max(0, r.footprintRadius()), true);
+            }
+            String extracted = binding.chain.length == 0 ? null : extractKey(instance, binding.chain);
+            String topoKey;
+            if (extracted != null && !extracted.isEmpty()) {
+                topoKey = r.crossDimension()
+                    ? r.keyPrefix() + ":" + extracted
+                    : r.keyPrefix() + ":" + worldId + ":" + extracted;
+            } else if (pos != null) {
+                long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                topoKey = r.keyPrefix() + ":" + worldId + ":chunk:" + ck;
+            } else {
+                topoKey = "lane:" + laneGroup;
+            }
+            String mutex = r.crossDimension() ? "topo:" + topoKey : "";
+            return new Resolution(effective, modId, laneGroup, classKey, topoKey, mutex,
+                Math.max(0, r.footprintRadius()), r.crossDimension());
+        }
+
+        if (binding.spatialAuto && (spatialComponentId != Long.MIN_VALUE || pos != null)) {
+            ModDomain.Tier effective = ModCircuitBreaker.effectiveTier(classKey, domain, ModDomain.Tier.L1_5_TOPOLOGY);
+            effective = ModCircuitBreaker.effectiveTier(laneGroup, domain, effective);
+            if (effective == ModDomain.Tier.L1_5_TOPOLOGY || effective == ModDomain.Tier.L2_REGION) {
+                long spatialKey = spatialComponentId != Long.MIN_VALUE
+                    ? spatialComponentId
+                    : ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                String topoKey = "spatial:" + worldId + ":" + laneGroup + ":" + spatialKey;
+                return new Resolution(effective, modId, laneGroup, classKey, topoKey, "", 0, false);
+            }
+            if (effective == ModDomain.Tier.L0_MAIN) {
+                return new Resolution(ModDomain.Tier.L0_MAIN, modId, laneGroup, classKey, "", "", 0, false);
+            }
+        }
+
+        ModDomain.Tier l1 = ModCircuitBreaker.effectiveTier(classKey, domain, ModDomain.Tier.L1_LANE);
+        l1 = ModCircuitBreaker.effectiveTier(laneGroup, domain, l1);
+        if (l1 == ModDomain.Tier.L0_MAIN) {
+            return new Resolution(ModDomain.Tier.L0_MAIN, modId, laneGroup, classKey, "", "", 0, false);
+        }
+        String laneKey = "lane:" + laneGroup;
+        int laneRadius = domain == ModDomain.Kind.BLOCK_ENTITY ? 0 : 1;
+        return new Resolution(ModDomain.Tier.L1_LANE, modId, laneGroup, classKey, laneKey, laneKey, laneRadius, true);
+    }
+
+    /** Builds operator-facing diagnostics summarizing mod-parallel state, wave counters,
+     * circuit-breaker demotions, lane-collapse share, event/plugin routing, and ASM scan results. */
+    public static List<String> diagnosticLines() {
+        List<String> lines = new ArrayList<>(8);
+        boolean active = io.izzel.arclight.common.prts.kernel.config.KernelSettings.modParallel();
+        ModTopologyWaveRuntime.Stats wave = ModTopologyWaveRuntime.stats();
+        ModCircuitBreaker.Snapshot cb = ModCircuitBreaker.snapshot();
+        ModIdentityResolver.LaneCollapseReport collapse = ModIdentityResolver.laneCollapseReport(0.20d);
+        ModEventAndPluginRouter.Stats ev = ModEventAndPluginRouter.stats();
+        lines.add("[PRTS] modcompat active=" + active + " builtInRules=" + RULES.size()
+            + " spatialAutoPrefixes=" + SPATIAL_AUTO_PREFIXES.size());
+        lines.add("[PRTS] modcompat waves=" + wave.wavesExecuted()
+            + " islands=" + wave.islandsExecuted()
+            + " units=" + wave.unitsExecuted()
+            + " isolatedFailures=" + wave.isolatedFailures()
+            + " dynamicClaims=" + cb.totalDynamicClaims()
+            + " crossIslandConflicts=" + cb.totalCrossIslandConflicts());
+        lines.add("[PRTS] modcompat circuitDemotions=" + cb.totalDemotions()
+            + " exceptions=" + cb.totalExceptions()
+            + " activeOverrides=" + cb.activeOverrides().size()
+            + (cb.activeOverrides().isEmpty() ? "" : " " + cb.activeOverrides()));
+        lines.add("[PRTS] modcompat laneGroups=" + collapse.totalGroups()
+            + " observedMods=" + collapse.totalMods()
+            + " largestShare=" + String.format(java.util.Locale.ROOT, "%.1f%%", collapse.largestModShare() * 100.0d)
+            + " collapsed=" + collapse.collapsed());
+        lines.add("[PRTS] modcompat pluginLaneDispatched=" + ev.pluginLaneDispatched()
+            + " pluginHostFallbacks=" + ev.pluginHostFallbacks()
+            + " neoforgeLaneDispatched=" + ev.neoforgeLaneDispatched()
+            + " neoforgeHostFallbacks=" + ev.neoforgeHostFallbacks()
+            + " admittedPlugins=" + ev.admittedPlugins().size());
+        RuntimeClassSafetyAnalyzer.Stats asmStats = RuntimeClassSafetyAnalyzer.stats();
+        lines.add("[PRTS] modcompat asmSafety analyzed=" + asmStats.analyzedClasses()
+            + " stateless=" + asmStats.statelessClasses()
+            + " stateful=" + asmStats.statefulClasses()
+            + " unsafe=" + asmStats.unsafeClasses());
+        ModBytecodeScanner.ScanReport scan = ModBytecodeScanner.lastReport();
+        if (scan != null) {
+            lines.add("[PRTS] modcompat asmScan jars=" + scan.totalJars()
+                + " classes=" + scan.totalClasses()
+                + " cacheHits=" + scan.cacheHits()
+                + " spatialCandidates=" + scan.totalSpatialCandidates()
+                + " l2LeafCandidates=" + scan.totalL2LeafCandidates()
+                + " elapsedMs=" + scan.elapsedMillis());
+        }
+        return lines;
+    }
+
+    /** Restores built-in rules and clears dynamic prefixes (intended for tests). */
+    public static void resetForTests() {
+        RULES.clear();
+        SPATIAL_AUTO_PREFIXES.clear();
+        registerBuiltInRules();
+        synchronized (OBJECT_IDS) {
+            OBJECT_IDS.clear();
+        }
+        VERSION.incrementAndGet();
+    }
+
+    private static String extractKey(Object root, CompiledAccessor[] chain) {
+        if (chain == null || chain.length == 0) {
+            return null;
+        }
+        Object cur = root;
+        for (CompiledAccessor acc : chain) {
+            if (cur == null) {
+                return null;
+            }
+            try {
+                if (acc.handle != null) {
+                    cur = acc.handle.invoke(cur);
+                } else {
+                    cur = invokeDynamicStep(cur, acc.step);
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        if (cur == null) {
+            return null;
+        }
+        if (cur instanceof BlockPos bp) {
+            return Long.toString(bp.asLong());
+        }
+        if (cur instanceof Number || cur instanceof CharSequence) {
+            String s = cur.toString();
+            return s.isEmpty() ? null : s;
+        }
+        return Long.toString(stableObjectId(cur));
+    }
+
+    /** Assigns a stable non-colliding numeric id per live network object (e.g. AE2 IGrid). */
+    public static long stableObjectId(Object obj) {
+        synchronized (OBJECT_IDS) {
+            Long id = OBJECT_IDS.get(obj);
+            if (id == null) {
+                id = IDENTITY_SEQ.getAndIncrement();
+                OBJECT_IDS.put(obj, id);
+            }
+            return id;
+        }
+    }
+
+    private static CompiledBinding compileBinding(Class<?> type) {
+        String modId = ModIdentityResolver.modIdOf(type);
+        String name = type.getName();
+        String classCircuitKey = "cls:" + name;
+        for (Rule r : RULES) {
+            if (matchesRule(type, name, r)) {
+                CompiledAccessor[] chain = compileChain(type, r.accessorChain());
+                return new CompiledBinding(r, modId, classCircuitKey, false, false, chain);
+            }
+        }
+        boolean spatial = false;
+        for (String prefix : SPATIAL_AUTO_PREFIXES) {
+            if (name.startsWith(prefix)) {
+                spatial = true;
+                break;
+            }
+        }
+        boolean unsafeHost = false;
+        if (!spatial && !name.startsWith("net.minecraft.")
+                && !name.startsWith("io.izzel.arclight.")
+                && !name.startsWith("java.")) {
+            RuntimeClassSafetyAnalyzer.Profile safety = RuntimeClassSafetyAnalyzer.analyze(type);
+            if (safety.tier() == RuntimeClassSafetyAnalyzer.SafetyTier.UNSAFE_HOST) {
+                unsafeHost = true;
+            } else if (safety.isStatelessLocal()) {
+                spatial = true;
+            }
+        }
+        return new CompiledBinding(null, modId, classCircuitKey, spatial, unsafeHost, new CompiledAccessor[0]);
+    }
+
+    private static boolean matchesRule(Class<?> type, String className, Rule rule) {
+        if (!rule.packagePrefix().isEmpty() && className.startsWith(rule.packagePrefix())) {
+            return true;
+        }
+        if (!rule.baseClassName().isEmpty()) {
+            return hasTypeInHierarchy(type, rule.baseClassName());
+        }
+        return false;
+    }
+
+    private static boolean hasTypeInHierarchy(Class<?> type, String targetName) {
+        for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (cur.getName().equals(targetName)) {
+                return true;
+            }
+            for (Class<?> iface : cur.getInterfaces()) {
+                if (hasInterfaceInHierarchy(iface, targetName)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasInterfaceInHierarchy(Class<?> iface, String targetName) {
+        if (iface.getName().equals(targetName)) {
+            return true;
+        }
+        for (Class<?> parent : iface.getInterfaces()) {
+            if (hasInterfaceInHierarchy(parent, targetName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static CompiledAccessor[] compileChain(Class<?> rootType, String[] steps) {
+        if (steps == null || steps.length == 0) {
+            return new CompiledAccessor[0];
+        }
+        List<CompiledAccessor> out = new ArrayList<>(steps.length);
+        Class<?> currentType = rootType;
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        for (String step : steps) {
+            MethodHandle mh = null;
+            if (currentType != null) {
+                try {
+                    if (step.endsWith("()")) {
+                        String methodName = step.substring(0, step.length() - 2);
+                        Method m = findNoArgMethod(currentType, methodName);
+                        if (m != null) {
+                            m.setAccessible(true);
+                            mh = lookup.unreflect(m);
+                            currentType = m.getReturnType();
+                        } else {
+                            currentType = null;
+                        }
+                    } else {
+                        Field f = findField(currentType, step);
+                        if (f != null) {
+                            f.setAccessible(true);
+                            mh = lookup.unreflectGetter(f);
+                            currentType = f.getType();
+                        } else {
+                            currentType = null;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    mh = null;
+                    currentType = null;
+                }
+            }
+            out.add(new CompiledAccessor(step, mh));
+        }
+        return out.toArray(new CompiledAccessor[0]);
+    }
+
+    private static Object invokeDynamicStep(Object target, String step) throws Throwable {
+        if (step.endsWith("()")) {
+            Method m = findNoArgMethod(target.getClass(), step.substring(0, step.length() - 2));
+            if (m == null) {
+                return null;
+            }
+            m.setAccessible(true);
+            return m.invoke(target);
+        }
+        Field f = findField(target.getClass(), step);
+        if (f == null) {
+            return null;
+        }
+        f.setAccessible(true);
+        return f.get(target);
+    }
+
+    private static Method findNoArgMethod(Class<?> type, String name) {
+        try {
+            return type.getMethod(name);
+        } catch (Throwable ignored) {
+        }
+        for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                return cur.getDeclaredMethod(name);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Field findField(Class<?> type, String name) {
+        for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                return cur.getDeclaredField(name);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+}

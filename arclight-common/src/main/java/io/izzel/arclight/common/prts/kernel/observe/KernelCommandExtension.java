@@ -23,9 +23,32 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
     private static final String RESET = "reset";
     private static final String DRAIN = "drain";
     private static final String PEEK = "peek";
+    private static final String MODCOMPAT = "modcompat";
     private static final String PREFIX = "[PRTS] kernel ";
+    private static volatile java.util.function.Supplier<List<String>> modCompatSupplier;
 
     private KernelCommandExtension() {
+    }
+
+    /** Registers the read-only mod-compatibility diagnostics supplier without coupling observe -> domain. */
+    public static void registerModCompatSupplier(java.util.function.Supplier<List<String>> supplier) {
+        modCompatSupplier = supplier;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> modcompatDiagnostics() {
+        java.util.function.Supplier<List<String>> supplier = modCompatSupplier;
+        if (supplier != null) {
+            return supplier.get();
+        }
+        try {
+            Class<?> reg = Class.forName(
+                "io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry");
+            java.lang.reflect.Method m = reg.getMethod("diagnosticLines");
+            return (List<String>) m.invoke(null);
+        } catch (Throwable ignored) {
+            return List.of("[PRTS] modcompat diagnostics unavailable");
+        }
     }
 
     public static PrtsCommandExtension extension() {
@@ -39,7 +62,7 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
 
     @Override
     public List<String> subcommands() {
-        return List.of(DRAIN, PEEK, RESET, SELFTEST);
+        return List.of(DRAIN, MODCOMPAT, PEEK, RESET, SELFTEST);
     }
 
     @Override
@@ -56,17 +79,20 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
         if (arguments.size() == 1 && DRAIN.equalsIgnoreCase(arguments.get(0))) {
             return drain();
         }
+        if (arguments.size() == 1 && MODCOMPAT.equalsIgnoreCase(arguments.get(0))) {
+            return modcompatDiagnostics();
+        }
         if (arguments.size() == 2 && PEEK.equalsIgnoreCase(arguments.get(0))) {
             return peek(arguments.get(1));
         }
-        return List.of("[PRTS] kernel usage: /prts kernel [" + DRAIN + "|" + PEEK
+        return List.of("[PRTS] kernel usage: /prts kernel [" + DRAIN + "|" + MODCOMPAT + "|" + PEEK
             + " <world> <x> <y> <z>|" + RESET + "|" + SELFTEST + "]");
     }
 
     @Override
     public List<String> complete(List<String> arguments) {
         if (arguments == null || arguments.isEmpty()) {
-            return List.of(DRAIN, PEEK, RESET, SELFTEST);
+            return List.of(DRAIN, MODCOMPAT, PEEK, RESET, SELFTEST);
         }
         return List.of();
     }

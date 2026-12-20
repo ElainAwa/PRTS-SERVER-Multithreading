@@ -30,6 +30,10 @@ public abstract class PrtsOwnerGoalProfilerMixin implements EntityAdmissionPolic
 
     @Unique
     private volatile boolean prts$hasNonVanillaGoal;
+    @Unique
+    private int prts$goalPolicyVersion;
+    @Unique
+    private boolean prts$cachedUntrustedGoal;
 
     @WrapOperation(method = {"tick", "tickRunningGoals"},
         at = @At(value = "INVOKE", target = "Ljava/util/function/Supplier;get()Ljava/lang/Object;"))
@@ -41,6 +45,7 @@ public abstract class PrtsOwnerGoalProfilerMixin implements EntityAdmissionPolic
     private void prts$trackModGoalOnAdd(int priority, Goal goal, CallbackInfo ci) {
         if (goal != null && !EntityAdmissionPolicy.isCoreVanillaAiClass(goal.getClass())) {
             this.prts$hasNonVanillaGoal = true;
+            this.prts$goalPolicyVersion = 0;
         }
     }
 
@@ -58,6 +63,7 @@ public abstract class PrtsOwnerGoalProfilerMixin implements EntityAdmissionPolic
             }
         }
         this.prts$hasNonVanillaGoal = found;
+        this.prts$goalPolicyVersion = 0;
     }
 
     @Override
@@ -65,12 +71,20 @@ public abstract class PrtsOwnerGoalProfilerMixin implements EntityAdmissionPolic
         if (!this.prts$hasNonVanillaGoal) {
             return false;
         }
+        int ver = EntityAdmissionPolicy.aiPolicyVersion();
+        if (this.prts$goalPolicyVersion == ver) {
+            return this.prts$cachedUntrustedGoal;
+        }
+        boolean untrusted = false;
         for (WrappedGoal wrapped : this.availableGoals) {
             Goal goal = wrapped.getGoal();
             if (goal != null && !EntityAdmissionPolicy.isTrustedAiClass(goal.getClass())) {
-                return true;
+                untrusted = true;
+                break;
             }
         }
-        return false;
+        this.prts$cachedUntrustedGoal = untrusted;
+        this.prts$goalPolicyVersion = ver;
+        return untrusted;
     }
 }

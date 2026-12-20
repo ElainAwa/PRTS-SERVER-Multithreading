@@ -18,12 +18,24 @@ public final class PrtsBlockEntityCosts {
     }
 
     private static volatile CostTap tap;
+    private static volatile boolean cpuMetering;
 
     private PrtsBlockEntityCosts() {
     }
 
     public static void install(CostTap watcher) {
         tap = watcher;
+        if (watcher == null) {
+            cpuMetering = false;
+        }
+    }
+
+    public static void setCpuMetering(boolean enabled) {
+        cpuMetering = enabled;
+    }
+
+    public static boolean meterCpu() {
+        return cpuMetering;
     }
 
     public static boolean installed() {

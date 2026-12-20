@@ -2,11 +2,19 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import io.izzel.arclight.common.prts.kernel.KernelModule;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.RuntimeClassSafetyAnalyzer;
 import net.minecraft.world.entity.AreaEffectCloud;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.NeutralMob;
+import net.minecraft.world.entity.ai.goal.AvoidEntityGoal;
+import net.minecraft.world.entity.ai.goal.FloatGoal;
+import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
+import net.minecraft.world.entity.ai.goal.PanicGoal;
+import net.minecraft.world.entity.ai.goal.RandomStrollGoal;
+import net.minecraft.world.entity.ai.goal.target.TargetGoal;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.animal.IronGolem;
 import net.minecraft.world.entity.animal.SnowGolem;
@@ -90,8 +98,11 @@ public final class EntityAdmissionPolicy {
 
     private static final Set<String> MOD_WHITELIST = ConcurrentHashMap.newKeySet();
     private static final Set<String> MOD_BLACKLIST = ConcurrentHashMap.newKeySet();
+    private static final java.util.concurrent.atomic.AtomicInteger AI_POLICY_VERSION =
+        new java.util.concurrent.atomic.AtomicInteger(1);
     private static final ConcurrentHashMap<Class<?>, String> QUARANTINED_MOD_CLASSES =
         new ConcurrentHashMap<>();
+    private static volatile java.util.function.BiConsumer<Class<?>, Throwable> quarantineListener;
     private static volatile Boolean tier1Override;
     private static volatile Boolean tier2Override;
     private static volatile Boolean tier3Override;
@@ -156,7 +167,34 @@ public final class EntityAdmissionPolicy {
         return name.startsWith("net.minecraft.") || name.startsWith("io.izzel.arclight.");
     }
 
-    /** Whether an AI class is core vanilla or explicitly whitelisted (and not blacklisted). */
+    private static final Set<String> VERIFIED_LOCAL_MOD_AI_CLASSES = Set.of(
+        "org.violetmoon.quark.content.tools.ai.RunAwayFromPikesGoal",
+        "org.violetmoon.quark.content.tweaks.ai.NuzzleGoal",
+        "org.violetmoon.quark.content.tweaks.ai.WantLoveGoal",
+        "tallestegg.guardvillagers.common.entities.ai.tasks.HealGuardAndHero",
+        "tallestegg.guardvillagers.common.entities.ai.tasks.RepairGolem",
+        "tallestegg.guardvillagers.common.entities.ai.tasks.RepairGuardEquipment",
+        "tallestegg.guardvillagers.common.entities.ai.tasks.ShareGossipWithGuard",
+        "net.mehvahdjukaar.supplementaries.common.entities.goals.EatFodderGoal"
+    );
+
+    private static final ClassValue<Boolean> SAFE_DERIVED_GOAL_CACHE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (AvoidEntityGoal.class.isAssignableFrom(type)
+                || TargetGoal.class.isAssignableFrom(type)
+                || LookAtPlayerGoal.class.isAssignableFrom(type)
+                || PanicGoal.class.isAssignableFrom(type)
+                || FloatGoal.class.isAssignableFrom(type)
+                || RandomStrollGoal.class.isAssignableFrom(type)) {
+                return Boolean.TRUE;
+            }
+            return VERIFIED_LOCAL_MOD_AI_CLASSES.contains(type.getName());
+        }
+    };
+
+    /** Whether an AI class is core vanilla, a safe read-only vanilla-derived Goal, explicitly
+     * whitelisted, or (when mod-parallel is enabled) ASM-proven stateless-local. */
     public static boolean isTrustedAiClass(Class<?> aiClass) {
         if (aiClass == null) {
             return true;
@@ -168,7 +206,15 @@ public final class EntityAdmissionPolicy {
         if (name.startsWith("net.minecraft.") || name.startsWith("io.izzel.arclight.")) {
             return true;
         }
-        return matchesPattern(MOD_WHITELIST, name);
+        if (SAFE_DERIVED_GOAL_CACHE.get(aiClass)) {
+            return true;
+        }
+        if (matchesPattern(MOD_WHITELIST, name)) {
+            return true;
+        }
+        return KernelSettings.modParallelFast()
+            && !QUARANTINED_MOD_CLASSES.containsKey(aiClass)
+            && RuntimeClassSafetyAnalyzer.isStatelessLocal(aiClass);
     }
 
     /** Whether vanilla mobs carrying third-party Goals/Behaviors stay on the host COMPAT path. */
@@ -267,12 +313,18 @@ public final class EntityAdmissionPolicy {
         COMPAT_OTHER.reset();
     }
 
+    /** Monotonic version bumped whenever mod AI policy or mod-parallel state changes, enabling O(1) caching. */
+    public static int aiPolicyVersion() {
+        return (AI_POLICY_VERSION.get() << 1) | (KernelSettings.modParallelFast() ? 1 : 0);
+    }
+
     /** Registers a trusted third-party entity class name or package prefix (ending with '.'). */
     public static void allowModEntity(String classOrPrefix) {
         if (classOrPrefix != null) {
             String trimmed = classOrPrefix.trim();
             if (!trimmed.isEmpty()) {
                 MOD_WHITELIST.add(trimmed);
+                AI_POLICY_VERSION.incrementAndGet();
             }
         }
     }
@@ -285,6 +337,7 @@ public final class EntityAdmissionPolicy {
                 allowModEntity(entry);
             }
         }
+        AI_POLICY_VERSION.incrementAndGet();
     }
 
     /** Returns an unmodifiable view of currently whitelisted mod-entity patterns. */
@@ -298,6 +351,7 @@ public final class EntityAdmissionPolicy {
             String trimmed = classOrPrefix.trim();
             if (!trimmed.isEmpty()) {
                 MOD_BLACKLIST.add(trimmed);
+                AI_POLICY_VERSION.incrementAndGet();
             }
         }
     }
@@ -310,6 +364,7 @@ public final class EntityAdmissionPolicy {
                 blockModEntity(entry);
             }
         }
+        AI_POLICY_VERSION.incrementAndGet();
     }
 
     /** Returns an unmodifiable view of currently blacklisted entity/AI patterns. */
@@ -333,9 +388,18 @@ public final class EntityAdmissionPolicy {
         if (QUARANTINED_MOD_CLASSES.putIfAbsent(type, reason) == null) {
             LOGGER.warn("[PRTS] Quarantined modded entity class {} to host COMPAT after worker failure: {}",
                 type.getName(), reason);
+            java.util.function.BiConsumer<Class<?>, Throwable> listener = quarantineListener;
+            if (listener != null) {
+                listener.accept(type, failure);
+            }
             return true;
         }
         return false;
+    }
+
+    /** Registers a callback invoked when a modded entity class is quarantined after a worker fault. */
+    public static void setQuarantineListener(java.util.function.BiConsumer<Class<?>, Throwable> listener) {
+        quarantineListener = listener;
     }
 
     /** Whether an entity class has been dynamically quarantined by the worker circuit breaker. */
@@ -374,6 +438,7 @@ public final class EntityAdmissionPolicy {
             }
             yamlModGoalCompat = yaml.contains("entity-mod-goal-compat")
                 ? yaml.getBoolean("entity-mod-goal-compat", true) : null;
+            AI_POLICY_VERSION.incrementAndGet();
         } catch (Throwable ignored) {
             // Unreadable optional keys leave the prior lists intact.
         }
@@ -400,6 +465,7 @@ public final class EntityAdmissionPolicy {
         QUARANTINED_MOD_CLASSES.clear();
         loadPatternSet(MOD_WHITELIST, System.getProperty(MOD_WHITELIST_PROPERTY, ""));
         loadPatternSet(MOD_BLACKLIST, System.getProperty(MOD_BLACKLIST_PROPERTY, ""));
+        AI_POLICY_VERSION.incrementAndGet();
         resetCompatCounts();
     }
 

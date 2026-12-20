@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongMaps;
@@ -139,6 +140,12 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
         if (beScope != null) {
             LevelTicks<T> self = (LevelTicks<T>) (Object) this;
             beScope.deferPostAction(() -> self.schedule(tick));
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            LevelTicks<T> self = (LevelTicks<T>) (Object) this;
+            modScope.deferPostAction(() -> self.schedule(tick));
             return;
         }
         original.call(tick);

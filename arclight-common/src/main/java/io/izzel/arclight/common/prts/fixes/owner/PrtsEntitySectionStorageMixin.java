@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.google.common.collect.ImmutableList;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityCollisionIndex;
 import it.unimi.dsi.fastutil.longs.Long2ObjectFunction;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -9,12 +11,14 @@ import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.longs.LongSortedSet;
 import net.minecraft.core.SectionPos;
 import net.minecraft.util.AbortableIterationConsumer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
 import net.minecraft.world.level.entity.Visibility;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -23,12 +27,15 @@ import org.spongepowered.asm.mixin.Unique;
 
 import javax.annotation.Nullable;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 /** Lock-free primitive-long EntitySectionStorage reads backed by sharded copy-on-write tables. */
 @Mixin(EntitySectionStorage.class)
-public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
+public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess>
+        implements EntityCollisionIndex.StorageBridge {
 
     @Shadow
     @Final
@@ -312,5 +319,86 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess> {
     @Overwrite
     public int count() {
         return this.prts$sections.size();
+    }
+
+    @Override
+    public List<VoxelShape> prts$collectHardEntityCollisions(
+            double minX, double minY, double minZ,
+            double maxX, double maxY, double maxZ,
+            @Nullable Entity entity,
+            @Nullable Collection<? extends Entity> partEntities) {
+        int secMinX = SectionPos.posToSectionCoord(minX - 2.0D);
+        int secMinY = SectionPos.posToSectionCoord(minY - 4.0D);
+        int secMinZ = SectionPos.posToSectionCoord(minZ - 2.0D);
+        int secMaxX = SectionPos.posToSectionCoord(maxX + 2.0D);
+        int secMaxY = SectionPos.posToSectionCoord(maxY + 0.0D);
+        int secMaxZ = SectionPos.posToSectionCoord(maxZ + 2.0D);
+        long spanX = (long) secMaxX - secMinX + 1L;
+        long spanZ = (long) secMaxZ - secMinZ + 1L;
+        ImmutableList.Builder<VoxelShape> builder = null;
+        if (spanX > 0L && spanZ > 0L && spanX * spanZ <= 1024L) {
+            for (int x = secMinX; x <= secMaxX; x++) {
+                for (int z = secMinZ; z <= secMaxZ; z++) {
+                    ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> bucket =
+                        this.prts$chunkBuckets.get(ChunkPos.asLong(x, z));
+                    if (bucket == null) {
+                        continue;
+                    }
+                    int[] ys = bucket.ys();
+                    EntitySection<T>[] chunkArr = bucket.sections();
+                    for (int i = 0; i < ys.length; i++) {
+                        int y = ys[i];
+                        if (y < secMinY || y > secMaxY) {
+                            continue;
+                        }
+                        EntitySection<T> section = chunkArr[i];
+                        if (section == null || section.isEmpty() || !section.getStatus().isAccessible()) {
+                            continue;
+                        }
+                        EntityAccess[] collidables = ((EntityCollisionIndex.SectionBridge) section)
+                            .prts$collidableEntities();
+                        if (collidables.length != 0) {
+                            builder = EntityCollisionIndex.collectFromArray(
+                                collidables, minX, minY, minZ, maxX, maxY, maxZ, entity, builder);
+                        }
+                    }
+                }
+            }
+        } else {
+            this.prts$ensureSorted();
+            long[] ids = this.prts$sortedIds;
+            EntitySection<T>[] secs = this.prts$sortedSections;
+            if (ids.length != 0) {
+                boolean aligned = secs.length == ids.length;
+                for (int x = secMinX; x <= secMaxX; x++) {
+                    long low = SectionPos.asLong(x, 0, 0);
+                    long highExclusive = SectionPos.asLong(x, -1, -1) + 1L;
+                    int idx = prts$lowerBound(ids, low);
+                    while (idx < ids.length) {
+                        long sectionKey = ids[idx];
+                        if (sectionKey >= highExclusive) {
+                            break;
+                        }
+                        int y = SectionPos.y(sectionKey);
+                        int z = SectionPos.z(sectionKey);
+                        if (y >= secMinY && y <= secMaxY && z >= secMinZ && z <= secMaxZ) {
+                            EntitySection<T> section = aligned ? secs[idx] : this.prts$sections.get(sectionKey);
+                            if (section != null && !section.isEmpty() && section.getStatus().isAccessible()) {
+                                EntityAccess[] collidables = ((EntityCollisionIndex.SectionBridge) section)
+                                    .prts$collidableEntities();
+                                if (collidables.length != 0) {
+                                    builder = EntityCollisionIndex.collectFromArray(
+                                        collidables, minX, minY, minZ, maxX, maxY, maxZ, entity, builder);
+                                }
+                            }
+                        }
+                        idx++;
+                    }
+                }
+            }
+        }
+        builder = EntityCollisionIndex.collectFromParts(
+            partEntities, minX, minY, minZ, maxX, maxY, maxZ, entity, builder);
+        return builder == null ? List.of() : builder.build();
     }
 }

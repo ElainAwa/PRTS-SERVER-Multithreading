@@ -363,10 +363,14 @@ public final class StallAttributionObserver
         installed = true;
         PrtsBlockEntityCosts.install(this);
         PrtsEntityCosts.install(this);
+        PrtsBlockEntityCosts.setCpuMetering(episodeOpen);
+        PrtsEntityCosts.setCpuMetering(episodeOpen);
     }
 
     public void detach() {
         installed = false;
+        PrtsBlockEntityCosts.setCpuMetering(false);
+        PrtsEntityCosts.setCpuMetering(false);
         PrtsBlockEntityCosts.install(null);
         PrtsEntityCosts.install(null);
     }
@@ -415,6 +419,8 @@ public final class StallAttributionObserver
         if (boundary.busyStall()) {
             if (!episodeOpen) {
                 episodeOpen = true;
+                PrtsBlockEntityCosts.setCpuMetering(true);
+                PrtsEntityCosts.setCpuMetering(true);
                 episodeEnteredTick = boundary.tick();
                 episodeCount++;
                 episodeCells.clear();
@@ -582,6 +588,8 @@ public final class StallAttributionObserver
 
     private void closeEpisode(long gcCollections, long gcMillis) {
         episodeOpen = false;
+        PrtsBlockEntityCosts.setCpuMetering(false);
+        PrtsEntityCosts.setCpuMetering(false);
         Episode episode = buildEpisode(gcCollections, gcMillis);
         episodes.addLast(episode);
         while (episodes.size() > EPISODE_RING) {

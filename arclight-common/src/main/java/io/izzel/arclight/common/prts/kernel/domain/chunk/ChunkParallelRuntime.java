@@ -31,6 +31,9 @@ public final class ChunkParallelRuntime {
         long prts$holderGen();
 
         long prts$advanceHolderGen();
+
+        default void prts$failIncompleteStatus(Object status) {
+        }
     }
 
     /** Ref-counted close guard implemented by region file mixins for safe LRU eviction. */
@@ -376,11 +379,14 @@ public final class ChunkParallelRuntime {
                 INLINE_GEN.set(prevInline);
             }
             if (generatorClass != null && isRecoverableConcurrencyFault(thrown)) {
-                if (quarantine(generatorClass) && onFirstQuarantine != null) {
-                    onFirstQuarantine.accept(thrown);
-                }
                 if (lease != null) {
                     lease.close();
+                }
+                if (quarantine(generatorClass) && onFirstQuarantine != null) {
+                    try {
+                        onFirstQuarantine.accept(thrown);
+                    } catch (Throwable ignored) {
+                    }
                 }
                 runSerialized(state, stepWork, out, startedNs);
                 return;

@@ -138,6 +138,7 @@ public final class PrtsConfigManager {
             section("Core Parallel Switches",
                 doc("entity-parallel", "Parallel entity, AI, block-entity, scheduled/random tick, and multi-world execution."),
                 doc("chunk-parallel", "Parallel chunk generation, light solving, and concurrent region I/O / saving."),
+                doc("mod-parallel", "Parallel mod/plugin compatibility lanes and topology-partitioned execution under entity-parallel."),
                 doc("worker-count", "Worker pool size (0 = auto from CPU count, range 0..32).")),
             section("Worker Pool & Batching",
                 doc("worker-queue-cap", "Max in-flight worker batches before backpressure (range 1..4096)."),
@@ -241,6 +242,7 @@ public final class PrtsConfigManager {
         features.put("route-unregistered-writes", false);
         features.put("entity-parallel", false);
         features.put("chunk-parallel", false);
+        features.put("mod-parallel", false);
         features.put("tick-plan", false);
         features.put("write-version-slots", false);
         features.put("write-owner-grants", false);

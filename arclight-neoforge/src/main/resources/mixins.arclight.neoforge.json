@@ -80,6 +80,7 @@
     "neoforge.PermissionAPIMixin",
     "prts.modsupport.PrtsUnlockableRecipesLoginSyncMixin",
     "prts.owner.MinecraftServerPrtsOwnerPhaseMixin",
+    "prts.owner.PrtsCapabilityListenerHolderMixin",
     "prts.owner.PrtsChunkLoadHostEventMixin",
     "prts.owner.PrtsChunkMapHostEventMixin",
     "prts.owner.PrtsChunkSerializerOffThreadMixin",

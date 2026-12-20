@@ -5,6 +5,7 @@ import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
@@ -125,6 +126,14 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             BlockPos immutable = pos.immutable();
             beScope.deferPostAction(() -> self.sendBlockUpdated(immutable, oldState, newState, flags));
             ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            BlockPos immutable = pos.immutable();
+            modScope.deferPostAction(() -> self.sendBlockUpdated(immutable, oldState, newState, flags));
+            ci.cancel();
         }
     }
 
@@ -146,6 +155,14 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             BlockPos immutable = pos.immutable();
             beScope.deferPostAction(() -> self.onBlockStateChange(immutable, oldState, newState));
             ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            BlockPos immutable = pos.immutable();
+            modScope.deferPostAction(() -> self.onBlockStateChange(immutable, oldState, newState));
+            ci.cancel();
         }
     }
 
@@ -165,6 +182,14 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             ServerLevel self = (ServerLevel) (Object) this;
             BlockPos immutable = pos.immutable();
             beScope.deferPostAction(() -> self.blockEvent(immutable, block, p1, p2));
+            ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            BlockPos immutable = pos.immutable();
+            modScope.deferPostAction(() -> self.blockEvent(immutable, block, p1, p2));
             ci.cancel();
         }
     }
@@ -186,6 +211,13 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             ServerLevel self = (ServerLevel) (Object) this;
             beScope.deferPostAction(() -> self.playSeededSound(except, x, y, z, sound, source, volume, pitch, seed));
             ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            modScope.deferPostAction(() -> self.playSeededSound(except, x, y, z, sound, source, volume, pitch, seed));
+            ci.cancel();
         }
     }
 
@@ -205,6 +237,13 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         if (beScope != null) {
             ServerLevel self = (ServerLevel) (Object) this;
             beScope.deferPostAction(() -> self.playSeededSound(except, entity, sound, source, volume, pitch, seed));
+            ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            modScope.deferPostAction(() -> self.playSeededSound(except, entity, sound, source, volume, pitch, seed));
             ci.cancel();
         }
     }
@@ -227,6 +266,14 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             BlockPos immutable = pos == null ? null : pos.immutable();
             beScope.deferPostAction(() -> self.levelEvent(except, type, immutable, data));
             ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            BlockPos immutable = pos == null ? null : pos.immutable();
+            modScope.deferPostAction(() -> self.levelEvent(except, type, immutable, data));
+            ci.cancel();
         }
     }
 
@@ -247,6 +294,13 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         if (beScope != null) {
             ServerLevel self = (ServerLevel) (Object) this;
             beScope.deferPostAction(() -> self.sendParticles(type, x, y, z, count, xDist, yDist, zDist, speed));
+            cir.setReturnValue(0);
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            modScope.deferPostAction(() -> self.sendParticles(type, x, y, z, count, xDist, yDist, zDist, speed));
             cir.setReturnValue(0);
         }
     }
@@ -281,6 +335,12 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         if (beScope != null) {
             beScope.deferPostAction(() -> self.gameEvent(holder, pos, context));
             ci.cancel();
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            modScope.deferPostAction(() -> self.gameEvent(holder, pos, context));
+            ci.cancel();
         }
     }
 
@@ -292,7 +352,7 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;
-        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active())
+        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active() && !ModWaveScope.active())
             || !OwnerHostEventDispatch.active()) {
             return;
         }
@@ -313,7 +373,7 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
                                       ParticleOptions largeExplosionParticles,
                                       Holder<SoundEvent> explosionSound,
                                       CallbackInfoReturnable<Explosion> cir) {
-        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active())
+        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active() && !ModWaveScope.active())
             || !OwnerHostEventDispatch.active()) {
             return;
         }

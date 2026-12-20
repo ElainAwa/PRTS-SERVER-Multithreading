@@ -796,18 +796,43 @@ final class NativeWritePartitioner {
             rootSize, componentMemberIds);
     }
 
-    /** Extracts 8x8x8 spatial cell keys (with boundary neighbors) for entities whose tick merges
-     * with adjacent same-family entities (ItemEntity and ExperienceOrb). Zero cost for all mobs. */
+    /** Extracts spatial merge cell keys (with 1-block boundary neighbors) for entities whose tick
+     * merges with adjacent same-family entities: 4x4x4 cells for ItemEntity (0.5-block vanilla
+     * merge inflate) and 8x8x8 cells for ExperienceOrb (8-block scan radius). Zero cost for mobs. */
     static int extractSpatialCells(Entity entity, long[] out, int offset) {
-        long tag;
         if (entity instanceof ItemEntity) {
-            tag = TAG_ITEM_CELL;
-        } else if (entity instanceof ExperienceOrb) {
-            tag = TAG_ORB_CELL;
-        } else {
-            return 0;
+            return packItemSpatialCells(entity.getX(), entity.getY(), entity.getZ(), out, offset);
         }
-        return packSpatialCells(tag, entity.getX(), entity.getY(), entity.getZ(), out, offset);
+        if (entity instanceof ExperienceOrb) {
+            return packSpatialCells(TAG_ORB_CELL, entity.getX(), entity.getY(), entity.getZ(), out, offset);
+        }
+        return 0;
+    }
+
+    /** Packs primary 4x4x4 item cell plus 1-block boundary neighbor cells along X/Z so any two
+     * mergeable items (0.5-block inflate) or items inside the same block share a conflict key while
+     * distinct belts/funnels 4+ blocks apart run concurrently across workers. */
+    static int packItemSpatialCells(double x, double y, double z, long[] out, int offset) {
+        int bx = (int) Math.floor(x);
+        int by = (int) Math.floor(y);
+        int bz = (int) Math.floor(z);
+        int cx = bx >> 2;
+        int cy = by >> 2;
+        int cz = bz >> 2;
+        int dx = (bx & 3) == 0 ? -1 : ((bx & 3) == 3 ? 1 : 0);
+        int dz = (bz & 3) == 0 ? -1 : ((bz & 3) == 3 ? 1 : 0);
+        int n = 0;
+        out[offset + n++] = packCellKey(TAG_ITEM_CELL, cx, cy, cz);
+        if (dx != 0) {
+            out[offset + n++] = packCellKey(TAG_ITEM_CELL, cx + dx, cy, cz);
+        }
+        if (dz != 0) {
+            out[offset + n++] = packCellKey(TAG_ITEM_CELL, cx, cy, cz + dz);
+        }
+        if (dx != 0 && dz != 0) {
+            out[offset + n++] = packCellKey(TAG_ITEM_CELL, cx + dx, cy, cz + dz);
+        }
+        return n;
     }
 
     /** Packs primary 8x8x8 cell plus any 1-block boundary neighbor cells along X/Z so two mergeable

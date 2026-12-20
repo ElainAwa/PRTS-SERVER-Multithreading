@@ -7,6 +7,7 @@ import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.light.LightParallelRuntime;
+import it.unimi.dsi.fastutil.objects.ObjectList;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
@@ -45,6 +46,10 @@ public abstract class PrtsThreadedLightEngineMixin extends LevelLightEngine {
     @Shadow
     @Final
     private ProcessorMailbox<Runnable> taskMailbox;
+
+    @Shadow
+    @Final
+    private ObjectList<?> lightTasks;
 
     @Shadow
     @Final
@@ -95,17 +100,25 @@ public abstract class PrtsThreadedLightEngineMixin extends LevelLightEngine {
 
     @Inject(method = "tryScheduleUpdate", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$scheduleForPackedDirtyBlocks(CallbackInfo ci) {
-        if (!KernelSettings.chunkParallelFast()) {
-            return;
-        }
-        if (!LightParallelRuntime.instance().hasPendingDirty(this.prts$worldId())) {
+        boolean hasPackedDirty = KernelSettings.chunkParallelFast()
+            && LightParallelRuntime.instance().hasPendingDirty(this.prts$worldId());
+        if (!hasPackedDirty && this.lightTasks.isEmpty() && !super.hasLightWork()) {
+            ci.cancel();
             return;
         }
         if (this.scheduled.compareAndSet(false, true)) {
             this.taskMailbox.tell(() -> {
-                this.runUpdate();
-                this.scheduled.set(false);
-                this.tryScheduleUpdate();
+                boolean succeeded = false;
+                try {
+                    this.runUpdate();
+                    succeeded = true;
+                } finally {
+                    this.prts$activeBatch = null;
+                    this.scheduled.set(false);
+                }
+                if (succeeded) {
+                    this.tryScheduleUpdate();
+                }
             });
         }
         ci.cancel();

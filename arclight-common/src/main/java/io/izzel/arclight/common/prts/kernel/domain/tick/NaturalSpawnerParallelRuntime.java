@@ -627,11 +627,15 @@ public final class NaturalSpawnerParallelRuntime {
         LocalMobCapBridge commitLocalCap = null;
         int[] effectiveLimits = null;
         if ((Object) batch.spawnState instanceof SpawnStateBridge ssb) {
-            ssb.prts$ensureParallelReady(spawnCostTypesFor(level));
             commitCatCounts = ssb.prts$snapshotCategoryCounts();
             commitSpawnableChunks = ssb.prts$spawnableChunkCount();
             commitLocalCap = ssb.prts$localMobCapBridge();
             effectiveLimits = resolveEffectiveLimits(level);
+            if (!hasAnyCategoryHeadroom(batch.spawnFriendlies, batch.spawnEnemies,
+                    batch.spawnPassives, commitCatCounts, commitSpawnableChunks, effectiveLimits)) {
+                return;
+            }
+            ssb.prts$ensureParallelReady(spawnCostTypesFor(level));
         }
         String worldId = level.dimension().location().toString();
         ConcurrentLinkedQueue<Entity> pendingSpawns = new ConcurrentLinkedQueue<>();
@@ -673,7 +677,7 @@ public final class NaturalSpawnerParallelRuntime {
         };
         java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
             new java.util.concurrent.atomic.AtomicReference<>();
-        int grain = 16;
+        int grain = 8;
         int totalSlices = (count + grain - 1) / grain;
         boolean[] failedSlices = new boolean[totalSlices];
         if (!ArclightServer.isPrimaryThread()) {
@@ -726,6 +730,10 @@ public final class NaturalSpawnerParallelRuntime {
             } else {
                 net.minecraft.server.MinecraftServer server = level.getServer();
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
+                Thread waiter = Thread.currentThread();
+                waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
+                // Cooperatively steal one slice at a time on the primary thread while servicing
+                // host channels between slices so the host helps finish the wave instead of parking.
                 while (!waveDone.isDone()) {
                     OwnerReadDemand.service();
                     if (onHost) {
@@ -733,16 +741,53 @@ public final class NaturalSpawnerParallelRuntime {
                         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                             .drainWorkerSupportQueue(server);
                     }
-                    if (!waveDone.isDone()) {
-                        Thread.onSpinWait();
+                    int s = cursor.getAndIncrement();
+                    if (s >= totalSlices) {
+                        break;
+                    }
+                    int from = s * grain;
+                    try {
+                        sliceRunner.run(from, Math.min(count, from + grain));
+                    } catch (Throwable thrown) {
+                        failedSlices[s] = true;
+                        firstFailure.compareAndSet(null, thrown);
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            waveDone.complete(null);
+                        }
                     }
                 }
-                waveDone.join();
-                OwnerReadDemand.service();
-                if (onHost) {
-                    OwnerHostEventDispatch.service();
-                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                        .drainWorkerSupportQueue(server);
+                OwnerReadDemand.enterWaveDeferral();
+                try {
+                    int spins = 0;
+                    while (!waveDone.isDone()) {
+                        boolean serviced = OwnerReadDemand.service();
+                        if (onHost) {
+                            OwnerHostEventDispatch.service();
+                            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                                .drainWorkerSupportQueue(server);
+                        }
+                        if (!waveDone.isDone()) {
+                            if (serviced) {
+                                spins = 0;
+                                Thread.onSpinWait();
+                            } else if (spins < 32) {
+                                spins++;
+                                Thread.onSpinWait();
+                            } else {
+                                java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                            }
+                        }
+                    }
+                    waveDone.join();
+                    OwnerReadDemand.service();
+                    if (onHost) {
+                        OwnerHostEventDispatch.service();
+                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                            .drainWorkerSupportQueue(server);
+                    }
+                } finally {
+                    OwnerReadDemand.exitWaveDeferral();
                 }
             }
         }
@@ -817,6 +862,30 @@ public final class NaturalSpawnerParallelRuntime {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    static boolean hasAnyCategoryHeadroom(boolean spawnFriendlies, boolean spawnEnemies,
+                                          boolean spawnPassives, int[] commitCatCounts,
+                                          int commitSpawnableChunks, int[] effectiveLimits) {
+        if (commitCatCounts == null || effectiveLimits == null) {
+            return true;
+        }
+        for (int i = 0; i < MOB_CATEGORIES.length; i++) {
+            MobCategory cat = MOB_CATEGORIES[i];
+            if (cat == MobCategory.MISC) {
+                continue;
+            }
+            if ((!spawnFriendlies && cat.isFriendly())
+                || (!spawnEnemies && !cat.isFriendly())
+                || (!spawnPassives && cat.isPersistent())) {
+                continue;
+            }
+            int limit = effectiveLimits[i];
+            if (limit > 0 && commitCatCounts[i] < (limit * commitSpawnableChunks / 289)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean admitCommitSpawn(MobCategory cat, ChunkPos pos,

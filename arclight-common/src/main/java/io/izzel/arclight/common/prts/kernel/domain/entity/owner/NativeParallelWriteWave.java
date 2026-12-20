@@ -628,48 +628,53 @@ final class NativeParallelWriteWave {
         }
         long activeDeadline = System.nanoTime() + SLOT_DEADLINE_NANOS;
         long spinStart = 0L;
-        while (cursor < count) {
-            int drained = drainReadyPrefix(cursor, count, records, doneFlags, seats,
-                finishBatch, finishPumps, finishBatchCap);
-            if (drained > 0) {
-                if (!finishBatch.isEmpty()) {
-                    if (!settleFinishBatch(finishBatch, finishPumps)) {
-                        faulted = true;
+        OwnerReadDemand.enterWaveDeferral();
+        try {
+            while (cursor < count) {
+                int drained = drainReadyPrefix(cursor, count, records, doneFlags, seats,
+                    finishBatch, finishPumps, finishBatchCap);
+                if (drained > 0) {
+                    if (!finishBatch.isEmpty()) {
+                        if (!settleFinishBatch(finishBatch, finishPumps)) {
+                            faulted = true;
+                        }
+                        pumped += finishBatch.size();
+                        finishBatch.clear();
+                        finishPumps.clear();
                     }
-                    pumped += finishBatch.size();
-                    finishBatch.clear();
-                    finishPumps.clear();
+                    cursor += drained;
+                    spinStart = 0L;
+                    continue;
                 }
-                cursor += drained;
-                spinStart = 0L;
-                continue;
-            }
-            OwnerReadDemand.service();
-            OwnerHostEventDispatch.service();
-            ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
-            if (remainingActors.get() == 0) {
-                continue;
-            }
-            long now = System.nanoTime();
-            if (now > activeDeadline) {
-                for (int i = cursor; i < count; i++) {
-                    if (records[i] != null && doneFlags.get(i) == 0) {
-                        records[i].witness.cancel();
-                        seats.get(i).deferredRow().phase().terminal++;
-                        break;
+                OwnerReadDemand.service();
+                OwnerHostEventDispatch.service();
+                ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
+                if (remainingActors.get() == 0) {
+                    continue;
+                }
+                long now = System.nanoTime();
+                if (now > activeDeadline) {
+                    for (int i = cursor; i < count; i++) {
+                        if (records[i] != null && doneFlags.get(i) == 0) {
+                            records[i].witness.cancel();
+                            seats.get(i).deferredRow().phase().terminal++;
+                            break;
+                        }
                     }
+                    throw new IllegalStateException(
+                        "parallel native write did not answer before its deadline");
                 }
-                throw new IllegalStateException(
-                    "parallel native write did not answer before its deadline");
+                if (spinStart == 0L) {
+                    spinStart = now;
+                    Thread.onSpinWait();
+                } else if (now - spinStart < 80_000L) {
+                    Thread.onSpinWait();
+                } else {
+                    java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                }
             }
-            if (spinStart == 0L) {
-                spinStart = now;
-                Thread.onSpinWait();
-            } else if (now - spinStart < 80_000L) {
-                Thread.onSpinWait();
-            } else {
-                java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
-            }
+        } finally {
+            OwnerReadDemand.exitWaveDeferral();
         }
         return new NativeWritePump.Result(faulted || retention.hasIsolatedDomains(),
             pumped, refused, System.nanoTime() - startedAt);

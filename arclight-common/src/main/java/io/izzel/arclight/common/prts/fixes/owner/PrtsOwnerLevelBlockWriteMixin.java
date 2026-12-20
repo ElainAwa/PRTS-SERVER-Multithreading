@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -35,7 +36,23 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
     @WrapMethod(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z")
     private boolean prts$gateWorkerSetBlock(BlockPos pos, BlockState state, int flags,
                                             int recursionLeft, Operation<Boolean> original) {
-        if (!((Object) this instanceof ServerLevel) || !OwnerHostEventDispatch.active()) {
+        if (!((Object) this instanceof ServerLevel)) {
+            return original.call(pos, state, flags, recursionLeft);
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            Level self = (Level) (Object) this;
+            if (modScope.authorizeWrite(self, pos)) {
+                return original.call(pos, state, flags, recursionLeft);
+            }
+            if (!OwnerHostEventDispatch.active()) {
+                return original.call(pos, state, flags, recursionLeft);
+            }
+            BlockPos immutable = pos.immutable();
+            return Boolean.TRUE.equals(
+                OwnerHostEventDispatch.callOnHost(() -> self.setBlock(immutable, state, flags, recursionLeft)));
+        }
+        if (!OwnerHostEventDispatch.active()) {
             return original.call(pos, state, flags, recursionLeft);
         }
         if (OwnerWorkerSideEffects.active()) {
@@ -77,7 +94,26 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
     private void prts$gateWorkerDestroyBlock(BlockPos pos, boolean dropBlock, Entity entity,
                                              int recursionLeft,
                                              CallbackInfoReturnable<Boolean> cir) {
-        if (!((Object) this instanceof ServerLevel) || !OwnerHostEventDispatch.active()) {
+        if (!((Object) this instanceof ServerLevel)) {
+            return;
+        }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null) {
+            Level self = (Level) (Object) this;
+            if (modScope.authorizeWrite(self, pos)) {
+                return;
+            }
+            if (!OwnerHostEventDispatch.active()) {
+                return;
+            }
+            BlockPos immutable = pos.immutable();
+            boolean destroyed = Boolean.TRUE.equals(
+                OwnerHostEventDispatch.callOnHost(
+                    () -> self.destroyBlock(immutable, dropBlock, entity, recursionLeft)));
+            cir.setReturnValue(destroyed);
+            return;
+        }
+        if (!OwnerHostEventDispatch.active()) {
             return;
         }
         if (OwnerWorkerSideEffects.active()) {
@@ -124,6 +160,20 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         boolean entityWorker = OwnerWorkerSideEffects.active();
         boolean tickWorker = !entityWorker && TickParallelRuntime.active();
         boolean beWorker = !entityWorker && !tickWorker && BlockEntityParallelRuntime.active();
+        ModWaveScope modScope = (!entityWorker && !tickWorker && !beWorker) ? ModWaveScope.current() : null;
+        if (modScope != null) {
+            Level self = (Level) (Object) this;
+            if (self.isOutsideBuildHeight(pos)) {
+                cir.setReturnValue(null);
+                return;
+            }
+            if (modScope.matchesLevel(self)) {
+                net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
+                    .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                cir.setReturnValue(chunk == null ? null : chunk.getBlockEntities().get(pos));
+                return;
+            }
+        }
         if (!entityWorker && !tickWorker && !beWorker) {
             if (io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()
                 && Thread.currentThread() != this.thread) {

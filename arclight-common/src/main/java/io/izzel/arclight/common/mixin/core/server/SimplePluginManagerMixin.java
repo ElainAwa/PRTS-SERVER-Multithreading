@@ -89,6 +89,12 @@ public abstract class SimplePluginManagerMixin {
                 ci.cancel();
                 return;
             }
+            if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.modParallelFast()
+                && io.izzel.arclight.common.prts.kernel.domain.modcompat.ModEventAndPluginRouter
+                    .tryDispatchInPluginLane(event)) {
+                ci.cancel();
+                return;
+            }
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch
                 .dispatch(event);
             ci.cancel();

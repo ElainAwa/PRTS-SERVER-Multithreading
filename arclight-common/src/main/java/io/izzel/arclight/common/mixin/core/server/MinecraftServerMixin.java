@@ -264,8 +264,9 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
 
     @Override
     public void bridge$drainQueuedTasks() {
-        while (!processQueue.isEmpty()) {
-            processQueue.remove().run();
+        Runnable task;
+        while ((task = processQueue.poll()) != null) {
+            task.run();
         }
     }
 

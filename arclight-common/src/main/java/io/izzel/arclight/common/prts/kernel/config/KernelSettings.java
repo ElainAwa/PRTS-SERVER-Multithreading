@@ -15,6 +15,9 @@ public final class KernelSettings {
     /** Emits periodic kernel evidence and stall-attribution logs to the console; off by default. */
     public static final String DIAGNOSTICS_LOGGING = "diagnostics-logging";
 
+    /** Enables phase B/C third-party mod compatibility lanes and L1.5 topology waves; off by default. */
+    public static final String MOD_PARALLEL = "mod-parallel";
+
     public static final String SELF_TIMERS = "self-timers";
 
     public static final String SHARE_TABLE = "share-table";
@@ -278,12 +281,14 @@ public final class KernelSettings {
                             boolean waitRegistry, boolean refuseUnregisteredWaits,
                             boolean degradeActions, boolean waitActions, boolean writePathGuard,
                             boolean commitIntents, boolean routeUnregisteredWrites,
-                            boolean entityParallel, boolean chunkParallel, int waitBoundMs) {
+                            boolean entityParallel, boolean chunkParallel, boolean modParallel,
+                            int waitBoundMs) {
     }
 
     private static volatile HotFlags hotFlagsCache;
     private static volatile boolean chunkParallelLive;
     private static volatile boolean entityParallelLive;
+    private static volatile boolean modParallelLive;
 
     private static HotFlags hotFlags() {
         int rev = PrtsConfigManager.revision();
@@ -308,10 +313,12 @@ public final class KernelSettings {
             feature(ROUTE_UNREGISTERED_WRITES),
             feature(ENTITY_PARALLEL),
             feature(CHUNK_PARALLEL),
+            feature(MOD_PARALLEL),
             number(WAIT_BOUND_MS));
         hotFlagsCache = fresh;
         entityParallelLive = kernelOn && fresh.entityParallel;
         chunkParallelLive = kernelOn && fresh.chunkParallel;
+        modParallelLive = entityParallelLive && (fresh.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
         return fresh;
     }
 
@@ -352,6 +359,20 @@ public final class KernelSettings {
     /** Lock-free cached view of whether either the entity or chunk parallel engine is active. */
     public static boolean entityOrChunkParallelFast() {
         return entityParallelLive || chunkParallelLive;
+    }
+
+    /** Whether third-party mod parallel compatibility scheduling (L1/L1.5) is active. */
+    public static boolean modParallel() {
+        HotFlags flags = hotFlags();
+        boolean active = enabled() && flags.entityParallel
+            && (flags.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
+        modParallelLive = active;
+        return active;
+    }
+
+    /** Lock-free cached view of {@link #modParallel()} for hot per-tick mod wave checks. */
+    public static boolean modParallelFast() {
+        return modParallelLive;
     }
 
     public static boolean enforceUnregisteredWrites() {

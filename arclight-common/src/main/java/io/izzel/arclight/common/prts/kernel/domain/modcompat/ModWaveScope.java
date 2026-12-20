@@ -1,0 +1,277 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.modcompat;
+
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.redstone.CollectingNeighborUpdater;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Worker execution scope for phase B/C mod compatibility waves. Grants direct native writes inside
+ * an island's exclusive chunk footprint, supports lock-free CAS claiming of unowned chunks with
+ * automatic footprint expansion, and fails closed without blocking or replaying on true cross-island
+ * write conflicts. */
+public final class ModWaveScope {
+
+    /** Bridge implemented by the CollectingNeighborUpdater mixin to mark worker-local instances. */
+    public interface WorkerNeighborUpdaterBridge {
+        void prts$markWorkerLocal();
+    }
+
+    /** Controlled fail-closed exception raised when a mod island attempts to write a chunk actively
+     * owned by another concurrent island in the same wave. */
+    public static final class CrossIslandWriteException extends RuntimeException {
+        private final String worldId;
+        private final long chunkKey;
+        private final int requesterIsland;
+        private final int ownerIsland;
+
+        public CrossIslandWriteException(String worldId, long chunkKey,
+                                         int requesterIsland, int ownerIsland) {
+            super("Cross-island mod write refused in " + worldId
+                + " at chunk (" + ChunkPos.getX(chunkKey) + "," + ChunkPos.getZ(chunkKey)
+                + "): island " + requesterIsland + " collided with island " + ownerIsland);
+            this.worldId = worldId;
+            this.chunkKey = chunkKey;
+            this.requesterIsland = requesterIsland;
+            this.ownerIsland = ownerIsland;
+        }
+
+        public String worldId() {
+            return worldId;
+        }
+
+        public long chunkKey() {
+            return chunkKey;
+        }
+
+        public int requesterIsland() {
+            return requesterIsland;
+        }
+
+        public int ownerIsland() {
+            return ownerIsland;
+        }
+    }
+
+    /** Wave-wide chunk ownership table shared across every island executing in one wave. */
+    public static final class WaveClaimBoard {
+        private final String worldId;
+        private final Long2IntOpenHashMap declaredOwner;
+        private volatile ConcurrentHashMap<Long, Integer> dynamicClaims;
+
+        public WaveClaimBoard(String worldId, Long2IntOpenHashMap declaredOwner) {
+            this.worldId = worldId;
+            this.declaredOwner = declaredOwner;
+        }
+
+        /** Attempts to authorize island {@code islandId} to write {@code chunkKey}. Returns the
+         * owning island id ({@code islandId} on success; another island id on true conflict). */
+        int tryAuthorize(int islandId, long chunkKey) {
+            int declared = declaredOwner.getOrDefault(chunkKey, -1);
+            if (declared >= 0) {
+                return declared;
+            }
+            ConcurrentHashMap<Long, Integer> claims = dynamicClaims;
+            if (claims == null) {
+                synchronized (this) {
+                    claims = dynamicClaims;
+                    if (claims == null) {
+                        claims = new ConcurrentHashMap<>(16);
+                        dynamicClaims = claims;
+                    }
+                }
+            }
+            Integer existing = claims.putIfAbsent(chunkKey, islandId);
+            if (existing == null) {
+                ModCircuitBreaker.noteDynamicClaim();
+                return islandId;
+            }
+            return existing;
+        }
+
+        public String worldId() {
+            return worldId;
+        }
+    }
+
+    private static final AtomicInteger NON_WORKER_SCOPES = new AtomicInteger();
+    private static final ThreadLocal<ModWaveScope> FALLBACK_SCOPE = new ThreadLocal<>();
+
+    private final ServerLevel level;
+    private final String worldId;
+    private final int islandId;
+    private final String footprintKey;
+    private final String circuitGroup;
+    private final ModDomain.Kind domain;
+    private final ModDomain.Tier tier;
+    private final long gameTime;
+    private final LongOpenHashSet ownedChunks;
+    private LongOpenHashSet extraOwnedChunks;
+    private final WaveClaimBoard claimBoard;
+    private List<Runnable> deferredPostActions;
+    private CollectingNeighborUpdater localNeighborUpdater;
+
+    public ModWaveScope(ServerLevel level, String worldId, int islandId, String footprintKey,
+                        String circuitGroup, ModDomain.Kind domain, ModDomain.Tier tier,
+                        long gameTime, LongOpenHashSet ownedChunks, WaveClaimBoard claimBoard) {
+        this.level = level;
+        this.worldId = worldId;
+        this.islandId = islandId;
+        this.footprintKey = footprintKey;
+        this.circuitGroup = circuitGroup;
+        this.domain = domain;
+        this.tier = tier;
+        this.gameTime = gameTime;
+        this.ownedChunks = ownedChunks;
+        this.claimBoard = claimBoard;
+    }
+
+    /** Returns the active mod wave scope on the calling thread, or null outside phase B/C waves. */
+    public static ModWaveScope current() {
+        if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
+            return (ModWaveScope) wt.modWaveScope;
+        }
+        if (NON_WORKER_SCOPES.get() == 0) {
+            return null;
+        }
+        return FALLBACK_SCOPE.get();
+    }
+
+    /** Whether the calling thread is inside a phase B/C mod compatibility wave. */
+    public static boolean active() {
+        return current() != null;
+    }
+
+    /** Binds {@code scope} to the calling thread and returns the previous scope for nesting safety. */
+    public static ModWaveScope enter(ModWaveScope scope) {
+        if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
+            ModWaveScope prev = (ModWaveScope) wt.modWaveScope;
+            wt.modWaveScope = scope;
+            return prev;
+        }
+        ModWaveScope prev = FALLBACK_SCOPE.get();
+        if (prev == null && scope != null) {
+            NON_WORKER_SCOPES.incrementAndGet();
+        }
+        FALLBACK_SCOPE.set(scope);
+        return prev;
+    }
+
+    /** Restores the previous thread scope after an island finishes. */
+    public static void exit(ModWaveScope previous) {
+        if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
+            wt.modWaveScope = previous;
+            return;
+        }
+        ModWaveScope cur = FALLBACK_SCOPE.get();
+        if (previous == null) {
+            FALLBACK_SCOPE.remove();
+            if (cur != null) {
+                NON_WORKER_SCOPES.decrementAndGet();
+            }
+        } else {
+            FALLBACK_SCOPE.set(previous);
+        }
+    }
+
+    /** Authorizes a native block/chunk write at {@code pos} inside {@code target}. Admits owned
+     * footprint chunks immediately, claims unowned chunks lock-free via CAS and records them for
+     * next tick, and throws {@link CrossIslandWriteException} on true cross-island conflict. */
+    public boolean authorizeWrite(Level target, BlockPos pos) {
+        if (target != this.level || pos == null) {
+            return false;
+        }
+        return authorizeChunkWrite(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+    }
+
+    /** Authorizes a write against {@code chunkKey} in this scope's bound world. */
+    public boolean authorizeChunkWrite(long chunkKey) {
+        if (ownedChunks.contains(chunkKey)
+            || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
+            return true;
+        }
+        int winner = claimBoard.tryAuthorize(islandId, chunkKey);
+        if (winner == islandId) {
+            if (extraOwnedChunks == null) {
+                extraOwnedChunks = new LongOpenHashSet(4);
+            }
+            extraOwnedChunks.add(chunkKey);
+            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            return true;
+        }
+        AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+        ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+        throw new CrossIslandWriteException(worldId, chunkKey, islandId, winner);
+    }
+
+    /** Checks whether {@code target} matches this scope's world for lock-free read fast paths. */
+    public boolean matchesLevel(Level target) {
+        return target == this.level;
+    }
+
+    /** Returns an island-local CollectingNeighborUpdater when inside a phase B/C mod wave. */
+    public static CollectingNeighborUpdater workerNeighborUpdater(int maxChained) {
+        ModWaveScope scope = current();
+        if (scope == null || scope.level == null) {
+            return null;
+        }
+        if (scope.localNeighborUpdater == null) {
+            CollectingNeighborUpdater updater = new CollectingNeighborUpdater(scope.level, maxChained);
+            if (updater instanceof WorkerNeighborUpdaterBridge bridge) {
+                bridge.prts$markWorkerLocal();
+            }
+            scope.localNeighborUpdater = updater;
+        }
+        return scope.localNeighborUpdater;
+    }
+
+    /** Enqueues a return-less side effect for deterministic server-thread flush after the wave. */
+    public void deferPostAction(Runnable action) {
+        if (action == null) {
+            return;
+        }
+        if (deferredPostActions == null) {
+            deferredPostActions = new ArrayList<>(4);
+        }
+        deferredPostActions.add(action);
+    }
+
+    /** Runs all deferred post-wave actions in deterministic submission order on the host thread. */
+    public void flushOnHost() {
+        if (deferredPostActions != null) {
+            for (int i = 0, n = deferredPostActions.size(); i < n; i++) {
+                deferredPostActions.get(i).run();
+            }
+            deferredPostActions.clear();
+        }
+    }
+
+    public String worldId() {
+        return worldId;
+    }
+
+    public int islandId() {
+        return islandId;
+    }
+
+    public String circuitGroup() {
+        return circuitGroup;
+    }
+
+    public ModDomain.Kind domain() {
+        return domain;
+    }
+
+    public ModDomain.Tier tier() {
+        return tier;
+    }
+}

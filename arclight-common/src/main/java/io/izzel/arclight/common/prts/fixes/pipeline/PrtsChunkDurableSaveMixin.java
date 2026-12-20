@@ -95,7 +95,7 @@ public abstract class PrtsChunkDurableSaveMixin {
     private static final int PRTS_INCREMENTAL_SAVE_CAP = 20;
 
     @Unique
-    private static final int PRTS_INCREMENTAL_SCAN_CAP = 4096;
+    private static final int PRTS_INCREMENTAL_SCAN_CAP = 32768;
 
     @Unique
     private static final ThreadLocal<ActiveSave> PRTS_ACTIVE_SAVE = new ThreadLocal<>();
@@ -325,6 +325,48 @@ public abstract class PrtsChunkDurableSaveMixin {
         return original.call(queue);
     }
 
+    // Throttle unloadQueue and incremental-save budget checks: reuse a true result for 31
+    // consecutive iterations so large worlds do not invoke MinecraftServer.haveTime() per holder.
+    @WrapOperation(method = "processUnloads", at = @At(value = "INVOKE",
+        target = "Ljava/util/function/BooleanSupplier;getAsBoolean()Z", ordinal = 1))
+    private boolean prts$throttleUnloadQueueBudgetCheck(
+            BooleanSupplier hasMoreTime, Operation<Boolean> original,
+            @Share("prts$unloadTimeBudget") LocalIntRef unloadTimeBudget) {
+        if (!KernelSettings.chunkParallelFast()) {
+            return original.call(hasMoreTime);
+        }
+        int cached = unloadTimeBudget.get();
+        if (cached > 0) {
+            unloadTimeBudget.set(cached - 1);
+            return true;
+        }
+        boolean hasTime = original.call(hasMoreTime);
+        if (hasTime) {
+            unloadTimeBudget.set(31);
+        }
+        return hasTime;
+    }
+
+    @WrapOperation(method = "processUnloads", at = @At(value = "INVOKE",
+        target = "Ljava/util/function/BooleanSupplier;getAsBoolean()Z", ordinal = 2))
+    private boolean prts$throttleIncrementalSaveBudgetCheck(
+            BooleanSupplier hasMoreTime, Operation<Boolean> original,
+            @Share("prts$timeCheckBudget") LocalIntRef timeCheckBudget) {
+        if (!KernelSettings.chunkParallelFast()) {
+            return original.call(hasMoreTime);
+        }
+        int cached = timeCheckBudget.get();
+        if (cached > 0) {
+            timeCheckBudget.set(cached - 1);
+            return true;
+        }
+        boolean hasTime = original.call(hasMoreTime);
+        if (hasTime) {
+            timeCheckBudget.set(31);
+        }
+        return hasTime;
+    }
+
     @Inject(method = "processUnloads",
         at = @At(value = "FIELD",
             target = "Lnet/minecraft/server/level/ChunkMap;visibleChunkMap:Lit/unimi/dsi/fastutil/longs/Long2ObjectLinkedOpenHashMap;",
@@ -347,16 +389,16 @@ public abstract class PrtsChunkDurableSaveMixin {
             if (!holder.wasAccessibleSinceLastSave() || !holder.isReadyForSaving()) {
                 continue;
             }
-            ChunkAccess chunk = holder.getLatestChunk();
-            if (!(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk)
-                || !chunk.isUnsaved()) {
-                continue;
-            }
-            long posLong = chunk.getPos().toLong();
+            long posLong = holder.getPos().toLong();
             if (now < this.chunkSaveCooldowns.getOrDefault(posLong, -1L)) {
                 continue;
             }
             if (existing != null && existing.containsKey(posLong)) {
+                continue;
+            }
+            ChunkAccess chunk = holder.getLatestChunk();
+            if (!(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk)
+                || !chunk.isUnsaved()) {
                 continue;
             }
             dirty.add(chunk);

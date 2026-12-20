@@ -281,7 +281,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
                     .prts$readConcurrent(pos);
                 ChunkParallelRuntime.instance().recordConcurrentIoRead(System.nanoTime() - startedNs);
                 result.complete(Optional.ofNullable(tag));
-            } catch (Exception ex) {
+            } catch (Throwable ex) {
                 PRTS_IO_LOGGER.warn("Failed to read chunk {} concurrently", pos, ex);
                 result.completeExceptionally(ex);
             }
@@ -332,7 +332,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
                     }
                 }
                 result.complete(bitSet);
-            } catch (Exception ex) {
+            } catch (Throwable ex) {
                 PRTS_IO_LOGGER.warn("Failed to scan region ({}, {}) concurrently for blending", regionX, regionZ, ex);
                 result.complete(new BitSet());
             }

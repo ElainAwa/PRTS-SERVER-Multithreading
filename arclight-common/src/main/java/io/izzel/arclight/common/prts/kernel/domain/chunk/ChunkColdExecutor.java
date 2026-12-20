@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.chunk;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -20,6 +23,8 @@ import java.util.function.Supplier;
  * starvation under heavy pre-generation backlogs.
  */
 public final class ChunkColdExecutor {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("PRTS-ChunkCold");
 
     /** Scheduling lanes ordered from highest to lowest urgency. */
     public enum Priority {
@@ -184,7 +189,11 @@ public final class ChunkColdExecutor {
             }
             if (next == null) {
                 inFlight.decrementAndGet();
-                return;
+                if (urgentQueue.isEmpty() && normalQueue.isEmpty()) {
+                    return;
+                }
+                Thread.onSpinWait();
+                continue;
             }
             final Entry work = next;
             try {
@@ -201,8 +210,9 @@ public final class ChunkColdExecutor {
         try {
             entry.task.run();
             completed.incrementAndGet();
-        } catch (Throwable ignored) {
+        } catch (Throwable thrown) {
             failed.incrementAndGet();
+            LOGGER.error("ChunkColdExecutor inline task failed", thrown);
         } finally {
             inFlight.decrementAndGet();
         }
@@ -212,8 +222,9 @@ public final class ChunkColdExecutor {
         try {
             entry.task.run();
             completed.incrementAndGet();
-        } catch (Throwable ignored) {
+        } catch (Throwable thrown) {
             failed.incrementAndGet();
+            LOGGER.error("ChunkColdExecutor task failed", thrown);
         } finally {
             inFlight.decrementAndGet();
             Executor backing = executorSupplier.get();

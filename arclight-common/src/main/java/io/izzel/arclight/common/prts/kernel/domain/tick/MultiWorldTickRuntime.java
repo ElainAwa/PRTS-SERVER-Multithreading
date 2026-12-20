@@ -171,23 +171,46 @@ public final class MultiWorldTickRuntime {
 
         LaunchState state = new LaunchState(active);
         int worldCount = active.size();
+        // Run the heaviest dimension inline on the primary server thread while all other active
+        // dimensions run concurrently on WorkerPool, avoiding an idle parked host core and
+        // eliminating cross-thread host hops for the heaviest world.
+        int hostIdx = 0;
+        int heaviestWeight = -1;
         for (int i = 0; i < worldCount; i++) {
-            final int idx = i;
-            final ServerLevel level = active.get(i);
-            WorkerPool.GenericHandle handle = pool.submitGeneric(
-                ignored -> runWorldOnWorker(level, hasTimeLeft, serverTick, worldCount, state.failures, idx),
-                NO_CANCEL);
-            if (handle != null) {
-                state.futures[i] = handle.future();
-            } else {
-                runWorldInline(level, hasTimeLeft, serverTick, worldCount, state.failures, idx);
-                state.futures[i] = CompletableFuture.completedFuture(null);
+            ServerLevel lvl = active.get(i);
+            int weight = lvl.players().size() * 64 + lvl.getChunkSource().getLoadedChunksCount();
+            if (weight > heaviestWeight) {
+                heaviestWeight = weight;
+                hostIdx = i;
             }
         }
+        OwnerReadDemand.setMultiWorldBarrier(true);
+        try {
+            for (int i = 0; i < worldCount; i++) {
+                if (i == hostIdx) {
+                    state.futures[i] = CompletableFuture.completedFuture(null);
+                    continue;
+                }
+                final int idx = i;
+                final ServerLevel level = active.get(i);
+                WorkerPool.GenericHandle handle = pool.submitGeneric(
+                    ignored -> runWorldOnWorker(level, hasTimeLeft, serverTick, worldCount, state.failures, idx),
+                    NO_CANCEL);
+                if (handle != null) {
+                    state.futures[i] = handle.future();
+                } else {
+                    runWorldInline(level, hasTimeLeft, serverTick, worldCount, state.failures, idx);
+                    state.futures[i] = CompletableFuture.completedFuture(null);
+                }
+            }
+            runWorldInline(active.get(hostIdx), hasTimeLeft, serverTick, worldCount, state.failures, hostIdx);
 
-        PARALLEL_WORLD_TICKS.incrementAndGet();
-        WORLDS_DISPATCHED.addAndGet(worldCount);
-        awaitAllAndCheck(server, state);
+            PARALLEL_WORLD_TICKS.incrementAndGet();
+            WORLDS_DISPATCHED.addAndGet(worldCount);
+            awaitAllAndCheck(server, state);
+        } finally {
+            OwnerReadDemand.setMultiWorldBarrier(false);
+        }
     }
 
     /** Executes {@code action} on the server's primary thread while temporarily restoring

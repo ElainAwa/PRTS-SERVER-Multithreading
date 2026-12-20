@@ -94,6 +94,9 @@ public final class PlayerRegionParallelRuntime {
     };
 
     private static final int REGION_SHIFT = 5; // 32x32 block spatial cells; 8-adjacent cells merge (64-block isolation)
+    public static final String PLAYER_TICK_WITH_LISTENERS_MIN_PROPERTY =
+        "arclight.prts.playerTickWithListenersMinPlayers";
+    private static final int DEFAULT_PLAYER_TICK_WITH_LISTENERS_MIN = 32;
     private static final AtomicInteger NON_WORKER_ACTIVE = new AtomicInteger();
     private static final ThreadLocal<Boolean> FALLBACK_WORKER = new ThreadLocal<>();
 
@@ -487,6 +490,23 @@ public final class PlayerRegionParallelRuntime {
     public static void runParallelConnectionTicks(List<Connection> snapshot,
                                                   Consumer<Connection> tickOneSerial) {
         int total = snapshot.size();
+        if (total == 0) {
+            return;
+        }
+        // When NeoForge mods listen to PlayerTickEvent.Pre/Post, each worker player tick round-trips
+        // twice to the host via OwnerHostEventDispatch; keep modest player counts inline to avoid
+        // worker/host park-unpark ping-pong while move-packet batching stays parallel.
+        if ((hasNeoForgePlayerTickPreListeners() || hasNeoForgePlayerTickPostListeners())
+            && total < playerTickWithListenersMinPlayers()) {
+            SERIAL_FALLBACK_CONNECTIONS.addAndGet(total);
+            for (int i = 0; i < total; i++) {
+                Connection conn = snapshot.get(i);
+                if (conn != null) {
+                    tickOneSerial.accept(conn);
+                }
+            }
+            return;
+        }
         List<Connection> parallelConns = new ArrayList<>(total);
         List<ServerPlayer> parallelPlayers = new ArrayList<>(total);
         List<Connection> serialConns = new ArrayList<>(16);
@@ -548,32 +568,38 @@ public final class PlayerRegionParallelRuntime {
                 cellZs[i] = sp.getBlockZ() >> REGION_SHIFT;
             }
             int[][] clusters = clusterDisjoint(worldIds, cellXs, cellZs);
-            OwnerWorkerSideEffects[] sideEffects = new OwnerWorkerSideEffects[n];
-            Throwable[] failures = new Throwable[n];
+            if (clusters.length < 2) {
+                for (int i = 0; i < n; i++) {
+                    serialConns.add(parallelConns.get(i));
+                }
+            } else {
+                OwnerWorkerSideEffects[] sideEffects = new OwnerWorkerSideEffects[n];
+                Throwable[] failures = new Throwable[n];
 
-            dispatchClustersOnWorkers(pool, clusters, (from, to) -> {
-                for (int c = from; c < to; c++) {
-                    int[] members = clusters[c];
-                    for (int m = 0; m < members.length; m++) {
-                        int idx = members[m];
-                        sideEffects[idx] = runConnectionTickOnWorker(
-                            parallelConns.get(idx), parallelPlayers.get(idx), failures, idx);
+                dispatchClustersOnWorkers(pool, clusters, (from, to) -> {
+                    for (int c = from; c < to; c++) {
+                        int[] members = clusters[c];
+                        for (int m = 0; m < members.length; m++) {
+                            int idx = members[m];
+                            sideEffects[idx] = runConnectionTickOnWorker(
+                                parallelConns.get(idx), parallelPlayers.get(idx), failures, idx);
+                        }
+                    }
+                });
+                PARALLEL_TICK_WAVES.incrementAndGet();
+                PARALLEL_TICK_CONNECTIONS.addAndGet(n);
+
+                for (int i = 0; i < n; i++) {
+                    if (sideEffects[i] != null) {
+                        sideEffects[i].flushOnServerThread();
                     }
                 }
-            });
-            PARALLEL_TICK_WAVES.incrementAndGet();
-            PARALLEL_TICK_CONNECTIONS.addAndGet(n);
-
-            for (int i = 0; i < n; i++) {
-                if (sideEffects[i] != null) {
-                    sideEffects[i].flushOnServerThread();
-                }
-            }
-            for (int i = 0; i < n; i++) {
-                if (failures[i] != null) {
-                    // Re-run failed connection through host exception handler so memory/network
-                    // disconnect error reporting matches vanilla ServerConnectionListener exactly.
-                    tickOneSerial.accept(parallelConns.get(i));
+                for (int i = 0; i < n; i++) {
+                    if (failures[i] != null) {
+                        // Re-run failed connection through host exception handler so memory/network
+                        // disconnect error reporting matches vanilla ServerConnectionListener exactly.
+                        tickOneSerial.accept(parallelConns.get(i));
+                    }
                 }
             }
         } else {
@@ -590,6 +616,18 @@ public final class PlayerRegionParallelRuntime {
                     tickOneSerial.accept(conn);
                 }
             }
+        }
+    }
+
+    private static int playerTickWithListenersMinPlayers() {
+        String raw = System.getProperty(PLAYER_TICK_WITH_LISTENERS_MIN_PROPERTY);
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_PLAYER_TICK_WITH_LISTENERS_MIN;
+        }
+        try {
+            return Math.max(2, Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_PLAYER_TICK_WITH_LISTENERS_MIN;
         }
     }
 
@@ -636,6 +674,9 @@ public final class PlayerRegionParallelRuntime {
             cellZs[i] = sp.getBlockZ() >> REGION_SHIFT;
         }
         int[][] clusters = clusterDisjoint(worldIds, cellXs, cellZs);
+        if (clusters.length < 2) {
+            return null;
+        }
         OwnerWorkerSideEffects[] sideEffects = new OwnerWorkerSideEffects[n];
         Throwable[] failures = new Throwable[n];
 
@@ -890,29 +931,36 @@ public final class PlayerRegionParallelRuntime {
                 }
             }
         }
-        int spins = 0;
-        while (!waveDone.isDone()) {
-            boolean serviced = OwnerReadDemand.service();
+        Thread waiter = Thread.currentThread();
+        waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
+        OwnerReadDemand.enterWaveDeferral();
+        try {
+            int spins = 0;
+            while (!waveDone.isDone()) {
+                boolean serviced = OwnerReadDemand.service();
+                if (primary) {
+                    OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueueIfHost();
+                }
+                if (!waveDone.isDone()) {
+                    if (serviced || spins < 64) {
+                        spins++;
+                        Thread.onSpinWait();
+                    } else {
+                        LockSupport.parkNanos(25_000L);
+                    }
+                }
+            }
+            waveDone.join();
+            OwnerReadDemand.service();
             if (primary) {
                 OwnerHostEventDispatch.service();
                 io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                     .drainWorkerSupportQueueIfHost();
             }
-            if (!waveDone.isDone()) {
-                if (serviced || spins < 64) {
-                    spins++;
-                    Thread.onSpinWait();
-                } else {
-                    LockSupport.parkNanos(25_000L);
-                }
-            }
-        }
-        waveDone.join();
-        OwnerReadDemand.service();
-        if (primary) {
-            OwnerHostEventDispatch.service();
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                .drainWorkerSupportQueueIfHost();
+        } finally {
+            OwnerReadDemand.exitWaveDeferral();
         }
     }
 

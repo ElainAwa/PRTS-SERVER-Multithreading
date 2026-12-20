@@ -1,0 +1,794 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.domain.modcompat;
+
+import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
+import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+
+/** Universal dual-key union-find wave runtime shared by phase B (block entities, scheduled ticks,
+ * random ticks, modded entities) and phase C (central EventBus loops such as MineColonies and AE2).
+ * Units sharing either a TopologyKey or any Adaptive ChunkFootprint chunk merge into one ordered
+ * super-island, while disjoint super-islands execute concurrently on the shared {@link WorkerPool}
+ * under process-wide {@link ModLaneCoordinator} exclusion and {@link ModWaveScope} write guards. */
+public final class ModTopologyWaveRuntime {
+
+    /** One third-party schedulable unit submitted to a phase B/C compatibility wave. */
+    public record WorkUnit(String worldId, String circuitGroup, ModDomain.Kind domain,
+                           ModDomain.Tier tier, String topologyKey, String processMutexKey,
+                           long[] initialChunks, int haloRadius, Runnable action) {
+    }
+
+    /** Merged super-island of causally or spatially coupled work units. */
+    public record SuperIsland(int islandId, List<WorkUnit> units, String[] processMutexKeys,
+                              LongOpenHashSet footprintChunks, String primaryFootprintKey,
+                              String primaryCircuitGroup, ModDomain.Tier primaryTier) {
+    }
+
+    /** Read-only wave telemetry snapshot for diagnostics and verification. */
+    public record Stats(long wavesExecuted, long islandsExecuted, long unitsExecuted,
+                        long isolatedFailures, long crossIslandConflicts) {
+    }
+
+    /** Pre-partitioned, largest-first wave plan reusable across steady-state ticks with zero
+     * per-tick union-find or footprint rebuilding. */
+    public static final class PreparedWave {
+        private final String worldId;
+        private final SuperIsland[] islands;
+        private final Long2IntOpenHashMap declaredOwner;
+        private final boolean allMutexFree;
+        private final int totalUnits;
+
+        PreparedWave(String worldId, SuperIsland[] islands, Long2IntOpenHashMap declaredOwner,
+                     boolean allMutexFree, int totalUnits) {
+            this.worldId = worldId;
+            this.islands = islands;
+            this.declaredOwner = declaredOwner;
+            this.allMutexFree = allMutexFree;
+            this.totalUnits = totalUnits;
+        }
+
+        public int islandCount() {
+            return islands.length;
+        }
+
+        public int totalUnits() {
+            return totalUnits;
+        }
+
+        /** Returns true when {@code chunkKey} is declared by any island in this prepared wave. */
+        public boolean ownsChunk(long chunkKey) {
+            return ownerIslandOf(chunkKey) >= 0;
+        }
+
+        /** Returns the island index owning {@code chunkKey}, or -1 when unclaimed. */
+        public int ownerIslandOf(long chunkKey) {
+            if (declaredOwner != null) {
+                return declaredOwner.get(chunkKey);
+            }
+            return islands.length == 1 && islands[0].footprintChunks().contains(chunkKey) ? 0 : -1;
+        }
+    }
+
+    private static final class PartitionScratch {
+        int[] parent = new int[256];
+        int[] rootToIsland = new int[256];
+        final HashMap<String, Integer> topoToFirst = new HashMap<>(256);
+        final Long2IntOpenHashMap chunkToFirst = new Long2IntOpenHashMap(1024);
+        final Long2IntOpenHashMap seedExpandedRadius = new Long2IntOpenHashMap(512);
+        final LongOpenHashSet adaptiveScratch = new LongOpenHashSet(16);
+
+        PartitionScratch() {
+            chunkToFirst.defaultReturnValue(-1);
+            seedExpandedRadius.defaultReturnValue(-1);
+        }
+
+        void prepare(int n) {
+            if (parent.length < n) {
+                int next = Math.max(n, parent.length * 2);
+                parent = new int[next];
+                rootToIsland = new int[next];
+            }
+            for (int i = 0; i < n; i++) {
+                parent[i] = i;
+                rootToIsland[i] = -1;
+            }
+            topoToFirst.clear();
+            chunkToFirst.clear();
+            seedExpandedRadius.clear();
+        }
+    }
+
+    private static final GenericCancel NO_CANCEL = new GenericCancel() {
+        @Override
+        public boolean cancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+    };
+
+    private static final ThreadLocal<PartitionScratch> PARTITION_SCRATCH =
+        ThreadLocal.withInitial(PartitionScratch::new);
+    private static final Comparator<SuperIsland> LARGEST_FIRST =
+        (a, b) -> Integer.compare(b.units().size(), a.units().size());
+
+    private static final AtomicLong WAVES_EXECUTED = new AtomicLong();
+    private static final AtomicLong ISLANDS_EXECUTED = new AtomicLong();
+    private static final AtomicLong UNITS_EXECUTED = new AtomicLong();
+    private static final AtomicLong ISOLATED_FAILURES = new AtomicLong();
+    private static final AtomicLong CROSS_ISLAND_CONFLICTS = new AtomicLong();
+    private static volatile java.util.function.BooleanSupplier cooperativePump;
+    private static volatile Runnable waveDeferralEnter;
+    private static volatile Runnable waveDeferralExit;
+
+    private ModTopologyWaveRuntime() {
+    }
+
+    /** Installs the host/worker cooperative read-demand and event-dispatch pump callback. */
+    public static void installCooperativePump(java.util.function.BooleanSupplier pump) {
+        cooperativePump = pump;
+    }
+
+    /** Installs optional wave-level chunk lifecycle deferral hooks invoked around parallel dispatch. */
+    public static void installWaveDeferralHooks(Runnable enter, Runnable exit) {
+        waveDeferralEnter = enter;
+        waveDeferralExit = exit;
+    }
+
+    /** Partitions {@code units} into disjoint {@link SuperIsland}s in O(N) using a dual-key
+     * union-find over {@code topologyKey} and expanded {@code Adaptive ChunkFootprint}. */
+    public static List<SuperIsland> partitionUnits(List<WorkUnit> units) {
+        int n = units == null ? 0 : units.size();
+        if (n == 0) {
+            return List.of();
+        }
+        PartitionScratch scratch = PARTITION_SCRATCH.get();
+        scratch.prepare(n);
+        int[] parent = scratch.parent;
+        int[] rootToIsland = scratch.rootToIsland;
+        HashMap<String, Integer> topoToFirst = scratch.topoToFirst;
+        Long2IntOpenHashMap chunkToFirst = scratch.chunkToFirst;
+        Long2IntOpenHashMap seedExpandedRadius = scratch.seedExpandedRadius;
+        LongOpenHashSet adaptiveScratch = scratch.adaptiveScratch;
+
+        String lastAdaptiveWorld = null;
+        boolean lastAdaptivePresent = false;
+
+        for (int i = 0; i < n; i++) {
+            WorkUnit u = units.get(i);
+            String topo = u.topologyKey();
+            if (topo != null && !topo.isEmpty()) {
+                Integer prev = topoToFirst.putIfAbsent(topo, i);
+                if (prev != null) {
+                    union(parent, prev, i);
+                }
+            }
+            long[] seeds = u.initialChunks();
+            int radius = Math.max(0, Math.min(2, u.haloRadius()));
+            if (seeds != null) {
+                for (long ck : seeds) {
+                    int prevRadius = seedExpandedRadius.get(ck);
+                    if (prevRadius >= radius) {
+                        int prev = chunkToFirst.get(ck);
+                        if (prev >= 0) {
+                            union(parent, prev, i);
+                        }
+                    } else {
+                        seedExpandedRadius.put(ck, radius);
+                        if (radius == 0) {
+                            int prev = chunkToFirst.putIfAbsent(ck, i);
+                            if (prev >= 0) {
+                                union(parent, prev, i);
+                            }
+                        } else {
+                            int cx = ChunkPos.getX(ck);
+                            int cz = ChunkPos.getZ(ck);
+                            for (int dx = -radius; dx <= radius; dx++) {
+                                for (int dz = -radius; dz <= radius; dz++) {
+                                    long nck = ChunkPos.asLong(cx + dx, cz + dz);
+                                    int prev = chunkToFirst.putIfAbsent(nck, i);
+                                    if (prev >= 0) {
+                                        union(parent, prev, i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            String uWorld = u.worldId();
+            if (uWorld != null) {
+                if (!uWorld.equals(lastAdaptiveWorld)) {
+                    lastAdaptiveWorld = uWorld;
+                    lastAdaptivePresent = AdaptiveFootprintRegistry.hasWorld(uWorld);
+                }
+                if (lastAdaptivePresent) {
+                    String fpKey = topo != null && !topo.isEmpty() ? topo : u.circuitGroup();
+                    adaptiveScratch.clear();
+                    AdaptiveFootprintRegistry.copyInto(uWorld, fpKey, adaptiveScratch);
+                    if (!adaptiveScratch.isEmpty()) {
+                        var it = adaptiveScratch.iterator();
+                        while (it.hasNext()) {
+                            long ck = it.nextLong();
+                            int prev = chunkToFirst.putIfAbsent(ck, i);
+                            if (prev >= 0) {
+                                union(parent, prev, i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        List<List<WorkUnit>> islandUnits = new ArrayList<>();
+        List<LongOpenHashSet> islandFootprints = new ArrayList<>();
+        List<Set<String>> islandMutexes = new ArrayList<>();
+
+        for (int i = 0; i < n; i++) {
+            int root = find(parent, i);
+            int idx = rootToIsland[root];
+            if (idx < 0) {
+                idx = islandUnits.size();
+                rootToIsland[root] = idx;
+                islandUnits.add(new ArrayList<>(8));
+                islandFootprints.add(new LongOpenHashSet(16));
+                islandMutexes.add(null);
+            }
+            WorkUnit u = units.get(i);
+            islandUnits.get(idx).add(u);
+            String mutex = u.processMutexKey();
+            if (mutex != null && !mutex.isEmpty()) {
+                Set<String> set = islandMutexes.get(idx);
+                if (set == null) {
+                    set = new LinkedHashSet<>(2);
+                    islandMutexes.set(idx, set);
+                }
+                set.add(mutex);
+            }
+        }
+
+        var chunkIt = chunkToFirst.long2IntEntrySet().fastIterator();
+        while (chunkIt.hasNext()) {
+            var entry = chunkIt.next();
+            int islandIdx = rootToIsland[find(parent, entry.getIntValue())];
+            islandFootprints.get(islandIdx).add(entry.getLongKey());
+        }
+
+        List<SuperIsland> result = new ArrayList<>(islandUnits.size());
+        String[] emptyMutex = new String[0];
+        for (int i = 0; i < islandUnits.size(); i++) {
+            List<WorkUnit> group = islandUnits.get(i);
+            WorkUnit head = group.get(0);
+            String fpKey = head.topologyKey() != null && !head.topologyKey().isEmpty()
+                ? head.topologyKey() : head.circuitGroup();
+            Set<String> mset = islandMutexes.get(i);
+            String[] mutexes = mset == null ? emptyMutex : mset.toArray(new String[0]);
+            result.add(new SuperIsland(i, group, mutexes, islandFootprints.get(i),
+                fpKey, head.circuitGroup(), head.tier()));
+        }
+        return result;
+    }
+
+    /** Partitions {@code units} into a reusable, largest-first {@link PreparedWave}. */
+    public static PreparedWave prepareWave(String worldId, List<WorkUnit> units) {
+        if (units == null || units.isEmpty()) {
+            return null;
+        }
+        List<SuperIsland> partitioned = partitionUnits(units);
+        int islandCount = partitioned.size();
+        SuperIsland[] ordered = partitioned.toArray(new SuperIsland[islandCount]);
+        if (islandCount > 1) {
+            Arrays.sort(ordered, LARGEST_FIRST);
+        }
+        int totalChunks = 0;
+        boolean allMutexFree = true;
+        for (int i = 0; i < islandCount; i++) {
+            SuperIsland isl = ordered[i];
+            if (isl.islandId() != i) {
+                ordered[i] = new SuperIsland(i, isl.units(), isl.processMutexKeys(),
+                    isl.footprintChunks(), isl.primaryFootprintKey(),
+                    isl.primaryCircuitGroup(), isl.primaryTier());
+            }
+            totalChunks += ordered[i].footprintChunks().size();
+            if (ordered[i].processMutexKeys().length > 0) {
+                allMutexFree = false;
+            }
+        }
+        Long2IntOpenHashMap declaredOwner = null;
+        if (islandCount > 1) {
+            declaredOwner = new Long2IntOpenHashMap(Math.max(16, totalChunks));
+            declaredOwner.defaultReturnValue(-1);
+            for (int i = 0; i < islandCount; i++) {
+                var it = ordered[i].footprintChunks().iterator();
+                while (it.hasNext()) {
+                    declaredOwner.put(it.nextLong(), i);
+                }
+            }
+        }
+        String resolvedWorld = worldId != null ? worldId : units.get(0).worldId();
+        return new PreparedWave(resolvedWorld, ordered, declaredOwner, allMutexFree, units.size());
+    }
+
+    /** Executes a phase B or phase C compatibility wave on the shared {@link WorkerPool}.
+     * Falls back to inline ordered execution when fewer than 2 disjoint super-islands exist or
+     * when the shared worker pool is unavailable. */
+    public static void runWave(ServerLevel level, ModDomain.Kind domain, List<WorkUnit> units) {
+        runWaveOnPool(SharedRuntime.shared().pool(), level, domain, units);
+    }
+
+    /** Executes a compatibility wave on the specified {@link WorkerPool}. */
+    public static void runWaveOnPool(WorkerPool pool, ServerLevel level,
+                                     ModDomain.Kind domain, List<WorkUnit> units) {
+        if (units == null || units.isEmpty()) {
+            return;
+        }
+        if (pool == null || !pool.accepting() || pool.count() <= 1 || ModWaveScope.active()) {
+            runInlineOrdered(units);
+            return;
+        }
+        boolean hasBounded = false;
+        boolean hasLane = false;
+        for (int i = 0, n = units.size(); i < n; i++) {
+            ModDomain.Tier t = units.get(i).tier();
+            if (t == ModDomain.Tier.L1_LANE) {
+                hasLane = true;
+            } else if (t == ModDomain.Tier.L1_5_TOPOLOGY || t == ModDomain.Tier.L2_REGION) {
+                hasBounded = true;
+            }
+            if (hasBounded && hasLane) {
+                break;
+            }
+        }
+        if (hasBounded && hasLane) {
+            List<WorkUnit> boundedUnits = new ArrayList<>(units.size());
+            List<WorkUnit> laneUnits = new ArrayList<>(units.size() / 2 + 4);
+            for (int i = 0, n = units.size(); i < n; i++) {
+                WorkUnit u = units.get(i);
+                if (u.tier() == ModDomain.Tier.L1_LANE) {
+                    laneUnits.add(u);
+                } else {
+                    boundedUnits.add(u);
+                }
+            }
+            String worldId = level != null ? level.dimension().location().toString() : boundedUnits.get(0).worldId();
+            PreparedWave boundedWave = prepareWave(worldId, boundedUnits);
+            List<WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
+            List<WorkUnit> mergedLane = extractNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
+            if (!mergedLane.isEmpty()) {
+                boundedUnits.addAll(mergedLane);
+                boundedWave = prepareWave(worldId, boundedUnits);
+            }
+            runPreparedWaveOnPool(pool, level, domain, boundedWave);
+            if (!deferredLane.isEmpty()) {
+                runHomogeneousWaveOnPool(pool, level, domain, deferredLane);
+            }
+            return;
+        }
+        runHomogeneousWaveOnPool(pool, level, domain, units);
+    }
+
+    /** Splits {@code laneUnits} into groups that can merge into {@code boundedWave} without bridging
+     * two distinct bounded islands (returned) vs. groups that span 2+ bounded islands (appended to
+     * {@code deferredOut}). */
+    public static List<WorkUnit> extractNonBridgingLaneUnits(PreparedWave boundedWave,
+                                                             List<WorkUnit> laneUnits,
+                                                             List<WorkUnit> deferredOut) {
+        if (boundedWave == null || laneUnits == null || laneUnits.isEmpty()) {
+            if (laneUnits != null && deferredOut != null) {
+                deferredOut.addAll(laneUnits);
+            }
+            return List.of();
+        }
+        Map<String, List<WorkUnit>> byLane = new java.util.LinkedHashMap<>();
+        for (int i = 0, n = laneUnits.size(); i < n; i++) {
+            WorkUnit u = laneUnits.get(i);
+            String key = u.processMutexKey() != null && !u.processMutexKey().isEmpty()
+                ? u.processMutexKey()
+                : (u.topologyKey() != null ? u.topologyKey() : "");
+            byLane.computeIfAbsent(key, ignored -> new ArrayList<>(8)).add(u);
+        }
+        List<WorkUnit> mergeable = new ArrayList<>(laneUnits.size());
+        Long2IntOpenHashMap claimedTag = new Long2IntOpenHashMap(64);
+        claimedTag.defaultReturnValue(Integer.MIN_VALUE);
+        int groupSeq = 0;
+        for (List<WorkUnit> group : byLane.values()) {
+            groupSeq++;
+            int owner = -1;
+            boolean bridges = false;
+            for (int i = 0, gn = group.size(); i < gn && !bridges; i++) {
+                WorkUnit u = group.get(i);
+                long[] seeds = u.initialChunks();
+                if (seeds == null) {
+                    continue;
+                }
+                int radius = Math.max(0, Math.min(2, u.haloRadius()));
+                for (long ck : seeds) {
+                    if (radius == 0) {
+                        int hit = effectiveChunkOwner(boundedWave, claimedTag, ck);
+                        if (hit >= 0) {
+                            if (owner < 0) {
+                                owner = hit;
+                            } else if (owner != hit) {
+                                bridges = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        int cx = ChunkPos.getX(ck);
+                        int cz = ChunkPos.getZ(ck);
+                        for (int dx = -radius; dx <= radius && !bridges; dx++) {
+                            for (int dz = -radius; dz <= radius; dz++) {
+                                int hit = effectiveChunkOwner(boundedWave, claimedTag,
+                                    ChunkPos.asLong(cx + dx, cz + dz));
+                                if (hit >= 0) {
+                                    if (owner < 0) {
+                                        owner = hit;
+                                    } else if (owner != hit) {
+                                        bridges = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (bridges) {
+                if (deferredOut != null) {
+                    deferredOut.addAll(group);
+                }
+            } else {
+                mergeable.addAll(group);
+                int tag = owner >= 0 ? owner : (-1000 - groupSeq);
+                for (int i = 0, gn = group.size(); i < gn; i++) {
+                    WorkUnit u = group.get(i);
+                    long[] seeds = u.initialChunks();
+                    if (seeds == null) {
+                        continue;
+                    }
+                    int radius = Math.max(0, Math.min(2, u.haloRadius()));
+                    for (long ck : seeds) {
+                        if (radius == 0) {
+                            claimedTag.put(ck, tag);
+                        } else {
+                            int cx = ChunkPos.getX(ck);
+                            int cz = ChunkPos.getZ(ck);
+                            for (int dx = -radius; dx <= radius; dx++) {
+                                for (int dz = -radius; dz <= radius; dz++) {
+                                    claimedTag.put(ChunkPos.asLong(cx + dx, cz + dz), tag);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return mergeable;
+    }
+
+    private static int effectiveChunkOwner(PreparedWave boundedWave, Long2IntOpenHashMap claimedTag, long ck) {
+        int b = boundedWave.ownerIslandOf(ck);
+        if (b >= 0) {
+            return b;
+        }
+        int prev = claimedTag.get(ck);
+        return prev >= 0 ? prev : -1;
+    }
+
+    /** Executes a pre-partitioned {@link PreparedWave} on the shared {@link WorkerPool}. */
+    public static void runPreparedWave(ServerLevel level, ModDomain.Kind domain, PreparedWave prepared) {
+        runPreparedWaveOnPool(SharedRuntime.shared().pool(), level, domain, prepared);
+    }
+
+    /** Executes a pre-partitioned {@link PreparedWave} on {@code pool}, using lock-free LPT
+     * work-stealing when all islands are mutex-free and {@link ModLaneCoordinator} otherwise. */
+    public static void runPreparedWaveOnPool(WorkerPool pool, ServerLevel level,
+                                             ModDomain.Kind domain, PreparedWave prepared) {
+        if (prepared == null || prepared.islands.length == 0) {
+            return;
+        }
+        SuperIsland[] islands = prepared.islands;
+        int islandCount = islands.length;
+        if (islandCount <= 1 || pool == null || !pool.accepting() || pool.count() <= 1 || ModWaveScope.active()) {
+            for (int i = 0; i < islandCount; i++) {
+                runInlineOrdered(islands[i].units());
+            }
+            return;
+        }
+        String worldId = level != null ? level.dimension().location().toString() : prepared.worldId;
+        long gameTime = level != null ? level.getGameTime() : 0L;
+
+        ModWaveScope.WaveClaimBoard claimBoard = new ModWaveScope.WaveClaimBoard(worldId, prepared.declaredOwner);
+        ModWaveScope[] scopes = new ModWaveScope[islandCount];
+        for (int i = 0; i < islandCount; i++) {
+            SuperIsland island = islands[i];
+            scopes[i] = new ModWaveScope(level, worldId, i, island.primaryFootprintKey(),
+                island.primaryCircuitGroup(), domain, island.primaryTier(),
+                gameTime, island.footprintChunks(), claimBoard);
+        }
+
+        WAVES_EXECUTED.incrementAndGet();
+        ISLANDS_EXECUTED.addAndGet(islandCount);
+        AtomicInteger remaining = new AtomicInteger(islandCount);
+        CompletableFuture<Void> waveDone = new CompletableFuture<>();
+        List<SuperIsland> rejected = null;
+        Runnable deferEnter = waveDeferralEnter;
+        Runnable deferExit = waveDeferralExit;
+        if (deferEnter != null) {
+            deferEnter.run();
+        }
+        try {
+            if (prepared.allMutexFree) {
+                int workerCount = Math.min(islandCount, pool.count());
+                AtomicInteger cursor = new AtomicInteger(0);
+                int submitted = 0;
+                for (int w = 0; w < workerCount; w++) {
+                    WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
+                        int idx;
+                        while ((idx = cursor.getAndIncrement()) < islandCount) {
+                            try {
+                                executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
+                            } finally {
+                                if (remaining.decrementAndGet() == 0) {
+                                    waveDone.complete(null);
+                                }
+                            }
+                        }
+                    }, NO_CANCEL);
+                    if (handle != null) {
+                        submitted++;
+                    }
+                }
+                if (submitted == 0) {
+                    for (int i = 0; i < islandCount; i++) {
+                        runInlineOrdered(islands[i].units());
+                    }
+                    waveDone.complete(null);
+                }
+            } else {
+                int[] freeIndices = new int[islandCount];
+                int freeCount = 0;
+                for (int i = 0; i < islandCount; i++) {
+                    if (islands[i].processMutexKeys().length == 0) {
+                        freeIndices[freeCount++] = i;
+                        continue;
+                    }
+                    final int idx = i;
+                    final SuperIsland island = islands[idx];
+                    final ModWaveScope scope = scopes[idx];
+                    Runnable onComplete = () -> {
+                        if (remaining.decrementAndGet() == 0) {
+                            waveDone.complete(null);
+                        }
+                    };
+                    boolean accepted = ModLaneCoordinator.submitExclusive(
+                        pool,
+                        island.processMutexKeys(),
+                        () -> executeIslandOnWorker(worldId, island, scope),
+                        onComplete);
+                    if (!accepted) {
+                        if (rejected == null) {
+                            rejected = new ArrayList<>(4);
+                        }
+                        rejected.add(island);
+                        onComplete.run();
+                    }
+                }
+                if (freeCount > 0) {
+                    int workerCount = Math.min(freeCount, pool.count());
+                    AtomicInteger cursor = new AtomicInteger(0);
+                    final int finalFreeCount = freeCount;
+                    int submitted = 0;
+                    for (int w = 0; w < workerCount; w++) {
+                        WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
+                            int pos;
+                            while ((pos = cursor.getAndIncrement()) < finalFreeCount) {
+                                int idx = freeIndices[pos];
+                                try {
+                                    executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
+                                } finally {
+                                    if (remaining.decrementAndGet() == 0) {
+                                        waveDone.complete(null);
+                                    }
+                                }
+                            }
+                        }, NO_CANCEL);
+                        if (handle != null) {
+                            submitted++;
+                        }
+                    }
+                    if (submitted == 0) {
+                        for (int p = 0; p < freeCount; p++) {
+                            int idx = freeIndices[p];
+                            runInlineOrdered(islands[idx].units());
+                            if (remaining.decrementAndGet() == 0) {
+                                waveDone.complete(null);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!waveDone.isDone()) {
+                awaitWaveCooperatively(waveDone);
+            }
+            for (int i = 0; i < islandCount; i++) {
+                scopes[i].flushOnHost();
+            }
+        } finally {
+            if (deferExit != null) {
+                deferExit.run();
+            }
+        }
+        if (rejected != null) {
+            for (SuperIsland island : rejected) {
+                runInlineOrdered(island.units());
+            }
+        }
+    }
+
+    private static void runHomogeneousWaveOnPool(WorkerPool pool, ServerLevel level,
+                                                 ModDomain.Kind domain, List<WorkUnit> units) {
+        if (units.isEmpty()) {
+            return;
+        }
+        String worldId = level != null ? level.dimension().location().toString() : units.get(0).worldId();
+        PreparedWave prepared = prepareWave(worldId, units);
+        runPreparedWaveOnPool(pool, level, domain, prepared);
+    }
+
+    /** Convenience entry point for Type II central EventBus loops (e.g. MineColonies ColonyManager,
+     * AE2 TickHandler) reusing the exact same dual-key union-find engine and write guard. */
+    public static void runCentralHubWave(ServerLevel level, List<WorkUnit> units) {
+        runWave(level, ModDomain.Kind.CENTRAL_HUB, units);
+    }
+
+    /** Returns read-only wave execution statistics. */
+    public static Stats stats() {
+        return new Stats(
+            WAVES_EXECUTED.get(),
+            ISLANDS_EXECUTED.get(),
+            UNITS_EXECUTED.get(),
+            ISOLATED_FAILURES.get(),
+            CROSS_ISLAND_CONFLICTS.get());
+    }
+
+    /** Resets wave telemetry counters (intended for tests). */
+    public static void resetStatsForTests() {
+        WAVES_EXECUTED.set(0);
+        ISLANDS_EXECUTED.set(0);
+        UNITS_EXECUTED.set(0);
+        ISOLATED_FAILURES.set(0);
+        CROSS_ISLAND_CONFLICTS.set(0);
+    }
+
+    private static void executeIslandOnWorker(String worldId, SuperIsland island, ModWaveScope scope) {
+        WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+        boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+        String leaseDomain = island.primaryTier() == ModDomain.Tier.L1_5_TOPOLOGY
+            ? "mod-topo:" + island.primaryFootprintKey()
+            : "mod-lane:" + island.primaryCircuitGroup();
+        OwnerUnitPermit.enter(worldId);
+        OwnerUnitPermit.bindLease(leaseDomain);
+        ModWaveScope prevScope = ModWaveScope.enter(scope);
+        if (wt != null) {
+            wt.chunkDemandActive = true;
+        }
+        int localExecuted = 0;
+        try {
+            List<WorkUnit> units = island.units();
+            for (int i = 0, n = units.size(); i < n; i++) {
+                WorkUnit u = units.get(i);
+                try {
+                    u.action().run();
+                    localExecuted++;
+                } catch (ModWaveScope.CrossIslandWriteException conflict) {
+                    CROSS_ISLAND_CONFLICTS.incrementAndGet();
+                    ISOLATED_FAILURES.incrementAndGet();
+                } catch (Throwable fault) {
+                    ISOLATED_FAILURES.incrementAndGet();
+                    ModCircuitBreaker.recordFailure(u.circuitGroup(), u.domain(), u.tier(), fault);
+                }
+            }
+        } finally {
+            if (localExecuted > 0) {
+                UNITS_EXECUTED.addAndGet(localExecuted);
+            }
+            if (wt != null) {
+                wt.chunkDemandActive = priorChunkDemand;
+            }
+            ModWaveScope.exit(prevScope);
+            OwnerUnitPermit.exit();
+        }
+    }
+
+    private static void runInlineOrdered(List<WorkUnit> units) {
+        int localExecuted = 0;
+        try {
+            for (int i = 0, n = units.size(); i < n; i++) {
+                WorkUnit u = units.get(i);
+                try {
+                    u.action().run();
+                    localExecuted++;
+                } catch (Throwable fault) {
+                    ISOLATED_FAILURES.incrementAndGet();
+                    ModCircuitBreaker.recordFailure(u.circuitGroup(), u.domain(), u.tier(), fault);
+                }
+            }
+        } finally {
+            if (localExecuted > 0) {
+                UNITS_EXECUTED.addAndGet(localExecuted);
+            }
+        }
+    }
+
+    private static void awaitWaveCooperatively(CompletableFuture<Void> waveDone) {
+        java.util.function.BooleanSupplier pump = cooperativePump;
+        Thread waiter = Thread.currentThread();
+        waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
+        int spins = 0;
+        while (!waveDone.isDone()) {
+            boolean served = pump != null && pump.getAsBoolean();
+            if (!waveDone.isDone()) {
+                if (served) {
+                    spins = 0;
+                    Thread.onSpinWait();
+                } else if (++spins < 64) {
+                    Thread.onSpinWait();
+                } else {
+                    LockSupport.parkNanos(25_000L);
+                }
+            }
+        }
+        waveDone.join();
+        if (pump != null) {
+            pump.getAsBoolean();
+        }
+    }
+
+    private static int find(int[] parent, int x) {
+        int r = x;
+        while (parent[r] != r) {
+            r = parent[r];
+        }
+        while (parent[x] != r) {
+            int next = parent[x];
+            parent[x] = r;
+            x = next;
+        }
+        return r;
+    }
+
+    private static void union(int[] parent, int a, int b) {
+        int ra = find(parent, a);
+        int rb = find(parent, b);
+        if (ra != rb) {
+            if (ra < rb) {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+    }
+}

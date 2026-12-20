@@ -103,6 +103,12 @@ public final class OwnerUnitPermit {
         return unit == null ? "" : unit.worldId();
     }
 
+    /** Returns the bound lease domain of the active owner unit, or empty string if unbound. */
+    public static String leasedDomain() {
+        Unit unit = currentUnit();
+        return unit == null ? "" : unit.leasedDomain();
+    }
+
     /** Whether the calling thread holds an exclusive dimension world-tick lease for {@code level}. */
     public static boolean hasWorldTickLease(Object level) {
         Unit unit = currentUnit();
@@ -125,7 +131,10 @@ public final class OwnerUnitPermit {
             || lease.startsWith("tick-wave:")
             || lease.startsWith("fluid-color:")
             || lease.startsWith("random-chunk:")
-            || lease.startsWith("be-component:");
+            || lease.startsWith("be-component:")
+            || lease.startsWith("mod-lane:")
+            || lease.startsWith("mod-topo:")
+            || lease.startsWith("plugin-lane:");
         return blockLease && worldOf(level, unit);
     }
 
@@ -167,7 +176,10 @@ public final class OwnerUnitPermit {
                 || unit.leasedDomain().startsWith("tick-wave:")
                 || unit.leasedDomain().startsWith("random-chunk:")
                 || unit.leasedDomain().startsWith("be-component:")
-                || unit.leasedDomain().startsWith("fluid-color:"))) {
+                || unit.leasedDomain().startsWith("fluid-color:")
+                || unit.leasedDomain().startsWith("mod-lane:")
+                || unit.leasedDomain().startsWith("mod-topo:")
+                || unit.leasedDomain().startsWith("plugin-lane:"))) {
             return arguments.length > 2 && worldOf(arguments[2], unit);
         }
         if (unit.leasedDomain().equals("natural-spawn:" + unit.worldId())

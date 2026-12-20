@@ -6,6 +6,9 @@ import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +28,7 @@ public final class OwnerReadDemand {
                    boolean blocking, Thread waiter, CompletableFuture<ChunkAccess> future) {
     }
 
+    private static final Logger LOGGER = LogManager.getLogger(OwnerReadDemand.class);
     private static final ConcurrentHashMap<ServerChunkCache, ConcurrentLinkedQueue<Request>> BY_CACHE =
         new ConcurrentHashMap<>();
     private static final ConcurrentLinkedQueue<Request> NULL_CACHE_REQUESTS =
@@ -32,6 +36,10 @@ public final class OwnerReadDemand {
     private static final AtomicInteger PENDING_COUNT = new AtomicInteger();
     private static final ConcurrentHashMap<Thread, AtomicInteger> NON_PRIMARY_CACHE_OWNERS =
         new ConcurrentHashMap<>();
+    private static final AtomicInteger ACTIVE_WAVE_DEFERRALS = new AtomicInteger();
+    private static final ConcurrentLinkedQueue<Runnable> DEFERRED_LIFECYCLE_EVENTS =
+        new ConcurrentLinkedQueue<>();
+    private static volatile boolean MULTI_WORLD_BARRIER_ACTIVE;
 
     private OwnerReadDemand() {
     }
@@ -63,6 +71,69 @@ public final class OwnerReadDemand {
     public static void evictCache(ServerChunkCache cache) {
         if (cache != null) {
             BY_CACHE.remove(cache);
+        }
+    }
+
+    /** Marks entry into a parallel wave whose workers may hold mod locks while awaiting host chunk loads. */
+    public static void enterWaveDeferral() {
+        ACTIVE_WAVE_DEFERRALS.incrementAndGet();
+    }
+
+    /** Exits a parallel wave and flushes deferred chunk lifecycle events once no wave or multi-world barrier remains. */
+    public static void exitWaveDeferral() {
+        int remaining = ACTIVE_WAVE_DEFERRALS.updateAndGet(v -> v > 0 ? v - 1 : 0);
+        if (remaining == 0 && !MULTI_WORLD_BARRIER_ACTIVE && canDrainDeferredOnCurrentThread()) {
+            drainDeferredLifecycleQueue();
+        }
+    }
+
+    /** Marks whether a MultiWorldTickRuntime parallel dimension barrier is active; flushes on exit. */
+    public static void setMultiWorldBarrier(boolean active) {
+        MULTI_WORLD_BARRIER_ACTIVE = active;
+        if (!active && ACTIVE_WAVE_DEFERRALS.get() == 0 && canDrainDeferredOnCurrentThread()) {
+            drainDeferredLifecycleQueue();
+        }
+    }
+
+    /** Defers a post-load/post-unload chunk lifecycle event while parallel workers are active to prevent
+     * AB-BA lock inversions between worker-held mod locks and host ChunkEvent listeners. */
+    public static boolean deferChunkLifecycleIfInWave(Runnable action) {
+        if (action == null || (ACTIVE_WAVE_DEFERRALS.get() == 0 && !MULTI_WORLD_BARRIER_ACTIVE)) {
+            return false;
+        }
+        DEFERRED_LIFECYCLE_EVENTS.add(action);
+        if (ACTIVE_WAVE_DEFERRALS.get() == 0 && !MULTI_WORLD_BARRIER_ACTIVE && canDrainDeferredOnCurrentThread()) {
+            drainDeferredLifecycleQueue();
+        }
+        return true;
+    }
+
+    /** Drains any deferred chunk lifecycle callbacks once all parallel waves have completed. */
+    public static void drainDeferredLifecycleEvents() {
+        if (!DEFERRED_LIFECYCLE_EVENTS.isEmpty() && ACTIVE_WAVE_DEFERRALS.get() == 0
+            && !MULTI_WORLD_BARRIER_ACTIVE && canDrainDeferredOnCurrentThread()) {
+            drainDeferredLifecycleQueue();
+        }
+    }
+
+    static void resetDeferralStateForTests() {
+        ACTIVE_WAVE_DEFERRALS.set(0);
+        MULTI_WORLD_BARRIER_ACTIVE = false;
+        DEFERRED_LIFECYCLE_EVENTS.clear();
+    }
+
+    private static boolean canDrainDeferredOnCurrentThread() {
+        return isPrimaryHostThread() || !OwnerHostEventDispatch.hasBoundHostThread();
+    }
+
+    private static void drainDeferredLifecycleQueue() {
+        Runnable task;
+        while ((task = DEFERRED_LIFECYCLE_EVENTS.poll()) != null) {
+            try {
+                task.run();
+            } catch (RuntimeException failure) {
+                LOGGER.error("Deferred chunk lifecycle listener threw an exception", failure);
+            }
         }
     }
 

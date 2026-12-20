@@ -22,6 +22,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Map;
 import java.util.function.Function;
@@ -76,6 +77,25 @@ public abstract class PrtsChunkSorterSubmitMixin implements ChunkParallelRuntime
                             Function<ProcessorHandle<Unit>, T> task, long chunkPos,
                             IntSupplier level, boolean flush) {
         throw new AssertionError();
+    }
+
+    @Inject(method = "message(Ljava/lang/Runnable;JLjava/util/function/IntSupplier;)Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter$Message;",
+        at = @At("HEAD"), cancellable = true, require = 1)
+    private static void prts$releaseSorterSlotOnFailure(
+            Runnable task, long chunkPos, IntSupplier level,
+            CallbackInfoReturnable<ChunkTaskPriorityQueueSorter.Message<Runnable>> cir) {
+        // Vanilla skips release.tell(Unit.INSTANCE) when task.run() throws, permanently stalling
+        // the sorter mailbox for the dimension. Always release in finally while rethrowing intact.
+        cir.setReturnValue(ChunkTaskPriorityQueueSorter.message(
+            (ProcessorHandle<Unit> release) -> (Runnable) () -> {
+                try {
+                    task.run();
+                } finally {
+                    release.tell(Unit.INSTANCE);
+                }
+            },
+            chunkPos,
+            level));
     }
 
     @Redirect(method = "lambda$getProcessor$3", require = 1, at = @At(value = "INVOKE",
