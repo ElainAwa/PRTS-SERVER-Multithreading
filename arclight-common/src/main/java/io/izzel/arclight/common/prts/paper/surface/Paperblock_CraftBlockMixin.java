@@ -1,68 +1,74 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperBlocks;
+import org.bukkit.craftbukkit.v.block.CraftBlock;
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.block.CraftBlock.class, remap = false)
+@Mixin(value = CraftBlock.class, remap = false)
 public abstract class Paperblock_CraftBlockMixin {
 
+    private CraftBlock self() {
+        return (CraftBlock) (Object) this;
+    }
+
     public boolean breakNaturally(org.bukkit.inventory.ItemStack arg0, boolean arg1, boolean arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.breakNaturally(this.self(), arg0, arg1, arg2);
     }
 
     public boolean breakNaturally(boolean arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.breakNaturally(this.self(), arg0, arg1);
     }
 
     public void fluidTick() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperBlocks.fluidTick(this.self());
     }
 
     public org.bukkit.SoundGroup getBlockSoundGroup() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.blockSoundGroup(this.self());
     }
 
     public org.bukkit.block.Biome getComputedBiome() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.computedBiome(this.self());
     }
 
     public com.destroystokyo.paper.block.BlockSoundGroup getSoundGroup() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.soundGroup(this.self());
     }
 
     public org.bukkit.block.BlockState getState(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.state(this.self(), arg0);
     }
 
     public boolean isBuildable() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.isBuildable(this.self());
     }
 
     public boolean isBurnable() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.isBurnable(this.self());
     }
 
     public boolean isCollidable() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.isCollidable(this.self());
     }
 
     public boolean isReplaceable() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.isReplaceable(this.self());
     }
 
     public boolean isSolid() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.isSolid(this.self());
     }
 
     public boolean isValidTool(org.bukkit.inventory.ItemStack arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBlocks.isValidTool(this.self(), arg0);
     }
 
     public void randomTick() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperBlocks.randomTick(this.self());
     }
 
     public void tick() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperBlocks.tick(this.self());
     }
 }
