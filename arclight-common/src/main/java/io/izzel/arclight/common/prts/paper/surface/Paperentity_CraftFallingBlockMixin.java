@@ -1,28 +1,36 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperFallingBlocks;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.craftbukkit.v.entity.CraftFallingBlock;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftFallingBlock.class, remap = false)
 public abstract class Paperentity_CraftFallingBlockMixin {
 
+    private CraftFallingBlock self() {
+        return (CraftFallingBlock) (Object) this;
+    }
+
     public boolean doesAutoExpire() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperFallingBlocks.doesAutoExpire(this.self());
     }
 
-    public org.bukkit.block.BlockState getBlockState() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public BlockState getBlockState() {
+        return PaperFallingBlocks.getBlockState(this.self());
     }
 
-    public void setBlockData(org.bukkit.block.data.BlockData arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setBlockData(BlockData arg0) {
+        PaperFallingBlocks.setBlockData(this.self(), arg0);
     }
 
-    public void setBlockState(org.bukkit.block.BlockState arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setBlockState(BlockState arg0) {
+        PaperFallingBlocks.setBlockState(this.self(), arg0);
     }
 
     public void shouldAutoExpire(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperFallingBlocks.shouldAutoExpire(this.self(), arg0);
     }
 }

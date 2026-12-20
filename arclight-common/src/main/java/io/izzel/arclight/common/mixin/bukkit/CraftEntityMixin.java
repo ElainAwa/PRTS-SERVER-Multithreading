@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.bukkit;
 
+import io.izzel.arclight.common.bridge.bukkit.CraftEntityBridge;
 import io.izzel.arclight.common.mod.server.entity.EntityClassLookup;
 import net.minecraft.world.entity.Entity;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -12,10 +13,18 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = CraftEntity.class, remap = false)
-public abstract class CraftEntityMixin implements org.bukkit.entity.Entity {
+public abstract class CraftEntityMixin implements org.bukkit.entity.Entity, CraftEntityBridge {
 
     @Shadow protected Entity entity;
     @Shadow @Final protected CraftServer server;
+
+    @Shadow
+    protected abstract void update();
+
+    @Override
+    public void bridge$update() {
+        this.update();
+    }
 
     // @Inject(method = "getEntity", cancellable = true, at = @At("HEAD"))
     // private static void arclight$fakePlayer(CraftServer server, Entity entity, CallbackInfoReturnable<CraftEntity> cir) {
