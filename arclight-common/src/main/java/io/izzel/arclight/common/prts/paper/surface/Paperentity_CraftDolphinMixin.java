@@ -1,32 +1,39 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperDolphins;
+import org.bukkit.Location;
+import org.bukkit.craftbukkit.v.entity.CraftDolphin;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftDolphin.class, remap = false)
 public abstract class Paperentity_CraftDolphinMixin {
 
-    public int getMoistness() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftDolphin self() {
+        return (CraftDolphin) (Object) this;
     }
 
-    public org.bukkit.Location getTreasureLocation() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public int getMoistness() {
+        return PaperDolphins.getMoistness(this.self());
+    }
+
+    public Location getTreasureLocation() {
+        return PaperDolphins.getTreasureLocation(this.self());
     }
 
     public boolean hasFish() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperDolphins.hasFish(this.self());
     }
 
     public void setHasFish(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperDolphins.setHasFish(this.self(), arg0);
     }
 
     public void setMoistness(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperDolphins.setMoistness(this.self(), arg0);
     }
 
-    public void setTreasureLocation(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setTreasureLocation(Location arg0) {
+        PaperDolphins.setTreasureLocation(this.self(), arg0);
     }
 }
