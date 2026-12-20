@@ -29,6 +29,7 @@ import org.bukkit.event.player.PlayerPickupItemEvent;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -47,7 +48,31 @@ public abstract class ItemEntityMixin extends EntityMixin implements ItemEntityB
     @Shadow public abstract ItemStack getItem();
     @Shadow public UUID target;
     @Shadow public int age;
+    @Shadow private int health;
     // @formatter:on
+
+    @Unique
+    private boolean arclight$canMobPickup = true;
+
+    @Override
+    public int bridge$getHealth() {
+        return this.health;
+    }
+
+    @Override
+    public void bridge$setHealth(int health) {
+        this.health = health;
+    }
+
+    @Override
+    public boolean bridge$canMobPickup() {
+        return this.arclight$canMobPickup;
+    }
+
+    @Override
+    public void bridge$setCanMobPickup(boolean canMobPickup) {
+        this.arclight$canMobPickup = canMobPickup;
+    }
 
     @Inject(method = "merge(Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/world/item/ItemStack;)V", cancellable = true, at = @At("HEAD"))
     private static void arclight$itemMerge(ItemEntity from, ItemStack stack1, ItemEntity to, ItemStack stack2, CallbackInfo ci) {

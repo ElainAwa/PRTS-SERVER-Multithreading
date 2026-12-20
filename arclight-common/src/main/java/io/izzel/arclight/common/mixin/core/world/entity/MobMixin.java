@@ -187,8 +187,12 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
         }
     }
 
-    @Inject(method = "pickUpItem", at = @At("HEAD"))
+    @Inject(method = "pickUpItem", cancellable = true, at = @At("HEAD"))
     private void arclight$captureItemEntity(ItemEntity itemEntity, CallbackInfo ci) {
+        if (!((io.izzel.arclight.common.bridge.core.world.entity.item.ItemEntityBridge) itemEntity).bridge$canMobPickup()) {
+            ci.cancel();
+            return;
+        }
         arclight$item = itemEntity;
     }
 
