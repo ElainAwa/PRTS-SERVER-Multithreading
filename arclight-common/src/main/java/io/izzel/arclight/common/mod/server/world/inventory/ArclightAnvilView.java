@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mod.server.world.inventory;
 
+import io.izzel.arclight.common.prts.support.PaperAnvils;
 import net.minecraft.world.inventory.AnvilMenu;
 import org.bukkit.craftbukkit.v.inventory.view.CraftAnvilView;
 import org.bukkit.entity.HumanEntity;
@@ -12,11 +13,11 @@ public class ArclightAnvilView extends CraftAnvilView {
 
     @Override
     public void bypassEnchantmentLevelRestriction(boolean bypass) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperAnvils.bypassEnchantmentLevelRestriction(this, bypass);
     }
 
     @Override
     public boolean bypassesEnchantmentLevelRestriction() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperAnvils.bypassesEnchantmentLevelRestriction(this);
     }
 }

@@ -15,7 +15,7 @@ public abstract class Paperblock_CraftFurnaceMixin {
     }
 
     public double getCookSpeedMultiplier() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperFurnaces.getCookSpeedMultiplier(this.snapshot());
     }
 
     public int getRecipeUsedCount(org.bukkit.NamespacedKey arg0) {
@@ -27,7 +27,7 @@ public abstract class Paperblock_CraftFurnaceMixin {
     }
 
     public void setCookSpeedMultiplier(double arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperFurnaces.setCookSpeedMultiplier(this.self(), this.snapshot(), arg0);
     }
 
     public void setRecipeUsedCount(org.bukkit.inventory.CookingRecipe arg0, int arg1) {

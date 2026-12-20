@@ -1,16 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.bridge.bukkit.CraftBlockEntityStateBridge;
+import io.izzel.arclight.common.prts.support.PaperBrewingStands;
+import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
+import org.bukkit.craftbukkit.v.block.CraftBrewingStand;
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.block.CraftBrewingStand.class, remap = false)
+@Mixin(value = CraftBrewingStand.class, remap = false)
 public abstract class Paperblock_CraftBrewingStandMixin {
 
+    private CraftBrewingStand self() {
+        return (CraftBrewingStand) (Object) this;
+    }
+
     public int getRecipeBrewTime() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBrewingStands.getRecipeBrewTime(this.snapshot());
     }
 
     public void setRecipeBrewTime(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperBrewingStands.setRecipeBrewTime(this.snapshot(), arg0);
+    }
+
+    private BrewingStandBlockEntity snapshot() {
+        return (BrewingStandBlockEntity) ((CraftBlockEntityStateBridge) (Object) this.self()).bridge$getSnapshot();
     }
 }

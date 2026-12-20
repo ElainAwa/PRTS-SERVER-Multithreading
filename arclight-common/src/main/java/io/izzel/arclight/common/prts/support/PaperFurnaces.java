@@ -24,6 +24,21 @@ public final class PaperFurnaces {
     private PaperFurnaces() {
     }
 
+    public static double getCookSpeedMultiplier(AbstractFurnaceBlockEntity snapshot) {
+        return ((AbstractFurnaceBlockEntityBridge) snapshot).bridge$getCookSpeedMultiplier();
+    }
+
+    public static void setCookSpeedMultiplier(
+            CraftFurnace<?> furnace,
+            AbstractFurnaceBlockEntity snapshot,
+            double multiplier
+    ) {
+        Preconditions.checkArgument(multiplier >= 0.0D, "Furnace speed multiplier cannot be negative");
+        Preconditions.checkArgument(multiplier <= 200.0D, "Furnace speed multiplier cannot more than 200");
+        ((AbstractFurnaceBlockEntityBridge) snapshot).bridge$setCookSpeedMultiplier(multiplier);
+        snapshot.cookingTotalTime = scaledCookTime(furnace, snapshot, multiplier);
+    }
+
     public static int getRecipeUsedCount(AbstractFurnaceBlockEntity snapshot, NamespacedKey recipe) {
         return recipes(snapshot).getInt(CraftNamespacedKey.toMinecraft(recipe));
     }
@@ -66,6 +81,31 @@ public final class PaperFurnaces {
 
     private static Object2IntOpenHashMap<ResourceLocation> recipes(AbstractFurnaceBlockEntity snapshot) {
         return ((AbstractFurnaceBlockEntityBridge) snapshot).bridge$getRecipesUsed();
+    }
+
+    private static int scaledCookTime(CraftFurnace<?> furnace, AbstractFurnaceBlockEntity snapshot, double multiplier) {
+        var recipe = recipeManager(furnace).getRecipeFor(
+            recipeType(snapshot),
+            new net.minecraft.world.item.crafting.SingleRecipeInput(snapshot.getItem(0)),
+            furnace.isPlaced() ? ((CraftWorld) furnace.getWorld()).getHandle() : null
+        );
+        int cookTime = recipe.map(holder -> holder.value().getCookingTime()).orElse(200);
+        if (multiplier <= 0.0D) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) Math.ceil(cookTime / multiplier);
+    }
+
+    private static net.minecraft.world.item.crafting.RecipeType<
+        ? extends net.minecraft.world.item.crafting.AbstractCookingRecipe
+    > recipeType(AbstractFurnaceBlockEntity snapshot) {
+        if (snapshot instanceof net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity) {
+            return net.minecraft.world.item.crafting.RecipeType.BLASTING;
+        }
+        if (snapshot instanceof net.minecraft.world.level.block.entity.SmokerBlockEntity) {
+            return net.minecraft.world.item.crafting.RecipeType.SMOKING;
+        }
+        return net.minecraft.world.item.crafting.RecipeType.SMELTING;
     }
 
     private static net.minecraft.world.item.crafting.RecipeManager recipeManager(CraftFurnace<?> furnace) {

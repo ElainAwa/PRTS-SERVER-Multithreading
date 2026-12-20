@@ -8,7 +8,9 @@ import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.NonNullList;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -34,9 +36,12 @@ import org.bukkit.inventory.InventoryHolder;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.Slice;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +59,54 @@ public abstract class AbstractFurnaceBlockEntityMixin extends BaseContainerBlock
 
     public List<HumanEntity> transaction = new ArrayList<>();
     private int maxStack = MAX_STACK;
+
+    @Unique
+    private double arclight$cookSpeedMultiplier = 1.0D;
+
+    @Override
+    public double bridge$getCookSpeedMultiplier() {
+        return this.arclight$cookSpeedMultiplier;
+    }
+
+    @Override
+    public void bridge$setCookSpeedMultiplier(double cookSpeedMultiplier) {
+        this.arclight$cookSpeedMultiplier = cookSpeedMultiplier;
+    }
+
+    @Inject(method = "saveAdditional", at = @At("RETURN"))
+    private void arclight$writeCookSpeed(CompoundTag tag, HolderLookup.Provider registries, CallbackInfo ci) {
+        tag.putDouble("Paper.CookSpeedMultiplier", this.arclight$cookSpeedMultiplier);
+    }
+
+    @Inject(method = "loadAdditional", at = @At("RETURN"))
+    private void arclight$readCookSpeed(CompoundTag tag, HolderLookup.Provider registries, CallbackInfo ci) {
+        if (tag.contains("Paper.CookSpeedMultiplier")) {
+            this.arclight$cookSpeedMultiplier = tag.getDouble("Paper.CookSpeedMultiplier");
+        }
+    }
+
+    @Redirect(method = {"serverTick", "setItem"}, at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity;"
+            + "getTotalCookTime(Lnet/minecraft/world/level/Level;"
+            + "Lnet/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity;)I"))
+    private static int arclight$scaledCookTime(Level level, AbstractFurnaceBlockEntity furnace) {
+        int cookTime = arclight$getTotalCookTime(level, furnace);
+        double multiplier = ((AbstractFurnaceBlockEntityBridge) furnace).bridge$getCookSpeedMultiplier();
+        if (multiplier <= 0.0D) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) Math.ceil(cookTime / multiplier);
+    }
+
+    @Shadow
+    private static int getTotalCookTime(Level level, AbstractFurnaceBlockEntity furnace) {
+        throw new AssertionError();
+    }
+
+    @Unique
+    private static int arclight$getTotalCookTime(Level level, AbstractFurnaceBlockEntity furnace) {
+        return getTotalCookTime(level, furnace);
+    }
 
     // Static decorator used to be allowed to inline into non-static context,
     // but the result will be incorrect.
@@ -82,7 +135,10 @@ public abstract class AbstractFurnaceBlockEntityMixin extends BaseContainerBlock
         if (recipe != null && furnace.cookingProgress == 0) {
             CraftItemStack source = CraftItemStack.asCraftMirror(furnace.getItem(0));
             if (((RecipeHolderBridge) (Object) recipe).bridge$toBukkitRecipe() instanceof CookingRecipe<?> cookingRecipe) {
-                FurnaceStartSmeltEvent event = new FurnaceStartSmeltEvent(CraftBlock.at(level, pos), source, cookingRecipe);
+                int cookTime = arclight$scaledCookTime(level, furnace);
+                FurnaceStartSmeltEvent event = new FurnaceStartSmeltEvent(
+                    CraftBlock.at(level, pos), source, cookingRecipe, cookTime
+                );
                 Bukkit.getPluginManager().callEvent(event);
                 furnace.cookingTotalTime = event.getTotalCookTime();
             }

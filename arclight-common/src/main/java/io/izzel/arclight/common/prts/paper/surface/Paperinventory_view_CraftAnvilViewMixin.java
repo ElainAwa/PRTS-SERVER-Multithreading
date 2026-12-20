@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperAnvils;
+import org.bukkit.craftbukkit.v.inventory.view.CraftAnvilView;
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.inventory.view.CraftAnvilView.class, remap = false)
+@Mixin(value = CraftAnvilView.class, remap = false)
 public abstract class Paperinventory_view_CraftAnvilViewMixin {
 
+    private CraftAnvilView self() {
+        return (CraftAnvilView) (Object) this;
+    }
+
     public void bypassEnchantmentLevelRestriction(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperAnvils.bypassEnchantmentLevelRestriction(this.self(), arg0);
     }
 
     public boolean bypassesEnchantmentLevelRestriction() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperAnvils.bypassesEnchantmentLevelRestriction(this.self());
     }
 }
