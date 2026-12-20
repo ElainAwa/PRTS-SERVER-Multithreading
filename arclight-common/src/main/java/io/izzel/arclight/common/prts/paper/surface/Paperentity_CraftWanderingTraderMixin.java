@@ -1,32 +1,39 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperWanderingTraders;
+import org.bukkit.Location;
+import org.bukkit.craftbukkit.v.entity.CraftWanderingTrader;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftWanderingTrader.class, remap = false)
 public abstract class Paperentity_CraftWanderingTraderMixin {
 
+    private CraftWanderingTrader self() {
+        return (CraftWanderingTrader) (Object) this;
+    }
+
     public boolean canDrinkMilk() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWanderingTraders.canDrinkMilk(this.self());
     }
 
     public boolean canDrinkPotion() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWanderingTraders.canDrinkPotion(this.self());
     }
 
-    public org.bukkit.Location getWanderingTowards() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public Location getWanderingTowards() {
+        return PaperWanderingTraders.getWanderingTowards(this.self());
     }
 
     public void setCanDrinkMilk(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWanderingTraders.setCanDrinkMilk(this.self(), arg0);
     }
 
     public void setCanDrinkPotion(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWanderingTraders.setCanDrinkPotion(this.self(), arg0);
     }
 
-    public void setWanderingTowards(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setWanderingTowards(Location arg0) {
+        PaperWanderingTraders.setWanderingTowards(this.self(), arg0);
     }
 }
