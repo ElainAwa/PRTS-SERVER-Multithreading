@@ -28,6 +28,10 @@ public interface MinecraftServerBridge {
 
     int bridge$currentTick();
 
+    default boolean bridge$isTickingWorlds() {
+        return false;
+    }
+
     Commands bridge$getVanillaCommands();
 
     void arclight$onServerLoad(ServerLevel level);

@@ -15,4 +15,8 @@ public interface DedicatedServerBridge {
     void arclight$forceUpgradeIfNeeded(LevelStorageSource.LevelStorageAccess worldSession, RegistryAccess.Frozen dimensions);
 
     void arclight$prepareAndAddLevel(ServerLevel level, PrimaryLevelData levelData);
+
+    default java.io.File bridge$pluginsFolder() {
+        return new java.io.File("plugins");
+    }
 }

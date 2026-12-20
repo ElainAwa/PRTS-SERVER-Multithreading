@@ -167,6 +167,13 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
         return currentTick;
     }
 
+    private boolean arclight$tickingWorlds;
+
+    @Override
+    public boolean bridge$isTickingWorlds() {
+        return this.arclight$tickingWorlds;
+    }
+
     @Inject(method = "<init>", at = @At("RETURN"))
     public void arclight$loadOptions(Thread p_236723_, LevelStorageSource.LevelStorageAccess p_236724_, PackRepository p_236725_, WorldStem worldStem, Proxy p_236727_, DataFixer p_236728_, Services p_236729_, ChunkProgressListenerFactory p_236730_, CallbackInfo ci) {
         String[] arguments = ManagementFactory.getRuntimeMXBean().getInputArguments().toArray(new String[0]);
@@ -493,9 +500,15 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
 
     @Inject(method = "tickChildren", at = @At("HEAD"))
     public void arclight$runScheduler(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        this.arclight$tickingWorlds = true;
         ArclightConstants.currentTick = (int) (System.currentTimeMillis() / 50);
         this.server.getScheduler().mainThreadHeartbeat(this.tickCount);
         this.bridge$drainQueuedTasks();
+    }
+
+    @Inject(method = "tickChildren", at = @At("RETURN"))
+    public void arclight$finishTickingWorlds(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        this.arclight$tickingWorlds = false;
     }
 
     @Inject(method = "stopServer", at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/server/MinecraftServer;saveAllChunks(ZZZ)Z"))

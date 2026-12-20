@@ -1,17 +1,23 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperServers;
+import org.bukkit.craftbukkit.v.CraftServer;
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.CraftServer.class, remap = false)
+@Mixin(value = CraftServer.class, remap = false)
 public abstract class PaperCraftServerMixin {
 
+    private CraftServer self() {
+        return (CraftServer) (Object) this;
+    }
+
     public boolean addRecipe(org.bukkit.inventory.Recipe arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.addRecipe(this.self(), arg0, arg1);
     }
 
     public org.bukkit.command.CommandSender createCommandSender(java.util.function.Consumer arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.createCommandSender(arg0);
     }
 
     public org.bukkit.inventory.ItemStack createExplorerMap(
@@ -22,34 +28,34 @@ public abstract class PaperCraftServerMixin {
             int arg4,
             boolean arg5
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.createExplorerMap(arg0, arg1, arg2, arg3, arg4, arg5);
     }
 
     public org.bukkit.inventory.Merchant createMerchant(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.createMerchant(this.self(), arg0);
     }
 
     public com.destroystokyo.paper.profile.PlayerProfile createProfileExact(
             java.util.UUID arg0,
             java.lang.String arg1
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.createProfileExact(arg0, arg1);
     }
 
     public io.papermc.paper.threadedregions.scheduler.AsyncScheduler getAsyncScheduler() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.asyncScheduler();
     }
 
     public double getAverageTickTime() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.averageTickTime(this.self());
     }
 
     public org.bukkit.BanList getBanList(io.papermc.paper.ban.BanListType arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.getBanList(this.self(), arg0);
     }
 
     public io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler getGlobalRegionScheduler() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.globalScheduler();
     }
 
     public com.destroystokyo.paper.entity.ai.MobGoals getMobGoals() {
@@ -57,67 +63,67 @@ public abstract class PaperCraftServerMixin {
     }
 
     public org.bukkit.OfflinePlayer getOfflinePlayerIfCached(java.lang.String arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.getOfflinePlayerIfCached(this.self(), arg0);
     }
 
     public java.lang.String getPermissionMessage() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.permissionMessage();
     }
 
     public java.util.UUID getPlayerUniqueId(java.lang.String arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.getPlayerUniqueId(this.self(), arg0);
     }
 
     public java.io.File getPluginsFolder() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.pluginsFolder(this.self());
     }
 
     public org.bukkit.potion.PotionBrewer getPotionBrewer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.potionBrewer();
     }
 
     public io.papermc.paper.threadedregions.scheduler.RegionScheduler getRegionScheduler() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.regionScheduler();
     }
 
     public long[] getTickTimes() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.tickTimes(this.self());
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion(arg0);
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.Location arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion(arg0);
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.World arg0, int arg1, int arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion();
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.World arg0, int arg1, int arg2, int arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion();
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.World arg0, io.papermc.paper.math.Position arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion(arg0, arg1);
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.World arg0, io.papermc.paper.math.Position arg1, int arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion(arg0, arg1);
     }
 
     public boolean isOwnedByCurrentRegion(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isOwnedByCurrentRegion(arg0);
     }
 
     public boolean isTickingWorlds() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.isTickingWorlds(this.self());
     }
 
     public net.kyori.adventure.text.Component permissionMessage() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.permissionMessageComponent();
     }
 
     public boolean reloadCommandAliases() {
@@ -129,7 +135,7 @@ public abstract class PaperCraftServerMixin {
     }
 
     public boolean removeRecipe(org.bukkit.NamespacedKey arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.removeRecipe(this.self(), arg0, arg1);
     }
 
     public boolean suggestPlayerNamesWhenNullTabCompletions() {
@@ -137,10 +143,10 @@ public abstract class PaperCraftServerMixin {
     }
 
     public void updateRecipes() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperServers.updateRecipes(this.self());
     }
 
     public void updateResources() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperServers.updateResources(this.self());
     }
 }

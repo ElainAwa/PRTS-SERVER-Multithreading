@@ -234,6 +234,11 @@ public abstract class DedicatedServerMixin extends MinecraftServerMixin implemen
     }
 
     @Override
+    public java.io.File bridge$pluginsFolder() {
+        return (java.io.File) this.options.valueOf("plugins");
+    }
+
+    @Override
     public void arclight$prepareAndAddLevel(ServerLevel internal, PrimaryLevelData levelData) {
         this.initWorld(internal, levelData, levelData, levelData.worldGenOptions());
         internal.setSpawnSettings(true, true);
