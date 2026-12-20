@@ -16,7 +16,7 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public Vector getPower() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return this.getAcceleration();
     }
 
     @Override
@@ -216,7 +216,7 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public void setPower(org.bukkit.util.Vector arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        this.setAcceleration(arg0);
     }
 
     @Override

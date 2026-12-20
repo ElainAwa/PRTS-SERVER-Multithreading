@@ -7,10 +7,10 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class Paperentity_CraftMinecartHopperMixin {
 
     public int getPickupCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        throw new UnsupportedOperationException("Hopper minecarts don't have cooldowns");
     }
 
     public void setPickupCooldown(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        throw new UnsupportedOperationException("Hopper minecarts don't have cooldowns");
     }
 }

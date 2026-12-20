@@ -241,6 +241,7 @@
     "world.entity.monster.ShulkerMixin",
     "world.entity.monster.Silverfish_MergeWithStoneGoalMixin",
     "world.entity.monster.Silverfish_WakeUpFriendsGoalMixin",
+    "world.entity.monster.SkeletonMixin",
     "world.entity.monster.SlimeMixin",
     "world.entity.monster.SpellcastingIllager_UseSpellGoalMixin",
     "world.entity.monster.SpiderMixin",

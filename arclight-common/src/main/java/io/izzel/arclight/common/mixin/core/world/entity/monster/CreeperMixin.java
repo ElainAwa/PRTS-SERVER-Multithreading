@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.entity.monster;
 
 import io.izzel.arclight.common.bridge.core.world.entity.monster.CreeperBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.monster.CreeperIgniteBridge;
 import io.izzel.arclight.common.bridge.core.world.damagesource.DamageSourceBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.PathfinderMobMixin;
@@ -41,10 +42,11 @@ import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 import java.util.Collection;
 
 @Mixin(Creeper.class)
-public abstract class CreeperMixin extends PathfinderMobMixin implements CreeperBridge {
+public abstract class CreeperMixin extends PathfinderMobMixin implements CreeperBridge, CreeperIgniteBridge {
 
     // @formatter:off
     @Shadow @Final private static EntityDataAccessor<Boolean> DATA_IS_POWERED;
+    @Shadow @Final private static EntityDataAccessor<Boolean> DATA_IS_IGNITED;
     @Shadow public int explosionRadius;
     @Shadow protected abstract void spawnLingeringCloud();
     @Shadow private int swell;
@@ -117,5 +119,10 @@ public abstract class CreeperMixin extends PathfinderMobMixin implements Creeper
     @Override
     public void bridge$setPowered(boolean power) {
         setPowered(power);
+    }
+
+    @Override
+    public void bridge$setIgnited(boolean ignited) {
+        this.entityData.set(DATA_IS_IGNITED, ignited);
     }
 }

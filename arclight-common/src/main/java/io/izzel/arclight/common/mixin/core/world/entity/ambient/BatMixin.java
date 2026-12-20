@@ -1,6 +1,8 @@
 package io.izzel.arclight.common.mixin.core.world.entity.ambient;
 
+import io.izzel.arclight.common.bridge.core.world.entity.ambient.BatBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.MobMixin;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.ambient.Bat;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.spongepowered.asm.mixin.Mixin;
@@ -10,10 +12,11 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Bat.class)
-public abstract class BatMixin extends MobMixin {
+public abstract class BatMixin extends MobMixin implements BatBridge {
 
     // @formatter:off
     @Shadow public abstract boolean isResting();
+    @Shadow private BlockPos targetPosition;
     // @formatter:on
 
     @Inject(method = "customServerAiStep", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/ambient/Bat;setResting(Z)V"))
@@ -21,5 +24,15 @@ public abstract class BatMixin extends MobMixin {
         if (!CraftEventFactory.handleBatToggleSleepEvent((Bat) (Object) this, !this.isResting())) {
             ci.cancel();
         }
+    }
+
+    @Override
+    public BlockPos bridge$getTargetPosition() {
+        return this.targetPosition;
+    }
+
+    @Override
+    public void bridge$setTargetPosition(BlockPos pos) {
+        this.targetPosition = pos;
     }
 }

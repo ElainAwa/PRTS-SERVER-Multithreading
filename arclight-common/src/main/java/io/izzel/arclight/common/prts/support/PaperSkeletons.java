@@ -2,9 +2,11 @@
 package io.izzel.arclight.common.prts.support;
 
 import io.izzel.arclight.common.bridge.core.world.entity.monster.AbstractSkeletonBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.monster.SkeletonBridge;
 import net.minecraft.world.entity.monster.AbstractSkeleton;
 import org.bukkit.craftbukkit.v.entity.CraftAbstractSkeleton;
 import org.bukkit.craftbukkit.v.entity.CraftLivingEntity;
+import org.bukkit.craftbukkit.v.entity.CraftSkeleton;
 import org.bukkit.entity.LivingEntity;
 
 public final class PaperSkeletons {
@@ -27,5 +29,9 @@ public final class PaperSkeletons {
 
     public static void setChargingAttack(CraftAbstractSkeleton skeleton, boolean charging) {
         skeleton.getHandle().setAggressive(charging);
+    }
+
+    public static int inPowderedSnowTime(CraftSkeleton skeleton) {
+        return ((SkeletonBridge) skeleton.getHandle()).bridge$getInPowderSnowTime();
     }
 }
