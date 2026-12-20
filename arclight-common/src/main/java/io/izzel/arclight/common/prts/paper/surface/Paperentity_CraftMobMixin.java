@@ -1,17 +1,23 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperMobs;
+import org.bukkit.craftbukkit.v.entity.CraftMob;
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.entity.CraftMob.class, remap = false)
+@Mixin(value = CraftMob.class, remap = false)
 public abstract class Paperentity_CraftMobMixin {
 
+    private CraftMob self() {
+        return (CraftMob) (Object) this;
+    }
+
     public int getHeadRotationSpeed() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getHeadRotationSpeed(this.self());
     }
 
     public int getMaxHeadPitch() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getMaxHeadPitch(this.self());
     }
 
     public com.destroystokyo.paper.entity.Pathfinder getPathfinder() {
@@ -19,54 +25,54 @@ public abstract class Paperentity_CraftMobMixin {
     }
 
     public int getPossibleExperienceReward() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getPossibleExperienceReward(this.self());
     }
 
     public boolean isAggressive() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.isAggressive(this.self());
     }
 
     public boolean isInDaylight() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.isInDaylight(this.self());
     }
 
     public boolean isLeftHanded() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.isLeftHanded(this.self());
     }
 
-    public void lookAt(double arg0, double arg1, double arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(double x, double y, double z) {
+        PaperMobs.lookAt(this.self(), x, y, z);
     }
 
-    public void lookAt(double arg0, double arg1, double arg2, float arg3, float arg4) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(double x, double y, double z, float headRotationSpeed, float maxHeadPitch) {
+        PaperMobs.lookAt(this.self(), x, y, z, headRotationSpeed, maxHeadPitch);
     }
 
-    public void lookAt(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(org.bukkit.Location location) {
+        PaperMobs.lookAt(this.self(), location);
     }
 
-    public void lookAt(org.bukkit.Location arg0, float arg1, float arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(org.bukkit.Location location, float headRotationSpeed, float maxHeadPitch) {
+        PaperMobs.lookAt(this.self(), location, headRotationSpeed, maxHeadPitch);
     }
 
-    public void lookAt(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(org.bukkit.entity.Entity entity) {
+        PaperMobs.lookAt(this.self(), entity);
     }
 
-    public void lookAt(org.bukkit.entity.Entity arg0, float arg1, float arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(org.bukkit.entity.Entity entity, float headRotationSpeed, float maxHeadPitch) {
+        PaperMobs.lookAt(this.self(), entity, headRotationSpeed, maxHeadPitch);
     }
 
-    public void setAggressive(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setAggressive(boolean aggressive) {
+        PaperMobs.setAggressive(this.self(), aggressive);
     }
 
-    public void setLeftHanded(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setLeftHanded(boolean leftHanded) {
+        PaperMobs.setLeftHanded(this.self(), leftHanded);
     }
 
-    public void setLootTable(org.bukkit.loot.LootTable arg0, long arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setLootTable(org.bukkit.loot.LootTable table, long seed) {
+        PaperMobs.setLootTable(this.self(), table, seed);
     }
 }

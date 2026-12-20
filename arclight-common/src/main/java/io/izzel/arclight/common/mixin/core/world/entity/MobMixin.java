@@ -61,6 +61,7 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
     @Shadow @Nullable public abstract <T extends Mob> T convertTo(EntityType<T> p_233656_1_, boolean p_233656_2_);
     @Shadow @Nullable protected abstract SoundEvent getAmbientSound();
     @Shadow public abstract void setTarget(@org.jetbrains.annotations.Nullable LivingEntity livingEntity);
+    @Shadow protected abstract boolean isSunBurnTick();
     // @formatter:on
 
     public boolean aware;
@@ -308,5 +309,10 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
     @Override
     public boolean bridge$common$animalTameEvent(Player player) {
         return !CraftEventFactory.callEntityTameEvent((Mob) (Object) this, player).isCancelled();
+    }
+
+    @Override
+    public boolean bridge$isSunBurnTick() {
+        return this.isSunBurnTick();
     }
 }

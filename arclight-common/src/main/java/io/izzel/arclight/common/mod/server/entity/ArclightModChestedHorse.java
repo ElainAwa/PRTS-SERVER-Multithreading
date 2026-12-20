@@ -2,6 +2,7 @@ package io.izzel.arclight.common.mod.server.entity;
 
 import io.izzel.arclight.common.prts.support.PaperEntities;
 import io.izzel.arclight.common.prts.support.PaperLivingEntities;
+import io.izzel.arclight.common.prts.support.PaperMobs;
 
 import net.minecraft.world.entity.animal.horse.AbstractChestedHorse;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -140,7 +141,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public int getHeadRotationSpeed() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getHeadRotationSpeed(this);
     }
 
     @Override
@@ -150,7 +151,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public int getMaxHeadPitch() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getMaxHeadPitch(this);
     }
 
     @Override
@@ -180,7 +181,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public int getPossibleExperienceReward() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.getPossibleExperienceReward(this);
     }
 
     @Override
@@ -292,7 +293,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public boolean isAggressive() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.isAggressive(this);
     }
 
     @Override
@@ -317,7 +318,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public boolean isInDaylight() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.isInDaylight(this);
     }
 
     @Override
@@ -357,7 +358,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public boolean isLeftHanded() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMobs.isLeftHanded(this);
     }
 
     @Override
@@ -392,32 +393,32 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public void lookAt(double arg0, double arg1, double arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.lookAt(this, arg0, arg1, arg2);
     }
 
     @Override
     public void lookAt(double arg0, double arg1, double arg2, float arg3, float arg4) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.lookAt(this, arg0, arg1, arg2, arg3, arg4);
     }
 
     @Override
     public void lookAt(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.lookAt(this, arg0);
     }
 
     @Override
     public void lookAt(org.bukkit.entity.Entity arg0, float arg1, float arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.lookAt(this, arg0, arg1, arg2);
     }
 
     @Override
     public void lookAt(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.lookAt(this, arg0);
     }
 
     @Override
     public void lookAt(org.bukkit.Location arg0, float arg1, float arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.lookAt(this, arg0, arg1, arg2);
     }
 
     @Override
@@ -437,7 +438,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public void setAggressive(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.setAggressive(this, arg0);
     }
 
     @Override
@@ -487,7 +488,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public void setLeftHanded(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMobs.setLeftHanded(this, arg0);
     }
 
     @Override
