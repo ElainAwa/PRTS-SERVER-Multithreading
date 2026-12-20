@@ -543,6 +543,7 @@
     "world.level.chunk.storage.RegionFileStorageMixin",
     "world.level.chunk.storage.RegionFileMixin",
     "world.level.dimension.end.DragonRespawnAnimation_4_Mixin",
+    "world.level.dimension.end.EndDragonFightMixin",
     "world.level.entity.EntityAccessMixin",
     "world.level.entity.PersistentEntitySectionManagerMixin",
     "world.entity.npc.WanderingTraderSpawnerMixin",
