@@ -3,6 +3,7 @@ package io.izzel.arclight.common.mod.server.entity;
 import io.izzel.arclight.common.prts.support.PaperEntities;
 import io.izzel.arclight.common.prts.support.PaperHumanEntities;
 import io.izzel.arclight.common.prts.support.PaperLivingEntities;
+import io.izzel.arclight.common.prts.support.PaperPlayers;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;
@@ -61,12 +62,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void addAdditionalChatCompletions(java.util.Collection<java.lang.String> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.addAdditionalChatCompletions(this, arg0);
     }
 
     @Override
     public int applyMending(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.applyMending(this, arg0);
     }
 
 
@@ -91,7 +92,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public int calculateTotalExperiencePoints() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.calculateTotalExperiencePoints(this);
     }
 
     @Override
@@ -207,12 +208,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public float getCooldownPeriod() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getCooldownPeriod(this);
     }
 
     @Override
     public float getCooledAttackStrength(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getCooledAttackStrength(this, arg0);
     }
 
     @Override
@@ -222,7 +223,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public int getExperiencePointsNeededForNextLevel() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getExperiencePointsNeededForNextLevel(this);
     }
 
     @Override
@@ -247,7 +248,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.time.Duration getIdleDuration() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getIdleDuration(this);
     }
 
     @Override
@@ -272,7 +273,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public org.bukkit.Location getPotentialBedLocation() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperHumanEntities.getPotentialBedLocation(this);
     }
 
     @Override
@@ -293,7 +294,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public int getSendViewDistance() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSendViewDistance(this);
     }
 
     @Override
@@ -318,7 +319,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public int getSimulationDistance() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSimulationDistance(this);
     }
 
     @Override
@@ -369,22 +370,22 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public int getViewDistance() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getViewDistance(this);
     }
 
     @Override
     public int getWardenTimeSinceLastWarning() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getWardenTimeSinceLastWarning(this);
     }
 
     @Override
     public int getWardenWarningCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getWardenWarningCooldown(this);
     }
 
     @Override
     public int getWardenWarningLevel() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getWardenWarningLevel(this);
     }
 
     @Override
@@ -409,7 +410,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void giveExp(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.giveExp(this, arg0, arg1);
     }
 
     @Override
@@ -439,17 +440,17 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean hasSeenWinScreen() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.hasSeenWinScreen(this);
     }
 
     @Override
     public void hideTitle() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.hideTitle(this);
     }
 
     @Override
     public void increaseWardenWarningLevel() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.increaseWardenWarningLevel(this);
     }
 
     @Override
@@ -524,17 +525,17 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void kick() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.kick(this);
     }
 
     @Override
     public void kick(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.kick(this, arg0);
     }
 
     @Override
     public void kick(net.kyori.adventure.text.Component arg0, org.bukkit.event.player.PlayerKickEvent.Cause arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.kick(this, arg0, arg1);
     }
 
     @Override
@@ -549,7 +550,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.util.Locale locale() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.locale(this);
     }
 
     @Override
@@ -559,7 +560,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void lookAt(double arg0, double arg1, double arg2, io.papermc.paper.entity.LookAnchor arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.lookAt(this, arg0, arg1, arg2, arg3);
     }
 
     @Override
@@ -567,7 +568,7 @@ public class ArclightFakePlayer extends CraftPlayer {
         org.bukkit.entity.Entity arg0,
         io.papermc.paper.entity.LookAnchor arg1,
         io.papermc.paper.entity.LookAnchor arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.lookAt(this, arg0, arg1, arg2);
     }
 
     @Override
@@ -602,12 +603,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public net.kyori.adventure.text.Component playerListFooter() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.playerListFooter(this);
     }
 
     @Override
     public net.kyori.adventure.text.Component playerListHeader() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.playerListHeader(this);
     }
 
     @Override
@@ -643,37 +644,37 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void removeAdditionalChatCompletions(java.util.Collection<java.lang.String> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.removeAdditionalChatCompletions(this, arg0);
     }
 
     @Override
     public void resetCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.resetCooldown(this);
     }
 
     @Override
     public void resetIdleDuration() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.resetIdleDuration(this);
     }
 
     @Override
     public void sendActionBar(char arg0, java.lang.String arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendActionBar(this, arg0, arg1);
     }
 
     @Override
     public void sendActionBar(java.lang.String arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendActionBar(this, arg0);
     }
 
     @Override
     public void sendActionBar(net.md_5.bungee.api.chat.BaseComponent... arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendActionBar(this, arg0);
     }
 
     @Override
     public void sendEntityEffect(org.bukkit.EntityEffect arg0, org.bukkit.entity.Entity arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendEntityEffect(this, arg0, arg1);
     }
 
     @Override
@@ -689,7 +690,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void sendTitle(com.destroystokyo.paper.Title arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendTitle(this, arg0);
     }
 
     @Override
@@ -729,7 +730,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setExperienceLevelAndProgress(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setExperienceLevelAndProgress(this, arg0);
     }
 
     @Override
@@ -739,7 +740,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setHasSeenWinScreen(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setHasSeenWinScreen(this, arg0);
     }
 
     @Override
@@ -776,14 +777,14 @@ public class ArclightFakePlayer extends CraftPlayer {
     public void setPlayerListHeaderFooter(
         net.md_5.bungee.api.chat.BaseComponent arg0,
         net.md_5.bungee.api.chat.BaseComponent arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setPlayerListHeaderFooter(this, arg0, arg1);
     }
 
     @Override
     public void setPlayerListHeaderFooter(
         net.md_5.bungee.api.chat.BaseComponent[] arg0,
         net.md_5.bungee.api.chat.BaseComponent[] arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setPlayerListHeaderFooter(this, arg0, arg1);
     }
 
     @Override
@@ -823,17 +824,17 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setSubtitle(net.md_5.bungee.api.chat.BaseComponent arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setSubtitle(this, arg0);
     }
 
     @Override
     public void setSubtitle(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setSubtitle(this, arg0);
     }
 
     @Override
     public void setTitleTimes(int arg0, int arg1, int arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setTitleTimes(this, arg0, arg1, arg2);
     }
 
     @Override
@@ -843,27 +844,27 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setWardenTimeSinceLastWarning(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setWardenTimeSinceLastWarning(this, arg0);
     }
 
     @Override
     public void setWardenWarningCooldown(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setWardenWarningCooldown(this, arg0);
     }
 
     @Override
     public void setWardenWarningLevel(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setWardenWarningLevel(this, arg0);
     }
 
     @Override
     public void showElderGuardian(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showElderGuardian(this, arg0);
     }
 
     @Override
     public void showTitle(net.md_5.bungee.api.chat.BaseComponent arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showTitle(this, arg0);
     }
 
     @Override
@@ -873,12 +874,19 @@ public class ArclightFakePlayer extends CraftPlayer {
         int arg2,
         int arg3,
         int arg4) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showTitle(
+            this,
+            new net.md_5.bungee.api.chat.BaseComponent[] {arg0},
+            new net.md_5.bungee.api.chat.BaseComponent[] {arg1},
+            arg2,
+            arg3,
+            arg4
+        );
     }
 
     @Override
     public void showTitle(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showTitle(this, arg0);
     }
 
     @Override
@@ -888,12 +896,12 @@ public class ArclightFakePlayer extends CraftPlayer {
         int arg2,
         int arg3,
         int arg4) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showTitle(this, arg0, arg1, arg2, arg3, arg4);
     }
 
     @Override
     public void showWinScreen() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showWinScreen(this);
     }
 
     @Override
@@ -935,7 +943,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void updateTitle(com.destroystokyo.paper.Title arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.updateTitle(this, arg0);
     }
 
     @Override
@@ -1049,7 +1057,7 @@ public class ArclightFakePlayer extends CraftPlayer {
         java.util.List<? extends net.kyori.adventure.text.Component> arg1,
         org.bukkit.DyeColor arg2,
         boolean arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendSignChange(this, arg0, arg1, arg2, arg3);
     }
 
     private static Component readLegacy(String message) {

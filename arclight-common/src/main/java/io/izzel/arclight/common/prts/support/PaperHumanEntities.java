@@ -3,13 +3,18 @@ package io.izzel.arclight.common.prts.support;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
+import org.bukkit.Location;
 import org.bukkit.block.Sign;
 import org.bukkit.block.sign.Side;
 import org.bukkit.craftbukkit.v.block.CraftSign;
 import org.bukkit.craftbukkit.v.entity.CraftHumanEntity;
 import org.bukkit.craftbukkit.v.entity.CraftPlayer;
+import org.bukkit.craftbukkit.v.util.CraftLocation;
 import org.bukkit.entity.FishHook;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 
@@ -21,6 +26,21 @@ public final class PaperHumanEntities {
     public static void closeInventory(CraftHumanEntity human, InventoryCloseEvent.Reason reason) {
         ((PlayerBridge) human.getHandle()).bridge$pushInventoryCloseReason(reason);
         human.closeInventory();
+    }
+
+    public static Location getPotentialBedLocation(CraftHumanEntity human) {
+        if (!(human.getHandle() instanceof ServerPlayer player)) {
+            return null;
+        }
+        BlockPos bed = player.getRespawnPosition();
+        if (bed == null) {
+            return null;
+        }
+        ServerLevel world = player.server.getLevel(player.getRespawnDimension());
+        if (world == null) {
+            return null;
+        }
+        return CraftLocation.toBukkit(bed, world);
     }
 
     public static FishHook getFishHook(CraftHumanEntity human) {

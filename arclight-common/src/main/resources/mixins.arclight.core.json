@@ -245,6 +245,7 @@
     "world.entity.monster.piglin.PiglinAiMixin",
     "world.entity.monster.piglin.PiglinMixin",
     "world.entity.monster.warden.WardenMixin",
+    "world.entity.monster.warden.WardenSpawnTrackerMixin",
     "world.entity.npc.AbstractVillagerMixin",
     "world.entity.npc.InventoryCarrierMixin",
     "world.entity.npc.VillagerMixin",

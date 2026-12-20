@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.paper.surface;
 
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.prts.support.PaperAdventure;
+import io.izzel.arclight.common.prts.support.PaperPlayers;
 import net.kyori.adventure.text.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.level.ServerPlayer;
@@ -18,20 +19,24 @@ public abstract class Paperentity_CraftPlayerMixin {
     @Shadow
     public abstract ServerPlayer getHandle();
 
+    private CraftPlayer self() {
+        return (CraftPlayer) (Object) this;
+    }
+
     public java.lang.Iterable activeBossBars() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void addAdditionalChatCompletions(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void addAdditionalChatCompletions(java.util.Collection completions) {
+        PaperPlayers.addAdditionalChatCompletions(this.self(), completions);
     }
 
-    public int applyMending(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public int applyMending(int amount) {
+        return PaperPlayers.applyMending(this.self(), amount);
     }
 
     public int calculateTotalExperiencePoints() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.calculateTotalExperiencePoints(this.self());
     }
 
     public Component displayName() {
@@ -39,8 +44,8 @@ public abstract class Paperentity_CraftPlayerMixin {
         return name == null ? Component.empty() : name;
     }
 
-    public void displayName(Component arg0) {
-        ((CraftPlayer) (Object) this).setDisplayName(arg0 == null ? null : PaperAdventure.writeText(arg0));
+    public void displayName(Component name) {
+        ((CraftPlayer) (Object) this).setDisplayName(name == null ? null : PaperAdventure.writeText(name));
     }
 
     public boolean getAffectsSpawning() {
@@ -51,20 +56,20 @@ public abstract class Paperentity_CraftPlayerMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public java.lang.Object getClientOption(com.destroystokyo.paper.ClientOption arg0) {
+    public java.lang.Object getClientOption(com.destroystokyo.paper.ClientOption option) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public float getCooldownPeriod() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getCooldownPeriod(this.self());
     }
 
-    public float getCooledAttackStrength(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public float getCooledAttackStrength(float adjustTicks) {
+        return PaperPlayers.getCooledAttackStrength(this.self(), adjustTicks);
     }
 
     public int getExperiencePointsNeededForNextLevel() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getExperiencePointsNeededForNextLevel(this.self());
     }
 
     public java.net.InetSocketAddress getHAProxyAddress() {
@@ -72,7 +77,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public java.time.Duration getIdleDuration() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getIdleDuration(this.self());
     }
 
     public long getLastLogin() {
@@ -88,7 +93,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public int getSendViewDistance() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSendViewDistance(this.self());
     }
 
     public java.util.Set getSentChunkKeys() {
@@ -100,27 +105,27 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public int getSimulationDistance() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSimulationDistance(this.self());
     }
 
     public int getViewDistance() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getViewDistance(this.self());
     }
 
     public int getWardenTimeSinceLastWarning() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getWardenTimeSinceLastWarning(this.self());
     }
 
     public int getWardenWarningCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getWardenWarningCooldown(this.self());
     }
 
     public int getWardenWarningLevel() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getWardenWarningLevel(this.self());
     }
 
-    public void giveExp(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void giveExp(int exp, boolean applyMending) {
+        PaperPlayers.giveExp(this.self(), exp, applyMending);
     }
 
     public net.kyori.adventure.util.TriState hasFlyingFallDamage() {
@@ -128,18 +133,18 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public boolean hasSeenWinScreen() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.hasSeenWinScreen(this.self());
     }
 
     public void hideTitle() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.hideTitle(this.self());
     }
 
     public void increaseWardenWarningLevel() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.increaseWardenWarningLevel(this.self());
     }
 
-    public boolean isChunkSent(long arg0) {
+    public boolean isChunkSent(long chunkKey) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
@@ -148,48 +153,48 @@ public abstract class Paperentity_CraftPlayerMixin {
         return handle.connection != null && !handle.hasDisconnected();
     }
 
-    public boolean isListed(org.bukkit.entity.Player arg0) {
+    public boolean isListed(org.bukkit.entity.Player other) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public void kick() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.kick(this.self());
     }
 
-    public void kick(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void kick(net.kyori.adventure.text.Component message) {
+        PaperPlayers.kick(this.self(), message);
     }
 
-    public void kick(net.kyori.adventure.text.Component arg0, org.bukkit.event.player.PlayerKickEvent.Cause arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void kick(net.kyori.adventure.text.Component message, org.bukkit.event.player.PlayerKickEvent.Cause cause) {
+        PaperPlayers.kick(this.self(), message, cause);
     }
 
-    public boolean listPlayer(org.bukkit.entity.Player arg0) {
+    public boolean listPlayer(org.bukkit.entity.Player other) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public java.util.Locale locale() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.locale(this.self());
     }
 
-    public void lookAt(double arg0, double arg1, double arg2, io.papermc.paper.entity.LookAnchor arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lookAt(double x, double y, double z, io.papermc.paper.entity.LookAnchor anchor) {
+        PaperPlayers.lookAt(this.self(), x, y, z, anchor);
     }
 
     public void lookAt(
-            org.bukkit.entity.Entity arg0,
-            io.papermc.paper.entity.LookAnchor arg1,
-            io.papermc.paper.entity.LookAnchor arg2
+            org.bukkit.entity.Entity entity,
+            io.papermc.paper.entity.LookAnchor playerAnchor,
+            io.papermc.paper.entity.LookAnchor entityAnchor
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.lookAt(this.self(), entity, playerAnchor, entityAnchor);
     }
 
     public net.kyori.adventure.text.Component playerListFooter() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.playerListFooter(this.self());
     }
 
     public Component playerListHeader() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.playerListHeader(this.self());
     }
 
     public Component playerListName() {
@@ -201,9 +206,9 @@ public abstract class Paperentity_CraftPlayerMixin {
         return read == null ? Component.empty() : read;
     }
 
-    public void playerListName(Component arg0) {
+    public void playerListName(Component name) {
         ServerPlayer handle = this.getHandle();
-        listName(handle, arg0 == null ? null : PaperAdventure.toVanilla(arg0));
+        listName(handle, name == null ? null : PaperAdventure.toVanilla(name));
         ClientboundPlayerInfoUpdatePacket packet = new ClientboundPlayerInfoUpdatePacket(
             ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME, handle);
         CraftPlayer self = (CraftPlayer) (Object) this;
@@ -232,171 +237,183 @@ public abstract class Paperentity_CraftPlayerMixin {
         }
     }
 
-    public void removeAdditionalChatCompletions(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void removeAdditionalChatCompletions(java.util.Collection completions) {
+        PaperPlayers.removeAdditionalChatCompletions(this.self(), completions);
     }
 
     public void resetCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.resetCooldown(this.self());
     }
 
     public void resetIdleDuration() {
+        PaperPlayers.resetIdleDuration(this.self());
+    }
+
+    public void sendActionBar(char alternateChar, java.lang.String message) {
+        PaperPlayers.sendActionBar(this.self(), alternateChar, message);
+    }
+
+    public void sendActionBar(java.lang.String message) {
+        PaperPlayers.sendActionBar(this.self(), message);
+    }
+
+    public void sendActionBar(net.md_5.bungee.api.chat.BaseComponent[] message) {
+        PaperPlayers.sendActionBar(this.self(), message);
+    }
+
+    public void sendEntityEffect(org.bukkit.EntityEffect effect, org.bukkit.entity.Entity target) {
+        PaperPlayers.sendEntityEffect(this.self(), effect, target);
+    }
+
+    public void sendMultiBlockChange(java.util.Map changes) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void sendActionBar(char arg0, java.lang.String arg1) {
+    public void sendOpLevel(byte level) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void sendActionBar(java.lang.String arg0) {
+    public void sendSignChange(
+            org.bukkit.Location location,
+            java.util.List lines,
+            org.bukkit.DyeColor dyeColor,
+            boolean glowing
+    ) {
+        PaperPlayers.sendSignChange(this.self(), location, lines, dyeColor, glowing);
+    }
+
+    public void sendTitle(com.destroystokyo.paper.Title title) {
+        PaperPlayers.sendTitle(this.self(), title);
+    }
+
+    public void setAffectsSpawning(boolean affects) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void sendActionBar(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
+    public void setExperienceLevelAndProgress(int totalExperience) {
+        PaperPlayers.setExperienceLevelAndProgress(this.self(), totalExperience);
+    }
+
+    public void setFlyingFallDamage(net.kyori.adventure.util.TriState flyingFallDamage) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void sendEntityEffect(org.bukkit.EntityEffect arg0, org.bukkit.entity.Entity arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void sendMultiBlockChange(java.util.Map arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void sendOpLevel(byte arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void sendSignChange(org.bukkit.Location arg0, java.util.List arg1, org.bukkit.DyeColor arg2, boolean arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void sendTitle(com.destroystokyo.paper.Title arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void setAffectsSpawning(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void setExperienceLevelAndProgress(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void setFlyingFallDamage(net.kyori.adventure.util.TriState arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void setHasSeenWinScreen(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setHasSeenWinScreen(boolean seen) {
+        PaperPlayers.setHasSeenWinScreen(this.self(), seen);
     }
 
     public void setPlayerListHeaderFooter(
-            net.md_5.bungee.api.chat.BaseComponent arg0,
-            net.md_5.bungee.api.chat.BaseComponent arg1
+            net.md_5.bungee.api.chat.BaseComponent header,
+            net.md_5.bungee.api.chat.BaseComponent footer
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setPlayerListHeaderFooter(this.self(), header, footer);
     }
 
     public void setPlayerListHeaderFooter(
-            net.md_5.bungee.api.chat.BaseComponent[] arg0,
-            net.md_5.bungee.api.chat.BaseComponent[] arg1
+            net.md_5.bungee.api.chat.BaseComponent[] header,
+            net.md_5.bungee.api.chat.BaseComponent[] footer
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setPlayerListHeaderFooter(this.self(), header, footer);
     }
 
-    public void setPlayerProfile(com.destroystokyo.paper.profile.PlayerProfile arg0) {
+    public void setPlayerProfile(com.destroystokyo.paper.profile.PlayerProfile profile) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
     public void setResourcePack(
-            java.util.UUID arg0,
-            java.lang.String arg1,
-            byte[] arg2,
-            net.kyori.adventure.text.Component arg3,
-            boolean arg4
+            java.util.UUID id,
+            java.lang.String url,
+            byte[] hash,
+            net.kyori.adventure.text.Component prompt,
+            boolean force
     ) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void setSendViewDistance(int arg0) {
+    public void setSendViewDistance(int viewDistance) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void setSimulationDistance(int arg0) {
+    public void setSimulationDistance(int simulationDistance) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void setSubtitle(net.md_5.bungee.api.chat.BaseComponent arg0) {
+    public void setSubtitle(net.md_5.bungee.api.chat.BaseComponent subtitle) {
+        PaperPlayers.setSubtitle(this.self(), subtitle);
+    }
+
+    public void setSubtitle(net.md_5.bungee.api.chat.BaseComponent[] subtitle) {
+        PaperPlayers.setSubtitle(this.self(), subtitle);
+    }
+
+    public void setTitleTimes(int fadeIn, int stay, int fadeOut) {
+        PaperPlayers.setTitleTimes(this.self(), fadeIn, stay, fadeOut);
+    }
+
+    public void setViewDistance(int viewDistance) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void setSubtitle(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setWardenTimeSinceLastWarning(int time) {
+        PaperPlayers.setWardenTimeSinceLastWarning(this.self(), time);
     }
 
-    public void setTitleTimes(int arg0, int arg1, int arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setWardenWarningCooldown(int cooldown) {
+        PaperPlayers.setWardenWarningCooldown(this.self(), cooldown);
     }
 
-    public void setViewDistance(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setWardenWarningLevel(int warningLevel) {
+        PaperPlayers.setWardenWarningLevel(this.self(), warningLevel);
     }
 
-    public void setWardenTimeSinceLastWarning(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void showElderGuardian(boolean silent) {
+        PaperPlayers.showElderGuardian(this.self(), silent);
     }
 
-    public void setWardenWarningCooldown(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void setWardenWarningLevel(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void showElderGuardian(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void showTitle(net.md_5.bungee.api.chat.BaseComponent arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void showTitle(net.md_5.bungee.api.chat.BaseComponent title) {
+        PaperPlayers.showTitle(this.self(), title);
     }
 
     public void showTitle(
-            net.md_5.bungee.api.chat.BaseComponent arg0,
-            net.md_5.bungee.api.chat.BaseComponent arg1,
-            int arg2,
-            int arg3,
-            int arg4
+            net.md_5.bungee.api.chat.BaseComponent title,
+            net.md_5.bungee.api.chat.BaseComponent subtitle,
+            int fadeIn,
+            int stay,
+            int fadeOut
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showTitle(
+            this.self(),
+            new net.md_5.bungee.api.chat.BaseComponent[] {title},
+            new net.md_5.bungee.api.chat.BaseComponent[] {subtitle},
+            fadeIn,
+            stay,
+            fadeOut
+        );
     }
 
-    public void showTitle(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void showTitle(net.md_5.bungee.api.chat.BaseComponent[] title) {
+        PaperPlayers.showTitle(this.self(), title);
     }
 
     public void showTitle(
-            net.md_5.bungee.api.chat.BaseComponent[] arg0,
-            net.md_5.bungee.api.chat.BaseComponent[] arg1,
-            int arg2,
-            int arg3,
-            int arg4
+            net.md_5.bungee.api.chat.BaseComponent[] title,
+            net.md_5.bungee.api.chat.BaseComponent[] subtitle,
+            int fadeIn,
+            int stay,
+            int fadeOut
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.showTitle(this.self(), title, subtitle, fadeIn, stay, fadeOut);
     }
 
     public void showWinScreen() {
+        PaperPlayers.showWinScreen(this.self());
+    }
+
+    public boolean unlistPlayer(org.bukkit.entity.Player other) {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public boolean unlistPlayer(org.bukkit.entity.Player arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
-    public void updateTitle(com.destroystokyo.paper.Title arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void updateTitle(com.destroystokyo.paper.Title title) {
+        PaperPlayers.updateTitle(this.self(), title);
     }
 }
