@@ -35,14 +35,26 @@ public abstract class PrtsMobAiDecisionMixin {
     @Unique
     private long prts$aiStartedAt;
 
+    @Unique
+    private boolean prts$aiTimed;
+
     @Inject(method = "serverAiStep", at = @At("HEAD"))
     private void prts$openAiDecision(CallbackInfo ci) {
         AiSensorCounters.mobServerAiStep();
-        prts$aiStartedAt = System.nanoTime();
+        if (KernelSettings.selfTimersFast()) {
+            prts$aiTimed = true;
+            prts$aiStartedAt = System.nanoTime();
+        } else {
+            prts$aiTimed = false;
+        }
     }
 
     @Inject(method = "serverAiStep", at = @At("RETURN"))
     private void prts$closeAiDecision(CallbackInfo ci) {
+        if (!prts$aiTimed) {
+            return;
+        }
+        prts$aiTimed = false;
         Mob mob = (Mob) (Object) this;
         SelfTimers.note(SelfClass.AI, mob.level().dimension().location().toString(),
             mob.getClass().getName(), System.nanoTime() - prts$aiStartedAt);

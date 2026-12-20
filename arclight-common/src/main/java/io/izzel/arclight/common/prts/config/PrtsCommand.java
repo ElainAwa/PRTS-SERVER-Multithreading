@@ -16,7 +16,6 @@ import org.bukkit.craftbukkit.v.CraftServer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -66,11 +65,15 @@ public final class PrtsCommand {
     private static LiteralArgumentBuilder<CommandSourceStack> node() {
         LiteralArgumentBuilder<CommandSourceStack> node = Commands.literal(NAME)
             .requires(source -> source.hasPermission(PERMISSION_LEVEL))
-            .executes(context -> reply(context.getSource(), List.of(usage())))
+            .executes(context -> reply(context.getSource(), usageLines()))
             .then(Commands.literal("reload")
                 .executes(context -> reply(context.getSource(), reload())))
             .then(Commands.literal("status")
-                .executes(context -> reply(context.getSource(), status())));
+                .executes(context -> reply(context.getSource(), status()))
+                .then(Commands.literal("cores")
+                    .executes(context -> reply(context.getSource(), statusCores())))
+                .then(Commands.literal("workers")
+                    .executes(context -> reply(context.getSource(), statusWorkers()))));
         for (PrtsCommandExtension extension : extensions()) {
             node.then(extensionNode(extension));
         }
@@ -98,13 +101,16 @@ public final class PrtsCommand {
         return 1;
     }
 
+    private static final String TAG = "§b[PRTS]§r ";
+
     private static List<String> reload() {
         PrtsConfigManager.reload();
         List<String> lines = new ArrayList<>();
-        lines.add("[PRTS] prts-config reloaded");
-        lines.add(switches());
-        lines.addAll(features());
-        lines.addAll(numbers());
+        lines.add(TAG + "§aConfiguration reloaded.");
+        for (PrtsCommandExtension extension : extensions()) {
+            lines.addAll(extension.reloadLines());
+        }
+        lines.add(modSupportSummary());
         lines.addAll(upgrades());
         lines.addAll(problems());
         return lines;
@@ -112,72 +118,64 @@ public final class PrtsCommand {
 
     private static List<String> status() {
         List<String> lines = new ArrayList<>();
-        lines.add("[PRTS] config directory: " + PrtsConfigManager.directory().toAbsolutePath());
-        lines.add(switches());
+        lines.add(TAG + "§b§l=== PRTS Server Status ===");
         for (PrtsCommandExtension extension : extensions()) {
             lines.addAll(extension.statusLines());
         }
-        lines.addAll(features());
-        lines.addAll(numbers());
+        lines.add(modSupportSummary());
         lines.addAll(upgrades());
         lines.addAll(problems());
+        lines.add(TAG + "§7Tip: §b/prts status workers §7(workers) §8| §b/prts status cores §7(all cores) §8| §b/prts kernel modcompat");
         return lines;
     }
 
-    private static String switches() {
-        StringBuilder builder = new StringBuilder("[PRTS] category switches:");
-        for (String category : new TreeSet<>(PrtsConfigManager.entries().keySet())) {
-            builder.append(' ').append(category).append('=').append(PrtsSwitches.enabled(category));
-            String override = PrtsSwitches.systemOverride(category);
-            if (override != null) {
-                builder.append(" (overridden by -Darclight.prts.").append(category).append('=')
-                    .append(override).append(')');
-            }
-        }
-        return builder.toString();
-    }
-
-    private static List<String> features() {
+    private static List<String> statusCores() {
         List<String> lines = new ArrayList<>();
-        for (String category : new TreeSet<>(PrtsConfigManager.entries().keySet())) {
-            Map<String, Boolean> features = PrtsConfigManager.features(category);
-            if (features.isEmpty()) {
-                continue;
-            }
-            StringBuilder builder = new StringBuilder("[PRTS] features:");
-            features.forEach((name, value) ->
-                builder.append(' ').append(category).append('.').append(name).append('=').append(value));
-            lines.add(builder.toString());
+        for (PrtsCommandExtension extension : extensions()) {
+            lines.addAll(extension.coresLines());
+        }
+        if (lines.isEmpty()) {
+            lines.add(TAG + "§ePer-core metrics unavailable.");
         }
         return lines;
     }
 
-    private static List<String> numbers() {
+    private static List<String> statusWorkers() {
         List<String> lines = new ArrayList<>();
-        for (String category : new TreeSet<>(PrtsConfigManager.entries().keySet())) {
-            Map<String, Integer> numbers = PrtsConfigManager.numbers(category);
-            if (numbers.isEmpty()) {
-                continue;
-            }
-            StringBuilder builder = new StringBuilder("[PRTS] settings:");
-            numbers.forEach((name, value) ->
-                builder.append(' ').append(category).append('.').append(name).append('=').append(value));
-            lines.add(builder.toString());
+        for (PrtsCommandExtension extension : extensions()) {
+            lines.addAll(extension.workersLines());
+        }
+        if (lines.isEmpty()) {
+            lines.add(TAG + "§eWorker thread metrics unavailable.");
         }
         return lines;
+    }
+
+    private static String modSupportSummary() {
+        if (!PrtsSwitches.enabled(PrtsConfigManager.MODSUPPORT)) {
+            return TAG + "§7Mod Patches: §eDisabled";
+        }
+        Map<String, Boolean> features = PrtsConfigManager.features(PrtsConfigManager.MODSUPPORT);
+        int enabled = 0;
+        for (Boolean value : features.values()) {
+            if (Boolean.TRUE.equals(value)) {
+                enabled++;
+            }
+        }
+        return TAG + "§7Mod Patches: §aActive §7(§f" + enabled + "§7/" + features.size() + " guards enabled)";
     }
 
     private static List<String> upgrades() {
         List<String> lines = new ArrayList<>();
         PrtsConfigManager.upgrades().forEach((category, upgrade) ->
-            lines.add("[PRTS] config upgraded: " + upgrade));
+            lines.add(TAG + "§eConfig upgraded: §7" + upgrade));
         return lines;
     }
 
     private static List<String> problems() {
         List<String> lines = new ArrayList<>();
         PrtsConfigManager.problems().forEach((category, problem) ->
-            lines.add("[PRTS] config problem: " + category + ": " + problem));
+            lines.add(TAG + "§cConfig problem: §f" + category + "§7: " + problem));
         return lines;
     }
 
@@ -191,8 +189,23 @@ public final class PrtsCommand {
         return ordered;
     }
 
+    private static List<String> usageLines() {
+        List<String> lines = new ArrayList<>();
+        lines.add(TAG + "§b§lCommands:");
+        lines.add("  §b/prts status [cores|workers] §7- Show engine, CPU, thread, worker, and core utilization");
+        lines.add("  §b/prts reload §7- Reload prts-config/ without restarting");
+        for (PrtsCommandExtension extension : extensions()) {
+            StringBuilder line = new StringBuilder("  §b/prts ").append(extension.name());
+            if (!extension.subcommands().isEmpty()) {
+                line.append(" §7[").append(String.join("|", extension.subcommands())).append(']');
+            }
+            lines.add(line.toString());
+        }
+        return lines;
+    }
+
     private static String usage() {
-        StringBuilder builder = new StringBuilder("usage: /prts reload | /prts status");
+        StringBuilder builder = new StringBuilder("/prts status | /prts reload");
         for (PrtsCommandExtension extension : extensions()) {
             builder.append(" | /prts ").append(extension.name());
             if (!extension.subcommands().isEmpty()) {
@@ -221,10 +234,16 @@ public final class PrtsCommand {
                 send(sender, reload());
             } else if (args.length == 1 && "status".equalsIgnoreCase(args[0])) {
                 send(sender, status());
+            } else if (args.length == 2 && "status".equalsIgnoreCase(args[0])
+                && "cores".equalsIgnoreCase(args[1])) {
+                send(sender, statusCores());
+            } else if (args.length == 2 && "status".equalsIgnoreCase(args[0])
+                && "workers".equalsIgnoreCase(args[1])) {
+                send(sender, statusWorkers());
             } else if (args.length >= 1 && EXTENSIONS.containsKey(args[0])) {
                 send(sender, EXTENSIONS.get(args[0]).run(rest(args)));
             } else {
-                send(sender, List.of(usage()));
+                send(sender, usageLines());
             }
             return true;
         }
@@ -253,6 +272,9 @@ public final class PrtsCommand {
                     names.add(extension.name());
                 }
                 return names;
+            }
+            if (args.length == 2 && "status".equalsIgnoreCase(args[0])) {
+                return List.of("cores", "workers");
             }
             if (args.length >= 2 && EXTENSIONS.containsKey(args[0])) {
                 return EXTENSIONS.get(args[0]).complete(rest(args));

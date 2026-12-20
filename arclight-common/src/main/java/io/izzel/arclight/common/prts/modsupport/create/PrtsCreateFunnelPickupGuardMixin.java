@@ -36,9 +36,9 @@ public abstract class PrtsCreateFunnelPickupGuardMixin {
     private static final String BEHAVIOUR_TYPE = BEHAVIOUR_PACKAGE + "BehaviourType";
     private static final String FILTERING = BEHAVIOUR_PACKAGE + "filtering.FilteringBehaviour";
 
-    private static Method behaviourLookup;
-    private static Object filteringType;
-    private static boolean resolved;
+    private static volatile Method behaviourLookup;
+    private static volatile Object filteringType;
+    private static volatile boolean resolved;
 
     @Inject(method = "entityInside", at = @At("HEAD"), cancellable = true,
         remap = false)
@@ -49,14 +49,20 @@ public abstract class PrtsCreateFunnelPickupGuardMixin {
         }
         try {
             if (!resolved) {
-                resolved = true;
-                Class<?> behaviour = Class.forName(BEHAVIOUR);
-                Field type = Class.forName(FILTERING).getField("TYPE");
-                behaviourLookup = behaviour.getMethod("get", BlockGetter.class, BlockPos.class,
-                    Class.forName(BEHAVIOUR_TYPE));
-                filteringType = type.get(null);
+                try {
+                    Class<?> behaviour = Class.forName(BEHAVIOUR);
+                    Field type = Class.forName(FILTERING).getField("TYPE");
+                    Method lookup = behaviour.getMethod("get", BlockGetter.class, BlockPos.class,
+                        Class.forName(BEHAVIOUR_TYPE));
+                    Object fType = type.get(null);
+                    behaviourLookup = lookup;
+                    filteringType = fType;
+                } finally {
+                    resolved = true;
+                }
             }
-            if (behaviourLookup != null && behaviourLookup.invoke(null, level, pos, filteringType) == null) {
+            Method lookup = behaviourLookup;
+            if (lookup != null && lookup.invoke(null, level, pos, filteringType) == null) {
                 PrtsModSupportStats.count("create-funnel-pickups-skipped");
                 ci.cancel();
             }

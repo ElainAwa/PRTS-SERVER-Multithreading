@@ -50,10 +50,17 @@ public class PrtsMixinPlugin implements IMixinConfigPlugin {
         return null;
     }
 
+    private static final Set<String> KERNEL_MOD_PARALLEL_MIXINS = Set.of(
+        "io.izzel.arclight.common.prts.modsupport.create.PrtsCreateTorquePropagatorMixin",
+        "io.izzel.arclight.common.prts.modsupport.minecolonies.PrtsMineColoniesColonyTickMixin");
+
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        // A platform-declaring member is dropped on the other platform, so it may refer to its own types.
-        boolean apply = PrtsSwitches.enabled(this.category)
+        // Mod-parallel kernel hooks stay gated by core fixes rather than modsupport so disabling
+        // optional mod patches cannot silently disable Create/MineColonies concurrency guards.
+        String gateCategory = KERNEL_MOD_PARALLEL_MIXINS.contains(mixinClassName)
+            ? PrtsSwitches.FIXES : this.category;
+        boolean apply = PrtsSwitches.enabled(gateCategory)
             && ShouldApplyProcessor.shouldApply(mixinClassName);
         // The gate for a kernel seam, recorded so a refused seam cannot be published as a green readout.
         PrtsSeams.noteDecision(mixinClassName, apply);

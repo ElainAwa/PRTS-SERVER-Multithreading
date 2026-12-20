@@ -590,6 +590,8 @@ public final class KernelModule {
     private long jobDeclarations;
     private long lastDispatchHandedOut;
     private boolean loadProbeInstalled;
+    private boolean diagnosticProfilingInstalled;
+    private boolean selfCostTapInstalled;
     private long planNanosLast;
     private long planNanosTotal;
     private long planNanosMax;
@@ -893,7 +895,9 @@ public final class KernelModule {
         long startedAt = System.nanoTime();
         tickIndex++;
         LiveLevels.refresh(liveServer);
-        loadThread.noteTick(tickIndex);
+        if (diagnosticProfilingInstalled) {
+            loadThread.noteTick(tickIndex);
+        }
         chunkMaterialization.noteTick(tickIndex);
         if (!started) {
             started = true;
@@ -944,7 +948,7 @@ public final class KernelModule {
         owners.reclaimExpired(tickIndex);
         if (KernelSettings.shareTable()) {
             planBudget(worldIds);
-        } else {
+        } else if (KernelSettings.selfTimers()) {
             SelfTimers.discardTickTotals();
         }
         if (KernelSettings.safetyNet()) {
@@ -1083,16 +1087,32 @@ public final class KernelModule {
     private void syncLoadProbe(boolean wanted) {
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
             .syncConfigParallel(wanted && KernelSettings.entityParallel());
+        boolean diagWanted = wanted && KernelSettings.diagnosticsLogging();
+        if (diagnosticProfilingInstalled != diagWanted) {
+            diagnosticProfilingInstalled = diagWanted;
+            if (diagWanted) {
+                loadThread.boundaryListener(attribution);
+                loadThread.install();
+                attribution.attach();
+            } else {
+                loadThread.boundaryListener(null);
+                loadThread.uninstall();
+                attribution.detach();
+            }
+        }
+        boolean selfWanted = wanted && KernelSettings.selfTimers()
+            && (KernelSettings.diagnosticsLogging() || KernelSettings.degradeActions());
+        if (selfCostTapInstalled != selfWanted) {
+            selfCostTapInstalled = selfWanted;
+            PrtsSelfCosts.install(selfWanted ? selfCosts : null);
+        }
         if (loadProbeInstalled == wanted) {
             return;
         }
         loadProbeInstalled = wanted;
         if (wanted) {
-            loadThread.boundaryListener(attribution);
-            loadThread.install();
             chunkFlow.attach();
             chunkMaterialization.attach();
-            attribution.attach();
             chunkDemand.attach();
             chunkDemand.attachSecondPath(demandShadows);
             demandShadows.clearPending();
@@ -1100,7 +1120,6 @@ public final class KernelModule {
                 (PipelineBatchLedger.TrackedTask) task, pipelineBatches));
             PipelineRunSeal.install(demandShadows::statusFor);
             PipelineRunSeal.installRange(rangeSealFactory);
-            PrtsSelfCosts.install(selfCosts);
             // The chunk row's declared signal is bound only while its producer is installed: a row
             // whose producer is switched off keeps reporting an unbound slot rather than a zero.
             waitPoints.progress().bind("chunk", PrtsChunkMaterialization.SOURCE,
@@ -1111,17 +1130,13 @@ public final class KernelModule {
         } else {
             waitPoints.progress().unbind("chunk");
             waitPoints.progress().unbind("save");
-            loadThread.boundaryListener(null);
-            loadThread.uninstall();
             chunkFlow.detach();
             chunkMaterialization.detach();
-            attribution.detach();
             chunkDemand.detach();
             PrtsChunkDemand.installPendingBinder(null);
             demandShadows.clearPending();
             PipelineRunSeal.install(null);
             PipelineRunSeal.installRange(null);
-            PrtsSelfCosts.install(null);
         }
     }
 
@@ -1242,7 +1257,7 @@ public final class KernelModule {
     }
 
     private static boolean commitWanted() {
-        return KernelSettings.commitIntents() || KernelSettings.dispatchTakeover();
+        return KernelSettings.commitIntents();
     }
 
     private void planBudget(List<String> worldIds) {
@@ -1276,11 +1291,6 @@ public final class KernelModule {
                     pendingB1World = record.worldId();
                     B1DecisionGate.arm(record.worldId(), token, tickIndex);
                 }
-            }
-            if (record.wouldDegradeLevel() == DegradeLevel.B3
-                && KernelSettings.dispatchParallel() && b3MergeWanted()) {
-                addPendingB3Token(pendingB3Tokens, new PendingB3(shares.tokenOf(record),
-                    record.worldId(), record.overClass(), tickIndex));
             }
             overruns++;
         }
@@ -2346,6 +2356,17 @@ public final class KernelModule {
      * domains dispatch now. */
     public long planSequence() {
         return planSequence;
+    }
+
+    /** Number of live threads currently running in the shared kernel worker pool. */
+    public int activeWorkers() {
+        var pool = SharedRuntime.shared().pool();
+        return pool == null ? 0 : pool.alive();
+    }
+
+    /** Whether the 4ms load sampler and stall attribution observer are currently attached. */
+    public boolean diagnosticProfilingActive() {
+        return diagnosticProfilingInstalled;
     }
 
     public long tickIndex() {

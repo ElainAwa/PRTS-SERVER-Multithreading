@@ -289,6 +289,7 @@ public final class KernelSettings {
     private static volatile boolean chunkParallelLive;
     private static volatile boolean entityParallelLive;
     private static volatile boolean modParallelLive;
+    private static volatile boolean selfTimersLive;
 
     private static HotFlags hotFlags() {
         int rev = PrtsConfigManager.revision();
@@ -319,6 +320,7 @@ public final class KernelSettings {
         entityParallelLive = kernelOn && fresh.entityParallel;
         chunkParallelLive = kernelOn && fresh.chunkParallel;
         modParallelLive = entityParallelLive && (fresh.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
+        selfTimersLive = kernelOn && fresh.selfTimers && (fresh.diagnosticsLogging || fresh.degradeActions);
         return fresh;
     }
 
@@ -385,7 +387,14 @@ public final class KernelSettings {
     }
 
     public static boolean selfTimers() {
-        return hotFlags().selfTimers;
+        HotFlags flags = hotFlags();
+        selfTimersLive = enabled() && flags.selfTimers && (flags.diagnosticsLogging || flags.degradeActions);
+        return flags.selfTimers;
+    }
+
+    /** Lock-free cached view of {@link #selfTimers()} gated by kernel enablement for per-mob hot paths. */
+    public static boolean selfTimersFast() {
+        return selfTimersLive;
     }
 
     public static boolean shareTable() {

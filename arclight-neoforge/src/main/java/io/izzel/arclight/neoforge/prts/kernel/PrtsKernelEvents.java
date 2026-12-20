@@ -28,6 +28,16 @@ import java.util.List;
 public final class PrtsKernelEvents {
 
     private static final PrtsKernelEvents INSTANCE = new PrtsKernelEvents();
+    private static final ResourceTickListener RESOURCE_TICK_LISTENER = new ResourceTickListener();
+
+    /** Always-on low-overhead tick hook feeding the 2-second CPU and thread sampler for /prts status. */
+    public static final class ResourceTickListener {
+
+        @SubscribeEvent
+        public void onTickPost(ServerTickEvent.Post event) {
+            io.izzel.arclight.common.prts.kernel.observe.RuntimeResourceMonitor.onServerTick();
+        }
+    }
     private static boolean reloadHookInstalled;
     private static boolean subscribed;
 
@@ -45,6 +55,7 @@ public final class PrtsKernelEvents {
         if (!reloadHookInstalled) {
             PrtsConfigManager.addReloadListener(PrtsKernelEvents::syncSubscription);
             PrtsConfigManager.addReloadListener(PrtsKernelEvents::requestReloadReset);
+            NeoForge.EVENT_BUS.register(RESOURCE_TICK_LISTENER);
             reloadHookInstalled = true;
         }
         syncSubscription();

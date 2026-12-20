@@ -29,7 +29,12 @@ public final class PrtsConfigManager {
     public static final String MODSUPPORT = "modsupport";
     public static final String KERNEL = "kernel";
 
-    private static final String VERSION = "3";
+    private static final String VERSION = "4";
+
+    private static final Set<String> CURATED_LAYOUTS = Set.of("kernel.yml");
+
+    private static final Set<String> RETIRED_KERNEL_KEYS = Set.of(
+        "dispatch-parallel", "dispatch-identical-only", "dispatch-takeover");
 
     private static final String AUTO = "auto";
 
@@ -140,65 +145,8 @@ public final class PrtsConfigManager {
                 doc("chunk-parallel", "Parallel chunk generation, light solving, and concurrent region I/O / saving."),
                 doc("mod-parallel", "Parallel mod/plugin compatibility lanes and topology-partitioned execution under entity-parallel."),
                 doc("worker-count", "Worker pool size (0 = auto from CPU count, range 0..32).")),
-            section("Worker Pool & Batching",
-                doc("worker-queue-cap", "Max in-flight worker batches before backpressure (range 1..4096)."),
-                doc("worker-batch-chunks", "Chunk span grouped into one worker batch (range 1..64)."),
-                doc("worker-deadline-grace-ms", "Extra merge-wait grace past tick boundary in ms (range 0..1000)."),
-                doc("worker-retry-budget", "Retry budget for retryable worker faults (range 0..2)."),
-                doc("commit-lanes", "Parallel commit lanes (0 = server thread only, range 0..16)."),
-                doc("scale-entity-budget", "Entity scale budget per tick window (range 1..1000000).")),
-            section("Write Guard & Intent Routing",
-                doc("write-path-guard", "Observe world write paths by thread and holder."),
-                doc("enforce-unregistered-writes", "Refuse unregistered off-thread writes instead of only recording them."),
-                doc("route-unregistered-writes", "Defer unregistered writes into the intent queue instead of running inline."),
-                doc("commit-intents", "Apply queued intents on the server thread during the commit phase."),
-                doc("intent-queue-cap", "Per-world intent queue capacity (range 1..65536)."),
-                doc("commit-budget", "Max intents drained per tick commit walk (range 1..4096)."),
-                doc("retry-budget", "Retry budget for retryable deferred intents (range 0..16).")),
-            section("Metering & Tick Budgets",
-                doc("diagnostics-logging", "Emit periodic kernel evidence and [PRTS-observe] stall logs to the server console."),
-                doc("self-timers", "Enable per-class wall-time self timers."),
-                doc("share-table", "Enable time-budget share table across domains and worlds."),
-                doc("wait-registry", "Enable wait-point registry and bounded wait accounting."),
-                doc("self-window-seconds", "Self-timer aggregation window in seconds (range 600..86400)."),
-                doc("self-warmup-seconds", "Leading warm-up window in seconds (range 0..3600)."),
-                doc("e-budget-ms", "Target tick time budget in ms (range 1..1000)."),
-                doc("world-share-ms", "Fair per-world share inside the tick budget in ms (range 1..1000)."),
-                doc("reserve-ms", "Reserve budget for forced materialization or migration waits in ms (range 0..500)."),
-                doc("host-overhead-ms", "Host overhead reserved outside domain budgets in ms (range 0..500)."),
-                doc("quota-entity-ms", "Entity family wall-time quota per segment second in ms (range 0..1000)."),
-                doc("quota-machine-ms", "Machine family wall-time quota per segment second in ms (range 0..1000)."),
-                doc("wait-bound-ms", "Upper bound for one registered wait in ms (range 1..60000).")),
-            section("Wait Ladder & Safety Controls",
-                doc("refuse-unregistered-waits", "Report a refusal code for waits not covered by a registered wait point."),
-                doc("wait-actions", "Run wait-ladder actions when a wait rung is reached."),
-                doc("wait-rollback-ticks", "Clean ticks required before stepping down wait-ladder state (range 1..600)."),
-                doc("degrade-actions", "Run degrade-ladder actions under sustained budget overrun."),
-                doc("degrade-rollback-ticks", "Clean ticks required before stepping down degrade state (range 1..600)."),
-                doc("safety-net", "Enable safety-net zero-effect and cascade monitoring."),
-                doc("safety-degrade", "Allow safety-net to trigger automatic degradation."),
-                doc("safety-zero-effect-ticks", "Consecutive zero-effect ticks before safety-net trips (range 1..6000)."),
-                doc("safety-cascade-cap", "Max safety cascades before latching (range 1..64)."),
-                doc("dual-exits", "Enable dual-exit window tracking."),
-                doc("exit-window-ticks", "Window length in ticks for dual-exit checks (range 1..6000).")),
-            section("Advanced / Internal Contracts (auto-managed when entity-parallel is true)",
-                doc("tick-plan", "Freeze per-tick job graph, commit order, and share plan."),
-                doc("write-version-slots", "Track write-domain version slots across ticks."),
-                doc("write-owner-grants", "Issue exclusive owner grants for planned jobs."),
-                doc("write-controlled-slot", "Claim declared domain write sets through controlled slots."),
-                doc("job-graph", "Schedule declared jobs through the dependency job graph."),
-                doc("pipeline-jobs", "Declare chunk-pipeline mailbox drain rounds as planned batch jobs (requires tick-plan)."),
-                doc("commit-log", "Record ordered commits in per-(world, domain) replayable ring logs."),
-                doc("product-commit", "Attach schema version, instance identity, and effect records to commit-log rows."),
-                doc("plan-feedback", "Feed runtime observations back into the next tick plan."),
-                doc("r02-identity-digest", "Publish entity identity digests for diagnostic readouts."),
-                doc("world-set-readouts", "Publish world-set plan/commit alignment readouts."),
-                doc("job-queue-cap", "Max job declarations accepted per tick (range 1..16384)."),
-                doc("commit-ring-cap", "Per-(world, domain) commit-log ring capacity (range 1..65536)."),
-                doc("plan-history-cap", "Recent tick plans retained for order lookup (range 1..64)."),
-                doc("product-schema-version", "Product-commit schema version (-1 = unset, range -1..255)."),
-                doc("effect-capacity-bytes", "In-memory effect store byte capacity (range 0..1073741824)."),
-                doc("effect-capacity-records", "In-memory effect store record capacity (range 0..1048576).")));
+            section("Diagnostics",
+                doc("diagnostics-logging", "Enable periodic kernel diagnostics, stall attribution, and sampler telemetry.")));
     }
 
     private static Map<String, Boolean> modSupportFeatures() {
@@ -337,6 +285,9 @@ public final class PrtsConfigManager {
             Path file = directory().resolve(entry.getValue().file());
             try {
                 if (!Files.exists(file)) {
+                    if (!generateByDefault(entry.getValue())) {
+                        continue;
+                    }
                     Files.createDirectories(file.getParent());
                     Files.writeString(file, defaults(entry.getValue()), StandardCharsets.UTF_8);
                     continue;
@@ -517,9 +468,23 @@ public final class PrtsConfigManager {
                     }
                 }
             }
+            boolean curated = CURATED_LAYOUTS.contains(entry.file());
             boolean extraDeclaredHeader = false;
             for (Map.Entry<String, String> item : declared.entrySet()) {
                 if (emitted.contains(item.getKey())) {
+                    continue;
+                }
+                if (curated) {
+                    String existing = existingFeatures.get(item.getKey());
+                    if (existing == null || matchesDefault(existing, item.getValue())) {
+                        continue;
+                    }
+                    if (!extraDeclaredHeader && !emitted.isEmpty()) {
+                        builder.append('\n').append("  # === Advanced Overrides ===\n");
+                        extraDeclaredHeader = true;
+                    }
+                    builder.append("  ").append(item.getKey()).append(": ").append(existing).append('\n');
+                    emitted.add(item.getKey());
                     continue;
                 }
                 if (!extraDeclaredHeader && !emitted.isEmpty()) {
@@ -533,6 +498,10 @@ public final class PrtsConfigManager {
             boolean customHeader = false;
             for (Map.Entry<String, String> item : existingFeatures.entrySet()) {
                 if (emitted.contains(item.getKey())) {
+                    continue;
+                }
+                if (curated && (declared.containsKey(item.getKey())
+                    || RETIRED_KERNEL_KEYS.contains(item.getKey()))) {
                     continue;
                 }
                 if (!customHeader) {
@@ -560,8 +529,9 @@ public final class PrtsConfigManager {
 
     /**
      * Brings one file up to the layout of this build without touching a value the operator set: it
-     * reformats pre-v3 layouts once into grouped sections while preserving all operator values and
-     * custom blocks, appends newly declared keys, and leaves newer-version files untouched.
+     * reformats pre-v4 layouts once into grouped sections while preserving all non-default operator
+     * values and custom blocks, appends newly declared visible keys, and leaves newer-version files
+     * untouched.
      */
     static Upgraded upgrade(Entry entry, String content) {
         List<String> lines = new ArrayList<>(Arrays.asList(content.split("\n", -1)));
@@ -587,7 +557,7 @@ public final class PrtsConfigManager {
                 return new Upgraded(content, null);
             }
             int added = 0;
-            for (String key : declaredEntries(entry).keySet()) {
+            for (String key : visibleEntries(entry).keySet()) {
                 if (!existingFeatures.containsKey(key)) {
                     added++;
                 }
@@ -639,7 +609,7 @@ public final class PrtsConfigManager {
         }
 
         List<Edit> edits = new ArrayList<>();
-        Map<String, String> defaults = declaredEntries(entry);
+        Map<String, String> defaults = visibleEntries(entry);
         Map<String, String> docs = keyDocs(entry);
         Integer featuresIndex = keys.get("features");
         if (featuresIndex == null) {
@@ -772,6 +742,41 @@ public final class PrtsConfigManager {
         return colon < 0 ? "" : trimmed.substring(colon + 1).trim();
     }
 
+    private static boolean generateByDefault(Entry entry) {
+        return !entry.features().isEmpty() || !entry.numbers().isEmpty();
+    }
+
+    private static boolean matchesDefault(String raw, String defaultValue) {
+        String clean = unquote(raw).trim();
+        if (clean.equalsIgnoreCase(defaultValue)) {
+            return true;
+        }
+        Boolean parsedRaw = parseEnabled(clean);
+        Boolean parsedDefault = parseEnabled(defaultValue);
+        return parsedRaw != null && parsedRaw.equals(parsedDefault);
+    }
+
+    private static Map<String, String> visibleEntries(Entry entry) {
+        Map<String, String> declared = declaredEntries(entry);
+        if (!CURATED_LAYOUTS.contains(entry.file())) {
+            return declared;
+        }
+        List<Section> sections = LAYOUTS.get(entry.file());
+        if (sections == null || sections.isEmpty()) {
+            return declared;
+        }
+        Map<String, String> visible = new LinkedHashMap<>();
+        for (Section sec : sections) {
+            for (KeyDoc item : sec.items()) {
+                String fallback = declared.get(item.key());
+                if (fallback != null) {
+                    visible.put(item.key(), fallback);
+                }
+            }
+        }
+        return visible;
+    }
+
     private static Map<String, String> declaredEntries(Entry entry) {
         Map<String, String> declared = new LinkedHashMap<>();
         entry.features().forEach((name, value) -> declared.put(name, String.valueOf(value)));
@@ -887,7 +892,9 @@ public final class PrtsConfigManager {
     private static boolean read(String category, Entry entry) {
         Path file = directory().resolve(entry.file());
         if (!Files.exists(file)) {
-            problem(category, "file is missing; the built-in default applies");
+            if (generateByDefault(entry)) {
+                problem(category, "file is missing; the built-in default applies");
+            }
             return entry.defaultEnabled();
         }
         String version = null;

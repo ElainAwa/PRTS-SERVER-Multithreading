@@ -69,7 +69,7 @@ public abstract class PrtsBlockEntityTickCostMixin {
         target = "Lnet/minecraft/world/level/block/entity/TickingBlockEntity;tick()V"))
     private void prts$timeBlockEntityTick(TickingBlockEntity ticker, Operation<Void> original) {
         Level level = (Level) (Object) this;
-        if (KernelSettings.enabled() && KernelSettings.writePathGuard()) {
+        if (KernelSettings.enabled() && KernelSettings.writePathGuard() && KernelSettings.diagnosticsLogging()) {
             try {
                 String worldId = level.dimension().location().toString();
                 KernelModule module = KernelModule.instance();

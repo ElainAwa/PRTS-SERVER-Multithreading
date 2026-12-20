@@ -22,4 +22,16 @@ public interface PrtsCommandExtension {
     default List<String> statusLines() {
         return List.of();
     }
+
+    default List<String> reloadLines() {
+        return statusLines();
+    }
+
+    default List<String> coresLines() {
+        return List.of();
+    }
+
+    default List<String> workersLines() {
+        return List.of();
+    }
 }

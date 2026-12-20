@@ -19,6 +19,7 @@ import java.util.List;
 public final class KernelCommandExtension implements PrtsCommandExtension {
 
     private static final String NAME = "kernel";
+    private static final String EXPORT = "export";
     private static final String SELFTEST = "selftest";
     private static final String RESET = "reset";
     private static final String DRAIN = "drain";
@@ -62,12 +63,15 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
 
     @Override
     public List<String> subcommands() {
-        return List.of(DRAIN, MODCOMPAT, PEEK, RESET, SELFTEST);
+        return List.of(MODCOMPAT, EXPORT, RESET, SELFTEST, DRAIN, PEEK);
     }
 
     @Override
     public List<String> run(List<String> arguments) {
         if (arguments == null || arguments.isEmpty()) {
+            return summary();
+        }
+        if (arguments.size() == 1 && EXPORT.equalsIgnoreCase(arguments.get(0))) {
             return export();
         }
         if (arguments.size() == 1 && RESET.equalsIgnoreCase(arguments.get(0))) {
@@ -85,14 +89,14 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
         if (arguments.size() == 2 && PEEK.equalsIgnoreCase(arguments.get(0))) {
             return peek(arguments.get(1));
         }
-        return List.of("[PRTS] kernel usage: /prts kernel [" + DRAIN + "|" + MODCOMPAT + "|" + PEEK
-            + " <world> <x> <y> <z>|" + RESET + "|" + SELFTEST + "]");
+        return List.of("[PRTS] Usage: /prts kernel [" + MODCOMPAT + "|" + EXPORT + "|" + RESET
+            + "|" + SELFTEST + "|" + DRAIN + "|" + PEEK + " <world> <x> <y> <z>]");
     }
 
     @Override
     public List<String> complete(List<String> arguments) {
         if (arguments == null || arguments.isEmpty()) {
-            return List.of(DRAIN, MODCOMPAT, PEEK, RESET, SELFTEST);
+            return List.of(MODCOMPAT, EXPORT, RESET, SELFTEST, DRAIN, PEEK);
         }
         return List.of();
     }
@@ -100,6 +104,21 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
     @Override
     public List<String> statusLines() {
         return KernelStatusLines.status(KernelModule.instance());
+    }
+
+    @Override
+    public List<String> reloadLines() {
+        return KernelStatusLines.compact(KernelModule.instance());
+    }
+
+    @Override
+    public List<String> coresLines() {
+        return RuntimeResourceMonitor.formatAllCores(RuntimeResourceMonitor.snapshot());
+    }
+
+    @Override
+    public List<String> workersLines() {
+        return RuntimeResourceMonitor.formatWorkers(RuntimeResourceMonitor.snapshot());
     }
 
     /** Ops face for a non-loading block peek: the world must already be registered; a missing
@@ -133,9 +152,17 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
         }
     }
 
+    private static List<String> summary() {
+        List<String> lines = new ArrayList<>();
+        lines.add("§b[PRTS]§r §b§l=== Kernel Runtime ===");
+        lines.addAll(KernelStatusLines.status(KernelModule.instance()));
+        lines.add("§b[PRTS]§r §7Subcommands: §b/prts kernel §7[modcompat|export|reset|selftest|drain|peek <world> <x> <y> <z>]");
+        return lines;
+    }
+
     private static List<String> export() {
         List<String> lines = new ArrayList<>();
-        lines.add("[PRTS] kernel export (observation requests; zero values are published too)");
+        lines.add("[PRTS] === Kernel Forensic Export ===");
         for (String line : KernelReadings.forensicReadings(KernelModule.instance())) {
             lines.add(PREFIX + line);
         }
