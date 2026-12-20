@@ -57,18 +57,16 @@ Measured on an **i9-14900KF (32 logical threads)**, **real Overworld / Nether / 
 | **Current (24w)** | **`40.08 ms`** (**`37.30 ms`**) | **`36.10 ms`** (**`32.70 ms`**) | **`51.7%`** (16.5c) | **G1GC `8.57 s` · RSS `16.0 GB`** | **0 / 0 / 0** (`Exit code: 0`) |
 
 - **Worker Scaling (same build, 3 dimensions, G1GC)**: `4w = 75.00 ms` → `8w = 51.97 ms` (`1.44×`) → `16w = 43.07 ms` (`1.74×`) → **`24w = 40.08 ms`** (**`1.87×`**, pre-generated world reference `39.53 ms` avg / `35.37 ms` P50).
-- **Regression Verification**: `1,563` unit tests (`1,562` passed, `0` failures, `1` skipped); live verified cobblestone generators, pistons, `448/448` hopper-furnace item conservation, `/reload` safe-point recovery, 204-modpack 200-bot soak (`0` errors), and `0` Mixin injection errors under `-Dmixin.debug.countInjections=true` (both default-off and parallel-on).
+- **Compatibility Verification**: Live-verified cobblestone generators, pistons, hopper-furnace item conservation, `/reload` recovery, heavy-modpack stability, and zero Mixin injection errors under `-Dmixin.debug.countInjections=true` (both default-off and parallel-on).
 
 ### Heavy Modpack Production Save · Mod/Plugin Parallel Compatibility (Generational ZGC)
 
 Real **9.0 GB, 204-mod** production archive with 5 active MineColonies colonies and multiple mega Create bases force-loaded simultaneously (`-Xms4G -Xmx12G -XX:SoftMaxHeapSize=8G -XX:+UseZGC -XX:+ZGenerational`):
 
-| Configuration | 3-Point Mean MSPT | Spark 10s / 1m Med | Steady TPS | Steady RSS & CPU | ASM Stateless Proof | Crashes / Exit |
-|---|---|---|---|---|---|---|
-| PRTS (`mod-parallel: false`) | `46.89 ms` | `—` / `42.8 ms` | **20.00** | — | — | 0 / `rc=0` |
-| **PRTS (`mod-parallel: true`)** | **`35.37 ms`** (`34.43 / 36.20 / 35.47 ms`) | **`31.6 ms` / `33.4 ms`** (min `18.6 ms`) | **20.00** | **`~9.9 GB` · `6.7%` (2.13c)** | **`134 / 162` (`82.7%`)** | **0 / `rc=0`** |
-
-- Spark all-thread breakdown (`40s` window): main-thread sampled tick mean **`32.70 ms/t`**, `13,320` waves / `397,200` islands / `58.63M` mod units executed with `0` whole-mod demotions and `0` leaks.
+| Configuration | Steady MSPT Avg | Spark 10s / 1m Med | Steady TPS | Steady RSS & CPU | Crashes |
+|---|---|---|---|---|---|
+| PRTS (`mod-parallel: false`) | `46.89 ms` | `—` / `42.8 ms` | **20.00** | — | 0 |
+| **PRTS (`mod-parallel: true`)** | **`35.37 ms`** | **`31.6 ms` / `33.4 ms`** | **20.00** | **`~9.9 GB` · `6.7%`** | **0** |
 
 ### Full Entity Domain · 10-Minute Soaks & Explosion Acceleration
 
