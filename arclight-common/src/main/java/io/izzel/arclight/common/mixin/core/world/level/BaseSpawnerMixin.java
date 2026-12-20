@@ -12,6 +12,7 @@ import net.minecraft.util.random.SimpleWeightedRandomList;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.BaseSpawner;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.SpawnData;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.bukkit.event.entity.CreatureSpawnEvent;
@@ -27,13 +28,47 @@ public abstract class BaseSpawnerMixin implements BaseSpawnerBridge {
     // @formatter:off
     @Shadow public SimpleWeightedRandomList<SpawnData> spawnPotentials;
     @Shadow private int requiredPlayerRange;
+    @Shadow private SpawnData nextSpawnData;
     // @formatter:on
+
+    @Shadow
+    private boolean isNearPlayer(Level level, BlockPos pos) {
+        throw new AssertionError();
+    }
+
+    @Shadow
+    private void delay(Level level, BlockPos pos) {
+        throw new AssertionError();
+    }
+
+    @Shadow
+    protected abstract void setNextSpawnData(Level level, BlockPos pos, SpawnData spawnData);
 
     // Expose requiredPlayerRange so BlockEntityParallelRuntime can skip idle vanilla spawners
     // off the main thread without invoking BoundTickingBlockEntity.tick().
     @Override
     public int bridge$requiredPlayerRange() {
         return this.requiredPlayerRange;
+    }
+
+    @Override
+    public boolean bridge$isNearPlayer(Level level, BlockPos pos) {
+        return this.isNearPlayer(level, pos);
+    }
+
+    @Override
+    public void bridge$delay(Level level, BlockPos pos) {
+        this.delay(level, pos);
+    }
+
+    @Override
+    public void bridge$setNextSpawnData(Level level, BlockPos pos, SpawnData spawnData) {
+        this.setNextSpawnData(level, pos, spawnData);
+    }
+
+    @Override
+    public SpawnData bridge$getNextSpawnData() {
+        return this.nextSpawnData;
     }
 
     @Inject(method = "setEntityId", at = @At("RETURN"))
