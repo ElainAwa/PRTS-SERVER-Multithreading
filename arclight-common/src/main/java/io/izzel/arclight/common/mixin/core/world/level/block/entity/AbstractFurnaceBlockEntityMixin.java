@@ -173,6 +173,11 @@ public abstract class AbstractFurnaceBlockEntityMixin extends BaseContainerBlock
         return this.isLit();
     }
 
+    @Override
+    public Object2IntOpenHashMap<ResourceLocation> bridge$getRecipesUsed() {
+        return this.recipesUsed;
+    }
+
     public Object2IntOpenHashMap<ResourceLocation> getRecipesUsed() {
         return this.recipesUsed;
     }
