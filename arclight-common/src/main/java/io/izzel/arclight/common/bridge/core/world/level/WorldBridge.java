@@ -83,4 +83,8 @@ public interface WorldBridge extends IWorldWriterBridge, LevelAccessorBridge, In
     }
 
     default void bridge$platform$endCaptureBlockBreak() {}
+
+    default int bridge$tickableTileEntityCount() {
+        return 0;
+    }
 }

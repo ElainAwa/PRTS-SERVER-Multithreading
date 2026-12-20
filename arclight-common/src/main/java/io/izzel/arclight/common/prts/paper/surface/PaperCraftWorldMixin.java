@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperWorlds;
 import net.minecraft.server.level.ServerLevel;
 import org.bukkit.World;
+import org.bukkit.craftbukkit.v.CraftWorld;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
-@Mixin(value = org.bukkit.craftbukkit.v.CraftWorld.class, remap = false)
+@Mixin(value = CraftWorld.class, remap = false)
 public abstract class PaperCraftWorldMixin {
 
     @Shadow
     public abstract ServerLevel getHandle();
+
+    private CraftWorld self() {
+        return (CraftWorld) (Object) this;
+    }
 
     public boolean createExplosion(
             org.bukkit.entity.Entity arg0,
@@ -24,11 +30,11 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public org.bukkit.Location findLightningRod(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.findLightningRod(this.self(), arg0);
     }
 
     public org.bukkit.Location findLightningTarget(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.findLightningTarget(this.self(), arg0);
     }
 
     public double getCoordinateScale() {
@@ -36,11 +42,11 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public java.util.Collection getInfiniburn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.infiniburn(this.self());
     }
 
     public org.bukkit.Raid getRaid(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.raid(this.self(), arg0);
     }
 
     public int getSendViewDistance() {
@@ -48,23 +54,23 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public int getTickableTileEntityCount() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.tickableTileEntityCount(this.self());
     }
 
     public int getTileEntityCount() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.tileEntityCount(this.self());
     }
 
     public float getVoidDamageAmount() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.voidDamageAmount(this.self());
     }
 
     public double getVoidDamageMinBuildHeightOffset() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.voidDamageOffset(this.self());
     }
 
     public boolean hasStructureAt(io.papermc.paper.math.Position arg0, org.bukkit.generator.structure.Structure arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.hasStructureAt(this.self(), arg0, arg1);
     }
 
     public boolean isDayTime() {
@@ -76,7 +82,7 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public boolean isVoidDamageEnabled() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.voidDamageEnabled(this.self());
     }
 
     public org.bukkit.util.RayTraceResult rayTrace(
@@ -89,7 +95,7 @@ public abstract class PaperCraftWorldMixin {
             java.util.function.Predicate arg6,
             java.util.function.Predicate arg7
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.rayTrace(this.self(), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
     }
 
     public org.bukkit.util.RayTraceResult rayTraceBlocks(
@@ -100,7 +106,7 @@ public abstract class PaperCraftWorldMixin {
             boolean arg4,
             java.util.function.Predicate arg5
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.rayTraceBlocks(this.self(), arg0, arg1, arg2, arg3, arg4, arg5);
     }
 
     public org.bukkit.util.RayTraceResult rayTraceEntities(
@@ -110,11 +116,11 @@ public abstract class PaperCraftWorldMixin {
             double arg3,
             java.util.function.Predicate arg4
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.rayTraceEntities(this.self(), arg0, arg1, arg2, arg3, arg4);
     }
 
     public void sendGameEvent(org.bukkit.entity.Entity arg0, org.bukkit.GameEvent arg1, org.bukkit.util.Vector arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.sendGameEvent(this.self(), arg0, arg1, arg2);
     }
 
     public void setSendViewDistance(int arg0) {
@@ -130,15 +136,15 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public void setVoidDamageAmount(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.setVoidDamageAmount(this.self(), arg0);
     }
 
     public void setVoidDamageEnabled(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.setVoidDamageEnabled(this.self(), arg0);
     }
 
     public void setVoidDamageMinBuildHeightOffset(double arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.setVoidDamageOffset(this.self(), arg0);
     }
 
     public void spawnParticle(
@@ -156,10 +162,25 @@ public abstract class PaperCraftWorldMixin {
             java.lang.Object arg11,
             boolean arg12
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.spawnParticle(
+            this.self(),
+            arg0,
+            arg1,
+            arg2,
+            arg3,
+            arg4,
+            arg5,
+            arg6,
+            arg7,
+            arg8,
+            arg9,
+            arg10,
+            arg11,
+            arg12
+        );
     }
 
     public org.bukkit.generator.BiomeProvider vanillaBiomeProvider() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperWorlds.vanillaBiomeProvider(this.self());
     }
 }

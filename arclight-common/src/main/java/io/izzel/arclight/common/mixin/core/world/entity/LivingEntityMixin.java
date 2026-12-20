@@ -990,4 +990,21 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     public void bridge$setLastHurtByPlayerTime(int time) {
         this.lastHurtByPlayerTime = time;
     }
+
+    @Inject(method = "onBelowWorld", at = @At("HEAD"), cancellable = true)
+    private void arclight$voidDamage(CallbackInfo ci) {
+        if (!(this.level() instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge bridge =
+            (io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge) serverLevel;
+        ci.cancel();
+        if (!bridge.bridge$isVoidDamageEnabled()) {
+            return;
+        }
+        ((LivingEntity) (Object) this).hurt(
+            ((LivingEntity) (Object) this).damageSources().fellOutOfWorld(),
+            bridge.bridge$getVoidDamageAmount()
+        );
+    }
 }

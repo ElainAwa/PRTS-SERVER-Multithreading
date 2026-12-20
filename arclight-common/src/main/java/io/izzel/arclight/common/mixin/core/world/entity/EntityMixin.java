@@ -213,6 +213,7 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Shadow public abstract SoundSource getSoundSource();
     @Shadow public abstract int getPortalCooldown();
     @Shadow public abstract void checkBelowWorld();
+    @Shadow protected abstract void onBelowWorld();
     @Shadow protected abstract void setLevel(Level p_285201_);
     @Shadow protected abstract void lerpPositionAndRotationStep(int p_298722_, double p_297490_, double p_300716_, double p_298684_, double p_300659_, double p_298926_);
     @Shadow protected abstract void reapplyPosition();
@@ -383,6 +384,23 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Inject(method = "kill", at = @At("HEAD"))
     private void arclight$killed(CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DEATH);
+    }
+
+    @Inject(method = "checkBelowWorld", at = @At("HEAD"), cancellable = true)
+    private void arclight$checkBelowWorld(CallbackInfo ci) {
+        Level level = this.level();
+        if (!(level instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge bridge =
+            (io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge) serverLevel;
+        ci.cancel();
+        if (!bridge.bridge$isVoidDamageEnabled()) {
+            return;
+        }
+        if (this.getY() < level.getMinBuildHeight() + bridge.bridge$getVoidDamageMinBuildHeightOffset()) {
+            this.onBelowWorld();
+        }
     }
 
     @Inject(method = "onBelowWorld", at = @At("HEAD"))

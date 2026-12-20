@@ -84,6 +84,7 @@ public abstract class LevelMixin implements WorldBridge, LevelAccessor, LevelWri
     @Shadow public abstract void updateNeighbourForOutputSignal(BlockPos arg, Block arg2);
     @Shadow public abstract void onBlockStateChange(BlockPos arg, BlockState arg2, BlockState arg3);
     @Shadow public abstract RegistryAccess registryAccess();
+    @Shadow @Final protected java.util.List<net.minecraft.world.level.block.entity.TickingBlockEntity> blockEntityTickers;
     @Accessor("thread") public abstract Thread arclight$getMainThread();
     // @formatter:on
 
@@ -261,6 +262,11 @@ public abstract class LevelMixin implements WorldBridge, LevelAccessor, LevelWri
     @Override
     public CraftServer bridge$getServer() {
         return (CraftServer) Bukkit.getServer();
+    }
+
+    @Override
+    public int bridge$tickableTileEntityCount() {
+        return this.blockEntityTickers.size();
     }
 
     @Override

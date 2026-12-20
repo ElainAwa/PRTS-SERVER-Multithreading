@@ -38,6 +38,7 @@ public class RaidMixin implements RaidBridge {
     // @formatter:off
     @Shadow @Final private Map<Integer, Set<Raider>> groupRaiderMap;
     @Shadow @Final private ServerLevel level;
+    @Shadow @Final private net.minecraft.server.level.ServerBossEvent raidEvent;
     // @formatter:on
 
     @Inject(method = "tick", at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/minecraft/world/entity/raid/Raid;stop()V"),
@@ -141,5 +142,10 @@ public class RaidMixin implements RaidBridge {
     @Override
     public Collection<Raider> bridge$getRaiders() {
         return getRaiders();
+    }
+
+    @Override
+    public net.minecraft.server.level.ServerBossEvent bridge$getBossEvent() {
+        return this.raidEvent;
     }
 }

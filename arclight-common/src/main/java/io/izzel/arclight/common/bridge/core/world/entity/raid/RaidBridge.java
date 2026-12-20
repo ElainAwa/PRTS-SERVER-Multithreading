@@ -6,4 +6,8 @@ import net.minecraft.world.entity.raid.Raider;
 public interface RaidBridge {
 
     Collection<Raider> bridge$getRaiders();
+
+    default net.minecraft.server.level.ServerBossEvent bridge$getBossEvent() {
+        return null;
+    }
 }
