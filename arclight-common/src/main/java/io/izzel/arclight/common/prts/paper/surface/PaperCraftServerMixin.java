@@ -48,10 +48,6 @@ public abstract class PaperCraftServerMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public io.papermc.paper.datapack.DatapackManager getDatapackManager() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
-    }
-
     public io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler getGlobalRegionScheduler() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }

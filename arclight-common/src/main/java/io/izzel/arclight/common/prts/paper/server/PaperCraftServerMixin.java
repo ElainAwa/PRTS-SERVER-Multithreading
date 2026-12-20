@@ -140,6 +140,10 @@ public abstract class PaperCraftServerMixin {
         return ((MinecraftServerBridge) this.getServer()).bridge$hasStopped();
     }
 
+    public io.papermc.paper.datapack.DatapackManager getDatapackManager() {
+        return new io.izzel.arclight.common.prts.support.PaperDatapackManager(this.getServer().getPackRepository());
+    }
+
     // CraftBukkit getTag does not know Paper's game-event registry, and Tag.<clinit> asks for those tags.
     @Inject(method = "getTag", at = @At("HEAD"), cancellable = true, remap = false)
     private <T extends org.bukkit.Keyed> void paper$gameEventTag(
