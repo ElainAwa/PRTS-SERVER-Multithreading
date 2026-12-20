@@ -7,6 +7,8 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class Paperinventory_view_CraftEnchantmentViewMixin {
 
     public void setEnchantmentSeed(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        ((net.minecraft.world.inventory.EnchantmentMenu)
+            ((org.bukkit.craftbukkit.v.inventory.view.CraftEnchantmentView) (Object) this).getHandle())
+            .enchantmentSeed.set(arg0);
     }
 }

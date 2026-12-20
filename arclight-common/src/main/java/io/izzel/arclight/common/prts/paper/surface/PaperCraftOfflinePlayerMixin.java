@@ -3,12 +3,27 @@ package io.izzel.arclight.common.prts.paper.surface;
 
 import org.bukkit.craftbukkit.v.CraftOfflinePlayer;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+
+import java.io.File;
 
 @Mixin(value = CraftOfflinePlayer.class, remap = false)
 public abstract class PaperCraftOfflinePlayerMixin {
 
+    @Shadow
+    private File getDataFile() {
+        throw new AssertionError();
+    }
+
     public long getLastLogin() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        CraftOfflinePlayer player = (CraftOfflinePlayer) (Object) this;
+        if (player.getPlayer() != null) {
+            return player.getPlayer().getLastLogin();
+        }
+        if (!player.hasPlayedBefore()) {
+            return 0L;
+        }
+        return this.getDataFile().lastModified();
     }
 
     public long getLastSeen() {

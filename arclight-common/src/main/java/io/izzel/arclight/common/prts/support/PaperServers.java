@@ -253,4 +253,13 @@ public final class PaperServers {
         Preconditions.checkArgument(entity != null, "entity cannot be null");
         return isOwnedByCurrentRegion();
     }
+
+    public static boolean reloadCommandAliases(CraftServer server) {
+        return ((io.izzel.arclight.common.bridge.bukkit.CraftServerBridge) (Object) server)
+            .bridge$reloadCommandAliases();
+    }
+
+    public static void reloadPermissions(CraftServer server) {
+        ((io.izzel.arclight.common.bridge.bukkit.CraftServerBridge) (Object) server).bridge$reloadPermissions();
+    }
 }

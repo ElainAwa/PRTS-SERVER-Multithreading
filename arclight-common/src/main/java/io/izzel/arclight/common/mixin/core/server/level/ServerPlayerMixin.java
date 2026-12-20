@@ -182,6 +182,7 @@ public abstract class ServerPlayerMixin extends PlayerMixin implements ServerPla
     private float pluginRainPositionPrevious;
     public String locale = "en_us";
     private boolean arclight$initialized = false;
+    private long paper$lastLogin;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     public void arclight$init(CallbackInfo ci) {
@@ -216,6 +217,16 @@ public abstract class ServerPlayerMixin extends PlayerMixin implements ServerPla
     @Override
     public boolean bridge$initialized() {
         return this.arclight$initialized;
+    }
+
+    @Override
+    public long bridge$getLastLogin() {
+        return this.paper$lastLogin;
+    }
+
+    @Override
+    public void bridge$setLastLogin(long lastLogin) {
+        this.paper$lastLogin = lastLogin;
     }
 
     public final BlockPos getSpawnPoint(ServerLevel worldserver) {

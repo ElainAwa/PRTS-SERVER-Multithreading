@@ -3,21 +3,25 @@ package io.izzel.arclight.common.prts.support;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;
+import com.google.common.base.Preconditions;
 import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.properties.Property;
+import com.mojang.authlib.properties.PropertyMap;
+import net.minecraft.world.item.component.ResolvableProfile;
 import org.bukkit.craftbukkit.v.profile.CraftPlayerProfile;
 import org.bukkit.profile.PlayerTextures;
 
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 public final class PaperGameProfile implements PlayerProfile {
 
-    private final CraftPlayerProfile bukkit;
+    private CraftPlayerProfile bukkit;
 
     public PaperGameProfile(GameProfile profile) {
         this(new CraftPlayerProfile(profile));
@@ -34,7 +38,9 @@ public final class PaperGameProfile implements PlayerProfile {
 
     @Override
     public String setName(String name) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        String previous = this.getName();
+        this.replace(this.bukkit.getUniqueId(), name, this.propertyMap());
+        return previous;
     }
 
     @Override
@@ -49,17 +55,15 @@ public final class PaperGameProfile implements PlayerProfile {
 
     @Override
     public UUID setId(UUID uuid) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        UUID previous = this.getId();
+        this.replace(uuid, this.bukkit.getName(), this.propertyMap());
+        return previous;
     }
 
     @Override
     public Set<ProfileProperty> getProperties() {
-        GameProfile profile = this.completeProfile();
-        if (profile == null) {
-            return Set.of();
-        }
         Set<ProfileProperty> properties = new HashSet<>();
-        for (Property property : profile.getProperties().values()) {
+        for (Property property : this.propertyMap().values()) {
             properties.add(new ProfileProperty(property.name(), property.value(), property.signature()));
         }
         return Set.copyOf(properties);
@@ -67,28 +71,44 @@ public final class PaperGameProfile implements PlayerProfile {
 
     @Override
     public boolean hasProperty(String property) {
-        GameProfile profile = this.completeProfile();
-        return profile != null && profile.getProperties().containsKey(property);
+        return this.propertyMap().containsKey(property);
     }
 
     @Override
     public void setProperty(ProfileProperty property) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        Preconditions.checkArgument(property != null, "Profile property cannot be null");
+        PropertyMap properties = this.propertyMap();
+        properties.removeAll(property.getName());
+        Preconditions.checkArgument(properties.size() < 16, "Cannot add more than 16 properties to a profile");
+        properties.put(
+            property.getName(),
+            new Property(property.getName(), property.getValue(), property.getSignature())
+        );
+        this.replace(this.bukkit.getUniqueId(), this.bukkit.getName(), properties);
     }
 
     @Override
     public void setProperties(Collection<ProfileProperty> properties) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        for (ProfileProperty property : properties) {
+            this.setProperty(property);
+        }
     }
 
     @Override
     public boolean removeProperty(String property) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PropertyMap properties = this.propertyMap();
+        boolean removed = !properties.removeAll(property).isEmpty();
+        if (removed) {
+            this.replace(this.bukkit.getUniqueId(), this.bukkit.getName(), properties);
+        }
+        return removed;
     }
 
     @Override
     public void clearProperties() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PropertyMap properties = this.propertyMap();
+        properties.clear();
+        this.replace(this.bukkit.getUniqueId(), this.bukkit.getName(), properties);
     }
 
     @Override
@@ -151,11 +171,15 @@ public final class PaperGameProfile implements PlayerProfile {
         });
     }
 
-    // buildGameProfile constructs GameProfile, which rejects a missing id or name.
-    private GameProfile completeProfile() {
-        if (this.bukkit.getUniqueId() == null || this.bukkit.getName() == null) {
-            return null;
-        }
-        return this.bukkit.buildGameProfile();
+    private PropertyMap propertyMap() {
+        PropertyMap properties = new PropertyMap();
+        properties.putAll(this.bukkit.buildResolvableProfile().properties());
+        return properties;
+    }
+
+    private void replace(UUID uniqueId, String name, PropertyMap properties) {
+        this.bukkit = new CraftPlayerProfile(
+            new ResolvableProfile(Optional.ofNullable(name), Optional.ofNullable(uniqueId), properties)
+        );
     }
 }

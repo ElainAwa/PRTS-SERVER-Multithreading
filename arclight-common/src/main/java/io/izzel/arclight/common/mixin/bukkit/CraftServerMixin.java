@@ -128,6 +128,11 @@ public abstract class CraftServerMixin implements CraftServerBridge {
     @Shadow
     public abstract DedicatedServer getServer();
 
+    @Shadow
+    private void loadCustomPermissions() {
+        throw new AssertionError();
+    }
+
     @Inject(method = "<init>", at = @At("RETURN"))
     public void arclight$setBrand(DedicatedServer console, PlayerList playerList, CallbackInfo ci) {
         this.serverName = "Arclight";
@@ -473,6 +478,52 @@ public abstract class CraftServerMixin implements CraftServerBridge {
                 return bukkit;
             }
         }
+    }
+
+    @Override
+    public boolean bridge$reloadCommandAliases() {
+        java.util.Set<String> removals = ((CraftServer) (Object) this).getCommandAliases().keySet().stream()
+            .map(key -> key.toLowerCase(java.util.Locale.ENGLISH))
+            .collect(java.util.stream.Collectors.toSet());
+        this.commandMap.getKnownCommands().keySet().removeIf(removals::contains);
+        File file = this.getCommandsConfigFile();
+        try {
+            this.commandsConfiguration.load(file);
+        } catch (java.io.FileNotFoundException ex) {
+            return false;
+        } catch (IOException | org.bukkit.configuration.InvalidConfigurationException ex) {
+            this.getLogger().log(Level.SEVERE, "Cannot load " + file, ex);
+            return false;
+        }
+        this.commandMap.registerServerAliases();
+        return true;
+    }
+
+    @Override
+    public void bridge$reloadPermissions() {
+        java.util.List<org.bukkit.permissions.Permission> current =
+            java.util.List.copyOf(this.pluginManager.getPermissions());
+        for (org.bukkit.permissions.Permission permission : current) {
+            this.pluginManager.removePermission(permission);
+        }
+        this.loadCustomPermissions();
+        for (Plugin plugin : this.pluginManager.getPlugins()) {
+            for (org.bukkit.permissions.Permission perm : plugin.getDescription().getPermissions()) {
+                try {
+                    this.pluginManager.addPermission(perm);
+                } catch (IllegalArgumentException ex) {
+                    this.getLogger().log(
+                        Level.WARNING,
+                        "Plugin " + plugin.getDescription().getFullName()
+                            + " tried to register permission '" + perm.getName() + "' but it's already registered",
+                        ex
+                    );
+                }
+            }
+        }
+        org.bukkit.util.permissions.DefaultPermissions.registerCorePermissions();
+        org.bukkit.craftbukkit.v.util.permissions.CraftDefaultPermissions.registerCorePermissions();
+        this.pluginManager.dirtyPermissibles();
     }
 
 }

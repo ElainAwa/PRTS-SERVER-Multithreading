@@ -387,6 +387,82 @@ public final class PaperPlayers {
         return (int) (4.5 * Math.pow(level, 2) - 162.5 * level + 2220.0);
     }
 
+    public static long getLastLogin(CraftPlayer player) {
+        return ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$getLastLogin();
+    }
+
+    public static <T> T getClientOption(CraftPlayer player, com.destroystokyo.paper.ClientOption<T> option) {
+        ServerPlayer handle = player.getHandle();
+        if (com.destroystokyo.paper.ClientOption.SKIN_PARTS == option) {
+            return option.getType().cast(new PaperSkinParts(
+                handle.getEntityData().get(net.minecraft.world.entity.player.Player.DATA_PLAYER_MODE_CUSTOMISATION)
+            ));
+        }
+        if (com.destroystokyo.paper.ClientOption.CHAT_COLORS_ENABLED == option) {
+            return option.getType().cast(handle.canChatInColor());
+        }
+        if (com.destroystokyo.paper.ClientOption.CHAT_VISIBILITY == option) {
+            return option.getType().cast(
+                com.destroystokyo.paper.ClientOption.ChatVisibility.valueOf(handle.getChatVisibility().name())
+            );
+        }
+        if (com.destroystokyo.paper.ClientOption.LOCALE == option) {
+            return option.getType().cast(player.getLocale());
+        }
+        if (com.destroystokyo.paper.ClientOption.MAIN_HAND == option) {
+            return option.getType().cast(player.getMainHand());
+        }
+        if (com.destroystokyo.paper.ClientOption.VIEW_DISTANCE == option) {
+            return option.getType().cast(player.getClientViewDistance());
+        }
+        if (com.destroystokyo.paper.ClientOption.TEXT_FILTERING_ENABLED == option) {
+            return option.getType().cast(handle.isTextFilteringEnabled());
+        }
+        if (com.destroystokyo.paper.ClientOption.ALLOW_SERVER_LISTINGS == option) {
+            return option.getType().cast(handle.allowsListing());
+        }
+        throw new RuntimeException("Unknown settings type");
+    }
+
+    public static void sendOpLevel(CraftPlayer player, byte level) {
+        Preconditions.checkArgument(level >= 0 && level <= 4, "Level must be within [0, 4]");
+        ServerPlayer handle = player.getHandle();
+        if (handle.connection == null) {
+            return;
+        }
+        byte event;
+        if (level <= 0) {
+            event = 24;
+        } else if (level >= 4) {
+            event = 28;
+        } else {
+            event = (byte) (24 + level);
+        }
+        handle.connection.send(new ClientboundEntityEventPacket(handle, event));
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void sendMultiBlockChange(CraftPlayer player, java.util.Map<?, ?> changes) {
+        ServerPlayer handle = player.getHandle();
+        if (handle.connection == null || changes == null || changes.isEmpty()) {
+            return;
+        }
+        for (java.util.Map.Entry<?, ?> entry : changes.entrySet()) {
+            io.papermc.paper.math.Position position = (io.papermc.paper.math.Position) entry.getKey();
+            org.bukkit.block.data.BlockData blockData = (org.bukkit.block.data.BlockData) entry.getValue();
+            net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(
+                position.blockX(),
+                position.blockY(),
+                position.blockZ()
+            );
+            handle.connection.send(new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(
+                pos,
+                ((org.bukkit.craftbukkit.v.block.data.CraftBlockData) blockData).getState()
+            ));
+        }
+    }
+
     private static int levelForPoints(int points) {
         if (points <= 352) {
             return (int) Math.floor((Math.sqrt(points + 9) - 3) );

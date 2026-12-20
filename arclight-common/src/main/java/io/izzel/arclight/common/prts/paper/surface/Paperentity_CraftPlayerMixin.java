@@ -57,7 +57,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public java.lang.Object getClientOption(com.destroystokyo.paper.ClientOption option) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getClientOption(this.self(), option);
     }
 
     public float getCooldownPeriod() {
@@ -81,7 +81,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public long getLastLogin() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getLastLogin(this.self());
     }
 
     public long getLastSeen() {
@@ -266,11 +266,11 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public void sendMultiBlockChange(java.util.Map changes) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendMultiBlockChange(this.self(), changes);
     }
 
     public void sendOpLevel(byte level) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendOpLevel(this.self(), level);
     }
 
     public void sendSignChange(

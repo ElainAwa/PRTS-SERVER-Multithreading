@@ -203,7 +203,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public <T> T getClientOption(com.destroystokyo.paper.ClientOption<T> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getClientOption(this, arg0);
     }
 
     @Override
@@ -680,12 +680,12 @@ public class ArclightFakePlayer extends CraftPlayer {
     @Override
     public void sendMultiBlockChange(
         java.util.Map<? extends io.papermc.paper.math.Position, org.bukkit.block.data.BlockData> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendMultiBlockChange(this, arg0);
     }
 
     @Override
     public void sendOpLevel(byte arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.sendOpLevel(this, arg0);
     }
 
     @Override
@@ -1038,7 +1038,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public long getLastLogin() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getLastLogin(this);
     }
 
     @Override
@@ -1086,7 +1086,7 @@ public class ArclightFakePlayer extends CraftPlayer {
     // Paper's profile adapter lives in a package that already depends on Craft bridges.
     private static final class FakePlayerProfile implements PlayerProfile {
 
-        private final CraftPlayerProfile bukkit;
+        private CraftPlayerProfile bukkit;
 
         private FakePlayerProfile(GameProfile profile) {
             this.bukkit = new CraftPlayerProfile(profile);
@@ -1103,7 +1103,9 @@ public class ArclightFakePlayer extends CraftPlayer {
 
         @Override
         public String setName(String name) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            String previous = this.getName();
+            this.replace(this.bukkit.getUniqueId(), name, this.propertyMap());
+            return previous;
         }
 
         @Override
@@ -1118,7 +1120,9 @@ public class ArclightFakePlayer extends CraftPlayer {
 
         @Override
         public UUID setId(UUID uuid) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            UUID previous = this.getId();
+            this.replace(uuid, this.bukkit.getName(), this.propertyMap());
+            return previous;
         }
 
         @Override
@@ -1142,22 +1146,40 @@ public class ArclightFakePlayer extends CraftPlayer {
 
         @Override
         public void setProperty(ProfileProperty property) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            com.google.common.base.Preconditions.checkArgument(property != null, "Profile property cannot be null");
+            com.mojang.authlib.properties.PropertyMap properties = this.propertyMap();
+            properties.removeAll(property.getName());
+            com.google.common.base.Preconditions.checkArgument(
+                properties.size() < 16, "Cannot add more than 16 properties to a profile");
+            properties.put(
+                property.getName(),
+                new Property(property.getName(), property.getValue(), property.getSignature())
+            );
+            this.replace(this.bukkit.getUniqueId(), this.bukkit.getName(), properties);
         }
 
         @Override
         public void setProperties(Collection<ProfileProperty> properties) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            for (ProfileProperty property : properties) {
+                this.setProperty(property);
+            }
         }
 
         @Override
         public boolean removeProperty(String property) {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            com.mojang.authlib.properties.PropertyMap properties = this.propertyMap();
+            boolean removed = !properties.removeAll(property).isEmpty();
+            if (removed) {
+                this.replace(this.bukkit.getUniqueId(), this.bukkit.getName(), properties);
+            }
+            return removed;
         }
 
         @Override
         public void clearProperties() {
-            throw new UnsupportedOperationException("UNSUPPORTED");
+            com.mojang.authlib.properties.PropertyMap properties = this.propertyMap();
+            properties.clear();
+            this.replace(this.bukkit.getUniqueId(), this.bukkit.getName(), properties);
         }
 
         @Override
@@ -1225,6 +1247,22 @@ public class ArclightFakePlayer extends CraftPlayer {
                 return null;
             }
             return this.bukkit.buildGameProfile();
+        }
+
+        private com.mojang.authlib.properties.PropertyMap propertyMap() {
+            com.mojang.authlib.properties.PropertyMap properties = new com.mojang.authlib.properties.PropertyMap();
+            properties.putAll(this.bukkit.buildResolvableProfile().properties());
+            return properties;
+        }
+
+        private void replace(UUID uniqueId, String name, com.mojang.authlib.properties.PropertyMap properties) {
+            this.bukkit = new CraftPlayerProfile(
+                new net.minecraft.world.item.component.ResolvableProfile(
+                    java.util.Optional.ofNullable(name),
+                    java.util.Optional.ofNullable(uniqueId),
+                    properties
+                )
+            );
         }
     }
 }

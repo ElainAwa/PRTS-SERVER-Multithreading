@@ -46,6 +46,14 @@ public interface ServerPlayerBridge extends PlayerBridge {
 
     boolean bridge$initialized();
 
+    default long bridge$getLastLogin() {
+        throw new AssertionError();
+    }
+
+    default void bridge$setLastLogin(long lastLogin) {
+        throw new AssertionError();
+    }
+
     boolean bridge$isTrackerDirty();
 
     void bridge$setTrackerDirty(boolean flag);

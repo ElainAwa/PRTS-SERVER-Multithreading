@@ -308,6 +308,8 @@ accessible field net/minecraft/world/level/block/entity/BaseContainerBlockEntity
 accessible class net/minecraft/server/network/ServerGamePacketListenerImpl$EntityInteraction
 accessible field net/minecraft/world/entity/ExperienceOrb value I
 accessible method net/minecraft/world/entity/Mob getEquipmentDropChance (Lnet/minecraft/world/entity/EquipmentSlot;)F
+accessible field net/minecraft/world/entity/player/Player DATA_PLAYER_MODE_CUSTOMISATION Lnet/minecraft/network/syncher/EntityDataAccessor;
+accessible field net/minecraft/world/inventory/EnchantmentMenu enchantmentSeed Lnet/minecraft/world/inventory/DataSlot;
 accessible field net/minecraft/world/entity/monster/hoglin/Hoglin cannotBeHunted Z
 accessible field net/minecraft/world/entity/monster/hoglin/Hoglin timeInOverworld I
 accessible method net/minecraft/world/entity/monster/hoglin/Hoglin isImmuneToZombification ()Z

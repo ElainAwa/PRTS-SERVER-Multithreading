@@ -127,11 +127,11 @@ public abstract class PaperCraftServerMixin {
     }
 
     public boolean reloadCommandAliases() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperServers.reloadCommandAliases(this.self());
     }
 
     public void reloadPermissions() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperServers.reloadPermissions(this.self());
     }
 
     public boolean removeRecipe(org.bukkit.NamespacedKey arg0, boolean arg1) {
@@ -139,7 +139,7 @@ public abstract class PaperCraftServerMixin {
     }
 
     public boolean suggestPlayerNamesWhenNullTabCompletions() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return false;
     }
 
     public void updateRecipes() {
