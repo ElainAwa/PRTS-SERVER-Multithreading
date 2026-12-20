@@ -9,4 +9,12 @@ public interface TurtleBridge extends AnimalBridge {
     void bridge$setDigging(int i);
 
     void bridge$setHasEgg(boolean b);
+
+    default net.minecraft.core.BlockPos bridge$getHomePos() {
+        return net.minecraft.core.BlockPos.ZERO;
+    }
+
+    default boolean bridge$isGoingHome() {
+        return false;
+    }
 }
