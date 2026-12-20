@@ -1,20 +1,27 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperExperienceOrbs;
+import org.bukkit.craftbukkit.v.entity.CraftExperienceOrb;
+import org.bukkit.entity.ExperienceOrb;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftExperienceOrb.class, remap = false)
 public abstract class Paperentity_CraftExperienceOrbMixin {
 
+    private CraftExperienceOrb self() {
+        return (CraftExperienceOrb) (Object) this;
+    }
+
     public int getCount() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperExperienceOrbs.getCount(this.self());
     }
 
     public java.util.UUID getSourceEntityId() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public org.bukkit.entity.ExperienceOrb.SpawnReason getSpawnReason() {
+    public ExperienceOrb.SpawnReason getSpawnReason() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
@@ -23,6 +30,6 @@ public abstract class Paperentity_CraftExperienceOrbMixin {
     }
 
     public void setCount(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperExperienceOrbs.setCount(this.self(), arg0);
     }
 }

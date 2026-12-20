@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.world.entity;
 
+import io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerPickupConservation;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerPickupWiring;
@@ -31,13 +32,24 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.Optional;
 
 @Mixin(ExperienceOrb.class)
-public abstract class ExperienceOrbMixin extends EntityMixin {
+public abstract class ExperienceOrbMixin extends EntityMixin implements ExperienceOrbBridge {
 
     // @formatter:off
     @Shadow private Player followingPlayer;
     @Shadow public abstract boolean hurt(DamageSource source, float amount);
     @Shadow public int value;
+    @Shadow private int count;
     // @formatter:on
+
+    @Override
+    public int bridge$getCount() {
+        return this.count;
+    }
+
+    @Override
+    public void bridge$setCount(int count) {
+        this.count = count;
+    }
 
     private transient Player arclight$lastPlayer;
 
