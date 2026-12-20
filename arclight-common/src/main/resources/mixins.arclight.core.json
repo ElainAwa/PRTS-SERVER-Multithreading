@@ -231,6 +231,7 @@
     "world.entity.monster.HuskMixin",
     "world.entity.monster.Illusioner_BlindnessSpellGoalMixin",
     "world.entity.monster.Illusioner_MirrorSpellGoalMixin",
+    "world.entity.monster.PhantomMixin",
     "world.entity.monster.Phantom_AttackPlayerTargetGoalMixin",
     "world.entity.monster.PillagerMixin",
     "world.entity.monster.RavagerMixin",

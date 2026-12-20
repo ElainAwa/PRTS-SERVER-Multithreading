@@ -1,28 +1,35 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperPhantoms;
+import org.bukkit.Location;
+import org.bukkit.craftbukkit.v.entity.CraftPhantom;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftPhantom.class, remap = false)
 public abstract class Paperentity_CraftPhantomMixin {
 
-    public org.bukkit.Location getAnchorLocation() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftPhantom self() {
+        return (CraftPhantom) (Object) this;
+    }
+
+    public Location getAnchorLocation() {
+        return PaperPhantoms.getAnchorLocation(this.self());
     }
 
     public java.util.UUID getSpawningEntity() {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
-    public void setAnchorLocation(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setAnchorLocation(Location arg0) {
+        PaperPhantoms.setAnchorLocation(this.self(), arg0);
     }
 
     public void setShouldBurnInDay(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPhantoms.setShouldBurnInDay(this.self(), arg0);
     }
 
     public boolean shouldBurnInDay() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPhantoms.shouldBurnInDay(this.self());
     }
 }
