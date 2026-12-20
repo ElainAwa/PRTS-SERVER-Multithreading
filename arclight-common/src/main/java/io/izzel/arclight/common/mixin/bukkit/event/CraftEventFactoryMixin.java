@@ -331,9 +331,13 @@ public abstract class CraftEventFactoryMixin {
         return !event.isCancelled();
     }
 
+    // NEW targets need the constructed type; a bare constructor descriptor matches nothing.
     @Redirect(
         method = "handleInventoryCloseEvent",
-        at = @At(value = "NEW", target = "(Lorg/bukkit/inventory/InventoryView;)V")
+        at = @At(
+            value = "NEW",
+            target = "(Lorg/bukkit/inventory/InventoryView;)Lorg/bukkit/event/inventory/InventoryCloseEvent;"
+        )
     )
     private static InventoryCloseEvent arclight$closeReason(InventoryView view) {
         InventoryCloseEvent.Reason reason = InventoryCloseEvent.Reason.UNKNOWN;
