@@ -189,6 +189,13 @@ public abstract class FishingHookMixin extends ProjectileMixin implements Fishin
                 return false;
             }
             orb.value = expToDrop;
+            io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge bridge =
+                (io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge) orb;
+            bridge.bridge$setSpawnReason(org.bukkit.entity.ExperienceOrb.SpawnReason.FISHING);
+            if (this.getPlayerOwner() != null) {
+                bridge.bridge$setTriggerEntityId(this.getPlayerOwner().getUUID());
+            }
+            bridge.bridge$setSourceEntityId(((FishingHook) (Object) this).getUUID());
         }
         return (boolean) DecorationOps.callsite().invoke(instance, entity);
     }

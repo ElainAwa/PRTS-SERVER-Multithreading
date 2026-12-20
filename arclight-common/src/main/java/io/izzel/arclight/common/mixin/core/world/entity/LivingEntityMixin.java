@@ -226,7 +226,16 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
         // if (!this.world.isRemote && (this.isPlayer() || this.recentlyHit > 0 && this.canDropLoot() && this.world.getGameRules().getBoolean(GameRules.DO_MOB_LOOT))) {
         if (!((Object) this instanceof EnderDragon)) {
             int reward = this.bridge$forge$getExperienceDrop((LivingEntity) (Object) this, this.lastHurtByPlayer, this.expToDrop);
-            ExperienceOrb.award((ServerLevel) this.level(), this.position(), reward);
+            org.bukkit.entity.ExperienceOrb.SpawnReason reason = (Object) this instanceof ServerPlayer
+                ? org.bukkit.entity.ExperienceOrb.SpawnReason.PLAYER_DEATH
+                : org.bukkit.entity.ExperienceOrb.SpawnReason.ENTITY_DEATH;
+            io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+                (ServerLevel) this.level(),
+                this.position(),
+                reward,
+                reason,
+                entity,
+                (LivingEntity) (Object) this);
             bridge$setExpToDrop(0);
         }
     }

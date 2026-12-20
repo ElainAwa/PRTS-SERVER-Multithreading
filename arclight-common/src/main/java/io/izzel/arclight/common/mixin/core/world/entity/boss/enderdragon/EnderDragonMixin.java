@@ -163,6 +163,24 @@ public abstract class EnderDragonMixin extends MobMixin {
         return this.expToDrop;
     }
 
+    @Redirect(
+        method = "tickDeath",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/ExperienceOrb;award("
+                + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/Vec3;I)V"
+        )
+    )
+    private void arclight$dragonDeathExperience(ServerLevel level, Vec3 pos, int amount) {
+        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+            level,
+            pos,
+            amount,
+            org.bukkit.entity.ExperienceOrb.SpawnReason.ENTITY_DEATH,
+            this.lastHurtByPlayer,
+            (EnderDragon) (Object) this);
+    }
+
     @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
     private void arclight$storeExpToDrop(CompoundTag compound, CallbackInfo ci) {
         compound.putInt("Bukkit.expToDrop", this.expToDrop);

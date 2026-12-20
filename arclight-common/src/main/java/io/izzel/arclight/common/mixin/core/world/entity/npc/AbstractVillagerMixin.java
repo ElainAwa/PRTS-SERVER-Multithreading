@@ -37,6 +37,9 @@ public abstract class AbstractVillagerMixin extends PathfinderMobMixin
     protected MerchantOffers offers;
 
     @Shadow
+    public abstract net.minecraft.world.entity.player.Player getTradingPlayer();
+
+    @Shadow
     protected abstract void updateTrades();
 
     @Shadow

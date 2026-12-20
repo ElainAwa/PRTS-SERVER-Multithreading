@@ -5,7 +5,6 @@ import com.destroystokyo.paper.block.BlockSoundGroup;
 import io.izzel.arclight.common.bridge.core.world.level.block.BlockBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.level.block.BaseFireBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -56,7 +55,13 @@ public final class PaperBlocks {
             if (dropExperience) {
                 int exp = ((BlockBridge) nmsBlock).bridge$getExpDrop(state, level, pos, nmsItem);
                 if (exp > 0) {
-                    ExperienceOrb.award(level, Vec3.atCenterOf(pos), exp);
+                    PaperExperienceOrbSpawns.award(
+                        level,
+                        Vec3.atCenterOf(pos),
+                        exp,
+                        org.bukkit.entity.ExperienceOrb.SpawnReason.BLOCK_BREAK,
+                        null,
+                        null);
                 }
             }
             result = true;

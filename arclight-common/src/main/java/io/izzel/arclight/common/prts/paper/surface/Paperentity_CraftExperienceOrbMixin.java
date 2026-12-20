@@ -18,15 +18,15 @@ public abstract class Paperentity_CraftExperienceOrbMixin {
     }
 
     public java.util.UUID getSourceEntityId() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperExperienceOrbs.getSourceEntityId(this.self());
     }
 
     public ExperienceOrb.SpawnReason getSpawnReason() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperExperienceOrbs.getSpawnReason(this.self());
     }
 
     public java.util.UUID getTriggerEntityId() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperExperienceOrbs.getTriggerEntityId(this.self());
     }
 
     public void setCount(int arg0) {

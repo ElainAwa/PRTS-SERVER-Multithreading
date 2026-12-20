@@ -69,6 +69,19 @@ public abstract class WanderingTraderMixin extends AbstractVillagerMixin impleme
         return false;
     }
 
+    @Inject(method = "rewardTradeXp", at = @At("HEAD"))
+    private void arclight$tradeExperience(MerchantOffer offer, CallbackInfo ci) {
+        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.push(
+            org.bukkit.entity.ExperienceOrb.SpawnReason.VILLAGER_TRADE,
+            this.getTradingPlayer(),
+            (WanderingTrader) (Object) this);
+    }
+
+    @Inject(method = "rewardTradeXp", at = @At("RETURN"))
+    private void arclight$tradeExperienceDone(MerchantOffer offer, CallbackInfo ci) {
+        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.pop();
+    }
+
     @Inject(method = "maybeDespawn", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/npc/WanderingTrader;discard()V"))
     private void arclight$despawn(CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DESPAWN);
