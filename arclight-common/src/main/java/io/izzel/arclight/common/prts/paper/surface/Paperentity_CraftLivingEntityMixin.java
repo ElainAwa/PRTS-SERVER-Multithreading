@@ -177,9 +177,13 @@ public abstract class Paperentity_CraftLivingEntityMixin {
         return PaperLivingEntities.launchProjectile(this.self(), projectile, velocity, consumer);
     }
 
+    // The one-argument overload only delegates, so the redirect has to name the two-argument method.
     @Redirect(
-        method = "launchProjectile",
-        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;addFreshEntity(Lnet/minecraft/world/entity/Entity;)Z")
+        method = "launchProjectile(Ljava/lang/Class;Lorg/bukkit/util/Vector;)Lorg/bukkit/entity/Projectile;",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;addFreshEntity(Lnet/minecraft/world/entity/Entity;)Z"
+        )
     )
     private boolean arclight$launchConsumer(Level world, net.minecraft.world.entity.Entity launch) {
         PaperLivingEntities.acceptLaunch(launch);
