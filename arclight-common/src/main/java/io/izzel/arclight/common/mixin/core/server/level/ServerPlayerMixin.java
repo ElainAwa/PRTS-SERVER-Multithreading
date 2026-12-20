@@ -183,6 +183,10 @@ public abstract class ServerPlayerMixin extends PlayerMixin implements ServerPla
     public String locale = "en_us";
     private boolean arclight$initialized = false;
     private long paper$lastLogin;
+    private org.bukkit.event.player.PlayerResourcePackStatusEvent.Status paper$resourcePackStatus;
+    private final java.util.Set<java.util.UUID> paper$unlistedPlayers = new java.util.HashSet<>();
+    private boolean paper$affectsSpawning = true;
+    private net.kyori.adventure.util.TriState paper$flyingFallDamage = net.kyori.adventure.util.TriState.NOT_SET;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     public void arclight$init(CallbackInfo ci) {
@@ -227,6 +231,48 @@ public abstract class ServerPlayerMixin extends PlayerMixin implements ServerPla
     @Override
     public void bridge$setLastLogin(long lastLogin) {
         this.paper$lastLogin = lastLogin;
+    }
+
+    @Override
+    public org.bukkit.event.player.PlayerResourcePackStatusEvent.Status bridge$getResourcePackStatus() {
+        return this.paper$resourcePackStatus;
+    }
+
+    @Override
+    public void bridge$setResourcePackStatus(
+        org.bukkit.event.player.PlayerResourcePackStatusEvent.Status status
+    ) {
+        this.paper$resourcePackStatus = status;
+    }
+
+    @Override
+    public java.util.Set<java.util.UUID> bridge$getUnlistedPlayers() {
+        return this.paper$unlistedPlayers;
+    }
+
+    @Override
+    public boolean bridge$getAffectsSpawning() {
+        return this.paper$affectsSpawning;
+    }
+
+    @Override
+    public void bridge$setAffectsSpawning(boolean affectsSpawning) {
+        this.paper$affectsSpawning = affectsSpawning;
+    }
+
+    @Override
+    public net.kyori.adventure.util.TriState bridge$getFlyingFallDamage() {
+        return this.paper$flyingFallDamage;
+    }
+
+    @Override
+    public void bridge$setFlyingFallDamage(net.kyori.adventure.util.TriState flyingFallDamage) {
+        this.paper$flyingFallDamage = flyingFallDamage;
+    }
+
+    @Override
+    public boolean bridge$hasSentListPacket() {
+        return this.sentListPacket;
     }
 
     public final BlockPos getSpawnPoint(ServerLevel worldserver) {
@@ -914,6 +960,12 @@ public abstract class ServerPlayerMixin extends PlayerMixin implements ServerPla
         bukkit.setHandle((Entity) (Object) this);
         this.bridge$setBukkitEntity(bukkit);
         this.transferCookieConnection = another.transferCookieConnection;
+        this.paper$lastLogin = another.paper$lastLogin;
+        this.paper$resourcePackStatus = another.paper$resourcePackStatus;
+        this.paper$unlistedPlayers.clear();
+        this.paper$unlistedPlayers.addAll(another.paper$unlistedPlayers);
+        this.paper$affectsSpawning = another.paper$affectsSpawning;
+        this.paper$flyingFallDamage = another.paper$flyingFallDamage;
     }
 
     public void reset() {

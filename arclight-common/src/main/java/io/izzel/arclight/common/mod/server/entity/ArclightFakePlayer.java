@@ -173,7 +173,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean getAffectsSpawning() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getAffectsSpawning(this);
     }
 
     @Override
@@ -198,7 +198,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.lang.String getClientBrandName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getClientBrandName(this);
     }
 
     @Override
@@ -238,7 +238,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.net.InetSocketAddress getHAProxyAddress() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getHAProxyAddress(this);
     }
 
     @Override
@@ -278,7 +278,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public org.bukkit.event.player.PlayerResourcePackStatusEvent.Status getResourcePackStatus() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getResourcePackStatus(this);
     }
 
     @Override
@@ -299,12 +299,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.util.Set<java.lang.Long> getSentChunkKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSentChunkKeys(this);
     }
 
     @Override
     public java.util.Set<org.bukkit.Chunk> getSentChunks() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSentChunks(this);
     }
 
     @Override
@@ -425,7 +425,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public net.kyori.adventure.util.TriState hasFlyingFallDamage() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.hasFlyingFallDamage(this);
     }
 
     @Override
@@ -455,7 +455,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean isChunkSent(long arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.isChunkSent(this, arg0);
     }
 
     @Override
@@ -510,7 +510,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean isListed(org.bukkit.entity.Player arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.isListed(this, arg0);
     }
 
     @Override
@@ -545,7 +545,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean listPlayer(org.bukkit.entity.Player arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.listPlayer(this, arg0);
     }
 
     @Override
@@ -700,7 +700,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setAffectsSpawning(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setAffectsSpawning(this, arg0);
     }
 
     @Override
@@ -735,7 +735,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setFlyingFallDamage(net.kyori.adventure.util.TriState arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setFlyingFallDamage(this, arg0);
     }
 
     @Override
@@ -789,7 +789,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setPlayerProfile(com.destroystokyo.paper.profile.PlayerProfile arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setPlayerProfile(this, arg0);
     }
 
     @Override
@@ -804,12 +804,12 @@ public class ArclightFakePlayer extends CraftPlayer {
         byte[] arg2,
         net.kyori.adventure.text.Component arg3,
         boolean arg4) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setResourcePack(this, arg0, arg1, arg2, arg3, arg4);
     }
 
     @Override
     public void setSendViewDistance(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setViewDistance(this, arg0);
     }
 
     @Override
@@ -839,7 +839,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setViewDistance(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setViewDistance(this, arg0);
     }
 
     @Override
@@ -938,7 +938,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean unlistPlayer(org.bukkit.entity.Player arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.unlistPlayer(this, arg0);
     }
 
     @Override

@@ -304,6 +304,18 @@ public final class PaperWorlds {
         }
     }
 
+    public static void setViewDistance(CraftWorld world, int viewDistance) {
+        world.getHandle().getChunkSource().setViewDistance(viewDistance);
+    }
+
+    public static void setSimulationDistance(CraftWorld world, int simulationDistance) {
+        world.getHandle().getChunkSource().setSimulationDistance(simulationDistance);
+    }
+
+    public static void setSendViewDistance(CraftWorld world, int viewDistance) {
+        setViewDistance(world, viewDistance);
+    }
+
     public static BiomeProvider vanillaBiomeProvider(CraftWorld world) {
         ServerLevel handle = world.getHandle();
         ChunkGenerator generator = handle.getChunkSource().getGenerator();

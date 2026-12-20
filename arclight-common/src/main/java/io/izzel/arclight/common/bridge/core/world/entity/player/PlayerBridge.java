@@ -34,4 +34,8 @@ public interface PlayerBridge extends LivingEntityBridge {
     void bridge$pushInventoryCloseReason(InventoryCloseEvent.Reason reason);
 
     InventoryCloseEvent.Reason bridge$takeInventoryCloseReason();
+
+    default void bridge$setGameProfile(com.mojang.authlib.GameProfile profile) {
+        throw new AssertionError();
+    }
 }

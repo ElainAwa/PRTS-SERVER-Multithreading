@@ -18,4 +18,11 @@ public interface ConnectionBridge {
     String bridge$getHostname();
 
     void bridge$setHostname(String hostname);
+
+    default String bridge$getClientBrand() {
+        return null;
+    }
+
+    default void bridge$setClientBrand(String brand) {
+    }
 }

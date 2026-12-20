@@ -205,6 +205,19 @@ public abstract class ServerCommonPacketListenerImplMixin implements ServerCommo
     @Inject(method = "handleResourcePackResponse", at = @At("RETURN"))
     private void arclight$handleResourcePackStatus(ServerboundResourcePackPacket packetIn, CallbackInfo ci) {
         this.cserver.getPluginManager().callEvent(new PlayerResourcePackStatusEvent(this.getCraftPlayer(), packetIn.id(), PlayerResourcePackStatusEvent.Status.values()[packetIn.action().ordinal()]));
+        if (this.player != null) {
+            ((ServerPlayerBridge) this.player).bridge$setResourcePackStatus(
+                PlayerResourcePackStatusEvent.Status.values()[packetIn.action().ordinal()]
+            );
+        }
+    }
+
+    @Inject(method = "handleCustomPayload", at = @At("HEAD"))
+    private void paper$recordClientBrand(ServerboundCustomPayloadPacket packet, CallbackInfo ci) {
+        if (packet.payload() instanceof net.minecraft.network.protocol.common.custom.BrandPayload brand) {
+            ((io.izzel.arclight.common.bridge.core.network.ConnectionBridge) this.connection)
+                .bridge$setClientBrand(brand.brand());
+        }
     }
 
     @Inject(method = "handleCookieResponse", cancellable = true, at = @At("HEAD"))

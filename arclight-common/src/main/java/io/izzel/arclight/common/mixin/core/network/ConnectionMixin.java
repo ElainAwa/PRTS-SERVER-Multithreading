@@ -19,6 +19,7 @@ public class ConnectionMixin implements ConnectionBridge {
     public java.util.UUID spoofedUUID;
     public com.mojang.authlib.properties.Property[] spoofedProfile;
     public String hostname;
+    public String paper$clientBrand;
 
     @Override
     public UUID bridge$getSpoofedUUID() {
@@ -48,6 +49,16 @@ public class ConnectionMixin implements ConnectionBridge {
     @Override
     public void bridge$setHostname(String hostname) {
         this.hostname = hostname;
+    }
+
+    @Override
+    public String bridge$getClientBrand() {
+        return this.paper$clientBrand;
+    }
+
+    @Override
+    public void bridge$setClientBrand(String brand) {
+        this.paper$clientBrand = brand;
     }
 
     @Inject(method = "handleDisconnection", at = @At("HEAD"), cancellable = true)

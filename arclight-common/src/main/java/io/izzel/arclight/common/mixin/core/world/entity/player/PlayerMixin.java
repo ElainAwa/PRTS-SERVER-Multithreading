@@ -68,6 +68,7 @@ import org.objectweb.asm.tree.FrameNode;
 import org.spigotmc.SpigotWorldConfig;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -102,6 +103,8 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
     @Shadow public abstract CompoundTag getShoulderEntityRight();
     @Shadow public abstract CompoundTag getShoulderEntityLeft();
     @Shadow public int experienceLevel;
+    @Shadow @Mutable @Final
+    private com.mojang.authlib.GameProfile gameProfile;
     @Shadow @Final private Inventory inventory;
     @Shadow public AbstractContainerMenu containerMenu;
     @Shadow @Final public InventoryMenu inventoryMenu;
@@ -476,6 +479,30 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
         InventoryCloseEvent.Reason reason = this.arclight$inventoryCloseReason;
         this.arclight$inventoryCloseReason = null;
         return reason;
+    }
+
+    @Override
+    public void bridge$setGameProfile(com.mojang.authlib.GameProfile profile) {
+        this.gameProfile = profile;
+    }
+
+    @org.spongepowered.asm.mixin.injection.Redirect(
+        method = "causeFallDamage",
+        at = @org.spongepowered.asm.mixin.injection.At(
+            value = "FIELD",
+            target = "Lnet/minecraft/world/entity/player/Abilities;mayfly:Z"
+        )
+    )
+    private boolean paper$mayflyFallDamage(Abilities abilities) {
+        if (!abilities.mayfly) {
+            return false;
+        }
+        if ((Object) this instanceof net.minecraft.server.level.ServerPlayer player) {
+            return !((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player)
+                .bridge$getFlyingFallDamage()
+                .toBooleanOrElse(false);
+        }
+        return true;
     }
 
 }

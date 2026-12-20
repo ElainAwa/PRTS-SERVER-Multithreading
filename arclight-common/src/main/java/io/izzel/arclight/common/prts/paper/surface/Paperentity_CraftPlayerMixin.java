@@ -49,11 +49,11 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public boolean getAffectsSpawning() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getAffectsSpawning(this.self());
     }
 
     public java.lang.String getClientBrandName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getClientBrandName(this.self());
     }
 
     public java.lang.Object getClientOption(com.destroystokyo.paper.ClientOption option) {
@@ -73,7 +73,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public java.net.InetSocketAddress getHAProxyAddress() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getHAProxyAddress(this.self());
     }
 
     public java.time.Duration getIdleDuration() {
@@ -89,7 +89,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public org.bukkit.event.player.PlayerResourcePackStatusEvent.Status getResourcePackStatus() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getResourcePackStatus(this.self());
     }
 
     public int getSendViewDistance() {
@@ -97,11 +97,11 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public java.util.Set getSentChunkKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSentChunkKeys(this.self());
     }
 
     public java.util.Set getSentChunks() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.getSentChunks(this.self());
     }
 
     public int getSimulationDistance() {
@@ -129,7 +129,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public net.kyori.adventure.util.TriState hasFlyingFallDamage() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.hasFlyingFallDamage(this.self());
     }
 
     public boolean hasSeenWinScreen() {
@@ -145,7 +145,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public boolean isChunkSent(long chunkKey) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.isChunkSent(this.self(), chunkKey);
     }
 
     public boolean isConnected() {
@@ -154,7 +154,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public boolean isListed(org.bukkit.entity.Player other) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.isListed(this.self(), other);
     }
 
     public void kick() {
@@ -170,7 +170,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public boolean listPlayer(org.bukkit.entity.Player other) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.listPlayer(this.self(), other);
     }
 
     public java.util.Locale locale() {
@@ -287,7 +287,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public void setAffectsSpawning(boolean affects) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setAffectsSpawning(this.self(), affects);
     }
 
     public void setExperienceLevelAndProgress(int totalExperience) {
@@ -295,7 +295,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public void setFlyingFallDamage(net.kyori.adventure.util.TriState flyingFallDamage) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setFlyingFallDamage(this.self(), flyingFallDamage);
     }
 
     public void setHasSeenWinScreen(boolean seen) {
@@ -317,7 +317,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public void setPlayerProfile(com.destroystokyo.paper.profile.PlayerProfile profile) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setPlayerProfile(this.self(), profile);
     }
 
     public void setResourcePack(
@@ -327,11 +327,11 @@ public abstract class Paperentity_CraftPlayerMixin {
             net.kyori.adventure.text.Component prompt,
             boolean force
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setResourcePack(this.self(), id, url, hash, prompt, force);
     }
 
     public void setSendViewDistance(int viewDistance) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setViewDistance(this.self(), viewDistance);
     }
 
     public void setSimulationDistance(int simulationDistance) {
@@ -351,7 +351,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public void setViewDistance(int viewDistance) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperPlayers.setViewDistance(this.self(), viewDistance);
     }
 
     public void setWardenTimeSinceLastWarning(int time) {
@@ -410,7 +410,7 @@ public abstract class Paperentity_CraftPlayerMixin {
     }
 
     public boolean unlistPlayer(org.bukkit.entity.Player other) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperPlayers.unlistPlayer(this.self(), other);
     }
 
     public void updateTitle(com.destroystokyo.paper.Title title) {

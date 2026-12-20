@@ -472,4 +472,289 @@ public final class PaperPlayers {
         }
         return (int) Math.floor(18.0556 + Math.sqrt(0.222222 * (points - 752.986)));
     }
+
+    public static java.net.InetSocketAddress getHAProxyAddress(CraftPlayer player) {
+        return null;
+    }
+
+    public static String getClientBrandName(CraftPlayer player) {
+        if (player.getHandle().connection == null) {
+            return null;
+        }
+        return ((io.izzel.arclight.common.bridge.core.network.ConnectionBridge)
+            player.getHandle().connection.connection).bridge$getClientBrand();
+    }
+
+    public static org.bukkit.event.player.PlayerResourcePackStatusEvent.Status getResourcePackStatus(
+        CraftPlayer player
+    ) {
+        return ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$getResourcePackStatus();
+    }
+
+    public static void setResourcePack(
+        CraftPlayer player,
+        java.util.UUID id,
+        String url,
+        byte[] hash,
+        net.kyori.adventure.text.Component prompt,
+        boolean force
+    ) {
+        Preconditions.checkArgument(id != null, "Resource pack ID cannot be null");
+        Preconditions.checkArgument(url != null, "Resource pack URL cannot be null");
+        ServerPlayer handle = player.getHandle();
+        if (handle.connection == null) {
+            return;
+        }
+        String hashStr = "";
+        if (hash != null) {
+            Preconditions.checkArgument(
+                hash.length == 20, "Resource pack hash should be 20 bytes long but was %s", hash.length);
+            hashStr = com.google.common.io.BaseEncoding.base16().lowerCase().encode(hash);
+        }
+        handle.connection.send(
+            new net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket(Optional.empty()));
+        handle.connection.send(new net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket(
+            id,
+            url,
+            hashStr,
+            force,
+            Optional.ofNullable(prompt).map(PaperAdventure::toVanilla)
+        ));
+    }
+
+    public static boolean getAffectsSpawning(CraftPlayer player) {
+        return ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$getAffectsSpawning();
+    }
+
+    public static void setAffectsSpawning(CraftPlayer player, boolean affects) {
+        ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$setAffectsSpawning(affects);
+    }
+
+    public static net.kyori.adventure.util.TriState hasFlyingFallDamage(CraftPlayer player) {
+        return ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$getFlyingFallDamage();
+    }
+
+    public static void setFlyingFallDamage(CraftPlayer player, net.kyori.adventure.util.TriState flyingFallDamage) {
+        Preconditions.checkArgument(flyingFallDamage != null, "flyingFallDamage cannot be null");
+        ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$setFlyingFallDamage(flyingFallDamage);
+    }
+
+    public static boolean isListed(CraftPlayer player, org.bukkit.entity.Player other) {
+        Preconditions.checkArgument(other != null, "other cannot be null");
+        return !((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player.getHandle())
+            .bridge$getUnlistedPlayers()
+            .contains(other.getUniqueId());
+    }
+
+    public static boolean unlistPlayer(CraftPlayer player, org.bukkit.entity.Player other) {
+        Preconditions.checkNotNull(other, "hidden entity cannot be null");
+        ServerPlayer handle = player.getHandle();
+        if (handle.connection == null || !player.canSee(other)) {
+            return false;
+        }
+        if (((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) handle)
+            .bridge$getUnlistedPlayers()
+            .add(other.getUniqueId())) {
+            sendListed(player, ((CraftPlayer) other).getHandle(), false);
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean listPlayer(CraftPlayer player, org.bukkit.entity.Player other) {
+        Preconditions.checkNotNull(other, "hidden entity cannot be null");
+        ServerPlayer handle = player.getHandle();
+        if (handle.connection == null) {
+            return false;
+        }
+        if (!player.canSee(other)) {
+            throw new IllegalStateException("Player cannot see other player");
+        }
+        if (((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) handle)
+            .bridge$getUnlistedPlayers()
+            .remove(other.getUniqueId())) {
+            sendListed(player, ((CraftPlayer) other).getHandle(), true);
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean isChunkSent(CraftPlayer player, long chunkKey) {
+        ServerPlayer handle = player.getHandle();
+        int x = net.minecraft.world.level.ChunkPos.getX(chunkKey);
+        int z = net.minecraft.world.level.ChunkPos.getZ(chunkKey);
+        if (handle.connection == null) {
+            return false;
+        }
+        return handle.serverLevel().getChunkSource().chunkMap.isChunkTracked(handle, x, z)
+            && !handle.connection.chunkSender.isPending(chunkKey);
+    }
+
+    public static java.util.Set<Long> getSentChunkKeys(CraftPlayer player) {
+        java.util.Set<Long> keys = new java.util.HashSet<>();
+        player.getHandle().getChunkTrackingView().forEach(pos -> {
+            long key = pos.toLong();
+            if (isChunkSent(player, key)) {
+                keys.add(key);
+            }
+        });
+        return keys;
+    }
+
+    public static java.util.Set<org.bukkit.Chunk> getSentChunks(CraftPlayer player) {
+        java.util.Set<org.bukkit.Chunk> chunks = new java.util.HashSet<>();
+        for (long key : getSentChunkKeys(player)) {
+            chunks.add(player.getWorld().getChunkAt(
+                net.minecraft.world.level.ChunkPos.getX(key),
+                net.minecraft.world.level.ChunkPos.getZ(key)
+            ));
+        }
+        return chunks;
+    }
+
+    public static void setViewDistance(CraftPlayer player, int viewDistance) {
+        ServerPlayer handle = player.getHandle();
+        handle.requestedViewDistance = viewDistance;
+        if (handle.connection != null) {
+            int radius = handle.serverLevel().getChunkSource().chunkMap.getPlayerViewDistance(handle);
+            handle.connection.send(
+                new net.minecraft.network.protocol.game.ClientboundSetChunkCacheRadiusPacket(radius));
+            handle.serverLevel().getChunkSource().chunkMap.updateChunkTracking(handle);
+        }
+    }
+
+    public static void setPlayerProfile(
+        CraftPlayer player,
+        com.destroystokyo.paper.profile.PlayerProfile profile
+    ) {
+        Preconditions.checkArgument(profile != null, "profile cannot be null");
+        ServerPlayer self = player.getHandle();
+        com.mojang.authlib.GameProfile gameProfile = toGameProfile(profile);
+        if (!((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) self).bridge$initialized()
+            && self.connection == null) {
+            ((io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge) self)
+                .bridge$setGameProfile(gameProfile);
+            return;
+        }
+        if (self.connection == null) {
+            ((io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge) self)
+                .bridge$setGameProfile(gameProfile);
+            return;
+        }
+        for (ServerPlayer other : self.server.getPlayerList().getPlayers()) {
+            CraftPlayer bukkit = ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) other)
+                .bridge$getBukkitEntity();
+            if (bukkit.canSee(player)) {
+                hideTracked(bukkit, self);
+            }
+        }
+        ((io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge) self)
+            .bridge$setGameProfile(gameProfile);
+        for (ServerPlayer other : self.server.getPlayerList().getPlayers()) {
+            CraftPlayer bukkit = ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) other)
+                .bridge$getBukkitEntity();
+            if (bukkit.canSee(player)) {
+                showTracked(bukkit, self);
+            }
+        }
+        refreshPlayer(player);
+    }
+
+    private static void sendListed(CraftPlayer viewer, ServerPlayer other, boolean listed) {
+        net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket packet =
+            new net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket(
+                net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LISTED,
+                other
+            );
+        packet.entries = List.of(new net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket.Entry(
+            other.getUUID(),
+            other.getGameProfile(),
+            listed,
+            other.connection.latency(),
+            other.gameMode.getGameModeForPlayer(),
+            other.getTabListDisplayName(),
+            other.getChatSession() == null ? null : other.getChatSession().asData()
+        ));
+        viewer.getHandle().connection.send(packet);
+    }
+
+    private static void hideTracked(CraftPlayer viewer, ServerPlayer target) {
+        if (viewer.getHandle().connection == null) {
+            return;
+        }
+        net.minecraft.server.level.ChunkMap.TrackedEntity tracked =
+            ((io.izzel.arclight.common.bridge.core.server.level.ChunkMapBridge)
+                viewer.getHandle().serverLevel().getChunkSource().chunkMap)
+                .bridge$trackedEntity(target.getId());
+        if (tracked != null) {
+            tracked.removePlayer(viewer.getHandle());
+        }
+        if (((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) target)
+            .bridge$hasSentListPacket()) {
+            viewer.getHandle().connection.send(
+                new net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket(
+                    List.of(target.getUUID())));
+        }
+    }
+
+    private static void showTracked(CraftPlayer viewer, ServerPlayer target) {
+        if (viewer.getHandle().connection == null) {
+            return;
+        }
+        viewer.getHandle().connection.send(
+            net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(
+                List.of(target)));
+        net.minecraft.server.level.ChunkMap.TrackedEntity tracked =
+            ((io.izzel.arclight.common.bridge.core.server.level.ChunkMapBridge)
+                viewer.getHandle().serverLevel().getChunkSource().chunkMap)
+                .bridge$trackedEntity(target.getId());
+        if (tracked != null) {
+            tracked.updatePlayer(viewer.getHandle());
+        }
+    }
+
+    private static void refreshPlayer(CraftPlayer player) {
+        ServerPlayer handle = player.getHandle();
+        if (handle.connection == null) {
+            return;
+        }
+        handle.connection.send(new net.minecraft.network.protocol.game.ClientboundRespawnPacket(
+            handle.createCommonSpawnInfo(handle.serverLevel()),
+            net.minecraft.network.protocol.game.ClientboundRespawnPacket.KEEP_ALL_DATA
+        ));
+        handle.onUpdateAbilities();
+        ((io.izzel.arclight.common.bridge.core.server.network.ServerGamePacketListenerImplBridge) handle.connection)
+            .bridge$teleport(player.getLocation());
+        handle.server.getPlayerList().sendPlayerPermissionLevel(handle);
+        handle.server.getPlayerList().sendLevelInfo(handle, handle.serverLevel());
+        handle.server.getPlayerList().sendAllPlayerInfo(handle);
+        handle.connection.send(new net.minecraft.network.protocol.game.ClientboundSetExperiencePacket(
+            handle.experienceProgress, handle.totalExperience, handle.experienceLevel));
+        for (net.minecraft.world.effect.MobEffectInstance effect : handle.getActiveEffects()) {
+            handle.connection.send(
+                new net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket(
+                    handle.getId(), effect, false));
+        }
+        player.updateInventory();
+    }
+
+    private static com.mojang.authlib.GameProfile toGameProfile(
+        com.destroystokyo.paper.profile.PlayerProfile profile
+    ) {
+        com.mojang.authlib.GameProfile gameProfile =
+            new com.mojang.authlib.GameProfile(profile.getId(), profile.getName());
+        for (com.destroystokyo.paper.profile.ProfileProperty property : profile.getProperties()) {
+            gameProfile.getProperties().put(
+                property.getName(),
+                new com.mojang.authlib.properties.Property(
+                    property.getName(), property.getValue(), property.getSignature())
+            );
+        }
+        return gameProfile;
+    }
 }

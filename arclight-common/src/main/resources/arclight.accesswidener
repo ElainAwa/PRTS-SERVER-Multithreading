@@ -310,6 +310,16 @@ accessible field net/minecraft/world/entity/ExperienceOrb value I
 accessible method net/minecraft/world/entity/Mob getEquipmentDropChance (Lnet/minecraft/world/entity/EquipmentSlot;)F
 accessible field net/minecraft/world/entity/player/Player DATA_PLAYER_MODE_CUSTOMISATION Lnet/minecraft/network/syncher/EntityDataAccessor;
 accessible field net/minecraft/world/inventory/EnchantmentMenu enchantmentSeed Lnet/minecraft/world/inventory/DataSlot;
+accessible field net/minecraft/world/entity/player/Player gameProfile Lcom/mojang/authlib/GameProfile;
+mutable field net/minecraft/world/entity/player/Player gameProfile Lcom/mojang/authlib/GameProfile;
+accessible method net/minecraft/server/level/ChunkMap isChunkTracked (Lnet/minecraft/server/level/ServerPlayer;II)Z
+accessible method net/minecraft/server/level/ChunkMap updateChunkTracking (Lnet/minecraft/server/level/ServerPlayer;)V
+accessible method net/minecraft/server/level/ChunkMap getPlayerViewDistance (Lnet/minecraft/server/level/ServerPlayer;)I
+accessible field net/minecraft/server/level/ServerChunkCache chunkMap Lnet/minecraft/server/level/ChunkMap;
+accessible field net/minecraft/server/level/ServerPlayer requestedViewDistance I
+mutable field net/minecraft/server/level/ServerPlayer requestedViewDistance I
+accessible field net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket entries Ljava/util/List;
+mutable field net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket entries Ljava/util/List;
 accessible field net/minecraft/world/entity/monster/hoglin/Hoglin cannotBeHunted Z
 accessible field net/minecraft/world/entity/monster/hoglin/Hoglin timeInOverworld I
 accessible method net/minecraft/world/entity/monster/hoglin/Hoglin isImmuneToZombification ()Z

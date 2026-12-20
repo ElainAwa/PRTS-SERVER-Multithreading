@@ -261,6 +261,7 @@
     "world.entity.npc.InventoryCarrierMixin",
     "world.entity.npc.VillagerMixin",
     "world.entity.npc.WanderingTraderMixin",
+    "world.entity.EntitySelectorMixin",
     "world.entity.player.InventoryMixin",
     "world.entity.player.PlayerMixin",
     "world.entity.projectile.AbstractArrowMixin",

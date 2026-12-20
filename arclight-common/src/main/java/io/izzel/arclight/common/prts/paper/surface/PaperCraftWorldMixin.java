@@ -124,15 +124,15 @@ public abstract class PaperCraftWorldMixin {
     }
 
     public void setSendViewDistance(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.setSendViewDistance(this.self(), arg0);
     }
 
     public void setSimulationDistance(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.setSimulationDistance(this.self(), arg0);
     }
 
     public void setViewDistance(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperWorlds.setViewDistance(this.self(), arg0);
     }
 
     public void setVoidDamageAmount(float arg0) {
