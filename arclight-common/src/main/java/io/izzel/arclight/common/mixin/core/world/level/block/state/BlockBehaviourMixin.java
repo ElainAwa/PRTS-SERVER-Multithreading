@@ -25,7 +25,13 @@ public abstract class BlockBehaviourMixin implements BlockBehaviourBridge {
 
     // @formatter:off
     @Shadow protected BlockState updateShape(BlockState stateIn, Direction facing, BlockState facingState, LevelAccessor worldIn, BlockPos currentPos, BlockPos facingPos) { return null; }
+    @Shadow protected boolean hasCollision;
     // @formatter:on
+
+    @Override
+    public boolean bridge$hasCollision() {
+        return this.hasCollision;
+    }
 
     @Decorate(method = "onExplosionHit", inject = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/state/BlockState;spawnAfterBreak(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/item/ItemStack;Z)V"))
     private void arclight$setRadius(BlockState blockState, Level level, BlockPos blockPos, Explosion explosion, BiConsumer<ItemStack, BlockPos> biConsumer,

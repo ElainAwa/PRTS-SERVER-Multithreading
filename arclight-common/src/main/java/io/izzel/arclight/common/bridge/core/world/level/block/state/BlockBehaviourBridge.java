@@ -17,4 +17,8 @@ public interface BlockBehaviourBridge {
         level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
         state.getBlock().wasExploded(level, pos, explosion);
     }
+
+    default boolean bridge$hasCollision() {
+        throw new AssertionError();
+    }
 }

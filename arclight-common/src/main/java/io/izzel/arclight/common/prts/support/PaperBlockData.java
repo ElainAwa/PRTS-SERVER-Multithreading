@@ -6,7 +6,11 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.block.DecoratedPotBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
+import net.minecraft.world.level.block.state.properties.Property;
 import org.bukkit.Location;
 import org.bukkit.craftbukkit.v.CraftWorld;
 import org.bukkit.craftbukkit.v.block.data.CraftBlockData;
@@ -57,5 +61,36 @@ public final class PaperBlockData {
 
     public static boolean isRandomlyTicked(CraftBlockData data) {
         return data.getState().isRandomlyTicking();
+    }
+
+    public static int minimum(CraftBlockData data, String propertyName) {
+        return integerProperty(data, propertyName).getPossibleValues().stream().mapToInt(Integer::intValue).min()
+            .orElseThrow();
+    }
+
+    public static int maximum(CraftBlockData data, String propertyName) {
+        return integerProperty(data, propertyName).getPossibleValues().stream().mapToInt(Integer::intValue).max()
+            .orElseThrow();
+    }
+
+    public static void setOccupied(CraftBlockData data, boolean occupied) {
+        data.set(BedBlock.OCCUPIED, occupied);
+    }
+
+    public static boolean isCracked(CraftBlockData data) {
+        return data.getState().getValue(DecoratedPotBlock.CRACKED);
+    }
+
+    public static void setCracked(CraftBlockData data, boolean cracked) {
+        data.set(DecoratedPotBlock.CRACKED, cracked);
+    }
+
+    private static IntegerProperty integerProperty(CraftBlockData data, String propertyName) {
+        for (Property<?> property : data.getState().getProperties()) {
+            if (property.getName().equals(propertyName) && property instanceof IntegerProperty integerProperty) {
+                return integerProperty;
+            }
+        }
+        throw new IllegalStateException("Missing integer property " + propertyName);
     }
 }

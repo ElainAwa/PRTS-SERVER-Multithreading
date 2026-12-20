@@ -7,6 +7,6 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class Paperblock_CraftBlockEntityStateMixin {
 
     public boolean isSnapshot() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return true;
     }
 }

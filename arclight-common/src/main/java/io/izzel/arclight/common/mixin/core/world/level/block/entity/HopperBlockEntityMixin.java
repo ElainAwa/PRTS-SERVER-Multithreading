@@ -2,6 +2,7 @@ package io.izzel.arclight.common.mixin.core.world.level.block.entity;
 
 import io.izzel.arclight.common.bridge.core.world.IInventoryBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
+import io.izzel.arclight.common.bridge.core.world.level.block.entity.HopperBlockEntityBridge;
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.mod.util.DistValidate;
@@ -45,10 +46,12 @@ import java.util.List;
 import java.util.function.BooleanSupplier;
 
 @Mixin(HopperBlockEntity.class)
-public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMixin {
+public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMixin implements HopperBlockEntityBridge {
 
     // @formatter:off
     @Shadow private NonNullList<ItemStack> items;
+    @Shadow private int cooldownTime;
+    @Shadow private void setCooldown(int cooldown) { throw new AssertionError(); }
     @Shadow public abstract void setItem(int index, ItemStack stack);
     @Shadow private static boolean tryMoveItems(Level p_155579_, BlockPos p_155580_, BlockState p_155581_, HopperBlockEntity p_155582_, BooleanSupplier p_155583_) { return false; }
     // @formatter:on
@@ -218,5 +221,15 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
     @Override
     public void setMaxStackSize(int size) {
         this.maxStack = size;
+    }
+
+    @Override
+    public int bridge$getCooldownTime() {
+        return this.cooldownTime;
+    }
+
+    @Override
+    public void bridge$setCooldown(int cooldown) {
+        this.setCooldown(cooldown);
     }
 }
