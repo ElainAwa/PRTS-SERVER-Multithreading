@@ -1,72 +1,100 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperItemMetas;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.network.chat.Component;
+import org.bukkit.craftbukkit.v.inventory.CraftMetaItem;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+
+import java.util.List;
+import java.util.Set;
 
 @Mixin(value = org.bukkit.craftbukkit.v.inventory.CraftMetaItem.class, remap = false)
 public abstract class Paperinventory_CraftMetaItemMixin {
 
+    @Shadow
+    private Component displayName;
+
+    @Shadow
+    private List<Component> lore;
+
+    @Shadow
+    private int damage;
+
+    @Shadow
+    protected DataComponentPatch.Builder unhandledTags;
+
+    @Shadow
+    private Set<DataComponentType<?>> removedTags;
+
+    private CraftMetaItem self() {
+        return (CraftMetaItem) (Object) this;
+    }
+
     public java.util.Set getCanDestroy() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.getCanDestroy(this.unhandledTags);
     }
 
     public java.util.Set getCanPlaceOn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.getCanPlaceOn(this.unhandledTags);
     }
 
     public java.util.Set getDestroyableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.getDestroyableKeys(this.unhandledTags);
     }
 
     public net.md_5.bungee.api.chat.BaseComponent[] getDisplayNameComponent() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.displayNameComponent(this.displayName);
     }
 
     public java.util.List getLoreComponents() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.loreComponents(this.lore);
     }
 
     public java.util.Set getPlaceableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.getPlaceableKeys(this.unhandledTags);
     }
 
     public boolean hasDamageValue() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.hasDamageValue(this.damage);
     }
 
     public boolean hasDestroyableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.hasDestroyableKeys(this.unhandledTags);
     }
 
     public boolean hasPlaceableKeys() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperItemMetas.hasPlaceableKeys(this.unhandledTags);
     }
 
     public void resetDamage() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        this.self().setDamage(0);
     }
 
     public void setCanDestroy(java.util.Set arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperItemMetas.setCanDestroy(this.unhandledTags, this.removedTags, arg0);
     }
 
     public void setCanPlaceOn(java.util.Set arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperItemMetas.setCanPlaceOn(this.unhandledTags, this.removedTags, arg0);
     }
 
     public void setDestroyableKeys(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperItemMetas.setDestroyableKeys(this.unhandledTags, this.removedTags, arg0);
     }
 
     public void setDisplayNameComponent(net.md_5.bungee.api.chat.BaseComponent[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        this.displayName = PaperItemMetas.displayNameFromComponents(arg0);
     }
 
     public void setLoreComponents(java.util.List arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        this.lore = PaperItemMetas.loreFromComponents(arg0);
     }
 
     public void setPlaceableKeys(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperItemMetas.setPlaceableKeys(this.unhandledTags, this.removedTags, arg0);
     }
 }

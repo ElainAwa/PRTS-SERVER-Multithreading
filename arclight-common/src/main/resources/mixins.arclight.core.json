@@ -326,6 +326,7 @@
     "world.inventory.StonecutterContainer1Mixin",
     "world.inventory.StonecutterMenuMixin",
     "world.inventory.TransientCraftingContainerMixin",
+    "world.item.AdventureModePredicateMixin",
     "world.item.ArmorItemMixin",
     "world.item.ArmorStandItemMixin",
     "world.item.BlockItemMixin",
