@@ -1,28 +1,48 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.bridge.bukkit.CraftBlockEntityStateBridge;
+import io.izzel.arclight.common.prts.support.PaperBeacons;
+import net.kyori.adventure.text.Component;
+import net.minecraft.world.level.block.entity.BeaconBlockEntity;
+import org.bukkit.craftbukkit.v.block.CraftBeacon;
+import org.bukkit.entity.LivingEntity;
 import org.spongepowered.asm.mixin.Mixin;
+
+import java.util.Collection;
 
 @Mixin(value = org.bukkit.craftbukkit.v.block.CraftBeacon.class, remap = false)
 public abstract class Paperblock_CraftBeaconMixin {
 
-    public net.kyori.adventure.text.Component customName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftBeacon self() {
+        return (CraftBeacon) (Object) this;
     }
 
-    public void customName(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private BeaconBlockEntity snapshot() {
+        return (BeaconBlockEntity) ((CraftBlockEntityStateBridge) (Object) this.self()).bridge$getSnapshot();
+    }
+
+    public Component customName() {
+        return PaperBeacons.customName(this.snapshot());
+    }
+
+    public void customName(Component arg0) {
+        PaperBeacons.customName(this.snapshot(), arg0);
     }
 
     public double getEffectRange() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperBeacons.getEffectRange(this.snapshot());
+    }
+
+    public Collection<LivingEntity> getEntitiesInRange() {
+        return PaperBeacons.getEntitiesInRange(this.self());
     }
 
     public void resetEffectRange() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperBeacons.resetEffectRange(this.snapshot());
     }
 
     public void setEffectRange(double arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperBeacons.setEffectRange(this.snapshot(), arg0);
     }
 }
