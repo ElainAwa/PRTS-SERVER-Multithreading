@@ -3,6 +3,7 @@ package io.izzel.arclight.common.mod.server.entity;
 import io.izzel.arclight.common.prts.support.PaperEntities;
 import io.izzel.arclight.common.prts.support.PaperLivingEntities;
 import io.izzel.arclight.common.prts.support.PaperMobs;
+import io.izzel.arclight.common.prts.support.PaperSkeletons;
 
 import net.minecraft.world.entity.monster.AbstractSkeleton;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -27,7 +28,7 @@ public class ArclightModAbstractSkeleton extends CraftAbstractSkeleton {
 
     @Override
     public void setShouldBurnInDay(boolean burn) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperSkeletons.setShouldBurnInDay(this, burn);
     }
 
     @Override
@@ -502,7 +503,7 @@ public class ArclightModAbstractSkeleton extends CraftAbstractSkeleton {
 
     @Override
     public boolean shouldBurnInDay() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperSkeletons.shouldBurnInDay(this);
     }
 
     @Override
@@ -581,12 +582,12 @@ public class ArclightModAbstractSkeleton extends CraftAbstractSkeleton {
 
     @Override
     public void rangedAttack(org.bukkit.entity.LivingEntity arg0, float arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperSkeletons.rangedAttack(this, arg0, arg1);
     }
 
     @Override
     public void setChargingAttack(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperSkeletons.setChargingAttack(this, arg0);
     }
 
     @Override

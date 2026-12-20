@@ -2,6 +2,7 @@ package io.izzel.arclight.common.mixin.core.world.entity;
 
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.MobBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.monster.AbstractSkeletonBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.mixin.Decorate;
@@ -165,6 +166,13 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
     @Inject(method = "addAdditionalSaveData", at = @At("HEAD"))
     private void arclight$setAware(CompoundTag compound, CallbackInfo ci) {
         compound.putBoolean("Bukkit.Aware", this.aware);
+    }
+
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writeSkeletonBurn(CompoundTag compound, CallbackInfo ci) {
+        if ((Object) this instanceof AbstractSkeletonBridge skeleton) {
+            compound.putBoolean("Paper.ShouldBurnInDay", skeleton.bridge$shouldBurnInDay());
+        }
     }
 
     @Inject(method = "readAdditionalSaveData", at = @At("HEAD"))
