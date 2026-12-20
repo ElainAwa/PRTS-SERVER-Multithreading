@@ -486,23 +486,4 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
         this.gameProfile = profile;
     }
 
-    @org.spongepowered.asm.mixin.injection.Redirect(
-        method = "causeFallDamage",
-        at = @org.spongepowered.asm.mixin.injection.At(
-            value = "FIELD",
-            target = "Lnet/minecraft/world/entity/player/Abilities;mayfly:Z"
-        )
-    )
-    private boolean paper$mayflyFallDamage(Abilities abilities) {
-        if (!abilities.mayfly) {
-            return false;
-        }
-        if ((Object) this instanceof net.minecraft.server.level.ServerPlayer player) {
-            return !((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player)
-                .bridge$getFlyingFallDamage()
-                .toBooleanOrElse(false);
-        }
-        return true;
-    }
-
 }
