@@ -34,7 +34,7 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
     ) {
         // JavaPlugin constructs this manager in its constructor.
         // A throw here would stop every Bukkit plugin from loading.
-        return new io.izzel.arclight.common.prts.support.PaperPluginLifecycleManager(arg1);
+        return new io.izzel.arclight.common.prts.support.PaperPluginLifecycleManager(arg0, arg1);
     }
 
     public org.bukkit.entity.Entity deserializeEntity(byte[] arg0, org.bukkit.World arg1, boolean arg2) {

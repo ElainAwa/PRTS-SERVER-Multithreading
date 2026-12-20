@@ -232,6 +232,8 @@ public abstract class PaperSimplePluginManagerMixin {
                         + plugin.getDescription().getFullName() + " (Is it up to date?)", ex);
             }
 
+            io.izzel.arclight.common.prts.support.PaperPluginLifecycleManager.unregister(plugin);
+
             try {
                 server.getMessenger().unregisterIncomingPluginChannel(plugin);
                 server.getMessenger().unregisterOutgoingPluginChannel(plugin);
