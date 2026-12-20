@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.entity.projectile;
 
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.projectile.ThrownPotionBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerPlayer;
@@ -10,11 +11,14 @@ import net.minecraft.world.entity.AreaEffectCloud;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.projectile.ThrownPotion;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.item.alchemy.Potions;
 import net.minecraft.world.level.block.AbstractCandleBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.HitResult;
 import org.bukkit.craftbukkit.v.entity.CraftLivingEntity;
@@ -25,6 +29,7 @@ import org.bukkit.event.entity.LingeringPotionSplashEvent;
 import org.bukkit.event.entity.PotionSplashEvent;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -38,9 +43,24 @@ import java.util.List;
 import java.util.Map;
 
 @Mixin(ThrownPotion.class)
-public abstract class ThrownPotionMixin extends ThrowableItemProjectileMixin {
+public abstract class ThrownPotionMixin extends ThrowableItemProjectileMixin implements ThrownPotionBridge {
 
     @Unique private transient HitResult arclight$hitResult;
+
+    @Shadow
+    private void applyWater() {
+        throw new AssertionError();
+    }
+
+    @Shadow
+    private void makeAreaOfEffectCloud(PotionContents potionContents) {
+        throw new AssertionError();
+    }
+
+    @Shadow
+    private boolean isLingering() {
+        throw new AssertionError();
+    }
 
     @Redirect(method = "onHit", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/alchemy/PotionContents;hasEffects()Z"))
     private boolean arclight$callEvent(PotionContents instance, HitResult hitResult) {
@@ -142,5 +162,26 @@ public abstract class ThrownPotionMixin extends ThrowableItemProjectileMixin {
         if (!CraftEventFactory.callEntityChangeBlockEvent((ThrownPotion) (Object) this, pos, state.setValue(AbstractCandleBlock.LIT, false))) {
             ci.cancel();
         }
+    }
+
+    @Override
+    public void bridge$splash() {
+        ThrownPotion potion = (ThrownPotion) (Object) this;
+        if (potion.level().isClientSide) {
+            return;
+        }
+        PotionContents contents = potion.getItem().getOrDefault(DataComponents.POTION_CONTENTS, PotionContents.EMPTY);
+        if (contents.is(Potions.WATER)) {
+            this.applyWater();
+        } else if (contents.hasEffects()) {
+            if (this.isLingering()) {
+                this.makeAreaOfEffectCloud(contents);
+            } else {
+                this.applySplash(contents.getAllEffects(), null);
+            }
+        }
+        int event = contents.potion().isPresent() && contents.potion().get().value().hasInstantEffects() ? 2007 : 2002;
+        potion.level().levelEvent(event, potion.blockPosition(), contents.getColor());
+        potion.discard();
     }
 }
