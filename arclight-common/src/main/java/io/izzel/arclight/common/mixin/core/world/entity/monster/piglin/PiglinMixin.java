@@ -13,6 +13,7 @@ import net.minecraft.world.entity.monster.piglin.PiglinAi;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -27,6 +28,16 @@ public abstract class PiglinMixin extends PathfinderMobMixin implements PiglinBr
 
     public Set<Item> allowedBarterItems = new HashSet<>();
     public Set<Item> interestItems = new HashSet<>();
+
+    @Shadow
+    private boolean isChargingCrossbow() {
+        throw new AssertionError();
+    }
+
+    @Override
+    public boolean bridge$isChargingCrossbow() {
+        return this.isChargingCrossbow();
+    }
 
     @Override
     public Set<Item> bridge$getAllowedBarterItems() {
