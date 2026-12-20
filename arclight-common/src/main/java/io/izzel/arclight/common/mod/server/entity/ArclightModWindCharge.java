@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
 import io.izzel.arclight.common.prts.support.PaperEntities;
+import io.izzel.arclight.common.prts.support.PaperProjectiles;
 
 import net.minecraft.world.entity.projectile.windcharge.AbstractWindCharge;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -25,7 +26,7 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public boolean canHitEntity(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperProjectiles.canHitEntity(this, arg0);
     }
 
     @Override
@@ -50,7 +51,7 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public java.util.UUID getOwnerUniqueId() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperProjectiles.getOwnerUniqueId(this);
     }
 
     @Override
@@ -95,7 +96,7 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public boolean hasBeenShot() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperProjectiles.hasBeenShot(this);
     }
 
     @Override
@@ -105,7 +106,7 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public boolean hasLeftShooter() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperProjectiles.hasLeftShooter(this);
     }
 
     @Override
@@ -115,12 +116,12 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public void hitEntity(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperProjectiles.hitEntity(this, arg0);
     }
 
     @Override
     public void hitEntity(org.bukkit.entity.Entity arg0, org.bukkit.util.Vector arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperProjectiles.hitEntity(this, arg0, arg1);
     }
 
     @Override
@@ -190,12 +191,12 @@ public class ArclightModWindCharge extends CraftAbstractWindCharge {
 
     @Override
     public void setHasBeenShot(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperProjectiles.setHasBeenShot(this, arg0);
     }
 
     @Override
     public void setHasLeftShooter(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperProjectiles.setHasLeftShooter(this, arg0);
     }
 
     @Override
