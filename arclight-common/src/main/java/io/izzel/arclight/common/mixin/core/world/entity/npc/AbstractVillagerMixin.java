@@ -6,6 +6,7 @@ import io.izzel.arclight.common.bridge.core.world.item.trading.MerchantOfferBrid
 import io.izzel.arclight.common.mixin.core.world.entity.PathfinderMobMixin;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.npc.VillagerTrades;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.Level;
@@ -29,6 +30,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class AbstractVillagerMixin extends PathfinderMobMixin implements MerchantBridge {
 
     @Shadow @Final private SimpleContainer inventory;
+
+    @Shadow
+    protected abstract void addOffersFromItemListings(
+        MerchantOffers offers,
+        VillagerTrades.ItemListing[] listings,
+        int amount
+    );
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void arclight$init(EntityType<? extends net.minecraft.world.entity.npc.AbstractVillager> type, Level worldIn, CallbackInfo ci) {

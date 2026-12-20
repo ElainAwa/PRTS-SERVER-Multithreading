@@ -152,6 +152,8 @@
     "world.entity.animal.horse.SkeletonTrapGoalMixin",
     "world.entity.ai.goal.target.TargetGoalMixin",
     "world.entity.ai.goal.TemptGoalMixin",
+    "world.entity.ai.gossip.GossipContainerMixin",
+    "world.entity.ai.gossip.GossipContainer_EntityGossipsAccessor",
     "world.entity.ai.sensing.TemptingSensorMixin",
     "world.entity.ai.village.VillageSiegeMixin",
     "world.entity.ambient.BatMixin",

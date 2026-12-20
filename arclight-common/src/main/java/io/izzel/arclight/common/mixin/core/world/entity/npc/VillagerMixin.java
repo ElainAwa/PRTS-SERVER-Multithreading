@@ -1,13 +1,19 @@
 package io.izzel.arclight.common.mixin.core.world.entity.npc;
 
+import io.izzel.arclight.common.bridge.core.world.entity.npc.VillagerBridge;
 import io.izzel.arclight.common.bridge.core.world.item.trading.MerchantOfferBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.entity.monster.Witch;
+import net.minecraft.world.entity.npc.VillagerData;
+import net.minecraft.world.entity.npc.VillagerTrades;
+import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.item.trading.MerchantOffer;
+import net.minecraft.world.item.trading.MerchantOffers;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.bukkit.entity.Villager;
@@ -19,6 +25,7 @@ import org.bukkit.event.entity.VillagerReplenishTradeEvent;
 import org.slf4j.Logger;
 import org.spigotmc.SpigotConfig;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -26,7 +33,55 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 
 @Mixin(net.minecraft.world.entity.npc.Villager.class)
-public abstract class VillagerMixin extends AbstractVillagerMixin {
+public abstract class VillagerMixin extends AbstractVillagerMixin implements VillagerBridge {
+
+    @Shadow
+    private int numberOfRestocksToday;
+
+    @Shadow
+    private void increaseMerchantCareer() {
+        throw new AssertionError();
+    }
+
+    @Override
+    public void bridge$increaseMerchantCareer() {
+        this.increaseMerchantCareer();
+    }
+
+    @Override
+    public boolean bridge$updateTrades(int amount) {
+        // 1.21.1 updateTrades always unlocks two offers; Paper addTrades needs the requested count.
+        net.minecraft.world.entity.npc.Villager self = (net.minecraft.world.entity.npc.Villager) (Object) this;
+        VillagerData data = self.getVillagerData();
+        Int2ObjectMap<VillagerTrades.ItemListing[]> trades;
+        if (self.level().enabledFeatures().contains(FeatureFlags.TRADE_REBALANCE)) {
+            trades = VillagerTrades.EXPERIMENTAL_TRADES.get(data.getProfession());
+            if (trades == null) {
+                trades = VillagerTrades.TRADES.get(data.getProfession());
+            }
+        } else {
+            trades = VillagerTrades.TRADES.get(data.getProfession());
+        }
+        if (trades == null || trades.isEmpty()) {
+            return false;
+        }
+        VillagerTrades.ItemListing[] listings = trades.get(data.getLevel());
+        if (listings == null) {
+            return false;
+        }
+        this.addOffersFromItemListings(self.getOffers(), listings, amount);
+        return true;
+    }
+
+    @Override
+    public int bridge$getRestocksToday() {
+        return this.numberOfRestocksToday;
+    }
+
+    @Override
+    public void bridge$setRestocksToday(int restocksToday) {
+        this.numberOfRestocksToday = restocksToday;
+    }
 
     @Decorate(method = "die", at = @At(value = "INVOKE", target = "Lorg/slf4j/Logger;info(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V"))
     private void arclight$logVillagerDeaths(Logger instance, String s, Object o1, Object o2) throws Throwable {
