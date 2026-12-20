@@ -25,7 +25,7 @@ public abstract class Paperentity_CraftZombieMixin {
     }
 
     public void setShouldBurnInDay(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperZombies.setShouldBurnInDay(this.self(), arg0);
     }
 
     public boolean shouldBurnInDay() {

@@ -6,4 +6,7 @@ public interface ZombieBridge {
     default boolean bridge$isSunSensitive() {
         return true;
     }
+
+    default void bridge$setShouldBurnInDay(boolean shouldBurnInDay) {
+    }
 }

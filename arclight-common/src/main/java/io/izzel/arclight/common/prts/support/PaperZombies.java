@@ -25,6 +25,10 @@ public final class PaperZombies {
         return ((ZombieBridge) zombie.getHandle()).bridge$isSunSensitive();
     }
 
+    public static void setShouldBurnInDay(CraftZombie zombie, boolean shouldBurnInDay) {
+        ((ZombieBridge) zombie.getHandle()).bridge$setShouldBurnInDay(shouldBurnInDay);
+    }
+
     public static boolean isArmsRaised(CraftZombie zombie) {
         return zombie.getHandle().isAggressive();
     }
