@@ -3,6 +3,7 @@ package io.izzel.arclight.common.mixin.core.world.entity;
 import com.google.common.collect.ImmutableList;
 import io.izzel.arclight.common.bridge.core.command.CommandSourceBridge;
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.decoration.ArmorStandBridge;
 import io.izzel.arclight.common.bridge.core.entity.InternalEntityBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.bridge.core.network.syncher.SynchedEntityDataBridge;
@@ -591,6 +592,14 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Override
     public void bridge$setOnFire(float tick, boolean callEvent) {
         setSecondsOnFire(tick, callEvent);
+    }
+
+    @Inject(method = "move", at = @At("HEAD"), cancellable = true)
+    private void arclight$skipArmorStandMove(MoverType type, Vec3 movement, CallbackInfo ci) {
+        // Armor stands inherit Entity.move; cancel here so a plugin can freeze their position.
+        if ((Object) this instanceof ArmorStandBridge stand && !stand.bridge$canMove()) {
+            ci.cancel();
+        }
     }
 
     @ModifyArg(method = "move", index = 1, at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/Block;stepOn(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/Entity;)V"))
