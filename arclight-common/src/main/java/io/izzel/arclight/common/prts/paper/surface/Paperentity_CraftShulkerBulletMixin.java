@@ -1,32 +1,40 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperShulkerBullets;
+import org.bukkit.block.BlockFace;
+import org.bukkit.craftbukkit.v.entity.CraftShulkerBullet;
+import org.bukkit.util.Vector;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.entity.CraftShulkerBullet.class, remap = false)
 public abstract class Paperentity_CraftShulkerBulletMixin {
 
-    public org.bukkit.block.BlockFace getCurrentMovementDirection() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftShulkerBullet self() {
+        return (CraftShulkerBullet) (Object) this;
+    }
+
+    public BlockFace getCurrentMovementDirection() {
+        return PaperShulkerBullets.getCurrentMovementDirection(this.self());
     }
 
     public int getFlightSteps() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperShulkerBullets.getFlightSteps(this.self());
     }
 
-    public org.bukkit.util.Vector getTargetDelta() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public Vector getTargetDelta() {
+        return PaperShulkerBullets.getTargetDelta(this.self());
     }
 
-    public void setCurrentMovementDirection(org.bukkit.block.BlockFace arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setCurrentMovementDirection(BlockFace arg0) {
+        PaperShulkerBullets.setCurrentMovementDirection(this.self(), arg0);
     }
 
     public void setFlightSteps(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperShulkerBullets.setFlightSteps(this.self(), arg0);
     }
 
-    public void setTargetDelta(org.bukkit.util.Vector arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setTargetDelta(Vector arg0) {
+        PaperShulkerBullets.setTargetDelta(this.self(), arg0);
     }
 }
