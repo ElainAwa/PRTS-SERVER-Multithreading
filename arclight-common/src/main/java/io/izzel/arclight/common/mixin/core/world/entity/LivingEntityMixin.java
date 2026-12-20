@@ -873,4 +873,11 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     private void arclight$killedCause(CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DEATH);
     }
+
+    @Redirect(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;setTicksFrozen(I)V"))
+    private void arclight$keepFrozenWhenLocked(LivingEntity entity, int ticks) {
+        if (!((io.izzel.arclight.common.bridge.core.entity.EntityBridge) entity).bridge$isFreezeLocked()) {
+            entity.setTicksFrozen(ticks);
+        }
+    }
 }

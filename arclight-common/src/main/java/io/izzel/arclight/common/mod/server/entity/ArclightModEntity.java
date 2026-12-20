@@ -1,11 +1,14 @@
 package io.izzel.arclight.common.mod.server.entity;
 
+import io.izzel.arclight.common.prts.support.PaperEntities;
 import net.minecraft.world.entity.Entity;
 import org.bukkit.craftbukkit.v.CraftServer;
 import org.bukkit.craftbukkit.v.entity.CraftEntity;
 import org.bukkit.entity.Player;
 
 import java.util.Collection;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 public class ArclightModEntity extends CraftEntity {
 
@@ -15,207 +18,209 @@ public class ArclightModEntity extends CraftEntity {
 
     @Override
     public void broadcastHurtAnimation(Collection<Player> players) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.broadcastHurtAnimation(this, players);
     }
 
     @Override
-    public boolean collidesAt(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public boolean collidesAt(org.bukkit.Location location) {
+        return PaperEntities.collidesAt(this, location);
     }
 
     @Override
     public boolean fromMobSpawner() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.fromMobSpawner(this);
     }
 
     @Override
     public org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason getEntitySpawnReason() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getEntitySpawnReason(this);
     }
 
     @Override
     public org.bukkit.Location getOrigin() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getOrigin(this);
     }
 
     @Override
     public float getPitch() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getPitch(this);
     }
 
     @Override
     public io.papermc.paper.threadedregions.scheduler.EntityScheduler getScheduler() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getScheduler(this);
     }
 
     @Override
-    public java.lang.String getScoreboardEntryName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public String getScoreboardEntryName() {
+        return PaperEntities.getScoreboardEntryName(this);
     }
 
     @Override
-    public java.util.Set<org.bukkit.entity.Player> getTrackedPlayers() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public Set<Player> getTrackedPlayers() {
+        return PaperEntities.getTrackedPlayers(this);
     }
 
     @Override
     public double getX() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getX(this);
     }
 
     @Override
     public double getY() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getY(this);
     }
 
     @Override
     public float getYaw() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getYaw(this);
     }
 
     @Override
     public double getZ() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getZ(this);
     }
 
     @Override
     public boolean hasFixedPose() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.hasFixedPose(this);
     }
 
     @Override
     public boolean hasNoPhysics() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.hasNoPhysics(this);
     }
 
     @Override
     public boolean isFreezeTickingLocked() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isFreezeTickingLocked(this);
     }
 
     @Override
     public boolean isInBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInBubbleColumn(this);
     }
 
     @Override
     public boolean isInLava() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInLava(this);
     }
 
     @Override
     public boolean isInPowderedSnow() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInPowderedSnow(this);
     }
 
     @Override
     public boolean isInRain() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInRain(this);
     }
 
     @Override
     public boolean isInvisible() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInvisible(this);
     }
 
     @Override
     public boolean isInWaterOrBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrBubbleColumn(this);
     }
 
     @Override
     public boolean isInWaterOrRain() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrRain(this);
     }
 
     @Override
     public boolean isInWaterOrRainOrBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrRainOrBubbleColumn(this);
     }
 
     @Override
     public boolean isSneaking() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isSneaking(this);
     }
 
     @Override
     public boolean isTicking() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isTicking(this);
     }
 
     @Override
     public boolean isUnderWater() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isUnderWater(this);
     }
 
     @Override
-    public void lockFreezeTicks(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lockFreezeTicks(boolean locked) {
+        PaperEntities.lockFreezeTicks(this, locked);
     }
 
     @Override
-    public void setInvisible(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setInvisible(boolean invisible) {
+        PaperEntities.setInvisible(this, invisible);
     }
 
     @Override
-    public void setNoPhysics(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setNoPhysics(boolean noPhysics) {
+        PaperEntities.setNoPhysics(this, noPhysics);
     }
 
     @Override
-    public void setPose(org.bukkit.entity.Pose arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setPose(org.bukkit.entity.Pose pose, boolean fixed) {
+        PaperEntities.setPose(this, pose, fixed);
     }
 
     @Override
-    public void setSneaking(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setSneaking(boolean sneaking) {
+        PaperEntities.setSneaking(this, sneaking);
     }
 
     @Override
-    public boolean spawnAt(org.bukkit.Location arg0, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public boolean spawnAt(org.bukkit.Location location, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason reason) {
+        return PaperEntities.spawnAt(this, location, reason);
     }
 
     @Override
     public net.kyori.adventure.text.Component teamDisplayName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.teamDisplayName(this);
     }
 
     @Override
     public boolean teleport(
-        org.bukkit.Location arg0,
-        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
-        io.papermc.paper.entity.TeleportFlag... arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        org.bukkit.Location location,
+        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+        io.papermc.paper.entity.TeleportFlag... flags
+    ) {
+        return PaperEntities.teleport(this, location, cause, flags);
     }
 
     @Override
-    public java.util.concurrent.CompletableFuture<java.lang.Boolean> teleportAsync(
-        org.bukkit.Location arg0,
-        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
-        io.papermc.paper.entity.TeleportFlag... arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public CompletableFuture<Boolean> teleportAsync(
+        org.bukkit.Location location,
+        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+        io.papermc.paper.entity.TeleportFlag... flags
+    ) {
+        return PaperEntities.teleportAsync(this, location, cause);
     }
 
     @Override
-    public boolean wouldCollideUsing(org.bukkit.util.BoundingBox arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public boolean wouldCollideUsing(org.bukkit.util.BoundingBox boundingBox) {
+        return PaperEntities.wouldCollideUsing(this, boundingBox);
     }
 
     @Override
     public net.kyori.adventure.text.Component name() {
-        return net.kyori.adventure.text.Component.text(this.getName());
+        return PaperEntities.name(this);
     }
 
     @Override
     public net.kyori.adventure.text.Component customName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.customName(this);
     }
 
     @Override
     public void customName(net.kyori.adventure.text.Component customName) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.customName(this, customName);
     }
 }

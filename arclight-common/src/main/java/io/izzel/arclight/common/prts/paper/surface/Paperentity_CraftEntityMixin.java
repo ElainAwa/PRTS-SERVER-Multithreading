@@ -1,179 +1,190 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
-import io.izzel.arclight.common.prts.support.PaperTeleports;
+import io.izzel.arclight.common.prts.support.PaperEntities;
 import org.bukkit.craftbukkit.v.entity.CraftEntity;
 import org.spongepowered.asm.mixin.Mixin;
 
-@Mixin(value = org.bukkit.craftbukkit.v.entity.CraftEntity.class, remap = false)
+import java.util.Collection;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+
+@Mixin(value = CraftEntity.class, remap = false)
 public abstract class Paperentity_CraftEntityMixin {
 
-    public void broadcastHurtAnimation(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    private CraftEntity self() {
+        return (CraftEntity) (Object) this;
     }
 
-    public boolean collidesAt(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void broadcastHurtAnimation(Collection<org.bukkit.entity.Player> players) {
+        PaperEntities.broadcastHurtAnimation(this.self(), players);
+    }
+
+    public boolean collidesAt(org.bukkit.Location location) {
+        return PaperEntities.collidesAt(this.self(), location);
     }
 
     public net.kyori.adventure.text.Component customName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.customName(this.self());
     }
 
-    public void customName(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void customName(net.kyori.adventure.text.Component customName) {
+        PaperEntities.customName(this.self(), customName);
     }
 
     public boolean fromMobSpawner() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.fromMobSpawner(this.self());
     }
 
     public org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason getEntitySpawnReason() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getEntitySpawnReason(this.self());
     }
 
     public org.bukkit.Location getOrigin() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getOrigin(this.self());
     }
 
     public float getPitch() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getPitch(this.self());
     }
 
     public io.papermc.paper.threadedregions.scheduler.EntityScheduler getScheduler() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getScheduler(this.self());
     }
 
-    public java.lang.String getScoreboardEntryName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public String getScoreboardEntryName() {
+        return PaperEntities.getScoreboardEntryName(this.self());
     }
 
-    public java.util.Set getTrackedPlayers() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public Set<org.bukkit.entity.Player> getTrackedPlayers() {
+        return PaperEntities.getTrackedPlayers(this.self());
     }
 
     public double getX() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getX(this.self());
     }
 
     public double getY() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getY(this.self());
     }
 
     public float getYaw() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getYaw(this.self());
     }
 
     public double getZ() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getZ(this.self());
     }
 
     public boolean hasFixedPose() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.hasFixedPose(this.self());
     }
 
     public boolean hasNoPhysics() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.hasNoPhysics(this.self());
     }
 
     public boolean isFreezeTickingLocked() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isFreezeTickingLocked(this.self());
     }
 
     public boolean isInBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInBubbleColumn(this.self());
     }
 
     public boolean isInLava() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInLava(this.self());
     }
 
     public boolean isInPowderedSnow() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInPowderedSnow(this.self());
     }
 
     public boolean isInRain() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInRain(this.self());
     }
 
     public boolean isInWaterOrBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrBubbleColumn(this.self());
     }
 
     public boolean isInWaterOrRain() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrRain(this.self());
     }
 
     public boolean isInWaterOrRainOrBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrRainOrBubbleColumn(this.self());
     }
 
     public boolean isInvisible() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInvisible(this.self());
     }
 
     public boolean isSneaking() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isSneaking(this.self());
     }
 
     public boolean isTicking() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isTicking(this.self());
     }
 
     public boolean isUnderWater() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isUnderWater(this.self());
     }
 
-    public void lockFreezeTicks(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void lockFreezeTicks(boolean locked) {
+        PaperEntities.lockFreezeTicks(this.self(), locked);
     }
 
     public net.kyori.adventure.text.Component name() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.name(this.self());
     }
 
-    public void setInvisible(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setInvisible(boolean invisible) {
+        PaperEntities.setInvisible(this.self(), invisible);
     }
 
-    public void setNoPhysics(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setNoPhysics(boolean noPhysics) {
+        PaperEntities.setNoPhysics(this.self(), noPhysics);
     }
 
-    public void setPose(org.bukkit.entity.Pose arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setPose(org.bukkit.entity.Pose pose, boolean fixed) {
+        PaperEntities.setPose(this.self(), pose, fixed);
     }
 
-    public void setSneaking(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setSneaking(boolean sneaking) {
+        PaperEntities.setSneaking(this.self(), sneaking);
     }
 
-    public boolean spawnAt(org.bukkit.Location arg0, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public boolean spawnAt(
+        org.bukkit.Location location,
+        org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason reason
+    ) {
+        return PaperEntities.spawnAt(this.self(), location, reason);
     }
 
     public net.kyori.adventure.text.Component teamDisplayName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.teamDisplayName(this.self());
     }
 
     public boolean teleport(
-            org.bukkit.Location arg0,
-            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
-            io.papermc.paper.entity.TeleportFlag[] arg2
+        org.bukkit.Location location,
+        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+        io.papermc.paper.entity.TeleportFlag[] flags
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.teleport(this.self(), location, cause, flags);
     }
 
-    public java.util.concurrent.CompletableFuture teleportAsync(
-            org.bukkit.Location arg0,
-            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
-            io.papermc.paper.entity.TeleportFlag[] arg2
+    public CompletableFuture<Boolean> teleportAsync(
+        org.bukkit.Location location,
+        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+        io.papermc.paper.entity.TeleportFlag[] flags
     ) {
         // PaperLib calls the two-argument default, which lands here.
-        return PaperTeleports.teleportAsync((CraftEntity) (Object) this, arg0, arg1);
+        return PaperEntities.teleportAsync(this.self(), location, cause);
     }
 
-    public boolean wouldCollideUsing(org.bukkit.util.BoundingBox arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public boolean wouldCollideUsing(org.bukkit.util.BoundingBox boundingBox) {
+        return PaperEntities.wouldCollideUsing(this.self(), boundingBox);
     }
 }

@@ -93,6 +93,12 @@ public abstract class ChunkMapMixin implements ChunkMapBridge {
     }
 
     @Override
+    public ChunkMap.TrackedEntity bridge$trackedEntity(int entityId) {
+        Object tracked = entityMap.get(entityId);
+        return tracked instanceof ChunkMap.TrackedEntity entity ? entity : null;
+    }
+
+    @Override
     public void bridge$setChunkGenerator(ChunkGenerator generator) {
         var rg = generator;
         if (rg instanceof CustomChunkGenerator custom) {

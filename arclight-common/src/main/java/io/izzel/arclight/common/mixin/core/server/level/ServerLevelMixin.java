@@ -689,6 +689,10 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             return;
         }
         ((EntityBridge) entityIn).arclight$onAddedToLevel();
+        if (reason != null) {
+            // Keep a spawn reason restored from entity NBT when the add path has no explicit reason.
+            ((EntityBridge) entityIn).bridge$setEntitySpawnReason(spawnReason);
+        }
         if (!CraftEventFactory.doEntityAddEventCalling((ServerLevel) (Object) this, entityIn, spawnReason)) {
             cir.setReturnValue(false);
         }

@@ -140,6 +140,10 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Shadow public abstract BlockPos blockPosition();
     @Shadow public boolean onGround;
     @Shadow public abstract boolean isInWater();
+    @Shadow private boolean isInRain() { return false; }
+    @Shadow private boolean isInBubbleColumn() { return false; }
+    @Shadow private void teleportPassengers() {}
+    @Shadow protected net.minecraft.nbt.ListTag newDoubleList(double... values) { return null; }
     @Shadow public abstract boolean isPassenger();
     @Shadow public float fallDistance;
     @Shadow public abstract boolean isSprinting();
@@ -333,6 +337,11 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
 
     @Unique private transient CreatureSpawnEvent.SpawnReason arclight$spawnReason;
     @Unique private transient ArclightSpawnReason arclight$extraSpawnReason;
+    @Unique private CreatureSpawnEvent.SpawnReason arclight$entitySpawnReason = CreatureSpawnEvent.SpawnReason.DEFAULT;
+    @Unique private boolean arclight$freezeLocked;
+    @Unique private boolean arclight$fixedPose;
+    @Unique private org.bukkit.util.Vector arclight$origin;
+    @Unique private UUID arclight$originWorld;
 
     @Override
     public CreatureSpawnEvent.SpawnReason arclight$getAddEntityReason() {
@@ -394,6 +403,13 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Inject(method = "getMaxAirSupply", cancellable = true, at = @At("RETURN"))
     private void arclight$useBukkitMaxAir(CallbackInfoReturnable<Integer> cir) {
         cir.setReturnValue(this.maxAirTicks);
+    }
+
+    @Inject(method = "setPose", cancellable = true, at = @At("HEAD"))
+    private void arclight$keepFixedPose(Pose poseIn, CallbackInfo callbackInfo) {
+        if (this.arclight$fixedPose) {
+            callbackInfo.cancel();
+        }
     }
 
     @Inject(method = "setPose", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/network/syncher/SynchedEntityData;set(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;)V"))
@@ -677,6 +693,18 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         if (this.persistentInvisibility) {
             compound.putBoolean("Bukkit.invisible", this.persistentInvisibility);
         }
+        if (this.arclight$entitySpawnReason != null && this.arclight$entitySpawnReason != CreatureSpawnEvent.SpawnReason.DEFAULT) {
+            compound.putString("Bukkit.spawnReason", this.arclight$entitySpawnReason.name());
+        }
+        if (this.arclight$freezeLocked) {
+            compound.putBoolean("Bukkit.freezeLock", true);
+        }
+        if (this.arclight$origin != null) {
+            compound.put("Bukkit.origin", this.newDoubleList(this.arclight$origin.getX(), this.arclight$origin.getY(), this.arclight$origin.getZ()));
+            if (this.arclight$originWorld != null) {
+                compound.putUUID("Bukkit.originWorld", this.arclight$originWorld);
+            }
+        }
         if (maxAirTicks != getDefaultMaxAirSupply()) {
             compound.putInt("Bukkit.MaxAirSupply", getMaxAirSupply());
         }
@@ -735,6 +763,23 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         }
         if (compound.contains("Bukkit.MaxAirSupply")) {
             maxAirTicks = compound.getInt("Bukkit.MaxAirSupply");
+        }
+        if (compound.contains("Bukkit.spawnReason")) {
+            try {
+                this.arclight$entitySpawnReason = CreatureSpawnEvent.SpawnReason.valueOf(compound.getString("Bukkit.spawnReason"));
+            } catch (IllegalArgumentException ignored) {
+                this.arclight$entitySpawnReason = CreatureSpawnEvent.SpawnReason.DEFAULT;
+            }
+        }
+        this.arclight$freezeLocked = compound.getBoolean("Bukkit.freezeLock");
+        if (compound.contains("Bukkit.origin")) {
+            var originTag = compound.getList("Bukkit.origin", 6);
+            if (originTag.size() == 3) {
+                this.arclight$origin = new org.bukkit.util.Vector(originTag.getDouble(0), originTag.getDouble(1), originTag.getDouble(2));
+                if (compound.hasUUID("Bukkit.originWorld")) {
+                    this.arclight$originWorld = compound.getUUID("Bukkit.originWorld");
+                }
+            }
         }
         // CraftBukkit end
     }
@@ -1098,6 +1143,97 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Override
     public void arclight$onAddedToLevel() {
         this.arclight$addedEventCalled = true;
+        if (this.arclight$origin == null) {
+            this.arclight$origin = new org.bukkit.util.Vector(this.getX(), this.getY(), this.getZ());
+            Level level = this.level();
+            CraftWorld craftWorld = level == null ? null : ((InjectLevelBridge) level).bridge$getWorldOrNull();
+            this.arclight$originWorld = craftWorld == null ? null : craftWorld.getUID();
+        }
+    }
+
+    @Redirect(method = "baseTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;setTicksFrozen(I)V"))
+    private void arclight$keepFrozenWhenLocked(Entity entity, int ticks) {
+        if (!this.arclight$freezeLocked) {
+            entity.setTicksFrozen(ticks);
+        }
+    }
+
+    @Override
+    public boolean bridge$isInRain() {
+        return this.isInRain();
+    }
+
+    @Override
+    public boolean bridge$isInBubbleColumn() {
+        return this.isInBubbleColumn();
+    }
+
+    @Override
+    public boolean bridge$isFreezeLocked() {
+        return this.arclight$freezeLocked;
+    }
+
+    @Override
+    public void bridge$setFreezeLocked(boolean locked) {
+        this.arclight$freezeLocked = locked;
+    }
+
+    @Override
+    public boolean bridge$hasFixedPose() {
+        return this.arclight$fixedPose;
+    }
+
+    @Override
+    public void bridge$setFixedPose(boolean fixed) {
+        this.arclight$fixedPose = fixed;
+    }
+
+    @Override
+    public void bridge$setPersistentInvisibility(boolean invisible) {
+        this.persistentInvisibility = invisible;
+    }
+
+    @Override
+    public void bridge$teleportPassengers() {
+        this.teleportPassengers();
+    }
+
+    @Override
+    public Location bridge$getOrigin() {
+        if (this.arclight$origin == null) {
+            return null;
+        }
+        org.bukkit.World world = null;
+        if (this.arclight$originWorld != null) {
+            world = Bukkit.getWorld(this.arclight$originWorld);
+        }
+        if (world == null) {
+            CraftWorld craftWorld = this.level() == null ? null : ((InjectLevelBridge) this.level()).bridge$getWorldOrNull();
+            world = craftWorld;
+        }
+        return world == null ? null : this.arclight$origin.toLocation(world);
+    }
+
+    @Override
+    public CreatureSpawnEvent.SpawnReason bridge$getEntitySpawnReason() {
+        return this.arclight$entitySpawnReason == null
+            ? CreatureSpawnEvent.SpawnReason.DEFAULT
+            : this.arclight$entitySpawnReason;
+    }
+
+    @Override
+    public void bridge$setEntitySpawnReason(CreatureSpawnEvent.SpawnReason reason) {
+        this.arclight$entitySpawnReason = reason == null ? CreatureSpawnEvent.SpawnReason.DEFAULT : reason;
+    }
+
+    @Override
+    public void bridge$setLevel(Level level) {
+        this.setLevel(level);
+    }
+
+    @Override
+    public void bridge$setRot(float yaw, float pitch) {
+        this.setRot(yaw, pitch);
     }
 
 }

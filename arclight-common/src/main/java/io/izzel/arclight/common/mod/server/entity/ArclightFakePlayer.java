@@ -1,5 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
+import io.izzel.arclight.common.prts.support.PaperEntities;
+
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;
 import com.mojang.authlib.GameProfile;
@@ -70,7 +72,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void broadcastHurtAnimation(java.util.Collection<org.bukkit.entity.Player> arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.broadcastHurtAnimation(this, arg0);
     }
 
     @Override
@@ -112,7 +114,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean collidesAt(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.collidesAt(this, arg0);
     }
 
     @Override
@@ -143,7 +145,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean fromMobSpawner() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.fromMobSpawner(this);
     }
 
     @Override
@@ -213,7 +215,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason getEntitySpawnReason() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getEntitySpawnReason(this);
     }
 
     @Override
@@ -258,12 +260,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public org.bukkit.Location getOrigin() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getOrigin(this);
     }
 
     @Override
     public float getPitch() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getPitch(this);
     }
 
     @Override
@@ -278,13 +280,13 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public io.papermc.paper.threadedregions.scheduler.EntityScheduler getScheduler() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getScheduler(this);
     }
 
 
     @Override
     public java.lang.String getScoreboardEntryName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getScoreboardEntryName(this);
     }
 
     @Override
@@ -355,7 +357,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public java.util.Set<org.bukkit.entity.Player> getTrackedPlayers() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getTrackedPlayers(this);
     }
 
     @Override
@@ -385,22 +387,22 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public double getX() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getX(this);
     }
 
     @Override
     public double getY() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getY(this);
     }
 
     @Override
     public float getYaw() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getYaw(this);
     }
 
     @Override
     public double getZ() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.getZ(this);
     }
 
     @Override
@@ -415,7 +417,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean hasFixedPose() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.hasFixedPose(this);
     }
 
     @Override
@@ -430,7 +432,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean hasNoPhysics() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.hasNoPhysics(this);
     }
 
     @Override
@@ -460,42 +462,42 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean isFreezeTickingLocked() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isFreezeTickingLocked(this);
     }
 
     @Override
     public boolean isInBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInBubbleColumn(this);
     }
 
     @Override
     public boolean isInLava() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInLava(this);
     }
 
     @Override
     public boolean isInPowderedSnow() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInPowderedSnow(this);
     }
 
     @Override
     public boolean isInRain() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInRain(this);
     }
 
     @Override
     public boolean isInWaterOrBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrBubbleColumn(this);
     }
 
     @Override
     public boolean isInWaterOrRain() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrRain(this);
     }
 
     @Override
     public boolean isInWaterOrRainOrBubbleColumn() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isInWaterOrRainOrBubbleColumn(this);
     }
 
     @Override
@@ -510,12 +512,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean isTicking() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isTicking(this);
     }
 
     @Override
     public boolean isUnderWater() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.isUnderWater(this);
     }
 
     @Override
@@ -550,7 +552,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void lockFreezeTicks(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.lockFreezeTicks(this, arg0);
     }
 
     @Override
@@ -765,7 +767,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setNoPhysics(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.setNoPhysics(this, arg0);
     }
 
     @Override
@@ -789,7 +791,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public void setPose(org.bukkit.entity.Pose arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.setPose(this, arg0, arg1);
     }
 
     @Override
@@ -894,7 +896,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean spawnAt(org.bukkit.Location arg0, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.spawnAt(this, arg0, arg1);
     }
 
 
@@ -905,7 +907,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public net.kyori.adventure.text.Component teamDisplayName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.teamDisplayName(this);
     }
 
     @Override
@@ -913,7 +915,7 @@ public class ArclightFakePlayer extends CraftPlayer {
         org.bukkit.Location arg0,
         org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
         io.papermc.paper.entity.TeleportFlag... arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.teleport(this, arg0, arg1, arg2);
     }
 
     @Override
@@ -921,7 +923,7 @@ public class ArclightFakePlayer extends CraftPlayer {
         org.bukkit.Location arg0,
         org.bukkit.event.player.PlayerTeleportEvent.TeleportCause arg1,
         io.papermc.paper.entity.TeleportFlag... arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.teleportAsync(this, arg0, arg1);
     }
 
     @Override
@@ -936,7 +938,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public boolean wouldCollideUsing(org.bukkit.util.BoundingBox arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.wouldCollideUsing(this, arg0);
     }
 
     @Override
@@ -983,7 +985,7 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public net.kyori.adventure.text.Component name() {
-        return net.kyori.adventure.text.Component.text(this.getName());
+        return PaperEntities.name(this);
     }
 
     @Override
@@ -993,12 +995,12 @@ public class ArclightFakePlayer extends CraftPlayer {
 
     @Override
     public net.kyori.adventure.text.Component customName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperEntities.customName(this);
     }
 
     @Override
     public void customName(net.kyori.adventure.text.Component customName) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperEntities.customName(this, customName);
     }
 
     @Override

@@ -13,4 +13,6 @@ public interface ChunkMap_TrackedEntityBridge {
     SectionPos bridge$getLastSectionPos();
 
     void bridge$setLastSectionPos(SectionPos pos);
+
+    java.util.Set<net.minecraft.server.network.ServerPlayerConnection> bridge$getSeenBy();
 }
