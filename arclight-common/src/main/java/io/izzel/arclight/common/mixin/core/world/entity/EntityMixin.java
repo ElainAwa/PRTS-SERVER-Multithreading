@@ -123,6 +123,7 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Shadow public abstract void unRide();
     @Shadow @Final protected SynchedEntityData entityData;
     @Shadow @Final private static EntityDataAccessor<Integer> DATA_AIR_SUPPLY_ID;
+    @Shadow @Final private static java.util.concurrent.atomic.AtomicInteger ENTITY_COUNTER;
     @Shadow @Nullable public abstract MinecraftServer getServer();
     @Shadow public abstract Vec3 getDeltaMovement();
     @Shadow public abstract EntityType<?> getType();
@@ -1261,6 +1262,11 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Override
     public void bridge$setRot(float yaw, float pitch) {
         this.setRot(yaw, pitch);
+    }
+
+    @Unique
+    public static int arclight$nextEntityId() {
+        return ENTITY_COUNTER.incrementAndGet();
     }
 
 }

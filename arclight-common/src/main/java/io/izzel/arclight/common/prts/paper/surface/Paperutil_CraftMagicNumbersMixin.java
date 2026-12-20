@@ -1,17 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperMagicNumbers;
 import org.spongepowered.asm.mixin.Mixin;
 
 @Mixin(value = org.bukkit.craftbukkit.v.util.CraftMagicNumbers.class, remap = false)
 public abstract class Paperutil_CraftMagicNumbersMixin {
 
-    public net.kyori.adventure.text.serializer.gson.GsonComponentSerializer colorDownsamplingGsonComponentSerializer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public net.kyori.adventure.text.serializer.gson.GsonComponentSerializer
+            colorDownsamplingGsonComponentSerializer() {
+        return PaperMagicNumbers.colorDownsamplingGsonComponentSerializer();
     }
 
     public net.kyori.adventure.text.flattener.ComponentFlattener componentFlattener() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.componentFlattener();
     }
 
     public java.util.List computeTooltipLines(
@@ -19,7 +21,7 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
             io.papermc.paper.inventory.tooltip.TooltipContext arg1,
             org.bukkit.entity.Player arg2
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.computeTooltipLines(arg0, arg1, arg2);
     }
 
     public org.bukkit.inventory.ItemStack createEmptyStack() {
@@ -38,39 +40,39 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
     }
 
     public org.bukkit.entity.Entity deserializeEntity(byte[] arg0, org.bukkit.World arg1, boolean arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.deserializeEntity(arg0, arg1, arg2);
     }
 
     public org.bukkit.inventory.ItemStack deserializeItem(byte[] arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.deserializeItem(arg0);
     }
 
     public org.bukkit.inventory.ItemStack deserializeItemFromJson(com.google.gson.JsonObject arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.deserializeItemFromJson(arg0);
     }
 
     public org.bukkit.NamespacedKey getBiomeKey(org.bukkit.RegionAccessor arg0, int arg1, int arg2, int arg3) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getBiomeKey(arg0, arg1, arg2, arg3);
     }
 
     public org.bukkit.attribute.Attributable getDefaultEntityAttributes(org.bukkit.NamespacedKey arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getDefaultEntityAttributes(arg0);
     }
 
     public java.lang.String getMainLevelName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getMainLevelName();
     }
 
     public int getProtocolVersion() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getProtocolVersion();
     }
 
     public org.bukkit.Color getSpawnEggLayerColor(org.bukkit.entity.EntityType arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getSpawnEggLayerColor(arg0, arg1);
     }
 
     public java.lang.String getStatisticCriteriaKey(org.bukkit.Statistic arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.getStatisticCriteriaKey(arg0);
     }
 
     public io.papermc.paper.registry.tag.Tag getTag(io.papermc.paper.registry.tag.TagKey arg0) {
@@ -82,35 +84,35 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
     }
 
     public net.kyori.adventure.text.serializer.gson.GsonComponentSerializer gsonComponentSerializer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.gsonComponentSerializer();
     }
 
     public boolean hasDefaultEntityAttributes(org.bukkit.NamespacedKey arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.hasDefaultEntityAttributes(arg0);
     }
 
     public boolean isSupportedApiVersion(java.lang.String arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.isSupportedApiVersion(arg0);
     }
 
     public boolean isValidRepairItemStack(org.bukkit.inventory.ItemStack arg0, org.bukkit.inventory.ItemStack arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.isValidRepairItemStack(arg0, arg1);
     }
 
     public net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer legacyComponentSerializer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.legacyComponentSerializer();
     }
 
     public int nextEntityId() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.nextEntityId();
     }
 
     public net.kyori.adventure.text.serializer.plain.PlainComponentSerializer plainComponentSerializer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.plainComponentSerializer();
     }
 
     public net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer plainTextSerializer() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.plainTextSerializer();
     }
 
     public void reportTimings() {
@@ -122,20 +124,20 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
             org.bukkit.command.CommandSender arg1,
             org.bukkit.entity.Entity arg2,
             boolean arg3
-    ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    ) throws java.io.IOException {
+        return PaperMagicNumbers.resolveWithContext(arg0, arg1, arg2, arg3);
     }
 
     public byte[] serializeEntity(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.serializeEntity(arg0);
     }
 
     public byte[] serializeItem(org.bukkit.inventory.ItemStack arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.serializeItem(arg0);
     }
 
     public com.google.gson.JsonObject serializeItemAsJson(org.bukkit.inventory.ItemStack arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperMagicNumbers.serializeItemAsJson(arg0);
     }
 
     public void setBiomeKey(
@@ -145,6 +147,6 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
             int arg3,
             org.bukkit.NamespacedKey arg4
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperMagicNumbers.setBiomeKey(arg0, arg1, arg2, arg3, arg4);
     }
 }
