@@ -1,225 +1,256 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperLivingEntities;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.Level;
+import org.bukkit.craftbukkit.v.entity.CraftLivingEntity;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
-@Mixin(value = org.bukkit.craftbukkit.v.entity.CraftLivingEntity.class, remap = false)
+import java.util.Collection;
+import java.util.function.Consumer;
+
+@Mixin(value = CraftLivingEntity.class, remap = false)
 public abstract class Paperentity_CraftLivingEntityMixin {
 
-    public void broadcastSlotBreak(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    @Shadow
+    public abstract LivingEntity getHandle();
+
+    private CraftLivingEntity self() {
+        return (CraftLivingEntity) (Object) this;
     }
 
-    public void broadcastSlotBreak(org.bukkit.inventory.EquipmentSlot arg0, java.util.Collection arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void broadcastSlotBreak(org.bukkit.inventory.EquipmentSlot slot) {
+        PaperLivingEntities.broadcastSlotBreak(this.self(), slot);
     }
 
-    public boolean canUseEquipmentSlot(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void broadcastSlotBreak(org.bukkit.inventory.EquipmentSlot slot, Collection<org.bukkit.entity.Player> players) {
+        PaperLivingEntities.broadcastSlotBreak(this.self(), slot, players);
+    }
+
+    public boolean canUseEquipmentSlot(org.bukkit.inventory.EquipmentSlot slot) {
+        return PaperLivingEntities.canUseEquipmentSlot(this.self(), slot);
     }
 
     public void clearActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.clearActiveItem(this.self());
     }
 
     public boolean clearActivePotionEffects() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.clearActivePotionEffects(this.self());
     }
 
     public void completeUsingActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.completeUsingActiveItem(this.self());
     }
 
-    public void damageItemStack(org.bukkit.inventory.EquipmentSlot arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void damageItemStack(org.bukkit.inventory.EquipmentSlot slot, int amount) {
+        PaperLivingEntities.damageItemStack(this.self(), slot, amount);
     }
 
-    public org.bukkit.inventory.ItemStack damageItemStack(org.bukkit.inventory.ItemStack arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public org.bukkit.inventory.ItemStack damageItemStack(org.bukkit.inventory.ItemStack stack, int amount) {
+        return PaperLivingEntities.damageItemStack(this.self(), stack, amount);
     }
 
     public org.bukkit.inventory.ItemStack getActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItem(this.self());
     }
 
     public org.bukkit.inventory.EquipmentSlot getActiveItemHand() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItemHand(this.self());
     }
 
     public int getActiveItemRemainingTime() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItemRemainingTime(this.self());
     }
 
     public int getActiveItemUsedTime() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItemUsedTime(this.self());
     }
 
     public int getArrowsStuck() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getArrowsStuck(this.self());
     }
 
     public int getBeeStingerCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getBeeStingerCooldown(this.self());
     }
 
     public int getBeeStingersInBody() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getBeeStingersInBody(this.self());
     }
 
     public float getBodyYaw() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getBodyYaw(this.self());
     }
 
     public float getForwardsMovement() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getForwardsMovement(this.self());
+    }
+
+    public net.kyori.adventure.util.TriState getFrictionState() {
+        return PaperLivingEntities.getFrictionState(this.self());
     }
 
     public float getHurtDirection() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getHurtDirection(this.self());
     }
 
     public int getNextArrowRemoval() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getNextArrowRemoval(this.self());
     }
 
     public int getNextBeeStingerRemoval() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getNextBeeStingerRemoval(this.self());
     }
 
     public int getShieldBlockingDelay() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getShieldBlockingDelay(this.self());
     }
 
     public float getSidewaysMovement() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getSidewaysMovement(this.self());
     }
 
-    public org.bukkit.block.Block getTargetBlock(
-            int arg0,
-            com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1
-    ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public org.bukkit.block.Block getTargetBlock(int maxDistance, com.destroystokyo.paper.block.TargetBlockInfo.FluidMode fluidMode) {
+        return PaperLivingEntities.getTargetBlock(this.self(), maxDistance, fluidMode);
     }
 
     public org.bukkit.block.BlockFace getTargetBlockFace(
-            int arg0,
-            com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1
+        int maxDistance,
+        com.destroystokyo.paper.block.TargetBlockInfo.FluidMode fluidMode
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetBlockFace(this.self(), maxDistance, fluidMode);
     }
 
-    public org.bukkit.block.BlockFace getTargetBlockFace(int arg0, org.bukkit.FluidCollisionMode arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public org.bukkit.block.BlockFace getTargetBlockFace(int maxDistance, org.bukkit.FluidCollisionMode fluidMode) {
+        return PaperLivingEntities.getTargetBlockFace(this.self(), maxDistance, fluidMode);
     }
 
     public com.destroystokyo.paper.block.TargetBlockInfo getTargetBlockInfo(
-            int arg0,
-            com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1
+        int maxDistance,
+        com.destroystokyo.paper.block.TargetBlockInfo.FluidMode fluidMode
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetBlockInfo(this.self(), maxDistance, fluidMode);
     }
 
-    public org.bukkit.entity.Entity getTargetEntity(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public org.bukkit.entity.Entity getTargetEntity(int maxDistance, boolean ignoreBlocks) {
+        return PaperLivingEntities.getTargetEntity(this.self(), maxDistance, ignoreBlocks);
     }
 
-    public com.destroystokyo.paper.entity.TargetEntityInfo getTargetEntityInfo(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public com.destroystokyo.paper.entity.TargetEntityInfo getTargetEntityInfo(int maxDistance, boolean ignoreBlocks) {
+        return PaperLivingEntities.getTargetEntityInfo(this.self(), maxDistance, ignoreBlocks);
     }
 
     public float getUpwardsMovement() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getUpwardsMovement(this.self());
     }
 
     public boolean hasActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.hasActiveItem(this.self());
     }
 
-    public boolean hasLineOfSight(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public boolean hasLineOfSight(org.bukkit.Location location) {
+        return PaperLivingEntities.hasLineOfSight(this.self(), location);
     }
 
-    public void heal(double arg0, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void heal(double amount, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason reason) {
+        PaperLivingEntities.heal(this.self(), amount, reason);
     }
 
     public boolean isJumping() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.isJumping(this.self());
     }
 
-    public void knockback(double arg0, double arg1, double arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void knockback(double strength, double directionX, double directionZ) {
+        PaperLivingEntities.knockback(this.self(), strength, directionX, directionZ);
     }
 
-    public org.bukkit.entity.Projectile launchProjectile(
-            java.lang.Class arg0,
-            org.bukkit.util.Vector arg1,
-            java.util.function.Consumer arg2
+    public <T extends org.bukkit.entity.Projectile> T launchProjectile(
+        Class<? extends T> projectile,
+        org.bukkit.util.Vector velocity,
+        Consumer<? super T> consumer
     ) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.launchProjectile(this.self(), projectile, velocity, consumer);
     }
 
-    public void playPickupItemAnimation(org.bukkit.entity.Item arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    @Redirect(
+        method = "launchProjectile",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;addFreshEntity(Lnet/minecraft/world/entity/Entity;)Z")
+    )
+    private boolean arclight$launchConsumer(Level world, net.minecraft.world.entity.Entity launch) {
+        PaperLivingEntities.acceptLaunch(launch);
+        return world.addFreshEntity(launch);
     }
 
-    public org.bukkit.util.RayTraceResult rayTraceEntities(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void playPickupItemAnimation(org.bukkit.entity.Item item, int quantity) {
+        PaperLivingEntities.playPickupItemAnimation(this.self(), item, quantity);
     }
 
-    public void registerAttribute(org.bukkit.attribute.Attribute arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public org.bukkit.util.RayTraceResult rayTraceEntities(int maxDistance, boolean ignoreBlocks) {
+        return PaperLivingEntities.rayTraceEntities(this.self(), maxDistance, ignoreBlocks);
     }
 
-    public void setActiveItemRemainingTime(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void registerAttribute(org.bukkit.attribute.Attribute attribute) {
+        PaperLivingEntities.registerAttribute(this.self(), attribute);
     }
 
-    public void setArrowsInBody(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setActiveItemRemainingTime(int ticks) {
+        PaperLivingEntities.setActiveItemRemainingTime(this.self(), ticks);
     }
 
-    public void setArrowsStuck(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setArrowsInBody(int count, boolean fireEvent) {
+        PaperLivingEntities.setArrowsInBody(this.self(), count, fireEvent);
     }
 
-    public void setBeeStingerCooldown(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setArrowsStuck(int arrows) {
+        PaperLivingEntities.setArrowsStuck(this.self(), arrows);
     }
 
-    public void setBeeStingersInBody(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setBeeStingerCooldown(int ticks) {
+        PaperLivingEntities.setBeeStingerCooldown(this.self(), ticks);
     }
 
-    public void setBodyYaw(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setBeeStingersInBody(int count) {
+        PaperLivingEntities.setBeeStingersInBody(this.self(), count);
     }
 
-    public void setHurtDirection(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setBodyYaw(float bodyYaw) {
+        PaperLivingEntities.setBodyYaw(this.self(), bodyYaw);
     }
 
-    public void setJumping(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setFrictionState(net.kyori.adventure.util.TriState state) {
+        PaperLivingEntities.setFrictionState(this.self(), state);
     }
 
-    public void setKiller(org.bukkit.entity.Player arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setHurtDirection(float hurtDirection) {
+        PaperLivingEntities.setHurtDirection(this.self(), hurtDirection);
     }
 
-    public void setNextArrowRemoval(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setJumping(boolean jumping) {
+        PaperLivingEntities.setJumping(this.self(), jumping);
     }
 
-    public void setNextBeeStingerRemoval(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setKiller(org.bukkit.entity.Player killer) {
+        PaperLivingEntities.setKiller(this.self(), killer);
     }
 
-    public void setShieldBlockingDelay(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setNextArrowRemoval(int ticks) {
+        PaperLivingEntities.setNextArrowRemoval(this.self(), ticks);
     }
 
-    public void startUsingItem(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+    public void setNextBeeStingerRemoval(int ticks) {
+        PaperLivingEntities.setNextBeeStingerRemoval(this.self(), ticks);
+    }
+
+    public void setShieldBlockingDelay(int delay) {
+        PaperLivingEntities.setShieldBlockingDelay(this.self(), delay);
+    }
+
+    public void startUsingItem(org.bukkit.inventory.EquipmentSlot hand) {
+        PaperLivingEntities.startUsingItem(this.self(), hand);
     }
 }

@@ -84,4 +84,9 @@ public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack
         }
         return arclight$itemEntity;
     }
+
+    @Override
+    public ItemStack bridge$getHandle() {
+        return this.handle;
+    }
 }

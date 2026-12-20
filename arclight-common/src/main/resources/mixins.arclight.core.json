@@ -121,6 +121,7 @@
     "world.entity.LeashableMixin",
     "world.entity.LightningBoltMixin",
     "world.entity.LivingEntityMixin",
+    "world.entity.ai.attributes.AttributeMapMixin",
     "world.entity.MobMixin",
     "world.entity.NeutralMobMixin",
     "world.entity.PathfinderMobMixin",

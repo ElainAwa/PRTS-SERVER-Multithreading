@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
 import io.izzel.arclight.common.prts.support.PaperEntities;
+import io.izzel.arclight.common.prts.support.PaperLivingEntities;
 
 import net.minecraft.world.entity.Mob;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -24,29 +25,29 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void broadcastSlotBreak(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.broadcastSlotBreak(this, arg0);
     }
 
     @Override
     public void broadcastSlotBreak(
         org.bukkit.inventory.EquipmentSlot arg0,
         java.util.Collection<org.bukkit.entity.Player> arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.broadcastSlotBreak(this, arg0, arg1);
     }
 
     @Override
     public boolean canUseEquipmentSlot(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.canUseEquipmentSlot(this, arg0);
     }
 
     @Override
     public void clearActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.clearActiveItem(this);
     }
 
     @Override
     public boolean clearActivePotionEffects() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.clearActivePotionEffects(this);
     }
 
     @Override
@@ -56,17 +57,17 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void completeUsingActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.completeUsingActiveItem(this);
     }
 
     @Override
     public void damageItemStack(org.bukkit.inventory.EquipmentSlot arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.damageItemStack(this, arg0, arg1);
     }
 
     @Override
     public org.bukkit.inventory.ItemStack damageItemStack(org.bukkit.inventory.ItemStack arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.damageItemStack(this, arg0, arg1);
     }
 
     @Override
@@ -76,42 +77,42 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public org.bukkit.inventory.ItemStack getActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItem(this);
     }
 
     @Override
     public org.bukkit.inventory.EquipmentSlot getActiveItemHand() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItemHand(this);
     }
 
     @Override
     public int getActiveItemRemainingTime() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItemRemainingTime(this);
     }
 
     @Override
     public int getActiveItemUsedTime() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getActiveItemUsedTime(this);
     }
 
     @Override
     public int getArrowsStuck() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getArrowsStuck(this);
     }
 
     @Override
     public int getBeeStingerCooldown() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getBeeStingerCooldown(this);
     }
 
     @Override
     public int getBeeStingersInBody() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getBeeStingersInBody(this);
     }
 
     @Override
     public float getBodyYaw() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getBodyYaw(this);
     }
 
     @Override
@@ -121,7 +122,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public float getForwardsMovement() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getForwardsMovement(this);
     }
 
     @Override
@@ -131,7 +132,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public float getHurtDirection() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getHurtDirection(this);
     }
 
     @Override
@@ -141,12 +142,12 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public int getNextArrowRemoval() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getNextArrowRemoval(this);
     }
 
     @Override
     public int getNextBeeStingerRemoval() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getNextBeeStingerRemoval(this);
     }
 
     @Override
@@ -176,12 +177,12 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public int getShieldBlockingDelay() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getShieldBlockingDelay(this);
     }
 
     @Override
     public float getSidewaysMovement() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getSidewaysMovement(this);
     }
 
 
@@ -189,36 +190,36 @@ public class ArclightModMob extends CraftMob {
     public org.bukkit.block.Block getTargetBlock(
         int arg0,
         com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetBlock(this, arg0, arg1);
     }
 
     @Override
     public org.bukkit.block.BlockFace getTargetBlockFace(
         int arg0,
         com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetBlockFace(this, arg0, arg1);
     }
 
     @Override
     public org.bukkit.block.BlockFace getTargetBlockFace(int arg0, org.bukkit.FluidCollisionMode arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetBlockFace(this, arg0, arg1);
     }
 
     @Override
     public com.destroystokyo.paper.block.TargetBlockInfo getTargetBlockInfo(
         int arg0,
         com.destroystokyo.paper.block.TargetBlockInfo.FluidMode arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetBlockInfo(this, arg0, arg1);
     }
 
     @Override
     public org.bukkit.entity.Entity getTargetEntity(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetEntity(this, arg0, arg1);
     }
 
     @Override
     public com.destroystokyo.paper.entity.TargetEntityInfo getTargetEntityInfo(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getTargetEntityInfo(this, arg0, arg1);
     }
 
     @Override
@@ -228,7 +229,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public float getUpwardsMovement() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getUpwardsMovement(this);
     }
 
     @Override
@@ -253,7 +254,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public boolean hasActiveItem() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.hasActiveItem(this);
     }
 
     @Override
@@ -263,7 +264,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public boolean hasLineOfSight(org.bukkit.Location arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.hasLineOfSight(this, arg0);
     }
 
     @Override
@@ -323,7 +324,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public boolean isJumping() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.isJumping(this);
     }
 
     @Override
@@ -348,7 +349,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void knockback(double arg0, double arg1, double arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.knockback(this, arg0, arg1, arg2);
     }
 
     @Override
@@ -388,17 +389,17 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void playPickupItemAnimation(org.bukkit.entity.Item arg0, int arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.playPickupItemAnimation(this, arg0, arg1);
     }
 
     @Override
     public org.bukkit.util.RayTraceResult rayTraceEntities(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.rayTraceEntities(this, arg0, arg1);
     }
 
     @Override
     public void setActiveItemRemainingTime(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setActiveItemRemainingTime(this, arg0);
     }
 
     @Override
@@ -408,42 +409,42 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void setArrowsInBody(int arg0, boolean arg1) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setArrowsInBody(this, arg0, arg1);
     }
 
     @Override
     public void setArrowsStuck(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setArrowsStuck(this, arg0);
     }
 
     @Override
     public void setBeeStingerCooldown(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setBeeStingerCooldown(this, arg0);
     }
 
     @Override
     public void setBeeStingersInBody(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setBeeStingersInBody(this, arg0);
     }
 
     @Override
     public void setBodyYaw(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setBodyYaw(this, arg0);
     }
 
     @Override
     public void setHurtDirection(float arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setHurtDirection(this, arg0);
     }
 
     @Override
     public void setJumping(boolean arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setJumping(this, arg0);
     }
 
     @Override
     public void setKiller(org.bukkit.entity.Player arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setKiller(this, arg0);
     }
 
     @Override
@@ -453,12 +454,12 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void setNextArrowRemoval(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setNextArrowRemoval(this, arg0);
     }
 
     @Override
     public void setNextBeeStingerRemoval(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setNextBeeStingerRemoval(this, arg0);
     }
 
     @Override
@@ -473,7 +474,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void setShieldBlockingDelay(int arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setShieldBlockingDelay(this, arg0);
     }
 
     @Override
@@ -488,7 +489,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void startUsingItem(org.bukkit.inventory.EquipmentSlot arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.startUsingItem(this, arg0);
     }
 
     @Override
@@ -524,7 +525,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void registerAttribute(org.bukkit.attribute.Attribute attribute) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.registerAttribute(this, attribute);
     }
 
     @Override
@@ -539,7 +540,7 @@ public class ArclightModMob extends CraftMob {
 
     @Override
     public void heal(double amount, org.bukkit.event.entity.EntityRegainHealthEvent.RegainReason reason) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.heal(this, amount, reason);
     }
 
     @Override
@@ -547,16 +548,16 @@ public class ArclightModMob extends CraftMob {
         java.lang.Class<? extends T> arg0,
         org.bukkit.util.Vector arg1,
         java.util.function.Consumer<? super T> arg2) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.launchProjectile(this, arg0, arg1, arg2);
     }
 
     @Override
     public net.kyori.adventure.util.TriState getFrictionState() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperLivingEntities.getFrictionState(this);
     }
 
     @Override
     public void setFrictionState(net.kyori.adventure.util.TriState arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperLivingEntities.setFrictionState(this, arg0);
     }
 }
