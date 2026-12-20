@@ -1,72 +1,90 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.surface;
 
+import io.izzel.arclight.common.prts.support.PaperTeams;
+import net.minecraft.world.scores.PlayerTeam;
+import org.bukkit.craftbukkit.v.scoreboard.CraftScoreboard;
+import org.bukkit.scoreboard.Team;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 
 @Mixin(targets = "org.bukkit.craftbukkit.v.scoreboard.CraftTeam", remap = false)
 public abstract class Paperscoreboard_CraftTeamMixin {
 
+    @Shadow
+    @Final
+    private PlayerTeam team;
+
+    private Team self() {
+        return (Team) (Object) this;
+    }
+
+    private CraftScoreboard scoreboard() {
+        return (CraftScoreboard) this.self().getScoreboard();
+    }
+
     public void addEntities(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.addEntities(this.self(), arg0);
     }
 
     public void addEntity(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.addEntity(this.self(), arg0);
     }
 
     public void addEntries(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.addEntries(this.self(), arg0);
     }
 
     public net.kyori.adventure.text.format.TextColor color() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.color(this.scoreboard().getHandle(), this.team);
     }
 
     public void color(net.kyori.adventure.text.format.NamedTextColor arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.color(this.scoreboard().getHandle(), this.team, arg0);
     }
 
     public net.kyori.adventure.text.Component displayName() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.displayName(this.scoreboard().getHandle(), this.team);
     }
 
     public void displayName(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.displayName(this.scoreboard().getHandle(), this.team, arg0);
     }
 
     public boolean hasColor() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.hasColor(this.scoreboard().getHandle(), this.team);
     }
 
     public boolean hasEntity(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.hasEntity(this.self(), arg0);
     }
 
     public net.kyori.adventure.text.Component prefix() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.prefix(this.scoreboard().getHandle(), this.team);
     }
 
     public void prefix(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.prefix(this.scoreboard().getHandle(), this.team, arg0);
     }
 
     public boolean removeEntities(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.removeEntities(this.self(), arg0);
     }
 
     public boolean removeEntity(org.bukkit.entity.Entity arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.removeEntity(this.self(), arg0);
     }
 
     public boolean removeEntries(java.util.Collection arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.removeEntries(this.self(), arg0);
     }
 
     public net.kyori.adventure.text.Component suffix() {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        return PaperTeams.suffix(this.scoreboard().getHandle(), this.team);
     }
 
     public void suffix(net.kyori.adventure.text.Component arg0) {
-        throw new UnsupportedOperationException("UNSUPPORTED");
+        PaperTeams.suffix(this.scoreboard().getHandle(), this.team, arg0);
     }
 }
