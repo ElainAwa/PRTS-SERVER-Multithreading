@@ -36,11 +36,10 @@ public final class PaperPluginLoaderRuntime {
     }
 
     /**
-     * Prepares optional Paper {@code loader} libraries and {@code bootstrapper} lifecycle handlers
-     * for a Paper-only plugin archive. Returns {@code baseLibraryLoader} unchanged for Bukkit jars
-     * or Paper jars without loader/bootstrapper hooks.
+     * Resolves optional Paper {@code loader} libraries for a Paper-only plugin archive.
+     * Returns {@code baseLibraryLoader} unchanged for Bukkit jars or Paper jars without a loader hook.
      */
-    public static ClassLoader preparePaperPlugin(
+    public static ClassLoader preparePaperLibraries(
             File jarFile,
             File dataFolder,
             PluginDescriptionFile description,
@@ -56,7 +55,7 @@ public final class PaperPluginLoaderRuntime {
         } catch (Exception ex) {
             throw new InvalidPluginException("Failed reading paper-plugin.yml from " + jarFile.getName(), ex);
         }
-        if (metadata == null || !metadata.hasHooks()) {
+        if (metadata == null || metadata.loaderClass() == null) {
             return baseLibraryLoader;
         }
 
@@ -65,32 +64,53 @@ public final class PaperPluginLoaderRuntime {
         ComponentLogger logger = ComponentLogger.logger(description.getName());
         PluginProviderContext providerContext = new SimpleProviderContext(description, dataDir, logger, pluginSource);
 
-        ClassLoader effectiveLibraryLoader = baseLibraryLoader;
-        if (metadata.loaderClass() != null) {
-            List<Path> resolvedPaths = runPluginLoader(
-                metadata.loaderClass(), jarFile, providerContext, parentLoader);
-            if (!resolvedPaths.isEmpty()) {
-                URL[] urls = new URL[resolvedPaths.size()];
-                try {
-                    for (int i = 0; i < resolvedPaths.size(); i++) {
-                        urls[i] = resolvedPaths.get(i).toUri().toURL();
-                    }
-                } catch (Exception ex) {
-                    throw new InvalidPluginException(
-                        "Failed converting resolved Paper library path to URL for " + description.getName(), ex);
-                }
-                ClassLoader libParent = baseLibraryLoader != null ? baseLibraryLoader : parentLoader;
-                effectiveLibraryLoader = new URLClassLoader(urls, libParent);
+        List<Path> resolvedPaths = runPluginLoader(
+            metadata.loaderClass(), jarFile, providerContext, parentLoader);
+        if (resolvedPaths.isEmpty()) {
+            return baseLibraryLoader;
+        }
+        URL[] urls = new URL[resolvedPaths.size()];
+        try {
+            for (int i = 0; i < resolvedPaths.size(); i++) {
+                urls[i] = resolvedPaths.get(i).toUri().toURL();
             }
+        } catch (Exception ex) {
+            throw new InvalidPluginException(
+                "Failed converting resolved Paper library path to URL for " + description.getName(), ex);
         }
+        ClassLoader libParent = baseLibraryLoader != null ? baseLibraryLoader : parentLoader;
+        return new URLClassLoader(urls, libParent);
+    }
 
-        if (metadata.bootstrapperClass() != null) {
-            runPluginBootstrapper(
-                metadata.bootstrapperClass(), jarFile, description, dataDir, logger, pluginSource,
-                effectiveLibraryLoader != null ? effectiveLibraryLoader : parentLoader);
+    /**
+     * Runs an optional Paper {@code bootstrapper} inside the plugin's own {@link ClassLoader} so
+     * lifecycle callbacks and shared static state stay valid for the plugin's entire lifetime.
+     */
+    public static void runPaperBootstrapper(
+            File jarFile,
+            File dataFolder,
+            PluginDescriptionFile description,
+            ClassLoader pluginClassLoader
+    ) throws InvalidPluginException {
+        if (jarFile == null || description == null || pluginClassLoader == null) {
+            return;
         }
-
-        return effectiveLibraryLoader;
+        PaperPluginJars.PaperMetadata metadata;
+        try {
+            metadata = PaperPluginJars.readPaperMetadata(jarFile.toPath());
+        } catch (Exception ex) {
+            throw new InvalidPluginException("Failed reading paper-plugin.yml from " + jarFile.getName(), ex);
+        }
+        if (metadata == null || metadata.bootstrapperClass() == null) {
+            return;
+        }
+        runPluginBootstrapper(
+            metadata.bootstrapperClass(),
+            description,
+            dataFolder.toPath(),
+            ComponentLogger.logger(description.getName()),
+            jarFile.toPath(),
+            pluginClassLoader);
     }
 
     private static List<Path> runPluginLoader(
@@ -151,19 +171,17 @@ public final class PaperPluginLoaderRuntime {
 
     private static void runPluginBootstrapper(
             String bootstrapperClassName,
-            File jarFile,
             PluginMeta meta,
             Path dataDir,
             ComponentLogger logger,
             Path pluginSource,
-            ClassLoader parentLoader
+            ClassLoader pluginClassLoader
     ) throws InvalidPluginException {
         boolean[] open = {true};
         SimpleBootstrapContext bootstrapContext = new SimpleBootstrapContext(
             meta, dataDir, logger, pluginSource, open);
-        try (URLClassLoader tempLoader = new URLClassLoader(
-                new URL[]{jarFile.toURI().toURL()}, parentLoader)) {
-            Class<?> raw = Class.forName(bootstrapperClassName, true, tempLoader);
+        try {
+            Class<?> raw = Class.forName(bootstrapperClassName, true, pluginClassLoader);
             if (!PluginBootstrap.class.isAssignableFrom(raw)) {
                 throw new InvalidPluginException(
                     "Paper bootstrapper " + bootstrapperClassName + " does not implement PluginBootstrap");

@@ -42,11 +42,14 @@ import org.bukkit.event.block.BlockFadeEvent;
 import org.bukkit.event.block.BlockGrowEvent;
 import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.block.BlockShearEntityEvent;
 import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.NotePlayEvent;
 import org.bukkit.event.entity.*;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.player.PlayerShearEntityEvent;
 import org.bukkit.event.player.PlayerSignOpenEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.PluginManager;
@@ -349,5 +352,43 @@ public abstract class CraftEventFactoryMixin {
             }
         }
         return new InventoryCloseEvent(view, reason);
+    }
+
+    // Spigot CraftEventFactory constructs these three events with Spigot-API signatures that Paper
+    // replaced with drops/blockData overloads; redirect NEW call sites to Paper-API constructors.
+    @Redirect(
+        method = "handlePlayerShearEntityEvent",
+        at = @At(
+            value = "NEW",
+            target = "(Lorg/bukkit/entity/Player;Lorg/bukkit/entity/Entity;Lorg/bukkit/inventory/ItemStack;Lorg/bukkit/inventory/EquipmentSlot;)Lorg/bukkit/event/player/PlayerShearEntityEvent;"
+        )
+    )
+    private static PlayerShearEntityEvent prts$paperPlayerShearEntityEvent(
+        Player player, org.bukkit.entity.Entity entity, ItemStack item, EquipmentSlot hand) {
+        return new PlayerShearEntityEvent(player, entity, item, hand, List.of());
+    }
+
+    @Redirect(
+        method = "callBlockShearEntityEvent",
+        at = @At(
+            value = "NEW",
+            target = "(Lorg/bukkit/block/Block;Lorg/bukkit/entity/Entity;Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/event/block/BlockShearEntityEvent;"
+        )
+    )
+    private static BlockShearEntityEvent prts$paperBlockShearEntityEvent(
+        Block block, org.bukkit.entity.Entity entity, ItemStack tool) {
+        return new BlockShearEntityEvent(block, entity, tool, List.of());
+    }
+
+    @Redirect(
+        method = "callEntityBreakDoorEvent",
+        at = @At(
+            value = "NEW",
+            target = "(Lorg/bukkit/entity/LivingEntity;Lorg/bukkit/block/Block;)Lorg/bukkit/event/entity/EntityBreakDoorEvent;"
+        )
+    )
+    private static EntityBreakDoorEvent prts$paperEntityBreakDoorEvent(
+        org.bukkit.entity.LivingEntity entity, Block block) {
+        return new EntityBreakDoorEvent(entity, block, Material.AIR.createBlockData());
     }
 }

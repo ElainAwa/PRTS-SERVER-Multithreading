@@ -9,6 +9,7 @@ import java.io.IOException;
  */
 public record ArclightRemapConfig(boolean remap) {
     public static final ArclightRemapConfig PLUGIN = new ArclightRemapConfig(true);
+    public static final ArclightRemapConfig MOJANG_PLUGIN = new ArclightRemapConfig(false);
 
     public ArclightRemapConfig copy() {
         return new ArclightRemapConfig(remap);

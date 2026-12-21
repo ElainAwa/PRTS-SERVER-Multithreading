@@ -373,14 +373,19 @@ public class ClassLoaderRemapper extends LenientJarRemapper {
 
     private byte[] remapClassFile(ClassReader reader, final ClassRepo repo) {
         ClassNode node = new ClassNode();
-        RemappingClassAdapter mapper = new RemappingClassAdapter(node, this, repo);
-        reader.accept(mapper, 0);
         ArclightRemapConfig config;
         if (repo instanceof ClassRepoWrapper wrapper) {
             config = wrapper.config();
         } else {
-            ArclightServer.LOGGER.warn("No class remap config is provided for class {}, using PLUGIN", node.name.replace('/','.'));
+            ArclightServer.LOGGER.warn("No class remap config is provided for class {}, using PLUGIN", reader.getClassName().replace('/','.'));
             config = ArclightRemapConfig.PLUGIN;
+        }
+        // Mojang-mapped Paper plugins already target runtime Mojang NMS names and must bypass Spigot-to-Mojang remapping.
+        if (config.remap()) {
+            RemappingClassAdapter mapper = new RemappingClassAdapter(node, this, repo);
+            reader.accept(mapper, 0);
+        } else {
+            reader.accept(node, 0);
         }
 
         for (PluginTransformer transformer : ArclightRemapper.INSTANCE.getTransformerList()) {

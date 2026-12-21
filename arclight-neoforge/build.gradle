@@ -167,6 +167,25 @@ tasks.named('relocateCraftBukkit') {
                                 }
                                 return av
                             }
+                            @Override
+                            org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                                def mv = super.visitMethod(access, name, descriptor, signature, exceptions)
+                                if (mv == null || !entry.name.endsWith('/scoreboard/CraftScoreboardTranslations.class')) {
+                                    return mv
+                                }
+                                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                    @Override
+                                    void visitFieldInsn(int opcode, String owner, String fname, String fdesc) {
+                                        if ('org/bukkit/scoreboard/DisplaySlot'.equals(owner)
+                                            && fname.startsWith('SIDEBAR_')
+                                            && !fname.startsWith('SIDEBAR_TEAM_')) {
+                                            changed[0] = true
+                                            fname = 'SIDEBAR_TEAM_' + fname.substring('SIDEBAR_'.length())
+                                        }
+                                        super.visitFieldInsn(opcode, owner, fname, fdesc)
+                                    }
+                                }
+                            }
                         }, 0)
                         jos.write(changed[0] ? cw.toByteArray() : raw)
                     } else if (!entry.isDirectory()) {

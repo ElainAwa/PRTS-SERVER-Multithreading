@@ -2,14 +2,15 @@
 
 > 中文版：[README_zh.md](README_zh.md)
 
-A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit/Spigot plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low:
+A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit / Spigot / Paper plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low:
 
 - **450 dispersed active players** across Overworld, Nether, and End: **`40.08 ms`** avg / **`36.10 ms`** P50 MSPT at **`51.7%`** total CPU, zero Full GC.
-- **204-mod production save (9.0 GB, 5 active MineColonies + mega Create bases)**: **`35.37 ms`** avg / **`31.6 ms`** 10s med MSPT (**`20.00 TPS`**, **`~9.9 GB`** steady RSS, **`6.7%`** CPU) with `mod-parallel: true`, cutting **`11.5 ms/tick` (`-24.6%`)** off the `46.89 ms` mod-parallel-off baseline.
+- **204-mod production save (9.0 GB, 15 MineColonies + 5 Create mega-hubs)**: **`29.07 ms`** avg MSPT (**`20.00 TPS`**, main thread **`29.8%`** vs `95.3%` baseline, **`-35.4%`** MSPT vs `44.97 ms` single-thread baseline), and **`35.2 ms`** avg MSPT (**`20.00 TPS`**, 0 errors) with **28 Bukkit/Spigot/Paper plugins** loaded concurrently.
+- **Paper 1.21.1 plugin compatibility**: official `paper-api:1.21.1-R0.1-SNAPSHOT` surface + pure `paper-plugin.yml` (`PluginLoader` / `PluginBootstrap` / Mojang-mapped plugins), verified across 28 mainstream plugins under 20-bot interactive load and alongside the 204-mod 9.0 GB save.
 - **8,000 normal-AI entities** (10-minute soaks across 1,400–2,300+ loaded chunks): **`20.00 TPS`** with **~1.1–1.6 GB** post-GC live heap, zero Full GC.
 - **Multi-core worldgen & saves**: **`430.9 chunks/s`** pure NeoForge (`5.2×–5.7×`) and **`182.5 chunks/s`** steady on a 204-mod pack (`7.19×`), bit-identical terrain and biomes.
 
-Currently at `0.1.0-SNAPSHOT` — core parallel domains and the mod/plugin parallel compatibility layer are implemented; the project is now entering broad stability, heavy-modpack, and plugin verification.
+Currently at `0.1.0-SNAPSHOT` — core parallel domains, the mod/plugin parallel compatibility layer, and Paper 1.21.1 plugin support are implemented; the project has entered its **long-term stability verification** phase.
 
 ## Architecture
 
@@ -38,8 +39,8 @@ Modded entities, block entities, scheduled ticks, and custom AI are governed by 
 | 2026-12 | **Block Entities, Scheduled Ticks, Multi-World & Player Regions** | Done | Island-partitioned block/fluid scheduled ticks and random ticks, device-graph parallel block entities, concurrent multi-world ticking, and 32×32 parallel player-region moves/ticks |
 | 2026-12 | **Throughput Tuning & Heavy-Modpack Hardening** | Done | Lock-free primitive caches, zero-alloc worldgen/fluid hot paths, full-speed high-speed flight chunk loading, `minecraft:` command aliases, grouped `prts-config/`, and 200+ modpack stability hardening; 450-player 3-dim MSPT down to `40.08 ms` |
 | 2026-12 | **Mod & Plugin Parallel Compatibility Layer** | Done | Opt-in `mod-parallel` tiered wave runtime (`L0`/`L1`/`L1.5`/`L2`), method-level ASM safety prover, per-class circuit breakers, adaptive footprints, declarative network rules (Create/AE2/MineColonies/Mekanism/RS/FunctionalStorage), per-section hard-collision index, and vanilla/mod concurrency hardening (`Ingredient`, `CapabilityListenerHolder`, Alternate Current); 9.0 GB 204-mod save down from `46.89 ms` to `35.37 ms` |
-| Current | **Broad Stability Verification & Default-On Qualification** | In Progress | Long-duration multi-dimension soaks, diverse production modpack/plugin regression testing, and qualifying verified domains for default-on promotion |
-| In Progress | **Modular Paper API 1.21.1 Compatibility** | In Progress | Transitioning from temporary Spigot-patched shims to an official `paper-api:1.21.1-R0.1-SNAPSHOT` base under an isolated, kernel-decoupled compatibility module |
+| 2026-12 | **Paper API 1.21.1 & Plugin Compatibility** | Done | Switched to official `paper-api:1.21.1-R0.1-SNAPSHOT`, added pure `paper-plugin.yml` `PluginLoader` / `PluginBootstrap` / Mojang-mapped plugin support, bridged CraftBukkit ABI differences, and verified 28 mainstream plugins (LuckPerms, EssentialsX, WorldEdit, WorldGuard, CoreProtect, TAB, HuskHomes, GriefPrevention, AuraSkills, DecentHolograms, MiniPlaceholders, FancyHolograms, FancyNpcs, ViaVersion, packetevents, SkinsRestorer, etc.) under 20-bot interactive load and on the 204-mod 9.0 GB save |
+| Current | **Long-Term Verification & Stability Hardening** | In Progress | Extended production server soaks, real-world modpack/plugin edge-case regression testing, and qualifying verified domains for default-on promotion |
 | Optional | **C++20 Native Acceleration & Multi-Instance Logical Server** | Optional | Optional native hot-path offload and multi-instance scaling toward 1,000+ players |
 
 ## Benchmarks
@@ -59,14 +60,15 @@ Measured on an **i9-14900KF (32 logical threads)**, **real Overworld / Nether / 
 - **Worker Scaling (same build, 3 dimensions, G1GC)**: `4w = 75.00 ms` → `8w = 51.97 ms` (`1.44×`) → `16w = 43.07 ms` (`1.74×`) → **`24w = 40.08 ms`** (**`1.87×`**, pre-generated world reference `39.53 ms` avg / `35.37 ms` P50).
 - **Compatibility Verification**: Live-verified cobblestone generators, pistons, hopper-furnace item conservation, `/reload` recovery, heavy-modpack stability, and zero Mixin injection errors under `-Dmixin.debug.countInjections=true` (both default-off and parallel-on).
 
-### Heavy Modpack Production Save · Mod/Plugin Parallel Compatibility (Generational ZGC)
+### Heavy Modpack Production Save · Mod & Plugin Joint Verification (Generational ZGC)
 
-Real **9.0 GB, 204-mod** production archive with 5 active MineColonies colonies and multiple mega Create bases force-loaded simultaneously (`-Xms4G -Xmx12G -XX:SoftMaxHeapSize=8G -XX:+UseZGC -XX:+ZGenerational`):
+Real **9.0 GB, 204-mod** production archive with all **15 MineColonies colonies and 5 mega Create industrial hubs** force-loaded simultaneously (`-XX:+UseZGC -XX:+ZGenerational`):
 
-| Configuration | Steady MSPT Avg | Spark 10s / 1m Med | Steady TPS | Steady RSS & CPU | Crashes |
+| Configuration | Steady MSPT Avg | Steady TPS | Main Thread CPU | PRTS Workers CPU | Crashes / Errors |
 |---|---|---|---|---|---|
-| PRTS (`mod-parallel: false`) | `46.89 ms` | `—` / `42.8 ms` | **20.00** | — | 0 |
-| **PRTS (`mod-parallel: true`)** | **`35.37 ms`** | **`31.6 ms` / `33.4 ms`** | **20.00** | **`~9.9 GB` · `6.7%`** | **0** |
+| Single-Thread Baseline (`enabled: false`) | `44.97 ms` | 20.00 | `95.3%` | — | 0 / 0 |
+| **PRTS Full Parallel** (`mod-parallel: true`) | **`29.07 ms`** (`-35.4%`) | **20.00** | **`29.8%`** (`-68.7%`) | Active (24w) | **0 / 0** |
+| **PRTS Full Parallel + 28 Plugins** | **`35.2 ms`** | **20.00** | **`37.1%–38.2%`** | **`100%–109%`** (24w) | **0 / 0** |
 
 ### Full Entity Domain · 10-Minute Soaks & Explosion Acceleration
 
@@ -128,9 +130,9 @@ Start the server:
 java -Xms2G -Xmx6G -jar PRTS-neoforge-1.21.1-*.jar nogui
 ```
 
-- Put Bukkit / Spigot plugins in `plugins/`
+- Put Bukkit / Spigot / Paper plugins (`plugin.yml` or pure `paper-plugin.yml`) in `plugins/`
 - Put NeoForge mods in `mods/`
-- Configuration files live in `prts-config/` (`fixes.yml`, `modsupport.yml`, `kernel.yml`, and optional `mod-topology.yml` for custom mod network rules); all parallel switches in `kernel.yml` (`enabled`, `entity-parallel`, `chunk-parallel`, `mod-parallel`) default to `false` until opted in.
+- Configuration files live in `prts-config/` (`fixes.yml`, `modsupport.yml`, `kernel.yml`, and optional `mod-topology.yml` for custom mod network rules); all parallel switches in `kernel.yml` (`enabled`, `entity-parallel`, `chunk-parallel`, `mod-parallel`) default to `false` until opted in. Use `/prts status`, `/prts kernel`, and `/prts reload` for live thread/core monitoring and config reload.
 - For heavy modpacks (200+ mods), **Generational ZGC** (`-XX:+UseZGC -XX:+ZGenerational -XX:SoftMaxHeapSize=...`) is recommended to keep pause times low and steady RSS compact.
 
 ## Links & License

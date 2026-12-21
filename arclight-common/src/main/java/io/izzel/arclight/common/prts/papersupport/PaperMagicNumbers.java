@@ -294,6 +294,20 @@ public final class PaperMagicNumbers {
         return ((CraftServer) Bukkit.getServer()).getServer();
     }
 
+    public static com.destroystokyo.paper.util.VersionFetcher getVersionFetcher() {
+        return new com.destroystokyo.paper.util.VersionFetcher() {
+            @Override
+            public long getCacheTime() {
+                return -1L;
+            }
+
+            @Override
+            public Component getVersionMessage(String serverVersion) {
+                return Component.text("Running PRTS Server (" + serverVersion + ")");
+            }
+        };
+    }
+
     private static CompoundTag convert(CompoundTag compound, com.mojang.datafixers.DSL.TypeReference type) {
         int dataVersion = compound.getInt("DataVersion");
         int current = CraftMagicNumbers.INSTANCE.getDataVersion();

@@ -83,6 +83,10 @@ public abstract class Paperutil_CraftMagicNumbersMixin {
         throw new UnsupportedOperationException("UNSUPPORTED");
     }
 
+    public com.destroystokyo.paper.util.VersionFetcher getVersionFetcher() {
+        return PaperMagicNumbers.getVersionFetcher();
+    }
+
     public net.kyori.adventure.text.serializer.gson.GsonComponentSerializer gsonComponentSerializer() {
         return PaperMagicNumbers.gsonComponentSerializer();
     }

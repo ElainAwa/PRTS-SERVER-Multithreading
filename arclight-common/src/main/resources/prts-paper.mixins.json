@@ -158,6 +158,7 @@
     "surface.entity.Paperentity_CraftWitchMixin",
     "surface.entity.Paperentity_CraftWitherMixin",
     "surface.entity.Paperentity_CraftZombieMixin",
+    "surface.misc.PaperBaseTagMixin",
     "surface.misc.PaperGameEventMixin",
     "surface.world.Papergenerator_CraftLimitedRegionMixin",
     "surface.world.Papergenerator_CraftWorldInfoMixin",

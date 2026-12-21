@@ -1,12 +1,19 @@
 package io.izzel.arclight.common.mixin.bukkit;
 
+import com.google.common.base.Preconditions;
 import io.izzel.arclight.common.bridge.bukkit.CraftItemStackBridge;
 import io.izzel.arclight.common.bridge.core.world.item.ItemStackBridge;
+import io.papermc.paper.persistence.PersistentDataContainerView;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import org.bukkit.Material;
+import org.bukkit.craftbukkit.v.entity.CraftLivingEntity;
 import org.bukkit.craftbukkit.v.inventory.CraftItemStack;
 import org.bukkit.craftbukkit.v.inventory.CraftItemType;
+import org.bukkit.craftbukkit.v.persistence.CraftPersistentDataContainer;
+import org.bukkit.craftbukkit.v.persistence.CraftPersistentDataTypeRegistry;
+import org.bukkit.entity.LivingEntity;
+import org.bukkit.inventory.meta.ItemMeta;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
@@ -67,6 +74,57 @@ public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack
     // Paper ItemStack.isEmpty reads craftDelegate, which CraftItemStack does not set.
     public boolean isEmpty() {
         return this.handle == null || this.handle.isEmpty();
+    }
+
+    @Unique
+    private static final CraftPersistentDataTypeRegistry PRTS_EMPTY_PDC_REGISTRY = new CraftPersistentDataTypeRegistry();
+
+    // Paper ItemStack delegates equals/hashCode/withType/getMaxItemUseDuration/getPersistentDataContainer
+    // to craftDelegate, which CraftItemStack leaves null; implement them directly on CraftItemStack.
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) {
+            return true;
+        }
+        if (!(obj instanceof org.bukkit.inventory.ItemStack stack)) {
+            return false;
+        }
+        return this.getAmount() == stack.getAmount() && this.isSimilar(stack);
+    }
+
+    @Override
+    public int hashCode() {
+        int hash = 1;
+        hash = hash * 31 + this.getType().hashCode();
+        hash = hash * 31 + this.getAmount();
+        hash = hash * 31 + (this.getDurability() & 0xffff);
+        hash = hash * 31 + (this.hasItemMeta() ? this.getItemMeta().hashCode() : 0);
+        return hash;
+    }
+
+    @Override
+    public org.bukkit.inventory.ItemStack withType(Material type) {
+        Preconditions.checkArgument(type != null, "type cannot be null");
+        Preconditions.checkArgument(type.isItem(), "type must be an item");
+        CraftItemStack copy = this.clone();
+        copy.setType(type);
+        return copy;
+    }
+
+    @Override
+    public int getMaxItemUseDuration(LivingEntity entity) {
+        if (this.handle == null || this.handle.isEmpty()) {
+            return 0;
+        }
+        net.minecraft.world.entity.LivingEntity nms = entity instanceof CraftLivingEntity craftLiving
+            ? craftLiving.getHandle() : null;
+        return this.handle.getUseDuration(nms);
+    }
+
+    @Override
+    public PersistentDataContainerView getPersistentDataContainer() {
+        ItemMeta meta = this.getItemMeta();
+        return meta != null ? meta.getPersistentDataContainer() : new CraftPersistentDataContainer(PRTS_EMPTY_PDC_REGISTRY);
     }
 
     @Unique

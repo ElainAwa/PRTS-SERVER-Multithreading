@@ -64,6 +64,8 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
     abstract void initialize(@NotNull JavaPlugin javaPlugin);
 
     private ClassLoaderRemapper remapper;
+    @Unique
+    private ArclightRemapConfig prts$remapConfig = ArclightRemapConfig.PLUGIN;
 
     @ShadowConstructor.Super
     public void arclight$constructor$super(String name, URL[] urls, ClassLoader parent) {
@@ -82,6 +84,7 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
         this.file = file;
         this.jar = new JarFile(file);
         this.manifest = this.jar.getManifest();
+        this.prts$remapConfig = prts$detectRemapConfig(this.jar, this.manifest);
         this.url = file.toURI().toURL();
         this.libraryLoader = libraryLoader;
         // Paper init copies this logger onto the plugin. Leaving it null makes getLogger() return null.
@@ -132,6 +135,25 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
 
     @Override
     public ArclightRemapConfig getRemapConfig() {
+        return prts$remapConfig != null ? prts$remapConfig : ArclightRemapConfig.PLUGIN;
+    }
+
+    @Unique
+    private static ArclightRemapConfig prts$detectRemapConfig(JarFile jar, Manifest manifest) {
+        // Paper 1.20.5+ plugins built with Mojang mappings carry paperweight-mappings-namespace=mojang,
+        // and paper-plugin.yml-only archives default to Mojang mappings unless explicitly marked spigot.
+        String ns = manifest != null ? manifest.getMainAttributes().getValue("paperweight-mappings-namespace") : null;
+        if (ns != null) {
+            if ("mojang".equalsIgnoreCase(ns.trim()) || "mojang+yarn".equalsIgnoreCase(ns.trim())) {
+                return ArclightRemapConfig.MOJANG_PLUGIN;
+            }
+            if ("spigot".equalsIgnoreCase(ns.trim())) {
+                return ArclightRemapConfig.PLUGIN;
+            }
+        }
+        if (jar != null && jar.getJarEntry("paper-plugin.yml") != null && jar.getJarEntry("plugin.yml") == null) {
+            return ArclightRemapConfig.MOJANG_PLUGIN;
+        }
         return ArclightRemapConfig.PLUGIN;
     }
 
@@ -298,7 +320,7 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
                     throw new ClassNotFoundException(name, e);
                 }
 
-                Product2<byte[], CodeSource> classBytes = this.getRemapper().remapClass(name, byteSource, connection, ArclightRemapConfig.PLUGIN);
+                Product2<byte[], CodeSource> classBytes = this.getRemapper().remapClass(name, byteSource, connection, this.getRemapConfig());
 
                 int dot = name.lastIndexOf('.');
                 if (dot != -1) {
