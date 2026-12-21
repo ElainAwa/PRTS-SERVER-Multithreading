@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.spongepowered.asm.mixin.Mixin;
@@ -10,8 +13,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Defers velocity pushes and removals directed at foreign-component entities during a worker wave
- * so concurrent section/tracker updates never race and apply in frozen seat order at settlement. */
+/** Defers velocity pushes and routes entity removals during parallel entity or mod waves so
+ * section unregistration and chunk-map tracker teardown always run on the host thread. */
 @Mixin(Entity.class)
 public abstract class PrtsOwnerEntityPushMixin {
 
@@ -31,11 +34,33 @@ public abstract class PrtsOwnerEntityPushMixin {
     @Inject(method = "setRemoved(Lnet/minecraft/world/entity/Entity$RemovalReason;)V",
         at = @At("HEAD"), cancellable = true)
     private void prts$deferForeignRemoval(Entity.RemovalReason reason, CallbackInfo ci) {
-        if (!OwnerWorkerSideEffects.active() || this.levelCallback == EntityInLevelCallback.NULL) {
+        if (this.levelCallback == EntityInLevelCallback.NULL) {
             return;
         }
         Entity self = (Entity) (Object) this;
+        if (ModWaveScope.active() && OwnerHostEventDispatch.active() && self.level() instanceof ServerLevel) {
+            OwnerHostEventDispatch.callOnHost(() -> {
+                if (!self.isRemoved()) {
+                    this.setRemoved(reason);
+                }
+                return null;
+            });
+            ci.cancel();
+            return;
+        }
+        if (!OwnerWorkerSideEffects.active()) {
+            return;
+        }
         if (OwnerWorkerSideEffects.inSameComponent(self)) {
+            if (OwnerHostEventDispatch.active() && self.level() instanceof ServerLevel) {
+                OwnerHostEventDispatch.callOnHost(() -> {
+                    if (!self.isRemoved()) {
+                        this.setRemoved(reason);
+                    }
+                    return null;
+                });
+                ci.cancel();
+            }
             return;
         }
         if (OwnerWorkerSideEffects.deferBroadcast(() -> {

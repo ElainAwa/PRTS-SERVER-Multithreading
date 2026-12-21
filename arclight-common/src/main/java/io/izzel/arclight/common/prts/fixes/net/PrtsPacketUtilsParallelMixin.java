@@ -36,7 +36,6 @@ public abstract class PrtsPacketUtilsParallelMixin {
             return;
         }
         if (packet instanceof ServerboundSwingPacket
-            || packet instanceof ServerboundPlayerActionPacket
             || packet instanceof ServerboundKeepAlivePacket
             || packet instanceof ServerboundPongPacket
             || packet instanceof ServerboundPlayerInputPacket

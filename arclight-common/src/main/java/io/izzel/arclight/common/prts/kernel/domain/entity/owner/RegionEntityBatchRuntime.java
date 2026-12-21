@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
+import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
@@ -71,7 +72,9 @@ public final class RegionEntityBatchRuntime {
         final boolean activationCheck;
         final Predicate<Entity> shouldDiscard;
         final Entity[] parallelArr;
+        final boolean[] inactiveTickFlags;
         final int parallelCount;
+        final int activeParallelCount;
         final int inactiveParallelCount;
         final OwnerWorkerSideEffects[] sideEffects;
         final AtomicLongArray fxBits;
@@ -86,7 +89,8 @@ public final class RegionEntityBatchRuntime {
             preparedPlayerWave;
 
         PreparedWave(ServerLevel level, int serverTick, boolean activationCheck,
-                     Predicate<Entity> shouldDiscard, Entity[] parallelArr, int parallelCount,
+                     Predicate<Entity> shouldDiscard, Entity[] parallelArr,
+                     boolean[] inactiveTickFlags, int parallelCount, int activeParallelCount,
                      int inactiveParallelCount,
                      OwnerWorkerSideEffects[] sideEffects, AtomicLongArray fxBits,
                      AtomicBoolean anyPortal, AtomicBoolean anyFailure, Throwable[] failures,
@@ -98,7 +102,9 @@ public final class RegionEntityBatchRuntime {
             this.activationCheck = activationCheck;
             this.shouldDiscard = shouldDiscard;
             this.parallelArr = parallelArr;
+            this.inactiveTickFlags = inactiveTickFlags;
             this.parallelCount = parallelCount;
+            this.activeParallelCount = activeParallelCount;
             this.inactiveParallelCount = inactiveParallelCount;
             this.sideEffects = sideEffects;
             this.fxBits = fxBits;
@@ -260,9 +266,12 @@ public final class RegionEntityBatchRuntime {
         }
 
         boolean segmentsAdmitted = ServerThreadOwnerPhase.areRegionBatchSegmentsAdmitted();
+        boolean tickInactiveVillagers = ((Object) level instanceof WorldBridge wb)
+            && wb.bridge$spigotConfig() != null && wb.bridge$spigotConfig().tickInactiveVillagers;
 
         // 0 = skip / handled inline inactive, 1 = parallel eligible, 2 = serial on Server thread,
-        // 3 = parallel eligible + reset Mob.noActionTime=0 on worker (fast checkDespawn)
+        // 3 = parallel eligible + reset Mob.noActionTime=0 on worker (fast checkDespawn),
+        // 4 = inactive Villager brain tick dispatched onto the parallel worker wave
         byte[] decision = new byte[total];
         int maxSlots = Math.min(24, pool.count());
         int[] parallelCounts = new int[maxSlots];
@@ -343,6 +352,10 @@ public final class RegionEntityBatchRuntime {
                                 .bridge$inactiveTick();
                         }
                         iCnt++;
+                    } else if (tickInactiveVillagers && e.getClass() == Villager.class
+                        && ((Villager) e).isEffectiveAi()) {
+                        decision[i] = 4;
+                        pCnt++;
                     } else {
                         decision[i] = 2;
                         sCnt++;
@@ -368,8 +381,10 @@ public final class RegionEntityBatchRuntime {
 
         Entity[] parallelArr = new Entity[parallelTotal];
         boolean[] resetNoAction = fastParallelDespawn ? new boolean[parallelTotal] : null;
+        boolean[] inactiveTickFlags = null;
         Entity[] serialArr = new Entity[serialTotal];
         int pOut = 0;
+        int activeParallelOut = 0;
         int sOut = 0;
         for (int i = 0; i < total; i++) {
             byte d = decision[i];
@@ -400,6 +415,20 @@ public final class RegionEntityBatchRuntime {
                     resetNoAction[pOut] = true;
                 }
                 parallelArr[pOut++] = e;
+                activeParallelOut++;
+            } else if (d == 4) {
+                Entity e = snapshot[i];
+                if (!fastParallelDespawn) {
+                    e.checkDespawn();
+                    if (e.isRemoved()) {
+                        continue;
+                    }
+                }
+                if (inactiveTickFlags == null) {
+                    inactiveTickFlags = new boolean[parallelTotal];
+                }
+                inactiveTickFlags[pOut] = true;
+                parallelArr[pOut++] = e;
             } else if (d == 2) {
                 serialArr[sOut++] = snapshot[i];
             }
@@ -416,8 +445,8 @@ public final class RegionEntityBatchRuntime {
             anyPortal = new AtomicBoolean();
             anyFailure = new AtomicBoolean();
             failures = new Throwable[pOut];
-            executeParallelWave(level, parallelArr, resetNoAction, pOut, pool, onHostThread,
-                !soloPre, sideEffects, fxBits, anyPortal, anyFailure, failures);
+            executeParallelWave(level, parallelArr, resetNoAction, inactiveTickFlags, pOut, pool,
+                onHostThread, !soloPre, sideEffects, fxBits, anyPortal, anyFailure, failures);
         }
         io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.PreparedPlayerWave
             preparedPlayerWave = null;
@@ -457,7 +486,7 @@ public final class RegionEntityBatchRuntime {
             }
         }
         return new PreparedWave(level, serverTick, activationCheck, shouldDiscard,
-            parallelArr, pOut, inactiveParallelTotal,
+            parallelArr, inactiveTickFlags, pOut, activeParallelOut, inactiveParallelTotal,
             sideEffects, fxBits, anyPortal, anyFailure, failures, serialArr, sOut,
             soloPre, soloPost, preparedPlayerWave);
     }
@@ -515,10 +544,13 @@ public final class RegionEntityBatchRuntime {
                 }
             }
             if (wave.soloPost) {
-                ServerThreadOwnerPhase.recordRegionBatchPostCount(pOut);
+                if (wave.activeParallelCount > 0) {
+                    ServerThreadOwnerPhase.recordRegionBatchPostCount(wave.activeParallelCount);
+                }
             } else {
+                boolean[] inactiveFlags = wave.inactiveTickFlags;
                 for (int i = 0; i < pOut; i++) {
-                    if (wave.failures[i] == null) {
+                    if (wave.failures[i] == null && (inactiveFlags == null || !inactiveFlags[i])) {
                         Entity e = wave.parallelArr[i];
                         if (!e.isRemoved()) {
                             ServerThreadOwnerPhase.dispatchRegionBatchPost(e);
@@ -555,7 +587,11 @@ public final class RegionEntityBatchRuntime {
         } else if (sOut > 0) {
             List<net.minecraft.server.level.ServerPlayer> parallelPlayers = null;
             List<Entity> serialOthers = null;
-            if (sOut >= 8) {
+            if (sOut >= 8
+                && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                    .hasNeoForgePlayerTickPreListeners()
+                && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                    .hasNeoForgePlayerTickPostListeners()) {
                 boolean foodListeners = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
                     .hasFoodOrRegainListeners();
                 for (int i = 0; i < sOut; i++) {
@@ -883,7 +919,8 @@ public final class RegionEntityBatchRuntime {
     }
 
     private static void executeParallelWave(ServerLevel level, Entity[] entities,
-                                            boolean[] resetNoAction, int count, WorkerPool pool,
+                                            boolean[] resetNoAction, boolean[] inactiveTickFlags,
+                                            int count, WorkerPool pool,
                                             boolean onHostThread, boolean preAlreadyRan,
                                             OwnerWorkerSideEffects[] sideEffects,
                                             AtomicLongArray fxBits, AtomicBoolean anyPortal,
@@ -1035,9 +1072,9 @@ public final class RegionEntityBatchRuntime {
                     int doneLocal = 0;
                     for (int p = start; p < end; p++) {
                         doneLocal += runActorChain(level, worldId, pool, entities, resetNoAction,
-                            preAlreadyRan, readyBuf[p], partition, compIds, compFailed, succHead,
-                            succNext, succTarget, pendingDeps, sideEffects, fxBits, anyPortal,
-                            anyFailure, failures, remaining, waveDone);
+                            inactiveTickFlags, preAlreadyRan, readyBuf[p], partition, compIds,
+                            compFailed, succHead, succNext, succTarget, pendingDeps, sideEffects,
+                            fxBits, anyPortal, anyFailure, failures, remaining, waveDone);
                     }
                     if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
                         waveDone.complete(null);
@@ -1070,14 +1107,22 @@ public final class RegionEntityBatchRuntime {
             for (int i = 0; i < count; i++) {
                 Entity e = entities[i];
                 if (!e.isRemoved()) {
-                    if (!preAlreadyRan) {
-                        if (resetNoAction != null && resetNoAction[i] && e instanceof Mob mob) {
-                            mob.setNoActionTime(0);
-                        }
-                        e.setOldPosAndRot();
+                    if (inactiveTickFlags != null && inactiveTickFlags[i]) {
                         e.tickCount++;
+                        if (((EntityBridge) e).bridge$forge$canUpdate()) {
+                            ((io.izzel.arclight.common.bridge.optimization.EntityBridge_ActivationRange) e)
+                                .bridge$inactiveTick();
+                        }
+                    } else {
+                        if (!preAlreadyRan) {
+                            if (resetNoAction != null && resetNoAction[i] && e instanceof Mob mob) {
+                                mob.setNoActionTime(0);
+                            }
+                            e.setOldPosAndRot();
+                            e.tickCount++;
+                        }
+                        e.tick();
                     }
-                    e.tick();
                 }
             }
             return;
@@ -1124,6 +1169,7 @@ public final class RegionEntityBatchRuntime {
 
     private static int runActorChain(ServerLevel level, String worldId, WorkerPool pool,
                                      Entity[] entities, boolean[] resetNoAction,
+                                     boolean[] inactiveTickFlags,
                                      boolean preAlreadyRan, int seatIdx,
                                      NativeWritePartitioner.Partition partition, int[] compIds,
                                      AtomicBoolean[] compFailed, int[] succHead, int[] succNext,
@@ -1142,14 +1188,22 @@ public final class RegionEntityBatchRuntime {
                 OwnerWorkerSideEffects priorFx = OwnerWorkerSideEffects.bind(
                     entity, partition.memberIdsFor(cur));
                 try {
-                    if (!preAlreadyRan) {
-                        if (resetNoAction != null && resetNoAction[cur] && entity instanceof Mob mob) {
-                            mob.setNoActionTime(0);
-                        }
-                        entity.setOldPosAndRot();
+                    if (inactiveTickFlags != null && inactiveTickFlags[cur]) {
                         entity.tickCount++;
+                        if (((EntityBridge) entity).bridge$forge$canUpdate()) {
+                            ((io.izzel.arclight.common.bridge.optimization.EntityBridge_ActivationRange) entity)
+                                .bridge$inactiveTick();
+                        }
+                    } else {
+                        if (!preAlreadyRan) {
+                            if (resetNoAction != null && resetNoAction[cur] && entity instanceof Mob mob) {
+                                mob.setNoActionTime(0);
+                            }
+                            entity.setOldPosAndRot();
+                            entity.tickCount++;
+                        }
+                        entity.tick();
                     }
-                    entity.tick();
                 } catch (Throwable thrown) {
                     failures[cur] = thrown;
                     anyFailure.set(true);
@@ -1201,10 +1255,10 @@ public final class RegionEntityBatchRuntime {
                             }
                             try {
                                 int done = runActorChain(level, worldId, pool, entities,
-                                    resetNoAction, preAlreadyRan, forked, partition, compIds,
-                                    compFailed, succHead, succNext, succTarget, pendingDeps,
-                                    sideEffects, fxBits, anyPortal, anyFailure, failures, remaining,
-                                    waveDone);
+                                    resetNoAction, inactiveTickFlags, preAlreadyRan, forked,
+                                    partition, compIds, compFailed, succHead, succNext, succTarget,
+                                    pendingDeps, sideEffects, fxBits, anyPortal, anyFailure,
+                                    failures, remaining, waveDone);
                                 if (done > 0 && remaining.addAndGet(-done) == 0) {
                                     waveDone.complete(null);
                                 }
@@ -1223,8 +1277,8 @@ public final class RegionEntityBatchRuntime {
                         }, NO_CANCEL);
                         if (fh == null) {
                             completed += runActorChain(level, worldId, pool, entities,
-                                resetNoAction, preAlreadyRan, forked, partition, compIds,
-                                compFailed, succHead, succNext, succTarget, pendingDeps,
+                                resetNoAction, inactiveTickFlags, preAlreadyRan, forked, partition,
+                                compIds, compFailed, succHead, succNext, succTarget, pendingDeps,
                                 sideEffects, fxBits, anyPortal, anyFailure, failures, remaining,
                                 waveDone);
                         }

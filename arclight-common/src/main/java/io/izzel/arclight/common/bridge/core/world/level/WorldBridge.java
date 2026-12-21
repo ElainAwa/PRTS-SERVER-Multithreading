@@ -68,6 +68,10 @@ public interface WorldBridge extends IWorldWriterBridge, LevelAccessorBridge, In
         return false;
     }
 
+    default boolean bridge$forge$captureBlockSnapshots() {
+        return false;
+    }
+
     Map<BlockPos, CapturedBlockState> bridge$getCapturedBlockState();
 
     Map<BlockPos, BlockEntity> bridge$getCapturedBlockEntity();

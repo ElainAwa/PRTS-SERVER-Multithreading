@@ -207,6 +207,11 @@ public final class PlayerRegionParallelRuntime {
         if (flushingMoves || isWorkerActive() || !KernelSettings.entityParallel()) {
             return false;
         }
+        if ((hasNeoForgePlayerTickPreListeners() || hasNeoForgePlayerTickPostListeners())
+            && handler != null && handler.player != null
+            && handler.player.serverLevel().getServer().getPlayerCount() < 16) {
+            return false;
+        }
         WorkerPool pool = SharedRuntime.shared().pool();
         if (pool == null || !pool.accepting() || pool.count() < 2) {
             return false;

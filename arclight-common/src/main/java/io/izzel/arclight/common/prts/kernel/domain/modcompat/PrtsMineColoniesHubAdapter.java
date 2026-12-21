@@ -29,11 +29,14 @@ public final class PrtsMineColoniesHubAdapter {
     private PrtsMineColoniesHubAdapter() {
     }
 
+    public static final String HUB_PARALLEL_PROPERTY = "arclight.prts.minecoloniesHubParallel";
+
     /** Attempts to dispatch all colonies in the event's world through {@link ModTopologyWaveRuntime}.
-     * Returns true when this adapter ran the colonies (so the caller skips its serial loop), or
-     * false to fall through cleanly to MineColonies' original loop. */
+     * Colony.onWorldTick mutates PoiManager and discards/respawns citizens off-thread, so host
+     * execution is the default while citizens and buildings run in parallel via ModTopologyWaveRuntime. */
     public static boolean tryDispatchColonies(Object colonyManager, Object event) {
-        if (!KernelSettings.modParallel() || colonyManager == null || event == null) {
+        if (!Boolean.getBoolean(HUB_PARALLEL_PROPERTY)
+            || !KernelSettings.modParallel() || colonyManager == null || event == null) {
             return false;
         }
         ModDomain.Tier tier = ModCircuitBreaker.effectiveTier(

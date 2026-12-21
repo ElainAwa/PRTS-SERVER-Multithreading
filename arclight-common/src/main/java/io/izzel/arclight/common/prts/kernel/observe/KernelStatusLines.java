@@ -2,6 +2,8 @@
 package io.izzel.arclight.common.prts.kernel.observe;
 
 import io.izzel.arclight.common.mod.server.ArclightServer;
+import io.izzel.arclight.common.prts.PrtsSwitches;
+import io.izzel.arclight.common.prts.config.PrtsConfigManager;
 import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.support.PrtsSeams;
@@ -10,6 +12,7 @@ import net.minecraft.server.MinecraftServer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /** High-level operator summary lines for {@code /prts status}, {@code /prts reload}, and {@code /prts kernel}. */
 public final class KernelStatusLines {
@@ -19,14 +22,21 @@ public final class KernelStatusLines {
     private KernelStatusLines() {
     }
 
-    /** Renders the full executive status summary including engine state, TPS/memory, and CPU/thread usage. */
+    /** Renders live server health and CPU/thread/core telemetry for {@code /prts status}. */
     public static List<String> status(KernelModule module) {
         List<String> lines = new ArrayList<>(12);
-        lines.add(engineLine(module));
         lines.add(healthLine());
         lines.addAll(RuntimeResourceMonitor.formatLines(RuntimeResourceMonitor.snapshot()));
+        return lines;
+    }
+
+    /** Renders kernel engine, mod-patch, diagnostics, and hook state for {@code /prts kernel}. */
+    public static List<String> kernelSummary(KernelModule module) {
+        List<String> lines = new ArrayList<>(6);
+        lines.add(engineLine(module));
+        lines.add(modPatchesLine());
         lines.add(diagnosticsLine(module));
-        appendSeamWarning(lines);
+        lines.add(hooksLine());
         return lines;
     }
 
@@ -90,6 +100,35 @@ public final class KernelStatusLines {
             return TAG + "§7Diagnostics: §eProfiling active §7(ticks=" + module.tickIndex() + ")";
         }
         return TAG + "§7Diagnostics: §aSilent §7(low-overhead production mode)";
+    }
+
+    private static String modPatchesLine() {
+        if (!PrtsSwitches.enabled(PrtsConfigManager.MODSUPPORT)) {
+            return TAG + "§7Mod Patches: §eDisabled";
+        }
+        Map<String, Boolean> features = PrtsConfigManager.features(PrtsConfigManager.MODSUPPORT);
+        int enabled = 0;
+        for (Boolean value : features.values()) {
+            if (Boolean.TRUE.equals(value)) {
+                enabled++;
+            }
+        }
+        return TAG + "§7Mod Patches: §aActive §7(§f" + enabled + "§7/" + features.size() + " guards enabled)";
+    }
+
+    private static String hooksLine() {
+        List<PrtsSeams.SeamState> states = PrtsSeams.states(KernelSettings::categoryEnabled);
+        int unreachable = 0;
+        for (PrtsSeams.SeamState seam : states) {
+            if (!seam.reachable()) {
+                unreachable++;
+            }
+        }
+        if (unreachable == 0) {
+            return TAG + "§7Hooks: §aAll reachable §7(" + states.size() + "/" + states.size() + ")";
+        }
+        return TAG + "§7Hooks: §c" + unreachable + " unreachable §7(" + (states.size() - unreachable)
+            + "/" + states.size() + " ok)";
     }
 
     private static void appendSeamWarning(List<String> lines) {

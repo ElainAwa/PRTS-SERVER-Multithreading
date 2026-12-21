@@ -38,15 +38,23 @@ public abstract class PrtsEntityWaitSiteMixin {
             original.call(x, y, z);
             return;
         }
+        Entity self = (Entity) (Object) this;
         if (io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active()
             && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.active()) {
+            BlockPos cur = self.blockPosition();
+            if (!(self instanceof net.minecraft.server.level.ServerPlayer)
+                && (net.minecraft.util.Mth.floor(x) >> 4) == (cur.getX() >> 4)
+                && (net.minecraft.util.Mth.floor(y) >> 4) == (cur.getY() >> 4)
+                && (net.minecraft.util.Mth.floor(z) >> 4) == (cur.getZ() >> 4)) {
+                original.call(x, y, z);
+                return;
+            }
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
                 original.call(x, y, z);
                 return null;
             });
             return;
         }
-        Entity self = (Entity) (Object) this;
         PrtsWaitSites.begin(PrtsWaitSites.ENTITY_SET_POS_RAW);
         try {
             if (!OwnerBodyLease.admitNativeSetPos(self, x, y, z, () -> original.call(x, y, z))) {

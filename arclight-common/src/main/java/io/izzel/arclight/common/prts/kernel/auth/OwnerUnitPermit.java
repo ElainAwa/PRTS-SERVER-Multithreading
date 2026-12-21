@@ -117,6 +117,25 @@ public final class OwnerUnitPermit {
             && worldOf(level, unit);
     }
 
+    private static boolean isHostPumpedWorkerLease(String lease) {
+        return lease.startsWith("entity-region-batch:")
+            || lease.startsWith("mod-topo:")
+            || lease.startsWith("mod-lane:")
+            || lease.startsWith("be-component:")
+            || lease.startsWith("tick-island:")
+            || lease.startsWith("tick-wave:")
+            || lease.startsWith("fluid-color:")
+            || lease.startsWith("random-chunk:")
+            || lease.startsWith("plugin-lane:");
+    }
+
+    /** Whether the calling thread holds a host-pumped parallel wave lease whose side effects can
+     * be marshaled synchronously onto the parked primary server thread. */
+    public static boolean hasHostPumpedWorkerLease() {
+        Unit unit = currentUnit();
+        return unit != null && unit.authorized() && isHostPumpedWorkerLease(unit.leasedDomain());
+    }
+
     /** Whether the calling thread holds an admitted parallel block-write lease covering {@code level}.
      * Only exclusive world-tick workers and spatially partitioned tick/random/BE waves hold direct
      * block-write leases; entity-state workers and undeclared threads are refused here. */
@@ -214,10 +233,18 @@ public final class OwnerUnitPermit {
         }
         if ("net/minecraft/world/entity/LivingEntity".equals(ownerClass)
             && "addEffect".equals(method)) {
-            return arguments.length > 0 && (sameEntity(arguments[0], unit)
+            if (arguments.length == 0) {
+                return false;
+            }
+            if (isHostPumpedWorkerLease(unit.leasedDomain())
+                && io.izzel.arclight.common.prts.kernel.domain.entity.owner
+                    .OwnerHostEventDispatch.active()) {
+                return true;
+            }
+            return sameEntity(arguments[0], unit)
                 || (arguments[0] instanceof Entity target
                     && io.izzel.arclight.common.prts.kernel.domain.entity.owner
-                        .OwnerWorkerSideEffects.inSameComponent(target)));
+                        .OwnerWorkerSideEffects.inSameComponent(target));
         }
         return false;
     }

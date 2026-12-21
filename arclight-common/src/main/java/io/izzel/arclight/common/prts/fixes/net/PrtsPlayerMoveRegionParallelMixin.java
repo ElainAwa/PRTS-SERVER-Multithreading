@@ -81,6 +81,7 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
         if (this.player.getClass() != ServerPlayer.class
             || !this.player.isAlive() || this.player.isRemoved() || this.player.wonGame
             || ((ServerPlayerBridge) this.player).bridge$isMovementBlocked()
+            || this.player.fallDistance > 2.5F
             || this.player.isPassenger() || this.player.isVehicle()
             || this.player.isSleeping() || this.player.isChangingDimension()
             || this.player.isFallFlying() || this.player.isAutoSpinAttack()
@@ -242,16 +243,14 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
         }
     }
 
-    @Inject(method = "handlePlayerAction", cancellable = true, at = @At(value = "INVOKE",
+    @Inject(method = "handlePlayerAction", at = @At(value = "INVOKE",
         shift = At.Shift.AFTER,
         target = "Lnet/minecraft/network/protocol/PacketUtils;ensureRunningOnSameThread(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketListener;Lnet/minecraft/server/level/ServerLevel;)V"))
-    private void prts$deferActionBehindQueuedMove(ServerboundPlayerActionPacket packet, CallbackInfo ci) {
+    private void prts$flushMovesBeforeAction(ServerboundPlayerActionPacket packet, CallbackInfo ci) {
         if (!PlayerRegionParallelRuntime.isFlushingMoves()
             && !PlayerRegionParallelRuntime.isWorkerActive()
-            && this.prts$hasQueuedMoves()) {
-            ServerGamePacketListenerImpl self = (ServerGamePacketListenerImpl) (Object) this;
-            this.prts$queuePostMoveAction(() -> self.handlePlayerAction(packet));
-            ci.cancel();
+            && (this.prts$hasQueuedMoves() || this.prts$hasPostMoveActions())) {
+            PlayerRegionParallelRuntime.flushConnection((ServerGamePacketListenerImpl) (Object) this);
         }
     }
 

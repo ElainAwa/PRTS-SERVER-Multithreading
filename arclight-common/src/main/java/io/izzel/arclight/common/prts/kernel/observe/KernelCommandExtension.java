@@ -154,8 +154,8 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
 
     private static List<String> summary() {
         List<String> lines = new ArrayList<>();
-        lines.add("§b[PRTS]§r §b§l=== Kernel Runtime ===");
-        lines.addAll(KernelStatusLines.status(KernelModule.instance()));
+        lines.add("§b[PRTS]§r §b§l=== PRTS Kernel ===");
+        lines.addAll(KernelStatusLines.kernelSummary(KernelModule.instance()));
         lines.add("§b[PRTS]§r §7Subcommands: §b/prts kernel §7[modcompat|export|reset|selftest|drain|peek <world> <x> <y> <z>]");
         return lines;
     }

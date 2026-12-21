@@ -32,6 +32,7 @@ public abstract class LevelMixin_NeoForge implements WorldBridge {
     @Shadow(remap = false) public abstract void markAndNotifyBlock(BlockPos arg, @Nullable LevelChunk arg2, BlockState j, BlockState k, int j2, int k2);
     @Shadow public abstract ResourceKey<Level> dimension();
     @Shadow(remap = false) public boolean restoringBlockSnapshots;
+    @Shadow(remap = false) public boolean captureBlockSnapshots;
     // @formatter:on
 
     @Inject(method = "markAndNotifyBlock", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/state/BlockState;updateNeighbourShapes(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;II)V"))
@@ -79,5 +80,10 @@ public abstract class LevelMixin_NeoForge implements WorldBridge {
     @Override
     public boolean bridge$forge$restoringBlockSnapshots() {
         return this.restoringBlockSnapshots;
+    }
+
+    @Override
+    public boolean bridge$forge$captureBlockSnapshots() {
+        return this.captureBlockSnapshots;
     }
 }

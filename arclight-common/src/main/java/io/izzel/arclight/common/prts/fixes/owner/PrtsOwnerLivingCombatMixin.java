@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
@@ -13,9 +15,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /** Serializes cross-component damage and potion-effect mutations through the parked host thread
- * when an owner worker strikes a target outside its conflict-ordered component (such as first-tick
- * aggro or a ServerPlayer). Once combat links exist, both entities share a K1 conflict component
- * on subsequent ticks and run directly in component order without host hand-off. */
+ * when an owner or mod-wave worker strikes a target outside its conflict-ordered component. */
 @Mixin(LivingEntity.class)
 public abstract class PrtsOwnerLivingCombatMixin {
 
@@ -23,15 +23,20 @@ public abstract class PrtsOwnerLivingCombatMixin {
         at = @At("HEAD"), cancellable = true)
     private void prts$gateCrossComponentHurt(DamageSource source, float amount,
                                              CallbackInfoReturnable<Boolean> cir) {
-        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
+        if (!OwnerHostEventDispatch.active()) {
+            return;
+        }
+        boolean entityWorker = OwnerWorkerSideEffects.active();
+        if (!entityWorker && !ModWaveScope.active() && !OwnerUnitPermit.hasHostPumpedWorkerLease()) {
             return;
         }
         LivingEntity self = (LivingEntity) (Object) this;
-        if (OwnerWorkerSideEffects.inSameComponent(self)) {
+        if (entityWorker && OwnerWorkerSideEffects.inSameComponent(self)) {
             return;
         }
-        boolean result = Boolean.TRUE.equals(
-            OwnerWorkerSideEffects.runOnHost(() -> self.hurt(source, amount)));
+        boolean result = Boolean.TRUE.equals(entityWorker
+            ? OwnerWorkerSideEffects.runOnHost(() -> self.hurt(source, amount))
+            : OwnerHostEventDispatch.callOnHost(() -> self.hurt(source, amount)));
         cir.setReturnValue(result);
     }
 
@@ -39,15 +44,19 @@ public abstract class PrtsOwnerLivingCombatMixin {
         at = @At("HEAD"), cancellable = true)
     private void prts$gateCrossComponentAddEffect(MobEffectInstance effect, Entity source,
                                                   CallbackInfoReturnable<Boolean> cir) {
-        if (!OwnerWorkerSideEffects.active() || !OwnerHostEventDispatch.active()) {
+        if (!OwnerHostEventDispatch.active()) {
             return;
         }
+        boolean entityWorker = OwnerWorkerSideEffects.active();
+        if (!entityWorker && !ModWaveScope.active() && !OwnerUnitPermit.hasHostPumpedWorkerLease()) {
+            return;
+        }
+        // Always route off-thread potion effect additions to the host thread because CraftBukkit's
+        // AsyncCatcher and EntityPotionEffectEvent require the primary server thread even on self.
         LivingEntity self = (LivingEntity) (Object) this;
-        if (OwnerWorkerSideEffects.inSameComponent(self)) {
-            return;
-        }
-        boolean result = Boolean.TRUE.equals(
-            OwnerWorkerSideEffects.runOnHost(() -> self.addEffect(effect, source)));
+        boolean result = Boolean.TRUE.equals(entityWorker
+            ? OwnerWorkerSideEffects.runOnHost(() -> self.addEffect(effect, source))
+            : OwnerHostEventDispatch.callOnHost(() -> self.addEffect(effect, source)));
         cir.setReturnValue(result);
     }
 }

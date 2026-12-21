@@ -122,10 +122,9 @@ public final class PrtsCommand {
         for (PrtsCommandExtension extension : extensions()) {
             lines.addAll(extension.statusLines());
         }
-        lines.add(modSupportSummary());
         lines.addAll(upgrades());
         lines.addAll(problems());
-        lines.add(TAG + "§7Tip: §b/prts status workers §7(workers) §8| §b/prts status cores §7(all cores) §8| §b/prts kernel modcompat");
+        lines.add(TAG + "§7Tip: §b/prts status workers §8| §b/prts status cores §8| §b/prts kernel");
         return lines;
     }
 

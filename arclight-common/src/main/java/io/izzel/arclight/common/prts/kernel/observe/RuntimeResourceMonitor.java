@@ -125,15 +125,13 @@ public final class RuntimeResourceMonitor {
         }
 
         if (!snap.topThreads().isEmpty()) {
-            StringBuilder top = new StringBuilder(TAG).append("§7Top Threads:");
+            lines.add(TAG + "§7Top Threads:");
             for (int i = 0; i < snap.topThreads().size(); i++) {
                 ThreadUsage t = snap.topThreads().get(i);
-                top.append(i == 0 ? " " : "§8, ")
-                    .append("§f").append(t.name()).append(' ')
-                    .append(loadColor(t.cpuPercent()))
-                    .append(String.format(Locale.ROOT, "%.1f%%", t.cpuPercent()));
+                lines.add(String.format(Locale.ROOT,
+                    TAG + "  §8%d. %s%5.1f%%  §f%s",
+                    i + 1, loadColor(t.cpuPercent()), t.cpuPercent(), t.name()));
             }
-            lines.add(top.toString());
         }
 
         double[] cores = snap.perCorePercent();

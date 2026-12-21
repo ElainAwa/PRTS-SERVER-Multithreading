@@ -98,6 +98,15 @@ public abstract class PrtsChunkDurableSaveMixin {
     private static final int PRTS_INCREMENTAL_SCAN_CAP = 32768;
 
     @Unique
+    private static final long PRTS_INC_IDLE_BACKOFF_TICKS = 20L;
+
+    @Unique
+    private long prts$nextIncScanGameTime;
+
+    @Unique
+    private boolean prts$skipVanillaIncLoop;
+
+    @Unique
     private static final ThreadLocal<ActiveSave> PRTS_ACTIVE_SAVE = new ThreadLocal<>();
 
     @Unique
@@ -206,6 +215,8 @@ public abstract class PrtsChunkDurableSaveMixin {
 
     @Inject(method = "saveAllChunks", at = @At("HEAD"), require = 1)
     private void prts$parallelEncodeDirtyChunks(boolean flush, CallbackInfo ci) {
+        this.prts$nextIncScanGameTime = 0L;
+        this.prts$skipVanillaIncLoop = false;
         if (!KernelSettings.chunkParallelFast()) {
             return;
         }
@@ -355,6 +366,9 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (!KernelSettings.chunkParallelFast()) {
             return original.call(hasMoreTime);
         }
+        if (this.prts$skipVanillaIncLoop) {
+            return false;
+        }
         int cached = timeCheckBudget.get();
         if (cached > 0) {
             timeCheckBudget.set(cached - 1);
@@ -375,36 +389,67 @@ public abstract class PrtsChunkDurableSaveMixin {
         require = 1)
     private void prts$parallelEncodeIncrementalSaves(BooleanSupplier hasMoreTime, CallbackInfo ci,
                                                      @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
-        if (!KernelSettings.chunkParallelFast() || !hasMoreTime.getAsBoolean()) {
+        this.prts$skipVanillaIncLoop = false;
+        if (!KernelSettings.chunkParallelFast()) {
+            return;
+        }
+        long gameTime = this.level.getGameTime();
+        long backoffRemaining = this.prts$nextIncScanGameTime - gameTime;
+        if (backoffRemaining > 0L && backoffRemaining <= PRTS_INC_IDLE_BACKOFF_TICKS) {
+            this.prts$skipVanillaIncLoop = true;
+            return;
+        }
+        if (!hasMoreTime.getAsBoolean()) {
             return;
         }
         Map<Long, CompoundTag> existing = PRTS_PREBUILT_NBT.get();
         long now = System.currentTimeMillis();
         List<ChunkAccess> dirty = new ArrayList<>(PRTS_INCREMENTAL_SAVE_CAP);
         int scanned = 0;
+        boolean completedFullScan = true;
         for (ChunkHolder holder : this.visibleChunkMap.values()) {
             if (++scanned > PRTS_INCREMENTAL_SCAN_CAP) {
+                completedFullScan = false;
                 break;
             }
-            if (!holder.wasAccessibleSinceLastSave() || !holder.isReadyForSaving()) {
+            if (!holder.wasAccessibleSinceLastSave()) {
                 continue;
             }
             long posLong = holder.getPos().toLong();
             if (now < this.chunkSaveCooldowns.getOrDefault(posLong, -1L)) {
                 continue;
             }
+            if (!holder.isReadyForSaving()) {
+                continue;
+            }
             if (existing != null && existing.containsKey(posLong)) {
                 continue;
             }
             ChunkAccess chunk = holder.getLatestChunk();
-            if (!(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk)
-                || !chunk.isUnsaved()) {
+            if (!(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk)) {
+                continue;
+            }
+            if (!chunk.isUnsaved()) {
+                holder.refreshAccessibility();
                 continue;
             }
             dirty.add(chunk);
             if (dirty.size() >= PRTS_INCREMENTAL_SAVE_CAP) {
+                completedFullScan = false;
                 break;
             }
+        }
+        if (dirty.isEmpty()) {
+            if (completedFullScan) {
+                this.prts$nextIncScanGameTime = gameTime + PRTS_INC_IDLE_BACKOFF_TICKS;
+                this.prts$skipVanillaIncLoop = true;
+            }
+            return;
+        }
+        if (completedFullScan) {
+            this.prts$nextIncScanGameTime = gameTime + PRTS_INC_IDLE_BACKOFF_TICKS;
+        } else {
+            this.prts$nextIncScanGameTime = 0L;
         }
         if (dirty.size() < 2) {
             return;
@@ -421,6 +466,7 @@ public abstract class PrtsChunkDurableSaveMixin {
     @Inject(method = "processUnloads", at = @At("RETURN"), require = 1)
     private void prts$clearUnloadPrebuiltNbt(BooleanSupplier hasMoreTime, CallbackInfo ci,
                                              @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
+        this.prts$skipVanillaIncLoop = false;
         if (ownedCache.get()) {
             PRTS_PREBUILT_NBT.remove();
             PRTS_PREBUILT_QUEUE.remove();

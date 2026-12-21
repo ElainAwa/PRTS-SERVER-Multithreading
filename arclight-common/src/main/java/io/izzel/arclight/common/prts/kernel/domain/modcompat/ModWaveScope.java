@@ -183,6 +183,32 @@ public final class ModWaveScope {
         }
     }
 
+    /** Non-throwing variant of {@link #authorizeWrite(Level, BlockPos)} for host-escalatable block
+     * writes: claims unowned chunks lock-free and records cross-island chunks in
+     * {@link AdaptiveFootprintRegistry} before returning {@code false} so the caller can execute
+     * the single write safely on the host thread instead of aborting mod state machines. */
+    public boolean tryAuthorizeWrite(Level target, BlockPos pos) {
+        if (target != this.level || pos == null) {
+            return false;
+        }
+        long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+        if (ownedChunks.contains(chunkKey)
+            || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
+            return true;
+        }
+        int winner = claimBoard.tryAuthorize(islandId, chunkKey);
+        if (winner == islandId) {
+            if (extraOwnedChunks == null) {
+                extraOwnedChunks = new LongOpenHashSet(4);
+            }
+            extraOwnedChunks.add(chunkKey);
+            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            return true;
+        }
+        AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+        return false;
+    }
+
     /** Authorizes a native block/chunk write at {@code pos} inside {@code target}. Admits owned
      * footprint chunks immediately, claims unowned chunks lock-free via CAS and records them for
      * next tick, and throws {@link CrossIslandWriteException} on true cross-island conflict. */

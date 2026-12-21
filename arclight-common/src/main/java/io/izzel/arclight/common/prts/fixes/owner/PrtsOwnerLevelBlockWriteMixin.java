@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.fixes.owner;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
@@ -42,7 +43,8 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             Level self = (Level) (Object) this;
-            if (modScope.authorizeWrite(self, pos)) {
+            boolean capturingSnapshots = self instanceof WorldBridge wb && wb.bridge$forge$captureBlockSnapshots();
+            if (!capturingSnapshots && modScope.tryAuthorizeWrite(self, pos)) {
                 return original.call(pos, state, flags, recursionLeft);
             }
             if (!OwnerHostEventDispatch.active()) {
@@ -64,6 +66,7 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         if (TickParallelRuntime.active()) {
             Level self = (Level) (Object) this;
             boolean escalate = !TickParallelRuntime.ownsChunkForWrite(self, pos)
+                || (self instanceof WorldBridge wb && wb.bridge$forge$captureBlockSnapshots())
                 || state.hasBlockEntity()
                 || (!self.isOutsideBuildHeight(pos) && self.getBlockState(pos).hasBlockEntity());
             if (escalate) {
@@ -79,7 +82,9 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
             Level self = (Level) (Object) this;
             boolean sameBeBlock = !self.isOutsideBuildHeight(pos)
                 && self.getBlockState(pos).getBlock() == state.getBlock();
-            boolean escalate = !beScope.exclusivelyOwnsChunk(self, pos) || !sameBeBlock;
+            boolean escalate = !beScope.exclusivelyOwnsChunk(self, pos)
+                || (self instanceof WorldBridge wb && wb.bridge$forge$captureBlockSnapshots())
+                || !sameBeBlock;
             if (escalate) {
                 BlockPos immutable = pos.immutable();
                 return Boolean.TRUE.equals(
@@ -100,7 +105,7 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             Level self = (Level) (Object) this;
-            if (modScope.authorizeWrite(self, pos)) {
+            if (modScope.tryAuthorizeWrite(self, pos)) {
                 return;
             }
             if (!OwnerHostEventDispatch.active()) {
@@ -157,10 +162,7 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         if (!((Object) this instanceof ServerLevel)) {
             return;
         }
-        boolean entityWorker = OwnerWorkerSideEffects.active();
-        boolean tickWorker = !entityWorker && TickParallelRuntime.active();
-        boolean beWorker = !entityWorker && !tickWorker && BlockEntityParallelRuntime.active();
-        ModWaveScope modScope = (!entityWorker && !tickWorker && !beWorker) ? ModWaveScope.current() : null;
+        ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             Level self = (Level) (Object) this;
             if (self.isOutsideBuildHeight(pos)) {
@@ -170,10 +172,27 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
             if (modScope.matchesLevel(self)) {
                 net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
                     .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
-                cir.setReturnValue(chunk == null ? null : chunk.getBlockEntities().get(pos));
+                if (chunk == null) {
+                    cir.setReturnValue(null);
+                    return;
+                }
+                BlockEntity existing = chunk.getBlockEntities().get(pos);
+                if (existing != null || !chunk.getBlockState(pos).hasBlockEntity()) {
+                    cir.setReturnValue(existing);
+                    return;
+                }
+                if (OwnerHostEventDispatch.active()) {
+                    BlockPos immutable = pos.immutable();
+                    cir.setReturnValue(OwnerHostEventDispatch.callOnHost(() -> self.getBlockEntity(immutable)));
+                } else {
+                    cir.setReturnValue(null);
+                }
                 return;
             }
         }
+        boolean entityWorker = OwnerWorkerSideEffects.active();
+        boolean tickWorker = !entityWorker && TickParallelRuntime.active();
+        boolean beWorker = !entityWorker && !tickWorker && BlockEntityParallelRuntime.active();
         if (!entityWorker && !tickWorker && !beWorker) {
             if (io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()
                 && Thread.currentThread() != this.thread) {

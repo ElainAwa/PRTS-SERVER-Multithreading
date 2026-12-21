@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -196,6 +197,11 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-funnel", "", "com.simibubi.create.content.logistics.funnel.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Brass tunnels mutate a shared IdentityHashMap across connected tunnels during distribute():
+        // serialize on a dedicated L1 lane before the broader create-tunnel package rule matches.
+        RULES.add(new Rule(
+            "create-brass-tunnel", "com.simibubi.create.content.logistics.tunnel.BrassTunnelBlockEntity", "",
+            new String[0], "create:brass_tunnel", 0, false, "create:brass_tunnel", ModDomain.Tier.L1_LANE));
         RULES.add(new Rule(
             "create-tunnel", "", "com.simibubi.create.content.logistics.tunnel.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
@@ -206,6 +212,19 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-schematicannon", "", "com.simibubi.create.content.schematics.cannon.",
             new String[0], "create:schematicannon", 2, false, "create:schematicannon", ModDomain.Tier.L1_LANE));
+        // Create factory gauges and redstone links share global link caches (including addon caches
+        // such as LinkWildcardNetworkHandler and UnloadedLinkTickCache): serialize on one L1 lane.
+        RULES.add(new Rule(
+            "create-factory-panel", "com.simibubi.create.content.logistics.factoryBoard.FactoryPanelBlockEntity", "",
+            new String[0], "create:redstone_link", 0, true, "create:redstone_link", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "create-redstone-link", "com.simibubi.create.content.redstone.link.RedstoneLinkBlockEntity", "",
+            new String[0], "create:redstone_link", 0, true, "create:redstone_link", ModDomain.Tier.L1_LANE));
+        // Torchmaster feral flare lanterns place invisible light blocks far across chunk boundaries:
+        // keep on host thread to avoid cross-island writes regardless of configured flare radius.
+        RULES.add(new Rule(
+            "torchmaster-feral-flare", "net.xalcon.torchmaster.blocks.FeralFlareLanternBlockEntity", "",
+            new String[0], "torchmaster:feral_flare", 0, false, "", ModDomain.Tier.L0_MAIN));
         // Lootr containers mutate shared fastutil data maps during server ticks: keep on one lane.
         RULES.add(new Rule(
             "lootr-be", "", "noobanidus.mods.lootr.common.block.entity.",
@@ -256,6 +275,11 @@ public final class ModTopologyRuleRegistry {
     /** Monotonic version bumped whenever rules or spatial-auto prefixes change. */
     public static int version() {
         return VERSION.get();
+    }
+
+    /** Returns the current number of registered topology rules (built-in plus custom). */
+    public static int ruleCount() {
+        return RULES.size();
     }
 
     /** Registers a custom declarative topology rule (for operator configs, adapters, or tests). */
@@ -362,51 +386,105 @@ public final class ModTopologyRuleRegistry {
         return new Resolution(ModDomain.Tier.L1_LANE, modId, laneGroup, classKey, laneKey, laneKey, laneRadius, true);
     }
 
-    /** Builds operator-facing diagnostics summarizing mod-parallel state, wave counters,
-     * circuit-breaker demotions, lane-collapse share, event/plugin routing, and ASM scan results. */
+    private static final String TAG = "§b[PRTS]§r ";
+
+    /** Builds concise, color-coded operator diagnostics for {@code /prts kernel modcompat}. */
     public static List<String> diagnosticLines() {
-        List<String> lines = new ArrayList<>(8);
+        List<String> lines = new ArrayList<>(10);
         boolean active = io.izzel.arclight.common.prts.kernel.config.KernelSettings.modParallel();
         ModTopologyWaveRuntime.Stats wave = ModTopologyWaveRuntime.stats();
         ModCircuitBreaker.Snapshot cb = ModCircuitBreaker.snapshot();
         ModIdentityResolver.LaneCollapseReport collapse = ModIdentityResolver.laneCollapseReport(0.20d);
         ModEventAndPluginRouter.Stats ev = ModEventAndPluginRouter.stats();
-        lines.add("[PRTS] modcompat active=" + active + " builtInRules=" + RULES.size()
-            + " spatialAutoPrefixes=" + SPATIAL_AUTO_PREFIXES.size());
-        lines.add("[PRTS] modcompat waves=" + wave.wavesExecuted()
-            + " islands=" + wave.islandsExecuted()
-            + " units=" + wave.unitsExecuted()
-            + " isolatedFailures=" + wave.isolatedFailures()
-            + " dynamicClaims=" + cb.totalDynamicClaims()
-            + " crossIslandConflicts=" + cb.totalCrossIslandConflicts());
-        lines.add("[PRTS] modcompat circuitDemotions=" + cb.totalDemotions()
-            + " exceptions=" + cb.totalExceptions()
-            + " activeOverrides=" + cb.activeOverrides().size()
-            + (cb.activeOverrides().isEmpty() ? "" : " " + cb.activeOverrides()));
-        lines.add("[PRTS] modcompat laneGroups=" + collapse.totalGroups()
-            + " observedMods=" + collapse.totalMods()
-            + " largestShare=" + String.format(java.util.Locale.ROOT, "%.1f%%", collapse.largestModShare() * 100.0d)
-            + " collapsed=" + collapse.collapsed());
-        lines.add("[PRTS] modcompat pluginLaneDispatched=" + ev.pluginLaneDispatched()
-            + " pluginHostFallbacks=" + ev.pluginHostFallbacks()
-            + " neoforgeLaneDispatched=" + ev.neoforgeLaneDispatched()
-            + " neoforgeHostFallbacks=" + ev.neoforgeHostFallbacks()
-            + " admittedPlugins=" + ev.admittedPlugins().size());
         RuntimeClassSafetyAnalyzer.Stats asmStats = RuntimeClassSafetyAnalyzer.stats();
-        lines.add("[PRTS] modcompat asmSafety analyzed=" + asmStats.analyzedClasses()
-            + " stateless=" + asmStats.statelessClasses()
-            + " stateful=" + asmStats.statefulClasses()
-            + " unsafe=" + asmStats.unsafeClasses());
-        ModBytecodeScanner.ScanReport scan = ModBytecodeScanner.lastReport();
-        if (scan != null) {
-            lines.add("[PRTS] modcompat asmScan jars=" + scan.totalJars()
-                + " classes=" + scan.totalClasses()
-                + " cacheHits=" + scan.cacheHits()
-                + " spatialCandidates=" + scan.totalSpatialCandidates()
-                + " l2LeafCandidates=" + scan.totalL2LeafCandidates()
-                + " elapsedMs=" + scan.elapsedMillis());
+
+        lines.add(TAG + "§b§l=== Mod Parallel Compatibility ===");
+        if (!active) {
+            lines.add(TAG + "§7Status: §eDisabled §7(set §ffeatures.mod-parallel: true §7in prts-config/kernel.yml)");
+            lines.add(TAG + "§7Built-in Rules: §f" + RULES.size()
+                + " §7rules ready (Create, MineColonies, AE2, Mekanism, RS, ...)");
+            return lines;
+        }
+
+        lines.add(TAG + "§7Status: §aActive §8| §f" + collapse.totalMods()
+            + " §7mods active §7(" + RULES.size() + " built-in rules)");
+
+        long waves = wave.wavesExecuted();
+        long avgIslands = waves > 0L ? Math.round((double) wave.islandsExecuted() / waves) : 0L;
+        lines.add(TAG + "§7Throughput: §f" + formatCount(wave.unitsExecuted())
+            + " §7ticks offloaded §8| §f" + formatCount(waves)
+            + " §7waves §7(avg §f" + avgIslands + " §7islands/wave)");
+
+        List<Map.Entry<String, ModDomain.Tier>> downgrades = new ArrayList<>();
+        for (Map.Entry<String, ModDomain.Tier> entry : cb.activeOverrides().entrySet()) {
+            ModDomain.Tier t = entry.getValue();
+            if (t == ModDomain.Tier.L1_LANE || t == ModDomain.Tier.L0_MAIN) {
+                downgrades.add(entry);
+            }
+        }
+        if (cb.totalExceptions() == 0L && downgrades.isEmpty()) {
+            lines.add(TAG + "§7Safety: §aHealthy §7(0 faults, 0 auto-downgrades)");
+        } else {
+            String color = cb.totalExceptions() > 0L ? "§e" : "§a";
+            lines.add(TAG + "§7Safety: " + color + downgrades.size() + " auto-downgraded §7("
+                + cb.totalExceptions() + " isolated faults)");
+            int shown = 0;
+            for (Map.Entry<String, ModDomain.Tier> entry : downgrades) {
+                if (++shown > 8) {
+                    lines.add(TAG + "  §7(" + (downgrades.size() - 8) + " more)");
+                    break;
+                }
+                lines.add(TAG + "  §8- §f" + shortOverrideLabel(entry.getKey())
+                    + " §7-> " + describeTier(entry.getValue()));
+            }
+        }
+
+        if (asmStats.analyzedClasses() > 0L) {
+            lines.add(TAG + "§7Auto-Analysis: §a" + asmStats.statelessClasses() + " §7parallel-safe §8| §e"
+                + asmStats.statefulClasses() + " §7lane-isolated §8| §7" + asmStats.unsafeClasses()
+                + " main-thread only");
+        }
+        int admitted = ev.admittedPlugins().size();
+        if (admitted > 0 || ev.pluginLaneDispatched() > 0L) {
+            lines.add(TAG + "§7Plugins: §f" + admitted + " §7admitted §7("
+                + formatCount(ev.pluginLaneDispatched()) + " parallel, "
+                + formatCount(ev.pluginHostFallbacks()) + " host)");
+        } else {
+            lines.add(TAG + "§7Plugins: §80 admitted for parallel events");
         }
         return lines;
+    }
+
+    private static String formatCount(long count) {
+        if (count >= 1_000_000L) {
+            return String.format(java.util.Locale.ROOT, "%.2fM", count / 1_000_000.0d);
+        }
+        if (count >= 10_000L) {
+            return String.format(java.util.Locale.ROOT, "%.1fK", count / 1_000.0d);
+        }
+        return String.format(java.util.Locale.ROOT, "%,d", count);
+    }
+
+    private static String shortOverrideLabel(String key) {
+        String s = key;
+        if (s.startsWith("cls:")) {
+            s = s.substring(4);
+        }
+        int colon = s.lastIndexOf(':');
+        if (colon > 0) {
+            s = s.substring(0, colon);
+        }
+        int dot = s.lastIndexOf('.');
+        return dot >= 0 && dot + 1 < s.length() ? s.substring(dot + 1) : s;
+    }
+
+    private static String describeTier(ModDomain.Tier tier) {
+        return switch (tier) {
+            case L0_MAIN -> "§cMain thread";
+            case L1_LANE -> "§eSerialized lane";
+            case L1_5_TOPOLOGY -> "§aTopology parallel";
+            case L2_REGION -> "§aRegion parallel";
+        };
     }
 
     /** Restores built-in rules and clears dynamic prefixes (intended for tests). */

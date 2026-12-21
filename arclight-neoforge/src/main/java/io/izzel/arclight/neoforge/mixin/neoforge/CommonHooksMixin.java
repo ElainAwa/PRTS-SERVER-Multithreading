@@ -2,6 +2,9 @@ package io.izzel.arclight.neoforge.mixin.neoforge;
 
 import io.izzel.arclight.common.mod.server.event.EntityEventHandler;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import net.minecraft.world.InteractionHand;
@@ -28,8 +31,14 @@ public abstract class CommonHooksMixin {
         return drops == null ? Collections.emptyList() : drops;
     }
 
-    @Inject(method = "onPlaceItemIntoWorld", remap = false, at = @At("HEAD"))
+    // Escalate off-thread item placement to the host thread because NeoForge toggles Level.captureBlockSnapshots
+    // and mutates the unsynchronized Level.capturedBlockSnapshots list around BlockEvent.EntityPlaceEvent.
+    @Inject(method = "onPlaceItemIntoWorld", remap = false, at = @At("HEAD"), cancellable = true)
     private static void arclight$captureHand(UseOnContext context, CallbackInfoReturnable<InteractionResult> cir) {
+        if ((ModWaveScope.active() || OwnerWorkerSideEffects.active()) && OwnerHostEventDispatch.active()) {
+            cir.setReturnValue(OwnerHostEventDispatch.callOnHost(() -> CommonHooks.onPlaceItemIntoWorld(context)));
+            return;
+        }
         ArclightCaptures.capturePlaceEventHand(context.getHand());
     }
 
