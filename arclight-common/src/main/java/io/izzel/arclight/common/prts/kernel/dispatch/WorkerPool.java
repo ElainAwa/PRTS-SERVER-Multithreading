@@ -66,6 +66,9 @@ public final class WorkerPool {
         public Object lastLevel;
         public long lastLevelChunkPos = Long.MIN_VALUE;
         public Object lastLevelChunk;
+        public Object lastNeighborUpdaterLevel;
+        public Object lastNeighborUpdater;
+        public Object neighborUpdaters;
         public final long[] chunkCacheKeys = new long[16];
         public final Object[] chunkCacheVals = new Object[16];
         public int chunkCacheGen = 1;
@@ -113,6 +116,9 @@ public final class WorkerPool {
             lastLevel = null;
             lastLevelChunkPos = Long.MIN_VALUE;
             lastLevelChunk = null;
+            lastNeighborUpdaterLevel = null;
+            lastNeighborUpdater = null;
+            neighborUpdaters = null;
             if (++chunkCacheGen == 0) {
                 java.util.Arrays.fill(chunkCacheSlotGen, 0);
                 java.util.Arrays.fill(chunkCacheVals, null);
