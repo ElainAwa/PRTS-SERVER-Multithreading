@@ -187,7 +187,7 @@ public abstract class PaperSimplePluginManagerMixin {
                     + plugin.getDescription().getFullName() + " (Is it up to date?)", ex);
             }
 
-            io.izzel.arclight.common.prts.support.PaperPluginLifecycles.closeRegistration(plugin);
+            io.izzel.arclight.common.prts.papersupport.PaperPluginLifecycles.closeRegistration(plugin);
             HandlerList.bakeAll();
         }
     }
@@ -233,7 +233,7 @@ public abstract class PaperSimplePluginManagerMixin {
                         + plugin.getDescription().getFullName() + " (Is it up to date?)", ex);
             }
 
-            io.izzel.arclight.common.prts.support.PaperPluginLifecycleManager.unregister(plugin);
+            io.izzel.arclight.common.prts.papersupport.PaperPluginLifecycleManager.unregister(plugin);
 
             try {
                 server.getMessenger().unregisterIncomingPluginChannel(plugin);

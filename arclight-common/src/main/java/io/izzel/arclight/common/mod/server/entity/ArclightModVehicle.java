@@ -1,6 +1,6 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
 
 import net.minecraft.world.entity.vehicle.VehicleEntity;
 import org.bukkit.craftbukkit.v.CraftServer;

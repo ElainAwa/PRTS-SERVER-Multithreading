@@ -5,7 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap;
-import io.izzel.arclight.common.prts.kernel.domain.light.LightStorageBridge;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.light.LightStorageBridge;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.world.level.chunk.DataLayer;

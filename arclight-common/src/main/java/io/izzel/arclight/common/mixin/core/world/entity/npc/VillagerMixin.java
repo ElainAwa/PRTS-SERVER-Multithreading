@@ -93,7 +93,7 @@ public abstract class VillagerMixin extends AbstractVillagerMixin implements Vil
 
     @Inject(method = "rewardTradeXp", at = @At("HEAD"))
     private void arclight$tradeExperience(MerchantOffer offer, CallbackInfo ci) {
-        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.push(
+        io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.push(
             org.bukkit.entity.ExperienceOrb.SpawnReason.VILLAGER_TRADE,
             this.getTradingPlayer(),
             (net.minecraft.world.entity.npc.Villager) (Object) this);
@@ -101,7 +101,7 @@ public abstract class VillagerMixin extends AbstractVillagerMixin implements Vil
 
     @Inject(method = "rewardTradeXp", at = @At("RETURN"))
     private void arclight$tradeExperienceDone(MerchantOffer offer, CallbackInfo ci) {
-        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.pop();
+        io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.pop();
     }
 
     @Inject(method = "customServerAiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/npc/Villager;addEffect(Lnet/minecraft/world/effect/MobEffectInstance;)Z"))

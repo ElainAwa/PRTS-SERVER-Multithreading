@@ -9,7 +9,7 @@ public final class QuotaCostGate {
     /** Controlled-start switch, not a config key; absent means off. */
     public static final String PROPERTY = "arclight.prts.quotaCost";
 
-
+    private static final boolean DEFAULT_ENABLED = Boolean.getBoolean(PROPERTY);
     private static volatile Boolean testOverride;
 
     private QuotaCostGate() {
@@ -17,7 +17,7 @@ public final class QuotaCostGate {
 
     public static boolean enabled() {
         Boolean override = testOverride;
-        return override != null ? override : Boolean.getBoolean(PROPERTY);
+        return override != null ? override : DEFAULT_ENABLED;
     }
 
     /** Test-only switch, kept beside the controlled-start property. */

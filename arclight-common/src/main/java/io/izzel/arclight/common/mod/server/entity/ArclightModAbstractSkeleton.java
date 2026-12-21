@@ -1,9 +1,9 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
-import io.izzel.arclight.common.prts.support.PaperLivingEntities;
-import io.izzel.arclight.common.prts.support.PaperMobs;
-import io.izzel.arclight.common.prts.support.PaperSkeletons;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperLivingEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperMobs;
+import io.izzel.arclight.common.prts.papersupport.PaperMobHelpers;
 
 import net.minecraft.world.entity.monster.AbstractSkeleton;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -28,7 +28,7 @@ public class ArclightModAbstractSkeleton extends CraftAbstractSkeleton {
 
     @Override
     public void setShouldBurnInDay(boolean burn) {
-        PaperSkeletons.setShouldBurnInDay(this, burn);
+        PaperMobHelpers.Skeletons.setShouldBurnInDay(this, burn);
     }
 
     @Override
@@ -503,7 +503,7 @@ public class ArclightModAbstractSkeleton extends CraftAbstractSkeleton {
 
     @Override
     public boolean shouldBurnInDay() {
-        return PaperSkeletons.shouldBurnInDay(this);
+        return PaperMobHelpers.Skeletons.shouldBurnInDay(this);
     }
 
     @Override
@@ -582,12 +582,12 @@ public class ArclightModAbstractSkeleton extends CraftAbstractSkeleton {
 
     @Override
     public void rangedAttack(org.bukkit.entity.LivingEntity arg0, float arg1) {
-        PaperSkeletons.rangedAttack(this, arg0, arg1);
+        PaperMobHelpers.Skeletons.rangedAttack(this, arg0, arg1);
     }
 
     @Override
     public void setChargingAttack(boolean arg0) {
-        PaperSkeletons.setChargingAttack(this, arg0);
+        PaperMobHelpers.Skeletons.setChargingAttack(this, arg0);
     }
 
     @Override

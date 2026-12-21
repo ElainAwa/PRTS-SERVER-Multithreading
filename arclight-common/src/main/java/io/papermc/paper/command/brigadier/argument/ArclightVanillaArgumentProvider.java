@@ -2,7 +2,7 @@
 package io.papermc.paper.command.brigadier.argument;
 
 import com.mojang.brigadier.arguments.ArgumentType;
-import io.izzel.arclight.common.prts.support.PaperVanillaArgumentProvider;
+import io.izzel.arclight.common.prts.papersupport.PaperVanillaArgumentProvider;
 import io.papermc.paper.command.brigadier.argument.predicate.ItemStackPredicate;
 import io.papermc.paper.command.brigadier.argument.range.DoubleRangeProvider;
 import io.papermc.paper.command.brigadier.argument.range.IntegerRangeProvider;

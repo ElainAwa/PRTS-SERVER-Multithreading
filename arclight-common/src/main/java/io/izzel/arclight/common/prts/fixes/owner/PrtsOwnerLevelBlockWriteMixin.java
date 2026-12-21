@@ -5,22 +5,28 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.profiling.InactiveProfiler;
+import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import java.util.function.Supplier;
 
 /** Routes entity-initiated block mutations synchronously to the parked server thread, escalates
  * out-of-island or block-entity mutations raised inside parallel tick/BE waves to the parked host,
@@ -31,6 +37,17 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
     @Shadow
     @Final
     private Thread thread;
+
+    @Shadow
+    @Final
+    private Supplier<ProfilerFiller> profiler;
+
+    /** @author PRTS
+     * @reason Return InactiveProfiler on active owner workers; keep host supplier otherwise. */
+    @Overwrite
+    public ProfilerFiller getProfiler() {
+        return OwnerBodyMarker.active() ? InactiveProfiler.INSTANCE : this.profiler.get();
+    }
 
     // Wrap outside PrtsLevelStructureGrowCaptureMixin so entity-worker and cross-island writes
     // escalate to the host thread before WorldWriteGuard evaluates section/thread ownership.

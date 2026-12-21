@@ -2,7 +2,7 @@ package io.izzel.arclight.common.mod.server.world.inventory;
 
 import com.google.common.base.Preconditions;
 import io.izzel.arclight.common.mod.server.ArclightServer;
-import io.izzel.arclight.common.prts.support.PaperInventories;
+import io.izzel.arclight.common.prts.papersupport.PaperInventories;
 import net.minecraft.world.Container;
 import org.bukkit.craftbukkit.v.inventory.CraftInventory;
 import org.bukkit.inventory.ItemStack;

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.papermc.paper.plugin.lifecycle.event.types;
 
-import io.izzel.arclight.common.prts.support.PaperLifecycleEventTypeProvider;
+import io.izzel.arclight.common.prts.papersupport.PaperLifecycleEventTypeProvider;
 import io.papermc.paper.plugin.lifecycle.event.LifecycleEvent;
 import io.papermc.paper.plugin.lifecycle.event.LifecycleEventOwner;
 

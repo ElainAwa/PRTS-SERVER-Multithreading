@@ -10,7 +10,7 @@ import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerGameModeBridge;
 import io.izzel.arclight.common.bridge.core.server.players.PlayerListBridge;
 import io.izzel.arclight.common.mod.ArclightConstants;
-import io.izzel.arclight.common.prts.support.PaperAsyncChat;
+import io.izzel.arclight.common.prts.papersupport.PaperAsyncChat;
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.common.mod.util.thread.RunnableInPlace;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;

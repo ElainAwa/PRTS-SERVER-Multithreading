@@ -109,3 +109,73 @@ sourcesJar {
     dependsOn commonSources
     from commonSources.archiveFile.map { zipTree(it) }
 }
+
+// Relocate @Mixin(targets = "org.bukkit.craftbukkit.v.*") string literals for package-private CraftBukkit targets.
+tasks.named('relocateCraftBukkit') {
+    doLast {
+        def jarFile = outputs.files.singleFile
+        def fromDot = 'org.bukkit.craftbukkit.v.'
+        def toDot = "org.bukkit.craftbukkit.${arclight.bukkitVersion}."
+        def fromSlash = 'org/bukkit/craftbukkit/v/'
+        def toSlash = "org/bukkit/craftbukkit/${arclight.bukkitVersion}/"
+        def tmp = new File(jarFile.parentFile, jarFile.name + '.targets.tmp')
+        new java.util.jar.JarFile(jarFile).withCloseable { jf ->
+            new java.util.jar.JarOutputStream(new FileOutputStream(tmp)).withCloseable { jos ->
+                def entries = jf.entries()
+                while (entries.hasMoreElements()) {
+                    def entry = entries.nextElement()
+                    def outEntry = new java.util.jar.JarEntry(entry.name)
+                    outEntry.time = 0L
+                    jos.putNextEntry(outEntry)
+                    if (entry.name.endsWith('.class')) {
+                        byte[] raw = jf.getInputStream(entry).bytes
+                        boolean[] changed = [false] as boolean[]
+                        def cr = new org.objectweb.asm.ClassReader(raw)
+                        def cw = new org.objectweb.asm.ClassWriter(cr, 0)
+                        cr.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cw) {
+                            @Override
+                            org.objectweb.asm.AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                                def av = super.visitAnnotation(desc, visible)
+                                if ('Lorg/spongepowered/asm/mixin/Mixin;'.equals(desc) && av != null) {
+                                    return new org.objectweb.asm.AnnotationVisitor(org.objectweb.asm.Opcodes.ASM9, av) {
+                                        @Override
+                                        org.objectweb.asm.AnnotationVisitor visitArray(String name) {
+                                            def arr = super.visitArray(name)
+                                            if ('targets'.equals(name) && arr != null) {
+                                                return new org.objectweb.asm.AnnotationVisitor(org.objectweb.asm.Opcodes.ASM9, arr) {
+                                                    @Override
+                                                    void visit(String n, Object value) {
+                                                        if (value instanceof String) {
+                                                            String s = (String) value
+                                                            if (s.startsWith(fromDot)) {
+                                                                changed[0] = true
+                                                                s = toDot + s.substring(fromDot.length())
+                                                            } else if (s.startsWith(fromSlash)) {
+                                                                changed[0] = true
+                                                                s = toSlash + s.substring(fromSlash.length())
+                                                            }
+                                                            super.visit(n, s)
+                                                        } else {
+                                                            super.visit(n, value)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return arr
+                                        }
+                                    }
+                                }
+                                return av
+                            }
+                        }, 0)
+                        jos.write(changed[0] ? cw.toByteArray() : raw)
+                    } else if (!entry.isDirectory()) {
+                        jf.getInputStream(entry).transferTo(jos)
+                    }
+                    jos.closeEntry()
+                }
+            }
+        }
+        java.nio.file.Files.move(tmp.toPath(), jarFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}

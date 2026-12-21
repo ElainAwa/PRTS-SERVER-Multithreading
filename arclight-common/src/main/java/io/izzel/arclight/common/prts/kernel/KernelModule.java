@@ -902,7 +902,6 @@ public final class KernelModule {
         if (!started) {
             started = true;
             windowStartTick = tickIndex;
-            AiHostInstall.noteServer(liveServer);
         }
         commitSegment.bindOwnerThread(Thread.currentThread());
         if (!guard.serverThreadBound()) {
@@ -1072,7 +1071,6 @@ public final class KernelModule {
     }
 
     public void noteTickSource(net.minecraft.server.MinecraftServer server) {
-        AiHostInstall.noteServer(server);
         liveServer = server;
         LiveLevels.refresh(server);
         saveIdentity.source(server);
@@ -2301,7 +2299,6 @@ public final class KernelModule {
             .hasPendingNativeComponents()) {
             return;
         }
-        AiHostInstall.stop();
         for (KernelDomain domain : domainsToTick()) {
             domain.shutdown();
         }

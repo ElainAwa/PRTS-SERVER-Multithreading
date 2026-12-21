@@ -2,7 +2,7 @@
 package io.izzel.arclight.common.prts.paper.chunk;
 
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
-import io.izzel.arclight.common.prts.support.PaperChunkLoads;
+import io.izzel.arclight.common.prts.papersupport.PaperChunkLoads;
 import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -79,11 +79,11 @@ public abstract class PaperCraftWorldChunkMixin {
     }
 
     public Entity getEntity(UUID uuid) {
-        for (Entity entity : ((World) (Object) this).getEntities()) {
-            if (uuid.equals(entity.getUniqueId())) {
-                return entity;
-            }
+        if (uuid == null) {
+            return null;
         }
-        return null;
+        net.minecraft.world.entity.Entity entity = this.getHandle().getEntity(uuid);
+        return entity == null ? null
+            : ((io.izzel.arclight.common.bridge.core.entity.EntityBridge) entity).bridge$getBukkitEntity();
     }
 }

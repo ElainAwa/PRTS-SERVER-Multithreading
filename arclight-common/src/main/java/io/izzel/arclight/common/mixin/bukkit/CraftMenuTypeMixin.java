@@ -4,7 +4,7 @@ package io.izzel.arclight.common.mixin.bukkit;
 import com.google.common.base.Preconditions;
 import io.izzel.arclight.common.bridge.bukkit.CraftMenuTypeBridge;
 import io.izzel.arclight.common.bridge.core.world.inventory.AbstractContainerMenuBridge;
-import io.izzel.arclight.common.prts.support.PaperAdventure;
+import io.izzel.arclight.common.prts.papersupport.PaperAdventure;
 import net.kyori.adventure.text.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;

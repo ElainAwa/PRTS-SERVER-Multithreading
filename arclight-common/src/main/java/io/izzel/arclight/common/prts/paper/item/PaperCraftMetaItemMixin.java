@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.item;
 
-import io.izzel.arclight.common.prts.support.PaperAdventure;
+import io.izzel.arclight.common.prts.papersupport.PaperAdventure;
 import net.kyori.adventure.text.Component;
 import org.bukkit.craftbukkit.v.inventory.CraftMetaItem;
 import org.spongepowered.asm.mixin.Mixin;

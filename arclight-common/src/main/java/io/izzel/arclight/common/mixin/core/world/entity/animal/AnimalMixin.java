@@ -115,13 +115,13 @@ public abstract class AnimalMixin extends AgeableMobMixin implements AnimalBridg
         if (worldserver.getGameRules().getBoolean(GameRules.RULE_DOMOBLOOT)) {
             // CraftBukkit start - use event experience
             if (experience > 0) {
-                io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.push(
+                io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.push(
                     org.bukkit.entity.ExperienceOrb.SpawnReason.BREED, cause.orElse(null), entityageable);
                 try {
                     worldserver.addFreshEntity(
                         new ExperienceOrb(worldserver, this.getX(), this.getY(), this.getZ(), experience));
                 } finally {
-                    io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.pop();
+                    io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.pop();
                 }
             }
             // CraftBukkit end

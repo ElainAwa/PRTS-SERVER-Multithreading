@@ -75,7 +75,7 @@ public final class PrtsSeams {
             "io.izzel.arclight.common.prts.fixes.observation.PrtsEntitySelfCostMixin",
             "net.minecraft.server.level.ServerLevel", FIXES_CATEGORY),
         new Seam("block_entity_self_cost",
-            "io.izzel.arclight.common.prts.fixes.observation.PrtsBlockEntitySelfCostMixin",
+            "io.izzel.arclight.common.prts.fixes.observation.PrtsBlockEntityTickCostMixin",
             "net.minecraft.world.level.Level", FIXES_CATEGORY),
         new Seam("block_entity_cost",
             "io.izzel.arclight.common.prts.fixes.observation.PrtsBlockEntityTickCostMixin",

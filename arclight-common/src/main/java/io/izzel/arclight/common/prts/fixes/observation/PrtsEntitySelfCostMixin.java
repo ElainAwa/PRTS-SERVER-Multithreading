@@ -7,7 +7,9 @@ package io.izzel.arclight.common.prts.fixes.observation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.support.PrtsCpuClock;
+import io.izzel.arclight.common.prts.support.PrtsEntityCapability;
 import io.izzel.arclight.common.prts.support.PrtsEntityCosts;
+import io.izzel.arclight.common.prts.support.PrtsEntityRescope;
 import io.izzel.arclight.common.prts.support.PrtsSelfCosts;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -28,8 +30,10 @@ public abstract class PrtsEntitySelfCostMixin {
     @Unique
     private long prts$entityCpuStartedAt = -1L;
 
-    @Inject(method = "tickNonPassenger", at = @At("HEAD"))
+    @Inject(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V", at = @At("HEAD"))
     private void prts$openEntityTick(Entity entity, CallbackInfo ci) {
+        PrtsEntityRescope.rowOffered(entity);
+        PrtsEntityCapability.beginTick(entity);
         boolean attribution = PrtsEntityCosts.installed();
         if (attribution || PrtsSelfCosts.installed()) {
             prts$entityStartedAt = System.nanoTime();
@@ -38,8 +42,23 @@ public abstract class PrtsEntitySelfCostMixin {
         }
     }
 
-    @Inject(method = "tickNonPassenger", at = @At("RETURN"))
+    @Inject(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;tick()V",
+            shift = At.Shift.BEFORE))
+    private void prts$enterHostTick(Entity entity, CallbackInfo ci) {
+        PrtsEntityRescope.hostEntry((ServerLevel) (Object) this, entity);
+    }
+
+    @Inject(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;tick()V",
+            shift = At.Shift.AFTER))
+    private void prts$leaveHostTick(Entity entity, CallbackInfo ci) {
+        PrtsEntityRescope.hostExit(entity);
+    }
+
+    @Inject(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V", at = @At("RETURN"))
     private void prts$closeEntityTick(Entity entity, CallbackInfo ci) {
+        PrtsEntityCapability.endTick(entity);
         boolean self = PrtsSelfCosts.installed();
         boolean attribution = PrtsEntityCosts.installed();
         if (!self && !attribution) {
@@ -56,5 +75,11 @@ public abstract class PrtsEntitySelfCostMixin {
                 ? PrtsCpuClock.since(prts$entityCpuStartedAt) : -1L;
             PrtsEntityCosts.entityTick(entity, level, worldId, wall, cpuNanos);
         }
+    }
+
+    @Inject(method = "tickPassenger(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/entity/Entity;)V",
+        at = @At("HEAD"))
+    private void prts$passengerRow(Entity vehicle, Entity passenger, CallbackInfo ci) {
+        PrtsEntityRescope.passengerRow(passenger);
     }
 }

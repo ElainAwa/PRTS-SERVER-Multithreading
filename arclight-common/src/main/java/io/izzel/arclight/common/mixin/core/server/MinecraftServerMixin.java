@@ -167,7 +167,8 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
         return currentTick;
     }
 
-    private boolean arclight$tickingWorlds;
+    // Volatile because Paper's Server#isTickingWorlds may be queried from worker or async plugin threads.
+    private volatile boolean arclight$tickingWorlds;
 
     @Override
     public boolean bridge$isTickingWorlds() {

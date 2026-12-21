@@ -3,9 +3,9 @@ package io.izzel.arclight.common.prts.paper.server;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
-import io.izzel.arclight.common.prts.support.PaperAdventure;
-import io.izzel.arclight.common.prts.support.PaperGameEventTag;
-import io.izzel.arclight.common.prts.support.PaperGameProfile;
+import io.izzel.arclight.common.prts.papersupport.PaperAdventure;
+import io.izzel.arclight.common.prts.papersupport.PaperGameEventTag;
+import io.izzel.arclight.common.prts.papersupport.PaperGameProfile;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import net.kyori.adventure.key.Key;
@@ -143,14 +143,14 @@ public abstract class PaperCraftServerMixin {
     }
 
     public io.papermc.paper.datapack.DatapackManager getDatapackManager() {
-        return new io.izzel.arclight.common.prts.support.PaperDatapackManager(this.getServer().getPackRepository());
+        return new io.izzel.arclight.common.prts.papersupport.PaperDatapackManager(this.getServer().getPackRepository());
     }
 
     // Paper fires command registration after every plugin has finished enabling.
     @Inject(method = "enablePlugins", at = @At("RETURN"), remap = false)
     private void paper$commandsLifecycle(PluginLoadOrder order, CallbackInfo ci) {
         if (order == PluginLoadOrder.POSTWORLD) {
-            io.izzel.arclight.common.prts.support.PaperPluginLifecycleManager.fireCommands();
+            io.izzel.arclight.common.prts.papersupport.PaperPluginLifecycleManager.fireCommands();
         }
     }
 

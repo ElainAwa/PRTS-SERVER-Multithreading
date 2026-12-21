@@ -1,9 +1,9 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
-import io.izzel.arclight.common.prts.support.PaperHumanEntities;
-import io.izzel.arclight.common.prts.support.PaperLivingEntities;
-import io.izzel.arclight.common.prts.support.PaperPlayers;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperHumanEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperLivingEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperPlayers;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;

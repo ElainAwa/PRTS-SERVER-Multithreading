@@ -172,7 +172,7 @@ public abstract class EnderDragonMixin extends MobMixin {
         )
     )
     private void arclight$dragonDeathExperience(ServerLevel level, Vec3 pos, int amount) {
-        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+        io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.award(
             level,
             pos,
             amount,

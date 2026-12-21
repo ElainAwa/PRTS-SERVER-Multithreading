@@ -20,6 +20,7 @@ import io.izzel.arclight.common.prts.kernel.shares.ShareClass;
 import io.izzel.arclight.common.prts.kernel.shares.ShareTable;
 import io.izzel.arclight.common.prts.support.PrtsBlockEntityCosts;
 import io.izzel.arclight.common.prts.support.PrtsCpuClock;
+import io.izzel.arclight.common.prts.support.PrtsSelfCosts;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import org.spongepowered.asm.mixin.Mixin;
@@ -36,6 +37,9 @@ public abstract class PrtsBlockEntityTickCostMixin {
     private long prts$segmentStartedAt;
 
     @Unique
+    private long prts$blockEntitiesStartedAt;
+
+    @Unique
     private boolean prts$devicePlanAttempted;
 
     @Unique
@@ -46,6 +50,9 @@ public abstract class PrtsBlockEntityTickCostMixin {
 
     @Inject(method = "tickBlockEntities", at = @At("HEAD"))
     private void prts$openSegment(CallbackInfo ci) {
+        if (PrtsSelfCosts.installed()) {
+            prts$blockEntitiesStartedAt = System.nanoTime();
+        }
         if (PrtsBlockEntityCosts.installed()) {
             prts$segmentStartedAt = System.nanoTime();
         }
@@ -58,6 +65,10 @@ public abstract class PrtsBlockEntityTickCostMixin {
     private void prts$closeSegment(CallbackInfo ci) {
         Level level = (Level) (Object) this;
         prts$closeDevicePlan(level);
+        if (PrtsSelfCosts.installed()) {
+            PrtsSelfCosts.blockEntities(level.dimension().location().toString(),
+                System.nanoTime() - prts$blockEntitiesStartedAt);
+        }
         if (!PrtsBlockEntityCosts.installed()) {
             return;
         }

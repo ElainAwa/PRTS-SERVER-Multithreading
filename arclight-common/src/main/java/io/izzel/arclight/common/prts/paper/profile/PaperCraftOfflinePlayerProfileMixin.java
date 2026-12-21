@@ -3,7 +3,7 @@ package io.izzel.arclight.common.prts.paper.profile;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.mojang.authlib.GameProfile;
-import io.izzel.arclight.common.prts.support.PaperGameProfile;
+import io.izzel.arclight.common.prts.papersupport.PaperGameProfile;
 import org.bukkit.craftbukkit.v.CraftOfflinePlayer;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;

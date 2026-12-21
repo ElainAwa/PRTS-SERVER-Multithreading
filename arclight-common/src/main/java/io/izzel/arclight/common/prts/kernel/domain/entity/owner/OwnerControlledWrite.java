@@ -235,9 +235,9 @@ public final class OwnerControlledWrite {
      * avoids serial per-row reservation construction on the server thread. */
     static void prepareBatchParallel(PrepareContext context,
                                      List<? extends Entity> declared,
-                                     ServerThreadOwnerPhase.FastEntityIdMap<ServerThreadOwnerPhase.RowIdentity> identities,
+                                     EntityIdTables.FastEntityIdMap<ServerThreadOwnerPhase.RowIdentity> identities,
                                      io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool,
-                                     ServerThreadOwnerPhase.FastEntityIdMap<Admission> out) {
+                                     EntityIdTables.FastEntityIdMap<Admission> out) {
         int count = declared.size();
         if (context == null || count == 0) {
             return;

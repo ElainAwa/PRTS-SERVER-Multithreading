@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.mixin.core.world.inventory;
 
-import io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns;
+import io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import org.bukkit.entity.ExperienceOrb;

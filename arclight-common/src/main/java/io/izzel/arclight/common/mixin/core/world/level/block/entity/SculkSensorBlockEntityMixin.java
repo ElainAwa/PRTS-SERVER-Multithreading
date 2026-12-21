@@ -2,7 +2,7 @@
 package io.izzel.arclight.common.mixin.core.world.level.block.entity;
 
 import io.izzel.arclight.common.bridge.core.world.level.block.entity.SculkSensorBlockEntityBridge;
-import io.izzel.arclight.common.prts.support.PaperSculkSensors;
+import io.izzel.arclight.common.prts.papersupport.PaperBlockHelpers;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -37,7 +37,7 @@ public abstract class SculkSensorBlockEntityMixin implements SculkSensorBlockEnt
         at = @At("RETURN")
     )
     private void arclight$bindUser(BlockPos pos, BlockState state, CallbackInfo ci) {
-        PaperSculkSensors.bind((SculkSensorBlockEntity) (Object) this);
+        PaperBlockHelpers.SculkSensors.bind((SculkSensorBlockEntity) (Object) this);
     }
 
     @Inject(
@@ -46,7 +46,7 @@ public abstract class SculkSensorBlockEntityMixin implements SculkSensorBlockEnt
         at = @At("RETURN")
     )
     private void arclight$bindTypedUser(BlockEntityType<?> type, BlockPos pos, BlockState state, CallbackInfo ci) {
-        PaperSculkSensors.bind((SculkSensorBlockEntity) (Object) this);
+        PaperBlockHelpers.SculkSensors.bind((SculkSensorBlockEntity) (Object) this);
     }
 
     @Inject(method = "saveAdditional", at = @At("RETURN"))

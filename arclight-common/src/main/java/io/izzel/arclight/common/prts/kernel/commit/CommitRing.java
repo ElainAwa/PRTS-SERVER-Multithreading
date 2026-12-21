@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * overwritten after it was read.
  *
  * <p>Every write into a ring, every read out of it and every clearing of it needs a permission the
- * log mints ({@link CommitLog.RingAuthority}). The permission names the log key, the log lifetime,
+ * log mints ({@link CommitLogRings.RingAuthority}). The permission names the log key, the log lifetime,
  * this ring, the pair and the reservation it belongs to, and a fill spends it, so a second fill, a
  * permission of another ring of the same pair, one of another log, one of an earlier lifecycle or a
  * null one is refused and counted. A permission cannot be built from outside the log: its type is
@@ -53,12 +53,12 @@ public final class CommitRing {
     }
 
     /** Stores one entry at the tail, under a permission to fill this ring. */
-    CommitRing.Push push(CommitLog.Entry entry, CommitLog.RingAuthority authority) {
+    CommitRing.Push push(CommitLog.Entry entry, CommitLogRings.RingAuthority authority) {
         if (entry == null) {
             permissionRefusals++;
             return new Push(false, RejectCode.COUNTER_MISSING, size);
         }
-        if (!allows(authority, CommitLog.RingAuthority.Kind.FILL)) {
+        if (!allows(authority, CommitLogRings.RingAuthority.Kind.FILL)) {
             permissionRefusals++;
             return new Push(false, RejectCode.COMMIT_ORDER_VIOLATION, size);
         }
@@ -94,8 +94,8 @@ public final class CommitRing {
     }
 
     /** Takes the entry the traversal read, under a permission to read this ring. */
-    CommitLog.Entry pop(CommitLog.RingAuthority authority) {
-        if (!allows(authority, CommitLog.RingAuthority.Kind.READ)) {
+    CommitLog.Entry pop(CommitLogRings.RingAuthority authority) {
+        if (!allows(authority, CommitLogRings.RingAuthority.Kind.READ)) {
             permissionRefusals++;
             return null;
         }
@@ -111,8 +111,8 @@ public final class CommitRing {
     }
 
     /** Drains every queued entry in FIFO order under one permission check. */
-    CommitLog.Entry[] drainAll(CommitLog.RingAuthority authority) {
-        if (!allows(authority, CommitLog.RingAuthority.Kind.READ)) {
+    CommitLog.Entry[] drainAll(CommitLogRings.RingAuthority authority) {
+        if (!allows(authority, CommitLogRings.RingAuthority.Kind.READ)) {
             permissionRefusals++;
             return null;
         }
@@ -138,8 +138,8 @@ public final class CommitRing {
     }
 
     /** Empties the ring, under a permission to clear this ring. */
-    void reset(CommitLog.RingAuthority authority) {
-        if (!allows(authority, CommitLog.RingAuthority.Kind.CLEAR)) {
+    void reset(CommitLogRings.RingAuthority authority) {
+        if (!allows(authority, CommitLogRings.RingAuthority.Kind.CLEAR)) {
             permissionRefusals++;
             return;
         }
@@ -153,7 +153,7 @@ public final class CommitRing {
         refusedFull = 0L;
     }
 
-    private boolean allows(CommitLog.RingAuthority authority, CommitLog.RingAuthority.Kind kind) {
+    private boolean allows(CommitLogRings.RingAuthority authority, CommitLogRings.RingAuthority.Kind kind) {
         return authority != null && authority.key() == logKey && authority.kind() == kind
             && authority.logLifetime() == logLifetime && authority.ringId() == ringId
             && worldId.equals(authority.worldId()) && domainId.equals(authority.domainId());

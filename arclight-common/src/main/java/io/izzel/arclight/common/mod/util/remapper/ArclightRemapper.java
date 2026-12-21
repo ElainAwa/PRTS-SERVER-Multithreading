@@ -8,7 +8,7 @@ import io.izzel.arclight.common.mod.util.log.ArclightI18nLogger;
 import io.izzel.arclight.common.mod.util.remapper.patcher.ArclightPluginPatcher;
 import io.izzel.arclight.common.mod.util.remapper.patcher.PluginLoggerTransformer;
 import io.izzel.arclight.common.mod.util.remapper.resource.RemapSourceHandler;
-import io.izzel.arclight.common.prts.support.PaperMagicNumbersAccess;
+import io.izzel.arclight.common.prts.papersupport.PaperMagicNumbersAccess;
 import io.izzel.arclight.common.prts.support.PrtsCraftBukkitVersionRemapper;
 import net.md_5.specialsource.InheritanceMap;
 import net.md_5.specialsource.JarMapping;

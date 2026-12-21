@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.KernelModule;
+import io.izzel.arclight.common.prts.kernel.SendDelayAction;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
@@ -77,12 +78,23 @@ public abstract class PrtsPlayerChunkSenderMixin {
     @Unique
     private boolean prts$directionalActive;
 
-    @Inject(method = "sendNextChunks", at = @At("HEAD"), require = 1)
+    @Inject(method = "sendNextChunks", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$prepareDirectionalAdaptiveSend(ServerPlayer player, CallbackInfo ci) {
         this.prts$directionalActive = false;
         this.prts$activeWorldId = null;
         this.prts$activePlayerId = -1;
-        if (player == null || !KernelSettings.chunkParallelFast()) {
+        if (player == null) {
+            return;
+        }
+        if (!KernelSettings.chunkParallelFast()) {
+            try {
+                String worldId = player.serverLevel().dimension().location().toString();
+                if (SendDelayAction.shouldDefer(worldId, this.pendingChunks.size())) {
+                    ci.cancel();
+                }
+            } catch (Throwable ignored) {
+                // fail open: an observer failure must never withhold the host send pass
+            }
             return;
         }
         ServerLevel level = player.serverLevel();

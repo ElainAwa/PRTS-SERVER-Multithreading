@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.paper.server;
 
-import io.izzel.arclight.common.prts.support.PaperBukkitVersion;
+import io.izzel.arclight.common.prts.papersupport.PaperBukkitVersion;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.v.util.Versioning;
 import org.spongepowered.asm.mixin.Mixin;

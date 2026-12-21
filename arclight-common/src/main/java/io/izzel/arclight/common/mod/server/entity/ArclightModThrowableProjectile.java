@@ -1,7 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
-import io.izzel.arclight.common.prts.support.PaperProjectiles;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperEntityMiscHelpers;
 
 import net.minecraft.world.entity.projectile.ThrowableItemProjectile;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -23,7 +23,7 @@ public class ArclightModThrowableProjectile extends CraftThrowableProjectile {
 
     @Override
     public boolean canHitEntity(org.bukkit.entity.Entity arg0) {
-        return PaperProjectiles.canHitEntity(this, arg0);
+        return PaperEntityMiscHelpers.Projectiles.canHitEntity(this, arg0);
     }
 
     @Override
@@ -48,7 +48,7 @@ public class ArclightModThrowableProjectile extends CraftThrowableProjectile {
 
     @Override
     public java.util.UUID getOwnerUniqueId() {
-        return PaperProjectiles.getOwnerUniqueId(this);
+        return PaperEntityMiscHelpers.Projectiles.getOwnerUniqueId(this);
     }
 
     @Override
@@ -93,7 +93,7 @@ public class ArclightModThrowableProjectile extends CraftThrowableProjectile {
 
     @Override
     public boolean hasBeenShot() {
-        return PaperProjectiles.hasBeenShot(this);
+        return PaperEntityMiscHelpers.Projectiles.hasBeenShot(this);
     }
 
     @Override
@@ -103,7 +103,7 @@ public class ArclightModThrowableProjectile extends CraftThrowableProjectile {
 
     @Override
     public boolean hasLeftShooter() {
-        return PaperProjectiles.hasLeftShooter(this);
+        return PaperEntityMiscHelpers.Projectiles.hasLeftShooter(this);
     }
 
     @Override
@@ -113,12 +113,12 @@ public class ArclightModThrowableProjectile extends CraftThrowableProjectile {
 
     @Override
     public void hitEntity(org.bukkit.entity.Entity arg0) {
-        PaperProjectiles.hitEntity(this, arg0);
+        PaperEntityMiscHelpers.Projectiles.hitEntity(this, arg0);
     }
 
     @Override
     public void hitEntity(org.bukkit.entity.Entity arg0, org.bukkit.util.Vector arg1) {
-        PaperProjectiles.hitEntity(this, arg0, arg1);
+        PaperEntityMiscHelpers.Projectiles.hitEntity(this, arg0, arg1);
     }
 
     @Override
@@ -188,12 +188,12 @@ public class ArclightModThrowableProjectile extends CraftThrowableProjectile {
 
     @Override
     public void setHasBeenShot(boolean arg0) {
-        PaperProjectiles.setHasBeenShot(this, arg0);
+        PaperEntityMiscHelpers.Projectiles.setHasBeenShot(this, arg0);
     }
 
     @Override
     public void setHasLeftShooter(boolean arg0) {
-        PaperProjectiles.setHasLeftShooter(this, arg0);
+        PaperEntityMiscHelpers.Projectiles.setHasLeftShooter(this, arg0);
     }
 
     @Override

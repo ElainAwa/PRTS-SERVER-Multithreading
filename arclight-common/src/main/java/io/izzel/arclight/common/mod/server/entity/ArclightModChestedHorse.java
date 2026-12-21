@@ -1,9 +1,9 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
-import io.izzel.arclight.common.prts.support.PaperHorses;
-import io.izzel.arclight.common.prts.support.PaperLivingEntities;
-import io.izzel.arclight.common.prts.support.PaperMobs;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperMobHelpers;
+import io.izzel.arclight.common.prts.papersupport.PaperLivingEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperMobs;
 
 import net.minecraft.world.entity.animal.horse.AbstractChestedHorse;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -30,7 +30,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public void setEating(boolean eating) {
-        PaperHorses.setEating(this, eating);
+        PaperMobHelpers.Horses.setEating(this, eating);
     }
 
     @Override
@@ -299,12 +299,12 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public boolean isEating() {
-        return PaperHorses.isEating(this);
+        return PaperMobHelpers.Horses.isEating(this);
     }
 
     @Override
     public boolean isEatingGrass() {
-        return PaperHorses.isEatingGrass(this);
+        return PaperMobHelpers.Horses.isEatingGrass(this);
     }
 
     @Override
@@ -364,7 +364,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public boolean isRearing() {
-        return PaperHorses.isRearing(this);
+        return PaperMobHelpers.Horses.isRearing(this);
     }
 
     @Override
@@ -469,7 +469,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public void setEatingGrass(boolean arg0) {
-        PaperHorses.setEatingGrass(this, arg0);
+        PaperMobHelpers.Horses.setEatingGrass(this, arg0);
     }
 
     @Override
@@ -514,7 +514,7 @@ public class ArclightModChestedHorse extends CraftChestedHorse {
 
     @Override
     public void setRearing(boolean arg0) {
-        PaperHorses.setRearing(this, arg0);
+        PaperMobHelpers.Horses.setRearing(this, arg0);
     }
 
     @Override

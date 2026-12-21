@@ -3,7 +3,8 @@ package io.izzel.arclight.common.prts.paper.plugin;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
-import io.izzel.arclight.common.prts.support.PaperPluginJars;
+import io.izzel.arclight.common.prts.papersupport.PaperPluginJars;
+import io.izzel.arclight.common.prts.papersupport.PaperPluginLoaderRuntime;
 import org.bukkit.Server;
 import org.bukkit.plugin.InvalidDescriptionException;
 import org.bukkit.plugin.InvalidPluginException;
@@ -119,7 +120,9 @@ public abstract class PaperJavaPluginLoaderMixin {
 
         final PluginClassLoader loader;
         try {
-            ClassLoader library = libraryLoader != null ? libraryLoader.createLoader(description) : null;
+            ClassLoader baseLibrary = libraryLoader != null ? libraryLoader.createLoader(description) : null;
+            ClassLoader library = PaperPluginLoaderRuntime.preparePaperPlugin(
+                file, dataFolder, description, baseLibrary, getClass().getClassLoader());
             // MethodHandle.invoke keeps the compile-time receiver type. Pass the loader class, not this mixin.
             JavaPluginLoader self = (JavaPluginLoader) (Object) this;
             loader = (PluginClassLoader) paper$pluginClassLoader.invoke(description.getName(), self,

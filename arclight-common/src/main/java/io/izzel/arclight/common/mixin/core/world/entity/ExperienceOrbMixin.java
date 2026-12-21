@@ -4,7 +4,7 @@ import io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerPickupConservation;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerPickupWiring;
-import io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns;
+import io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;

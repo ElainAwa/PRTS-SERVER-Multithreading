@@ -229,7 +229,7 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
             org.bukkit.entity.ExperienceOrb.SpawnReason reason = (Object) this instanceof ServerPlayer
                 ? org.bukkit.entity.ExperienceOrb.SpawnReason.PLAYER_DEATH
                 : org.bukkit.entity.ExperienceOrb.SpawnReason.ENTITY_DEATH;
-            io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+            io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.award(
                 (ServerLevel) this.level(),
                 this.position(),
                 reward,
@@ -930,9 +930,11 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
         return this.arclight$shieldBlockingDelay;
     }
 
-    @Overwrite
-    public boolean shouldDiscardFriction() {
-        return !this.arclight$frictionState.toBooleanOrElse(!this.discardFriction);
+    @Inject(method = "shouldDiscardFriction", at = @At("HEAD"), cancellable = true)
+    private void arclight$applyPaperFrictionState(CallbackInfoReturnable<Boolean> cir) {
+        if (this.arclight$frictionState != net.kyori.adventure.util.TriState.NOT_SET) {
+            cir.setReturnValue(this.arclight$frictionState == net.kyori.adventure.util.TriState.FALSE);
+        }
     }
 
     @Override

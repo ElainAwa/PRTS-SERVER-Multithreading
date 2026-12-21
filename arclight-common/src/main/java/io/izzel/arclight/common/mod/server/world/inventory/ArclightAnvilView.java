@@ -1,6 +1,6 @@
 package io.izzel.arclight.common.mod.server.world.inventory;
 
-import io.izzel.arclight.common.prts.support.PaperAnvils;
+import io.izzel.arclight.common.prts.papersupport.PaperAnvils;
 import net.minecraft.world.inventory.AnvilMenu;
 import org.bukkit.craftbukkit.v.inventory.view.CraftAnvilView;
 import org.bukkit.entity.HumanEntity;

@@ -262,72 +262,6 @@ public final class CommitLog {
                            long resetEpoch) {
     }
 
-    /** One permission to touch the inside of one ring. Only the log mints one, where it already
-     * decided the touch is allowed, and a fill spends it in the same call. */
-    static final class RingAuthority {
-
-        enum Kind {
-            FILL,
-            READ,
-            CLEAR
-        }
-
-        private final Kind kind;
-        private final long logLifetime;
-        private final long ringId;
-        private final String worldId;
-        private final String domainId;
-        private final long slotTicket;
-        private final Object key;
-        private boolean spent;
-
-        private RingAuthority(Kind kind, long logLifetime, long ringId, String worldId,
-                              String domainId, long slotTicket, Object key) {
-            this.kind = kind;
-            this.logLifetime = logLifetime;
-            this.ringId = ringId;
-            this.worldId = worldId;
-            this.domainId = domainId;
-            this.slotTicket = slotTicket;
-            this.key = key;
-        }
-
-        Object key() {
-            return key;
-        }
-
-        Kind kind() {
-            return kind;
-        }
-
-        long logLifetime() {
-            return logLifetime;
-        }
-
-        long ringId() {
-            return ringId;
-        }
-
-        String worldId() {
-            return worldId;
-        }
-
-        String domainId() {
-            return domainId;
-        }
-
-        long slotTicket() {
-            return slotTicket;
-        }
-
-        boolean spend() {
-            if (spent) {
-                return false;
-            }
-            spent = true;
-            return true;
-        }
-    }
 
     /** The one entry a producer reaches. A producer with no sink bound keeps its own path unchanged;
      * a producer with one reports what it did and is answered whether that was the planned order. The
@@ -494,200 +428,10 @@ public final class CommitLog {
     private long[] scratchCloseRefs = new long[256];
     private EffectStore.Recorded[] scratchCloseRecords = new EffectStore.Recorded[256];
     private final Map<String, long[]> reservedFloors = new LinkedHashMap<>();
-    /** Per-pair ordered held-place multiset with an O(1) circular ring fast path for strictly
-     * ascending FIFO seat reservation/consumption, promoting to an AVL tree on any out-of-order op. */
-    private static final class HeldPlaceQueue {
-        private long[] ring = new long[256];
-        private int head;
-        private int size;
-        private Long2IntAVLTreeMap tree;
-
-        boolean isEmpty() {
-            return tree != null ? tree.isEmpty() : size == 0;
-        }
-
-        int size() {
-            return tree != null ? tree.size() : size;
-        }
-
-        long firstLongKey() {
-            return tree != null ? tree.firstLongKey() : ring[head];
-        }
-
-        long lastLongKey() {
-            if (tree != null) {
-                return tree.lastLongKey();
-            }
-            return ring[(head + size - 1) & (ring.length - 1)];
-        }
-
-        boolean containsKey(long place) {
-            if (tree != null) {
-                return tree.containsKey(place);
-            }
-            if (size == 0) {
-                return false;
-            }
-            long first = ring[head];
-            long last = ring[(head + size - 1) & (ring.length - 1)];
-            if (place < first || place > last) {
-                return false;
-            }
-            // Binary search over strictly ascending circular ring.
-            int lo = 0;
-            int hi = size - 1;
-            int mask = ring.length - 1;
-            while (lo <= hi) {
-                int mid = (lo + hi) >>> 1;
-                long v = ring[(head + mid) & mask];
-                if (v == place) {
-                    return true;
-                }
-                if (v < place) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            return false;
-        }
-
-        void addOne(long place) {
-            if (tree != null) {
-                tree.addTo(place, 1);
-                return;
-            }
-            if (size == 0 || place > ring[(head + size - 1) & (ring.length - 1)]) {
-                if (size == ring.length) {
-                    grow();
-                }
-                ring[(head + size) & (ring.length - 1)] = place;
-                size++;
-                return;
-            }
-            promoteToTree();
-            tree.addTo(place, 1);
-        }
-
-        void removeOne(long place) {
-            if (tree != null) {
-                if (tree.addTo(place, -1) <= 1) {
-                    tree.remove(place);
-                }
-                return;
-            }
-            if (size == 0) {
-                return;
-            }
-            if (ring[head] == place) {
-                head = (head + 1) & (ring.length - 1);
-                size--;
-                return;
-            }
-            promoteToTree();
-            if (tree.addTo(place, -1) <= 1) {
-                tree.remove(place);
-            }
-        }
-
-        boolean matchesPrefix(long planSeq, List<CommitTicket> batchTickets, int count) {
-            if (tree != null) {
-                if (tree.size() < count) {
-                    return false;
-                }
-                int checked = 0;
-                var it = tree.long2IntEntrySet().iterator();
-                while (it.hasNext() && checked < count) {
-                    var e = it.next();
-                    long expected = packedPlace(planSeq, batchTickets.get(checked).position());
-                    if (e.getLongKey() != expected || e.getIntValue() != 1) {
-                        return false;
-                    }
-                    checked++;
-                }
-                return checked == count;
-            }
-            if (size < count) {
-                return false;
-            }
-            int mask = ring.length - 1;
-            for (int i = 0; i < count; i++) {
-                if (ring[(head + i) & mask] != packedPlace(planSeq, batchTickets.get(i).position())) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        void addAscendingBatch(long[] places, int len) {
-            if (len <= 0) {
-                return;
-            }
-            if (tree == null && (size == 0 || places[0] > ring[(head + size - 1) & (ring.length - 1)])) {
-                while (size + len > ring.length) {
-                    grow();
-                }
-                int mask = ring.length - 1;
-                int tail = (head + size) & mask;
-                for (int i = 0; i < len; i++) {
-                    ring[(tail + i) & mask] = places[i];
-                }
-                size += len;
-                return;
-            }
-            for (int i = 0; i < len; i++) {
-                addOne(places[i]);
-            }
-        }
-
-        boolean canDropPrefix() {
-            return tree == null;
-        }
-
-        void dropPrefix(int count) {
-            head = (head + count) & (ring.length - 1);
-            size -= count;
-        }
-
-        void removeExactHead(long place) {
-            if (tree != null) {
-                tree.remove(place);
-                return;
-            }
-            if (size > 0 && ring[head] == place) {
-                head = (head + 1) & (ring.length - 1);
-                size--;
-                return;
-            }
-            removeOne(place);
-        }
-
-        private void grow() {
-            int newCap = ring.length << 1;
-            long[] next = new long[newCap];
-            int mask = ring.length - 1;
-            for (int i = 0; i < size; i++) {
-                next[i] = ring[(head + i) & mask];
-            }
-            ring = next;
-            head = 0;
-        }
-
-        private void promoteToTree() {
-            tree = new Long2IntAVLTreeMap();
-            int mask = ring.length - 1;
-            for (int i = 0; i < size; i++) {
-                tree.addTo(ring[(head + i) & mask], 1);
-            }
-            ring = null;
-            size = 0;
-            head = 0;
-        }
-    }
 
     /** The places each pair currently holds, ordered by place: the pair's floor is the first key and
      * a held place is a lookup, so neither reads by walking every slot the log holds. */
-    private final Map<String, HeldPlaceQueue> heldPlaces = new LinkedHashMap<>();
+    private final Map<String, CommitLogRings.HeldPlaceQueue> heldPlaces = new LinkedHashMap<>();
     /** The last pair key this log built: one tick writes one pair thousands of times, and every one
      * of those lines names the same pair. The memo is immutable and replaced whole, so a concurrent
      * reader never sees two ids paired with the key of another pair. */
@@ -697,220 +441,8 @@ public final class CommitLog {
     private boolean overlappingBegins;
     private final Map<String, Integer> slotsByKey = new LinkedHashMap<>();
     private static final int INSTANCE_NAMESPACE_CAP = 16384;
-    private static final int INSTANCE_GEN_CAP = INSTANCE_NAMESPACE_CAP / 2;
-    private record InstanceBinding(String producerOwner, long producerLifetime, long producerReset,
-                                   String controllerOwner, long controllerLifetime, long controllerReset,
-                                   long chunkPos, String targetStatus,
-                                   String spaceDigest, String statusMapDigest) {
-        boolean matchesUnranged(Identity identity) {
-            if (spaceDigest != null || statusMapDigest != null) {
-                return false;
-            }
-            CommitNamespaces.Namespace prod = identity.producer();
-            CommitNamespaces.Namespace ctrl = identity.controller();
-            return producerLifetime == prod.lifetime()
-                && producerReset == prod.resetEpoch()
-                && controllerLifetime == ctrl.lifetime()
-                && controllerReset == ctrl.resetEpoch()
-                && chunkPos == identity.chunkPos()
-                && java.util.Objects.equals(producerOwner, prod.ownerId())
-                && java.util.Objects.equals(controllerOwner, ctrl.ownerId())
-                && java.util.Objects.equals(targetStatus, identity.targetStatus());
-        }
-    }
-    /** Bounded two-generation instance table with modulo power-of-two ring for monotonic ids.
-     * Stores raw Identity objects directly for unranged entries to avoid per-ticket InstanceBinding
-     * allocations on the hot commit path. */
-    private static final class InstanceRing {
-        private static final long EMPTY = Long.MIN_VALUE;
-        private static final int INITIAL_CAP = 256;
-        private static final int MAX_CAP = 32768;
-        private Long2ObjectOpenHashMap<InstanceBinding> current;
-        private Long2ObjectOpenHashMap<InstanceBinding> previous;
-        private long[] fastKeys;
-        private Object[] fastTable;
-        private int[] fastGen;
-        private int mask;
-        private int generation = 1;
-        private int currentCount;
-        private long maxRecordedInstanceId = Long.MIN_VALUE;
-
-        private static InstanceBinding toBinding(Object slot) {
-            if (slot instanceof InstanceBinding binding) {
-                return binding;
-            }
-            return slot instanceof Identity id ? instanceOf(id, null) : null;
-        }
-
-        private static boolean slotMatchesUnranged(Object slot, Identity identity) {
-            if (slot == identity) {
-                return true;
-            }
-            if (slot instanceof Identity prior) {
-                return prior.chunkPos() == identity.chunkPos()
-                    && prior.producer().lifetime() == identity.producer().lifetime()
-                    && prior.producer().resetEpoch() == identity.producer().resetEpoch()
-                    && prior.controller().lifetime() == identity.controller().lifetime()
-                    && prior.controller().resetEpoch() == identity.controller().resetEpoch()
-                    && java.util.Objects.equals(prior.producer().ownerId(),
-                        identity.producer().ownerId())
-                    && java.util.Objects.equals(prior.controller().ownerId(),
-                        identity.controller().ownerId())
-                    && java.util.Objects.equals(prior.targetStatus(), identity.targetStatus());
-            }
-            return slot instanceof InstanceBinding binding && binding.matchesUnranged(identity);
-        }
-
-        InstanceBinding get(long instanceId) {
-            if (instanceId > maxRecordedInstanceId) {
-                return null;
-            }
-            if (instanceId != EMPTY && fastKeys != null) {
-                int s = (int) instanceId & mask;
-                if (fastKeys[s] == instanceId && fastGen[s] >= generation - 1) {
-                    return toBinding(fastTable[s]);
-                }
-            }
-            if (current != null) {
-                InstanceBinding value = current.get(instanceId);
-                if (value != null) {
-                    return value;
-                }
-            }
-            return previous == null ? null : previous.get(instanceId);
-        }
-
-        void put(long instanceId, InstanceBinding binding) {
-            putRaw(instanceId, binding);
-        }
-
-        private void putRaw(long instanceId, Object value) {
-            if (instanceId > maxRecordedInstanceId) {
-                maxRecordedInstanceId = instanceId;
-            }
-            if (instanceId != EMPTY) {
-                if (fastKeys == null) {
-                    fastKeys = new long[INITIAL_CAP];
-                    java.util.Arrays.fill(fastKeys, EMPTY);
-                    fastTable = new Object[INITIAL_CAP];
-                    fastGen = new int[INITIAL_CAP];
-                    mask = INITIAL_CAP - 1;
-                }
-                int s = (int) instanceId & mask;
-                long existing = fastKeys[s];
-                if (existing == instanceId) {
-                    if (fastGen[s] != generation) {
-                        fastGen[s] = generation;
-                        currentCount++;
-                    }
-                    fastTable[s] = value;
-                    maybeRotate();
-                    return;
-                }
-                boolean slotFree = existing == EMPTY || fastGen[s] < generation - 1;
-                if (!slotFree && fastKeys.length < MAX_CAP) {
-                    growRing();
-                    s = (int) instanceId & mask;
-                    existing = fastKeys[s];
-                    slotFree = existing == EMPTY || fastGen[s] < generation - 1;
-                }
-                if (slotFree) {
-                    fastKeys[s] = instanceId;
-                    fastTable[s] = value;
-                    fastGen[s] = generation;
-                    currentCount++;
-                    if (currentCount > (fastKeys.length >>> 2) && fastKeys.length < MAX_CAP) {
-                        growRing();
-                    }
-                    maybeRotate();
-                    return;
-                }
-            }
-            if (current == null) {
-                current = new Long2ObjectOpenHashMap<>(64);
-            }
-            if (current.put(instanceId, toBinding(value)) == null) {
-                currentCount++;
-            }
-            maybeRotate();
-        }
-
-        void putUnranged(Identity identity) {
-            long instanceId = identity.instanceId();
-            if (instanceId > maxRecordedInstanceId) {
-                if (instanceId != EMPTY && fastKeys != null && fastKeys.length == MAX_CAP) {
-                    maxRecordedInstanceId = instanceId;
-                    int s = (int) instanceId & mask;
-                    long existing = fastKeys[s];
-                    if (existing == EMPTY || fastGen[s] < generation - 1) {
-                        fastKeys[s] = instanceId;
-                        fastTable[s] = identity;
-                        fastGen[s] = generation;
-                        currentCount++;
-                        if (currentCount >= INSTANCE_GEN_CAP) {
-                            maybeRotate();
-                        }
-                        return;
-                    }
-                }
-                putRaw(instanceId, identity);
-                return;
-            }
-            if (instanceId != EMPTY && fastKeys != null) {
-                int s = (int) instanceId & mask;
-                if (fastKeys[s] == instanceId && fastGen[s] == generation
-                    && slotMatchesUnranged(fastTable[s], identity)) {
-                    return;
-                }
-            }
-            putRaw(instanceId, identity);
-        }
-
-        private void growRing() {
-            int newCap = Math.min(MAX_CAP, fastKeys.length << 1);
-            long[] oldKeys = fastKeys;
-            Object[] oldTable = fastTable;
-            int[] oldGen = fastGen;
-            fastKeys = new long[newCap];
-            java.util.Arrays.fill(fastKeys, EMPTY);
-            fastTable = new Object[newCap];
-            fastGen = new int[newCap];
-            mask = newCap - 1;
-            int minKeep = generation - 1;
-            for (int i = 0; i < oldKeys.length; i++) {
-                long k = oldKeys[i];
-                int g = oldGen[i];
-                if (k != EMPTY && g >= minKeep) {
-                    int s = (int) k & mask;
-                    if (fastKeys[s] == EMPTY) {
-                        fastKeys[s] = k;
-                        fastTable[s] = oldTable[i];
-                        fastGen[s] = g;
-                    } else if (g == generation) {
-                        if (current == null) {
-                            current = new Long2ObjectOpenHashMap<>(64);
-                        }
-                        current.put(k, toBinding(oldTable[i]));
-                    } else {
-                        if (previous == null) {
-                            previous = new Long2ObjectOpenHashMap<>(64);
-                        }
-                        previous.put(k, toBinding(oldTable[i]));
-                    }
-                }
-            }
-        }
-
-        private void maybeRotate() {
-            if (currentCount >= INSTANCE_GEN_CAP) {
-                previous = current;
-                current = null;
-                generation++;
-                currentCount = 0;
-            }
-        }
-    }
-    private final Map<String, InstanceRing> instanceNamespaces =
+    static final int INSTANCE_GEN_CAP = INSTANCE_NAMESPACE_CAP / 2;
+    private final Map<String, CommitLogRings.InstanceRing> instanceNamespaces =
         new LinkedHashMap<>();
     private SchemaReplay lastSchema;
     private SchemaReplay lastReset;
@@ -1107,7 +639,7 @@ public final class CommitLog {
         int unresolved = 0;
         for (int k = 0; k < keyCount; k++) {
             CommitRing ring = rings.get(keys.get(k));
-            RingAuthority permission = read(ring);
+            CommitLogRings.RingAuthority permission = read(ring);
             Entry[] drained = ring.drainAll(permission);
             if (drained == null || drained.length == 0) {
                 continue;
@@ -1431,8 +963,8 @@ public final class CommitLog {
             }
         }
         String pairKey = key(batch.worldId(), batch.domainId());
-        InstanceBinding instance = instanceOf(identity, range);
-        InstanceBinding held = lookupInstanceNamespace(pairKey, identity.instanceId());
+        CommitLogRings.InstanceBinding instance = instanceOf(identity, range);
+        CommitLogRings.InstanceBinding held = lookupInstanceNamespace(pairKey, identity.instanceId());
         if (held != null && !held.equals(instance)) {
             // One instance number names one instance: lifecycle plus artefact or range folds.
             identityCollisions++;
@@ -1673,7 +1205,7 @@ public final class CommitLog {
                 canFastBatch = false;
             } else {
                 // Ensure no non-batch held place sits between firstPos and lastPos.
-                HeldPlaceQueue places = heldPlaces.get(pairKey);
+                CommitLogRings.HeldPlaceQueue places = heldPlaces.get(pairKey);
                 if (places == null || !places.matchesPrefix(planSeq, batchTickets, count)) {
                     canFastBatch = false;
                 }
@@ -1696,7 +1228,7 @@ public final class CommitLog {
         EffectStore.CapacityResult[] finalized = effects.finalizeCapacityBatch(effectSlots,
             terminalEffects, count);
         CommitRing ring = ring(worldId, domainId);
-        HeldPlaceQueue places = heldPlaces.get(pairKey);
+        CommitLogRings.HeldPlaceQueue places = heldPlaces.get(pairKey);
         Map<String, Map<Long, BitSet>> byDomain = storedSeats.computeIfAbsent(worldId,
             k -> new LinkedHashMap<>());
         Map<Long, BitSet> byPlan = byDomain.computeIfAbsent(domainId, k -> new LinkedHashMap<>());
@@ -1708,9 +1240,9 @@ public final class CommitLog {
             seats = new BitSet(Math.max(64, prevPos + 1));
             byPlan.put(planSeq, seats);
         }
-        InstanceRing nsTable = instanceNamespaces.get(pairKey);
+        CommitLogRings.InstanceRing nsTable = instanceNamespaces.get(pairKey);
         if (nsTable == null) {
-            nsTable = new InstanceRing();
+            nsTable = new CommitLogRings.InstanceRing();
             instanceNamespaces.put(pairKey, nsTable);
         }
         List<Verdict> verdicts = new ArrayList<>(count);
@@ -1868,7 +1400,7 @@ public final class CommitLog {
             || holdsAnEarlierPlace(pairKey, planSeq, firstPos)) {
             return false;
         }
-        HeldPlaceQueue places = heldPlaces.get(pairKey);
+        CommitLogRings.HeldPlaceQueue places = heldPlaces.get(pairKey);
         if (places == null || !places.matchesPrefix(planSeq, batchTickets, count)) {
             return false;
         }
@@ -1891,9 +1423,9 @@ public final class CommitLog {
             seats = new BitSet(Math.max(64, prevPos + 1));
             byPlan.put(planSeq, seats);
         }
-        InstanceRing nsTable = instanceNamespaces.get(pairKey);
+        CommitLogRings.InstanceRing nsTable = instanceNamespaces.get(pairKey);
         if (nsTable == null) {
-            nsTable = new InstanceRing();
+            nsTable = new CommitLogRings.InstanceRing();
             instanceNamespaces.put(pairKey, nsTable);
         }
         boolean clearIfAll = places.size() == count;
@@ -2088,19 +1620,19 @@ public final class CommitLog {
     /** The same question for a range line: the mapping is the lifecycle and the two range folds. */
     public boolean instanceCollision(String worldId, String domainId, Identity identity,
                                      FrozenDeclarations.RangeSeal range) {
-        InstanceBinding held = lookupInstanceNamespace(key(worldId, domainId), identity.instanceId());
+        CommitLogRings.InstanceBinding held = lookupInstanceNamespace(key(worldId, domainId), identity.instanceId());
         return held != null && !held.equals(instanceOf(identity, range));
     }
 
-    private InstanceBinding lookupInstanceNamespace(String pairKey, long instanceId) {
-        InstanceRing table = instanceNamespaces.get(pairKey);
+    private CommitLogRings.InstanceBinding lookupInstanceNamespace(String pairKey, long instanceId) {
+        CommitLogRings.InstanceRing table = instanceNamespaces.get(pairKey);
         return table == null ? null : table.get(instanceId);
     }
 
-    private void recordInstanceNamespace(String pairKey, long instanceId, InstanceBinding instance) {
-        InstanceRing table = instanceNamespaces.get(pairKey);
+    private void recordInstanceNamespace(String pairKey, long instanceId, CommitLogRings.InstanceBinding instance) {
+        CommitLogRings.InstanceRing table = instanceNamespaces.get(pairKey);
         if (table == null) {
-            table = new InstanceRing();
+            table = new CommitLogRings.InstanceRing();
             instanceNamespaces.put(pairKey, table);
         }
         table.put(instanceId, instance);
@@ -2170,7 +1702,7 @@ public final class CommitLog {
         if (plan != null) {
             long place = packedPlace(plan[0], (int) plan[1]);
             heldPlans.put(slot.ticket(), place);
-            heldPlaces.computeIfAbsent(pairKey, pair -> new HeldPlaceQueue())
+            heldPlaces.computeIfAbsent(pairKey, pair -> new CommitLogRings.HeldPlaceQueue())
                 .addOne(place);
             raiseFloor(pairKey, plan[0], (int) plan[1]);
         }
@@ -2209,7 +1741,7 @@ public final class CommitLog {
         if (freeSlots(ring) < len) {
             return null;
         }
-        HeldPlaceQueue places = heldPlaces.get(pairKey);
+        CommitLogRings.HeldPlaceQueue places = heldPlaces.get(pairKey);
         boolean strictlyAscending = true;
         int prevPosition = Integer.MIN_VALUE;
         for (int i = 0; i < len; i++) {
@@ -2246,8 +1778,8 @@ public final class CommitLog {
             }
         }
         RingSlot[] slots = new RingSlot[len];
-        HeldPlaceQueue tree = heldPlaces.computeIfAbsent(pairKey,
-            pair -> new HeldPlaceQueue());
+        CommitLogRings.HeldPlaceQueue tree = heldPlaces.computeIfAbsent(pairKey,
+            pair -> new CommitLogRings.HeldPlaceQueue());
         if (scratchReservePlaces.length < len) {
             scratchReservePlaces = new long[len];
         }
@@ -2357,17 +1889,17 @@ public final class CommitLog {
 
     /** Read-only snapshot of one pair's lookup tables during a single inspect batch. */
     final class BatchPairState {
-        private final InstanceRing instanceRing;
+        private final CommitLogRings.InstanceRing instanceRing;
         private final long maxRecordedInstanceId;
         private final boolean hasLast;
         private final long lastPlan;
         private final int lastPosition;
-        private final HeldPlaceQueue held;
+        private final CommitLogRings.HeldPlaceQueue held;
         private final boolean hasHeld;
         private final long lastHeldPlace;
 
-        private BatchPairState(InstanceRing instanceRing, Long plan, Integer pos,
-                               HeldPlaceQueue held) {
+        private BatchPairState(CommitLogRings.InstanceRing instanceRing, Long plan, Integer pos,
+                               CommitLogRings.HeldPlaceQueue held) {
             this.instanceRing = instanceRing;
             this.maxRecordedInstanceId = instanceRing == null
                 ? Long.MIN_VALUE : instanceRing.maxRecordedInstanceId;
@@ -2387,7 +1919,7 @@ public final class CommitLog {
             if (id > maxRecordedInstanceId) {
                 return false;
             }
-            InstanceBinding existing = instanceRing.get(id);
+            CommitLogRings.InstanceBinding existing = instanceRing.get(id);
             return existing != null && !existing.matchesUnranged(identity);
         }
 
@@ -2469,7 +2001,7 @@ public final class CommitLog {
     /** Whether a reservation of the pair already holds this place. A seat is handed out once, so a
      * second reservation for the same place would run an effect whose line the log cannot take. */
     public boolean placeHeld(String worldId, String domainId, long planSequence, int position) {
-        HeldPlaceQueue places = heldPlaces.get(key(worldId, domainId));
+        CommitLogRings.HeldPlaceQueue places = heldPlaces.get(key(worldId, domainId));
         return places != null && places.containsKey(packedPlace(planSequence, position));
     }
 
@@ -2598,7 +2130,7 @@ public final class CommitLog {
 
     /** Reads one ring before it is cleared, copying and releasing the record of every typed line. */
     private void drainRing(CommitRing ring) {
-        RingAuthority permission = read(ring);
+        CommitLogRings.RingAuthority permission = read(ring);
         Entry entry;
         while ((entry = ring.pop(permission)) != null) {
             if (entry.identity().effectRef() != NO_EFFECT) {
@@ -2619,7 +2151,7 @@ public final class CommitLog {
     }
 
     private void lowerFloor(String key) {
-        HeldPlaceQueue places = heldPlaces.get(key);
+        CommitLogRings.HeldPlaceQueue places = heldPlaces.get(key);
         if (places == null || places.isEmpty()) {
             reservedFloors.remove(key);
         } else {
@@ -2673,7 +2205,7 @@ public final class CommitLog {
         }
         long place = heldPlans.remove(held.ticket());
         if (place != Long.MIN_VALUE) {
-            HeldPlaceQueue places = heldPlaces.get(key);
+            CommitLogRings.HeldPlaceQueue places = heldPlaces.get(key);
             if (places != null) {
                 places.removeOne(place);
                 if (places.isEmpty()) {
@@ -2744,15 +2276,15 @@ public final class CommitLog {
 
     /** One instance number names one instance in one log: its lifecycle, the chunk it publishes and
      * the state it publishes there (or the range folds for a range line). */
-    private static InstanceBinding instanceOf(Identity identity, FrozenDeclarations.RangeSeal range) {
+    static CommitLogRings.InstanceBinding instanceOf(Identity identity, FrozenDeclarations.RangeSeal range) {
         CommitNamespaces.Namespace prod = identity.producer();
         CommitNamespaces.Namespace ctrl = identity.controller();
         if (range == null) {
-            return new InstanceBinding(prod.ownerId(), prod.lifetime(), prod.resetEpoch(),
+            return new CommitLogRings.InstanceBinding(prod.ownerId(), prod.lifetime(), prod.resetEpoch(),
                 ctrl.ownerId(), ctrl.lifetime(), ctrl.resetEpoch(),
                 identity.chunkPos(), identity.targetStatus(), null, null);
         }
-        return new InstanceBinding(prod.ownerId(), prod.lifetime(), prod.resetEpoch(),
+        return new CommitLogRings.InstanceBinding(prod.ownerId(), prod.lifetime(), prod.resetEpoch(),
             ctrl.ownerId(), ctrl.lifetime(), ctrl.resetEpoch(),
             0L, null, range.spaceDigest(), range.statusMapDigest());
     }
@@ -2826,7 +2358,7 @@ public final class CommitLog {
 
     /** A permission to fill one ring, minted only while the reservation it names is this log's, of
      * this pair and lifecycle; every mint is spent by the push in the same call. */
-    private RingAuthority fill(CommitRing ring, long slotTicket) {
+    private CommitLogRings.RingAuthority fill(CommitRing ring, long slotTicket) {
         if (slotTicket == 0L) {
             // The plain path is admitted by the room check that precedes it, and the mint repeats it
             // rather than trusting the caller: a line that was never admitted gets no permission.
@@ -2840,24 +2372,24 @@ public final class CommitLog {
         return mint(ring, slotTicket);
     }
 
-    private RingAuthority mint(CommitRing ring, long slotTicket) {
-        return new RingAuthority(RingAuthority.Kind.FILL, lifetime, ring.ringId(), ring.worldId(),
+    private CommitLogRings.RingAuthority mint(CommitRing ring, long slotTicket) {
+        return new CommitLogRings.RingAuthority(CommitLogRings.RingAuthority.Kind.FILL, lifetime, ring.ringId(), ring.worldId(),
             ring.domainId(), slotTicket, ringKey);
     }
 
-    private RingAuthority read(CommitRing ring) {
-        return new RingAuthority(RingAuthority.Kind.READ, lifetime, ring.ringId(), ring.worldId(),
+    private CommitLogRings.RingAuthority read(CommitRing ring) {
+        return new CommitLogRings.RingAuthority(CommitLogRings.RingAuthority.Kind.READ, lifetime, ring.ringId(), ring.worldId(),
             ring.domainId(), 0L, ringKey);
     }
 
-    private RingAuthority clear(CommitRing ring) {
-        return new RingAuthority(RingAuthority.Kind.CLEAR, lifetime, ring.ringId(), ring.worldId(),
+    private CommitLogRings.RingAuthority clear(CommitRing ring) {
+        return new CommitLogRings.RingAuthority(CommitLogRings.RingAuthority.Kind.CLEAR, lifetime, ring.ringId(), ring.worldId(),
             ring.domainId(), 0L, ringKey);
     }
 
     /** One (plan sequence, position) place as a single ordered key: the plan in the high half and
      * the position in the low half, so the natural order of the packed values is the place order. */
-    private static long packedPlace(long planSequence, int position) {
+    static long packedPlace(long planSequence, int position) {
         return (planSequence << 32) | (position & 0xffffffffL);
     }
 
@@ -2897,7 +2429,7 @@ public final class CommitLog {
         keys.sort(String::compareTo);
         for (String key : keys) {
             CommitRing ring = rings.get(key);
-            RingAuthority permission = read(ring);
+            CommitLogRings.RingAuthority permission = read(ring);
             Entry entry;
             while ((entry = ring.pop(permission)) != null) {
                 if (entry.identity().effectRef() != NO_EFFECT) {

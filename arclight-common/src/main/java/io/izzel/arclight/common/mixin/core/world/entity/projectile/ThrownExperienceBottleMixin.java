@@ -29,7 +29,7 @@ public abstract class ThrownExperienceBottleMixin extends ThrowableItemProjectil
             if (event.getShowEffect()) {
                 this.level().levelEvent(2002, this.blockPosition(), PotionContents.getColor(Potions.WATER));
             }
-            io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+            io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.award(
                 (ServerLevel) this.level(),
                 this.position(),
                 i,

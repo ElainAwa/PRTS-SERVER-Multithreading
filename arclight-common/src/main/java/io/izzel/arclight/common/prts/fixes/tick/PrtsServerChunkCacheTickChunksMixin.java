@@ -8,6 +8,7 @@ import io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import io.izzel.arclight.common.prts.kernel.domain.tick.GameEventFastTrack;
+import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -25,6 +26,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -39,7 +41,24 @@ import java.util.function.Consumer;
  * ServerChunkCache.tickChunks and executes them across WorkerPool waves, while caching per-chunk
  * lookups during NaturalSpawner.createState. */
 @Mixin(ServerChunkCache.class)
-public abstract class PrtsServerChunkCacheTickChunksMixin {
+public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldTickRuntime.ChunkCacheThreadBridge {
+
+    @Unique
+    private volatile Thread prts$ownerThread;
+
+    @Override
+    public Thread prts$swapChunkMainThread(Thread next) {
+        Thread prior = this.mainThread;
+        this.mainThread = next;
+        this.prts$ownerThread = next;
+        return prior;
+    }
+
+    @Override
+    public Thread prts$chunkMainThread() {
+        Thread owner = this.prts$ownerThread;
+        return owner != null ? owner : this.mainThread;
+    }
 
     @Unique
     private static final Object PRTS_CHUNK_MISS = new Object();
@@ -82,6 +101,7 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
 
     @Shadow
     @Final
+    @Mutable
     Thread mainThread;
 
     @Shadow

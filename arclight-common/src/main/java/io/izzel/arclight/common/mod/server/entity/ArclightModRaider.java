@@ -1,8 +1,8 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
-import io.izzel.arclight.common.prts.support.PaperLivingEntities;
-import io.izzel.arclight.common.prts.support.PaperMobs;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperLivingEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperMobs;
 
 import net.minecraft.world.entity.raid.Raider;
 import org.bukkit.craftbukkit.v.CraftServer;

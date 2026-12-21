@@ -1,7 +1,7 @@
 package io.izzel.arclight.common.mod.server.entity;
 
-import io.izzel.arclight.common.prts.support.PaperEntities;
-import io.izzel.arclight.common.prts.support.PaperMinecarts;
+import io.izzel.arclight.common.prts.papersupport.PaperEntities;
+import io.izzel.arclight.common.prts.papersupport.PaperEntityMiscHelpers;
 
 import net.minecraft.world.entity.vehicle.AbstractMinecartContainer;
 import org.bukkit.craftbukkit.v.CraftServer;
@@ -38,7 +38,7 @@ public class ArclightModMinecartContainer extends CraftMinecartContainer {
 
     @Override
     public org.bukkit.Material getMinecartMaterial() {
-        return PaperMinecarts.getMinecartMaterial(this);
+        return PaperEntityMiscHelpers.Minecarts.getMinecartMaterial(this);
     }
 
     @Override
@@ -168,7 +168,7 @@ public class ArclightModMinecartContainer extends CraftMinecartContainer {
 
     @Override
     public void setLootTable(org.bukkit.loot.LootTable arg0, long arg1) {
-        PaperMinecarts.setLootTable(this, arg0, arg1);
+        PaperEntityMiscHelpers.Minecarts.setLootTable(this, arg0, arg1);
     }
 
     @Override

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.pipeline;
 
-import io.izzel.arclight.common.prts.kernel.domain.light.LightStorageBridge;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.light.LightStorageBridge;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;

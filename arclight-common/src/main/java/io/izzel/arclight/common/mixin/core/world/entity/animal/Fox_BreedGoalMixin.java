@@ -75,13 +75,13 @@ public abstract class Fox_BreedGoalMixin extends BreedGoal {
             this.level.broadcastEntityEvent(this.animal, (byte) 18);
             if (this.level.getGameRules().getBoolean(GameRules.RULE_DOMOBLOOT)) {
                 if (experience > 0) {
-                    io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.push(
+                    io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.push(
                         org.bukkit.entity.ExperienceOrb.SpawnReason.BREED, serverplayerentity, foxentity);
                     try {
                         this.level.addFreshEntity(new ExperienceOrb(
                             this.level, this.animal.getX(), this.animal.getY(), this.animal.getZ(), experience));
                     } finally {
-                        io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.pop();
+                        io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.pop();
                     }
                 }
             }
