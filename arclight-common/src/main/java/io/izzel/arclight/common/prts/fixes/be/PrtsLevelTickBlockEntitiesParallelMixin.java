@@ -50,17 +50,13 @@ public abstract class PrtsLevelTickBlockEntitiesParallelMixin {
     private void prts$deferParallelComparatorUpdate(BlockPos pos, Block block, CallbackInfo ci) {
         BlockEntityParallelRuntime.Scope scope = BlockEntityParallelRuntime.current();
         if (scope != null) {
-            Level self = (Level) (Object) this;
-            BlockPos immutable = pos.immutable();
-            scope.deferPostAction(() -> self.updateNeighbourForOutputSignal(immutable, block));
+            scope.deferComparatorUpdate((Level) (Object) this, pos, block);
             ci.cancel();
             return;
         }
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
-            Level self = (Level) (Object) this;
-            BlockPos immutable = pos.immutable();
-            modScope.deferPostAction(() -> self.updateNeighbourForOutputSignal(immutable, block));
+            modScope.deferComparatorUpdate((Level) (Object) this, pos, block);
             ci.cancel();
         }
     }

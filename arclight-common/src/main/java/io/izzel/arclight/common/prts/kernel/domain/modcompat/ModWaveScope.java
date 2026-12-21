@@ -8,6 +8,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.redstone.CollectingNeighborUpdater;
 
 import java.util.ArrayList;
@@ -118,6 +119,9 @@ public final class ModWaveScope {
     private LongOpenHashSet extraOwnedChunks;
     private final WaveClaimBoard claimBoard;
     private List<Runnable> deferredPostActions;
+    private LongOpenHashSet deferredComparatorKeys;
+    private List<BlockPos> deferredComparatorPositions;
+    private List<Block> deferredComparatorBlocks;
     private CollectingNeighborUpdater localNeighborUpdater;
 
     public ModWaveScope(ServerLevel level, String worldId, int islandId, String footprintKey,
@@ -271,13 +275,58 @@ public final class ModWaveScope {
         deferredPostActions.add(action);
     }
 
+    /** Defers a comparator output-signal update on the host thread, deduplicating repeated triggers
+     * for the same block position within this island before any closure or BlockPos copy allocates. */
+    public void deferComparatorUpdate(Level target, BlockPos pos, Block block) {
+        if (target == null || pos == null) {
+            return;
+        }
+        if (target != this.level) {
+            BlockPos immutable = pos.immutable();
+            deferPostAction(() -> target.updateNeighbourForOutputSignal(immutable, block));
+            return;
+        }
+        if (deferredComparatorKeys == null) {
+            deferredComparatorKeys = new LongOpenHashSet(8);
+            deferredComparatorPositions = new ArrayList<>(8);
+            deferredComparatorBlocks = new ArrayList<>(8);
+        }
+        if (deferredComparatorKeys.add(pos.asLong())) {
+            deferredComparatorPositions.add(pos.immutable());
+            deferredComparatorBlocks.add(block);
+        }
+    }
+
+    /** Whether this island recorded at least one deferred comparator update. */
+    public boolean hasDeferredComparators() {
+        return deferredComparatorPositions != null && !deferredComparatorPositions.isEmpty();
+    }
+
     /** Runs all deferred post-wave actions in deterministic submission order on the host thread. */
     public void flushOnHost() {
+        flushOnHost(null);
+    }
+
+    /** Runs deferred post-wave actions and comparator updates on the host thread, deduplicating
+     * comparator positions across islands when {@code waveComparatorDedupe} is supplied. */
+    public void flushOnHost(LongOpenHashSet waveComparatorDedupe) {
         if (deferredPostActions != null) {
             for (int i = 0, n = deferredPostActions.size(); i < n; i++) {
                 deferredPostActions.get(i).run();
             }
             deferredPostActions.clear();
+        }
+        if (deferredComparatorPositions != null && !deferredComparatorPositions.isEmpty()) {
+            for (int i = 0, n = deferredComparatorPositions.size(); i < n; i++) {
+                BlockPos pos = deferredComparatorPositions.get(i);
+                if (waveComparatorDedupe != null && !waveComparatorDedupe.add(pos.asLong())) {
+                    continue;
+                }
+                this.level.updateNeighbourForOutputSignal(pos, deferredComparatorBlocks.get(i));
+            }
+            deferredComparatorPositions.clear();
+            deferredComparatorBlocks.clear();
+            deferredComparatorKeys.clear();
         }
     }
 

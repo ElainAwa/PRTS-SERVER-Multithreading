@@ -19,6 +19,7 @@ import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModIdentityResolver
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
@@ -27,6 +28,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BeaconBlockEntity;
 import net.minecraft.world.level.block.entity.BellBlockEntity;
@@ -57,6 +59,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 /** Production parallel runtime for block entities and device transfer networks.
  * Maintains an incremental 6-neighbor {@link IncrementalGraphEngine} per world so connected
@@ -89,6 +92,9 @@ public final class BlockEntityParallelRuntime {
         final LongOpenHashSet exclusiveChunks;
         final LongOpenHashSet componentPositions;
         List<Runnable> deferredPostActions;
+        LongOpenHashSet deferredComparatorKeys;
+        List<BlockPos> deferredComparatorPositions;
+        List<Block> deferredComparatorBlocks;
 
         Scope(ServerLevel level, LongOpenHashSet exclusiveChunks, LongOpenHashSet componentPositions) {
             this.level = level;
@@ -121,12 +127,44 @@ public final class BlockEntityParallelRuntime {
             this.deferredPostActions.add(action);
         }
 
+        /** Defers a comparator neighbor signal update, deduplicating repeated triggers at the same
+         * position within the wave so the host thread notifies each position at most once. */
+        public void deferComparatorUpdate(Level target, BlockPos pos, Block block) {
+            if (target == null || pos == null) {
+                return;
+            }
+            if (target != this.level) {
+                BlockPos immutable = pos.immutable();
+                deferPostAction(() -> target.updateNeighbourForOutputSignal(immutable, block));
+                return;
+            }
+            if (this.deferredComparatorKeys == null) {
+                this.deferredComparatorKeys = new LongOpenHashSet(8);
+                this.deferredComparatorPositions = new ArrayList<>(8);
+                this.deferredComparatorBlocks = new ArrayList<>(8);
+            }
+            if (this.deferredComparatorKeys.add(pos.asLong())) {
+                this.deferredComparatorPositions.add(pos.immutable());
+                this.deferredComparatorBlocks.add(block);
+            }
+        }
+
         void flushOnServerThread() {
             if (this.deferredPostActions != null) {
                 for (int i = 0, n = this.deferredPostActions.size(); i < n; i++) {
                     this.deferredPostActions.get(i).run();
                 }
                 this.deferredPostActions.clear();
+            }
+            if (this.deferredComparatorPositions != null) {
+                for (int i = 0, n = this.deferredComparatorPositions.size(); i < n; i++) {
+                    this.level.updateNeighbourForOutputSignal(
+                        this.deferredComparatorPositions.get(i),
+                        this.deferredComparatorBlocks.get(i));
+                }
+                this.deferredComparatorPositions.clear();
+                this.deferredComparatorBlocks.clear();
+                this.deferredComparatorKeys.clear();
             }
         }
     }
@@ -169,7 +207,7 @@ public final class BlockEntityParallelRuntime {
                 || this.adaptiveVersion != adaptiveVer) {
                 return false;
             }
-            long refreshWindow = (gameTime - this.lastMutationTick) < 40L ? 10L : 40L;
+            long refreshWindow = (gameTime - this.lastMutationTick) < 40L ? 10L : 80L;
             if (gameTime - this.builtAtTick >= refreshWindow || gameTime < this.builtAtTick) {
                 return false;
             }
@@ -187,11 +225,111 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
+    /** Lock-free-read, zero-boxing primitive long-to-long generation counter table. */
+    static final class LongGenerationTable {
+        private static final long EMPTY = Long.MIN_VALUE;
+
+        private static final class Table {
+            final AtomicLongArray keys;
+            final AtomicLongArray values;
+            final int mask;
+            final int threshold;
+
+            Table(int capacity) {
+                this.keys = new AtomicLongArray(capacity);
+                this.values = new AtomicLongArray(capacity);
+                for (int i = 0; i < capacity; i++) {
+                    this.keys.setPlain(i, EMPTY);
+                }
+                this.mask = capacity - 1;
+                this.threshold = Math.max(1, (int) (capacity * 0.65f));
+            }
+        }
+
+        private volatile Table table = new Table(256);
+        private final AtomicLong emptyKeyValue = new AtomicLong();
+        private int size;
+
+        long get(long key) {
+            if (key == EMPTY) {
+                return emptyKeyValue.get();
+            }
+            Table t = this.table;
+            int mask = t.mask;
+            int slot = (int) HashCommon.mix(key) & mask;
+            while (true) {
+                long k = t.keys.getAcquire(slot);
+                if (k == key) {
+                    return t.values.get(slot);
+                }
+                if (k == EMPTY) {
+                    return 0L;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        long increment(long key) {
+            if (key == EMPTY) {
+                return emptyKeyValue.incrementAndGet();
+            }
+            synchronized (this) {
+                Table t = this.table;
+                int mask = t.mask;
+                int slot = (int) HashCommon.mix(key) & mask;
+                while (true) {
+                    long k = t.keys.getPlain(slot);
+                    if (k == key) {
+                        return t.values.incrementAndGet(slot);
+                    }
+                    if (k == EMPTY) {
+                        if (size + 1 > t.threshold) {
+                            t = grow(t);
+                            mask = t.mask;
+                            slot = (int) HashCommon.mix(key) & mask;
+                            while (t.keys.getPlain(slot) != EMPTY) {
+                                slot = (slot + 1) & mask;
+                            }
+                        }
+                        t.values.set(slot, 1L);
+                        t.keys.setRelease(slot, key);
+                        size++;
+                        return 1L;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+
+        private Table grow(Table old) {
+            Table grown = new Table(old.keys.length() << 1);
+            int mask = grown.mask;
+            for (int i = 0, len = old.keys.length(); i < len; i++) {
+                long k = old.keys.getPlain(i);
+                if (k == EMPTY) {
+                    continue;
+                }
+                long v = old.values.get(i);
+                int slot = (int) HashCommon.mix(k) & mask;
+                while (grown.keys.getPlain(slot) != EMPTY) {
+                    slot = (slot + 1) & mask;
+                }
+                grown.values.setPlain(slot, v);
+                grown.keys.setPlain(slot, k);
+            }
+            this.table = grown;
+            return grown;
+        }
+    }
+
+    private static final LongOpenHashSet EMPTY_LONG_SET = new LongOpenHashSet(0);
+
     private static final class WorldGraphState {
         final String worldId;
         final IncrementalGraphEngine graph = new IncrementalGraphEngine();
-        final ConcurrentHashMap<Long, Long> generations = new ConcurrentHashMap<>();
-        final Set<Long> deviceNodes = ConcurrentHashMap.newKeySet();
+        final LongGenerationTable generations = new LongGenerationTable();
+        final LongOpenHashSet deviceNodes = new LongOpenHashSet(64);
+        volatile LongOpenHashSet deviceNodesSnapshot = EMPTY_LONG_SET;
         final AtomicLong mutationEpoch = new AtomicLong(1L);
         long lastComputedRevision = -1L;
         long ordinal;
@@ -205,50 +343,63 @@ public final class BlockEntityParallelRuntime {
 
         long bumpGeneration(long posLong) {
             mutationEpoch.incrementAndGet();
-            return generations.merge(posLong, 1L, Long::sum);
+            return generations.increment(posLong);
         }
 
         long currentGeneration(long posLong) {
-            return generations.getOrDefault(posLong, 0L);
+            return generations.get(posLong);
+        }
+
+        boolean containsDeviceNode(long posLong) {
+            LongOpenHashSet snap = deviceNodesSnapshot;
+            return !snap.isEmpty() && snap.contains(posLong);
         }
 
         void addDeviceNode(BlockPos pos) {
             long posLong = pos.asLong();
-            if (!deviceNodes.add(posLong)) {
-                return;
-            }
-            mutationEpoch.incrementAndGet();
-            graph.addNode(posLong);
-            for (Direction dir : Direction.values()) {
-                long neighbor = pos.relative(dir).asLong();
-                if (deviceNodes.contains(neighbor)) {
-                    graph.addEdge(posLong, neighbor, 1L);
+            synchronized (deviceNodes) {
+                if (!deviceNodes.add(posLong)) {
+                    return;
                 }
+                mutationEpoch.incrementAndGet();
+                graph.addNode(posLong);
+                for (Direction dir : Direction.values()) {
+                    long neighbor = pos.relative(dir).asLong();
+                    if (deviceNodes.contains(neighbor)) {
+                        graph.addEdge(posLong, neighbor, 1L);
+                    }
+                }
+                deviceNodesSnapshot = new LongOpenHashSet(deviceNodes);
             }
         }
 
         void removeDeviceNode(long posLong) {
-            if (deviceNodes.remove(posLong)) {
-                mutationEpoch.incrementAndGet();
-                graph.removeNode(posLong);
+            synchronized (deviceNodes) {
+                if (deviceNodes.remove(posLong)) {
+                    mutationEpoch.incrementAndGet();
+                    graph.removeNode(posLong);
+                    deviceNodesSnapshot = deviceNodes.isEmpty() ? EMPTY_LONG_SET : new LongOpenHashSet(deviceNodes);
+                }
             }
         }
 
         Map<Long, Long> components() {
-            long rev = graph.topologyRevision();
-            if (rev == lastComputedRevision) {
+            synchronized (deviceNodes) {
+                long rev = graph.topologyRevision();
+                if (rev == lastComputedRevision) {
+                    return cachedComponents;
+                }
+                IncrementalGraphEngine.Identity id = graph.identity(
+                    IncrementalGraphEngine.GraphKind.DEVICE_TRANSFER_NETWORK,
+                    worldId, 1L, "devices", ++ordinal);
+                long budget = Math.max(256L, deviceNodes.size() + 64L);
+                IncrementalGraphEngine.Result res = graph.incremental(id, budget);
+                if (res.computed()) {
+                    cachedComponents = res.componentByNode();
+                    lastComputedRevision = rev;
+                }
                 return cachedComponents;
             }
-            IncrementalGraphEngine.Identity id = graph.identity(
-                IncrementalGraphEngine.GraphKind.DEVICE_TRANSFER_NETWORK,
-                worldId, 1L, "devices", ++ordinal);
-            long budget = Math.max(256L, deviceNodes.size() + 64L);
-            IncrementalGraphEngine.Result res = graph.incremental(id, budget);
-            if (res.computed()) {
-                cachedComponents = res.componentByNode();
-                lastComputedRevision = rev;
-            }
-            return cachedComponents;
         }
     }
 
@@ -868,7 +1019,7 @@ public final class BlockEntityParallelRuntime {
             long posLong = pos.asLong();
             long expectedGen = state.currentGeneration(posLong);
             long spatialComp = Long.MIN_VALUE;
-            if (state.deviceNodes.contains(posLong)) {
+            if (state.containsDeviceNode(posLong)) {
                 if (deviceComponents == null) {
                     deviceComponents = state.components();
                 }
@@ -914,12 +1065,7 @@ public final class BlockEntityParallelRuntime {
         if (laneUnits != null && !laneUnits.isEmpty()) {
             if (boundedWave != null) {
                 List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
-                List<ModTopologyWaveRuntime.WorkUnit> mergeableLane =
-                    ModTopologyWaveRuntime.extractNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
-                if (!mergeableLane.isEmpty()) {
-                    boundedUnits.addAll(mergeableLane);
-                    boundedWave = ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
-                }
+                boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
                 if (!deferredLane.isEmpty()) {
                     laneWave = ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
                 }

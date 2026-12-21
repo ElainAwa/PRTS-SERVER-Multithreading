@@ -374,11 +374,7 @@ public final class ModTopologyWaveRuntime {
             String worldId = level != null ? level.dimension().location().toString() : boundedUnits.get(0).worldId();
             PreparedWave boundedWave = prepareWave(worldId, boundedUnits);
             List<WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
-            List<WorkUnit> mergedLane = extractNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
-            if (!mergedLane.isEmpty()) {
-                boundedUnits.addAll(mergedLane);
-                boundedWave = prepareWave(worldId, boundedUnits);
-            }
+            boundedWave = mergeNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
             runPreparedWaveOnPool(pool, level, domain, boundedWave);
             if (!deferredLane.isEmpty()) {
                 runHomogeneousWaveOnPool(pool, level, domain, deferredLane);
@@ -386,6 +382,209 @@ public final class ModTopologyWaveRuntime {
             return;
         }
         runHomogeneousWaveOnPool(pool, level, domain, units);
+    }
+
+    /** Attaches non-bridging {@code L1_LANE} groups directly onto {@code boundedWave} in O(laneUnits)
+     * without re-partitioning the already built bounded islands, appending spanning groups to
+     * {@code deferredOut}. */
+    public static PreparedWave mergeNonBridgingLaneUnits(PreparedWave boundedWave,
+                                                         List<WorkUnit> laneUnits,
+                                                         List<WorkUnit> deferredOut) {
+        if (boundedWave == null || laneUnits == null || laneUnits.isEmpty()) {
+            if (laneUnits != null && deferredOut != null) {
+                deferredOut.addAll(laneUnits);
+            }
+            return boundedWave;
+        }
+        Map<String, List<WorkUnit>> byLane = new java.util.LinkedHashMap<>();
+        for (int i = 0, n = laneUnits.size(); i < n; i++) {
+            WorkUnit u = laneUnits.get(i);
+            String key = u.processMutexKey() != null && !u.processMutexKey().isEmpty()
+                ? u.processMutexKey()
+                : (u.topologyKey() != null ? u.topologyKey() : "");
+            byLane.computeIfAbsent(key, ignored -> new ArrayList<>(8)).add(u);
+        }
+        int baseCount = boundedWave.islands.length;
+        List<SuperIsland> resultIslands = new ArrayList<>(baseCount + byLane.size());
+        for (int i = 0; i < baseCount; i++) {
+            resultIslands.add(boundedWave.islands[i]);
+        }
+        Long2IntOpenHashMap claimedOwner = new Long2IntOpenHashMap(64);
+        claimedOwner.defaultReturnValue(-1);
+        boolean mergedAny = false;
+        int addedUnits = 0;
+        boolean allMutexFree = boundedWave.allMutexFree;
+
+        boolean hasAdaptiveWorld = boundedWave.worldId != null && AdaptiveFootprintRegistry.hasWorld(boundedWave.worldId);
+        LongOpenHashSet adaptiveScratch = hasAdaptiveWorld ? new LongOpenHashSet(8) : null;
+
+        for (List<WorkUnit> group : byLane.values()) {
+            int owner = -1;
+            boolean bridges = false;
+            LongOpenHashSet groupChunks = new LongOpenHashSet(Math.max(4, group.size()));
+            for (int i = 0, gn = group.size(); i < gn && !bridges; i++) {
+                WorkUnit u = group.get(i);
+                long[] seeds = u.initialChunks();
+                if (seeds != null) {
+                    int radius = Math.max(0, Math.min(2, u.haloRadius()));
+                    for (long ck : seeds) {
+                        if (radius == 0) {
+                            groupChunks.add(ck);
+                            int hit = mergedChunkOwner(boundedWave, claimedOwner, ck);
+                            if (hit >= 0) {
+                                if (owner < 0) {
+                                    owner = hit;
+                                } else if (owner != hit) {
+                                    bridges = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            int cx = ChunkPos.getX(ck);
+                            int cz = ChunkPos.getZ(ck);
+                            for (int dx = -radius; dx <= radius && !bridges; dx++) {
+                                for (int dz = -radius; dz <= radius; dz++) {
+                                    long expanded = ChunkPos.asLong(cx + dx, cz + dz);
+                                    groupChunks.add(expanded);
+                                    int hit = mergedChunkOwner(boundedWave, claimedOwner, expanded);
+                                    if (hit >= 0) {
+                                        if (owner < 0) {
+                                            owner = hit;
+                                        } else if (owner != hit) {
+                                            bridges = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!bridges && hasAdaptiveWorld) {
+                    String topo = u.topologyKey();
+                    String fpKey = topo != null && !topo.isEmpty() ? topo : u.circuitGroup();
+                    adaptiveScratch.clear();
+                    AdaptiveFootprintRegistry.copyInto(boundedWave.worldId, fpKey, adaptiveScratch);
+                    if (!adaptiveScratch.isEmpty()) {
+                        var it = adaptiveScratch.iterator();
+                        while (it.hasNext()) {
+                            long ck = it.nextLong();
+                            groupChunks.add(ck);
+                            int hit = mergedChunkOwner(boundedWave, claimedOwner, ck);
+                            if (hit >= 0) {
+                                if (owner < 0) {
+                                    owner = hit;
+                                } else if (owner != hit) {
+                                    bridges = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (bridges) {
+                if (deferredOut != null) {
+                    deferredOut.addAll(group);
+                }
+                continue;
+            }
+            mergedAny = true;
+            addedUnits += group.size();
+            int targetIdx;
+            if (owner >= 0) {
+                targetIdx = owner;
+                SuperIsland existing = resultIslands.get(owner);
+                List<WorkUnit> combined = new ArrayList<>(existing.units().size() + group.size());
+                combined.addAll(existing.units());
+                combined.addAll(group);
+                Set<String> mutexSet = new LinkedHashSet<>();
+                for (String mk : existing.processMutexKeys()) {
+                    mutexSet.add(mk);
+                }
+                for (int i = 0, gn = group.size(); i < gn; i++) {
+                    String mk = group.get(i).processMutexKey();
+                    if (mk != null && !mk.isEmpty()) {
+                        mutexSet.add(mk);
+                    }
+                }
+                String[] mutexArr = mutexSet.isEmpty() ? new String[0] : mutexSet.toArray(new String[0]);
+                if (mutexArr.length > 0) {
+                    allMutexFree = false;
+                }
+                LongOpenHashSet combinedChunks = new LongOpenHashSet(
+                    existing.footprintChunks().size() + groupChunks.size());
+                combinedChunks.addAll(existing.footprintChunks());
+                combinedChunks.addAll(groupChunks);
+                resultIslands.set(owner, new SuperIsland(owner, combined, mutexArr, combinedChunks,
+                    existing.primaryFootprintKey(), existing.primaryCircuitGroup(), existing.primaryTier()));
+            } else {
+                targetIdx = resultIslands.size();
+                Set<String> mutexSet = new LinkedHashSet<>(2);
+                String primaryKey = "";
+                String primaryGroup = "";
+                for (int i = 0, gn = group.size(); i < gn; i++) {
+                    WorkUnit u = group.get(i);
+                    if (primaryKey.isEmpty() && u.topologyKey() != null && !u.topologyKey().isEmpty()) {
+                        primaryKey = u.topologyKey();
+                    }
+                    if (primaryGroup.isEmpty() && u.circuitGroup() != null && !u.circuitGroup().isEmpty()) {
+                        primaryGroup = u.circuitGroup();
+                    }
+                    String mk = u.processMutexKey();
+                    if (mk != null && !mk.isEmpty()) {
+                        mutexSet.add(mk);
+                    }
+                }
+                String[] mutexArr = mutexSet.isEmpty() ? new String[0] : mutexSet.toArray(new String[0]);
+                if (mutexArr.length > 0) {
+                    allMutexFree = false;
+                }
+                resultIslands.add(new SuperIsland(targetIdx, group, mutexArr, groupChunks,
+                    primaryKey, primaryGroup, ModDomain.Tier.L1_LANE));
+            }
+            var it = groupChunks.iterator();
+            while (it.hasNext()) {
+                claimedOwner.put(it.nextLong(), targetIdx);
+            }
+        }
+        if (!mergedAny) {
+            return boundedWave;
+        }
+        SuperIsland[] arr = resultIslands.toArray(new SuperIsland[0]);
+        if (arr.length > 1) {
+            Arrays.sort(arr, LARGEST_FIRST);
+        }
+        int totalChunks = 0;
+        for (int i = 0; i < arr.length; i++) {
+            SuperIsland isl = arr[i];
+            if (isl.islandId() != i) {
+                arr[i] = new SuperIsland(i, isl.units(), isl.processMutexKeys(),
+                    isl.footprintChunks(), isl.primaryFootprintKey(),
+                    isl.primaryCircuitGroup(), isl.primaryTier());
+            }
+            totalChunks += arr[i].footprintChunks().size();
+        }
+        Long2IntOpenHashMap declaredOwner = arr.length > 1 ? new Long2IntOpenHashMap(Math.max(16, totalChunks)) : null;
+        if (declaredOwner != null) {
+            declaredOwner.defaultReturnValue(-1);
+            for (int i = 0; i < arr.length; i++) {
+                var it = arr[i].footprintChunks().iterator();
+                while (it.hasNext()) {
+                    declaredOwner.put(it.nextLong(), i);
+                }
+            }
+        }
+        return new PreparedWave(boundedWave.worldId, arr, declaredOwner, allMutexFree,
+            boundedWave.totalUnits + addedUnits);
+    }
+
+    private static int mergedChunkOwner(PreparedWave boundedWave, Long2IntOpenHashMap claimedOwner, long ck) {
+        int b = boundedWave.ownerIslandOf(ck);
+        if (b >= 0) {
+            return b;
+        }
+        return claimedOwner.get(ck);
     }
 
     /** Splits {@code laneUnits} into groups that can merge into {@code boundedWave} without bridging
@@ -633,8 +832,15 @@ public final class ModTopologyWaveRuntime {
             if (!waveDone.isDone()) {
                 awaitWaveCooperatively(waveDone);
             }
+            int comparatorIslands = 0;
             for (int i = 0; i < islandCount; i++) {
-                scopes[i].flushOnHost();
+                if (scopes[i].hasDeferredComparators()) {
+                    comparatorIslands++;
+                }
+            }
+            LongOpenHashSet waveComparatorDedupe = comparatorIslands > 1 ? new LongOpenHashSet(16) : null;
+            for (int i = 0; i < islandCount; i++) {
+                scopes[i].flushOnHost(waveComparatorDedupe);
             }
         } finally {
             if (deferExit != null) {
