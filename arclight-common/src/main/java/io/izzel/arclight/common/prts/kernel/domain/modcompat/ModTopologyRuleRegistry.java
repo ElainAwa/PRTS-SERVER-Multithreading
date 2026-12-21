@@ -546,6 +546,11 @@ public final class ModTopologyRuleRegistry {
         String modId = ModIdentityResolver.modIdOf(type);
         String name = type.getName();
         String classCircuitKey = "cls:" + name;
+        if (hasTypeInHierarchy(type, "com.simibubi.create.content.kinetics.fan.EncasedFanBlockEntity")
+                && isClassPresent(type.getClassLoader(),
+                    "org.stellarvan.stellarcreateoptimization.kinetics.fan.FanAirCurrentTracker")) {
+            return new CompiledBinding(null, modId, classCircuitKey, false, true, new CompiledAccessor[0]);
+        }
         for (Rule r : RULES) {
             if (matchesRule(type, name, r)) {
                 CompiledAccessor[] chain = compileChain(type, r.accessorChain());
@@ -571,6 +576,15 @@ public final class ModTopologyRuleRegistry {
             }
         }
         return new CompiledBinding(null, modId, classCircuitKey, spatial, unsafeHost, new CompiledAccessor[0]);
+    }
+
+    private static boolean isClassPresent(ClassLoader loader, String className) {
+        try {
+            Class.forName(className, false, loader);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean matchesRule(Class<?> type, String className, Rule rule) {

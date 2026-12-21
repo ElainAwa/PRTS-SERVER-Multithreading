@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.tick;
 
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
@@ -10,13 +11,24 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Defers newly generated chunk fluid post-processing ticks from the synchronous main-thread
- * chunk promotion path into LevelTicks and skips no-op Level.setBlock calls when neighbour shape
- * updates leave the block state unchanged. */
+/** Defers chunk generation post-processing past active parallel waves (preventing host/worker
+ * lock inversions through Level.setBlock hooks), routes post-process fluid ticks into LevelTicks,
+ * and skips no-op Level.setBlock calls when neighbour shape updates leave the state unchanged. */
 @Mixin(LevelChunk.class)
 public abstract class PrtsPostProcessFluidMixin {
+
+    @Inject(method = "postProcessGeneration()V", at = @At("HEAD"), cancellable = true)
+    private void prts$deferPostProcessIfInWave(CallbackInfo ci) {
+        LevelChunk self = (LevelChunk) (Object) this;
+        if (self.getLevel() instanceof ServerLevel
+            && OwnerReadDemand.deferChunkLifecycleIfInWave(self::postProcessGeneration)) {
+            ci.cancel();
+        }
+    }
 
     @Redirect(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/material/FluidState;tick(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V"))
