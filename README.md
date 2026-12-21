@@ -4,13 +4,13 @@
 
 A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit / Spigot / Paper plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low:
 
-- **450 dispersed active players** across Overworld, Nether, and End: **`40.08 ms`** avg / **`36.10 ms`** P50 MSPT at **`51.7%`** total CPU, zero Full GC.
-- **204-mod production save (9.0 GB, 15 MineColonies + 5 Create mega-hubs)**: **`29.07 ms`** avg MSPT (**`20.00 TPS`**, main thread **`29.8%`** vs `95.3%` baseline, **`-35.4%`** MSPT vs `44.97 ms` single-thread baseline), and **`35.2 ms`** avg MSPT (**`20.00 TPS`**, 0 errors) with **28 Bukkit/Spigot/Paper plugins** loaded concurrently.
-- **Paper 1.21.1 plugin compatibility**: official `paper-api:1.21.1-R0.1-SNAPSHOT` surface + pure `paper-plugin.yml` (`PluginLoader` / `PluginBootstrap` / Mojang-mapped plugins), verified across 28 mainstream plugins under 20-bot interactive load and alongside the 204-mod 9.0 GB save.
-- **8,000 normal-AI entities** (10-minute soaks across 1,400–2,300+ loaded chunks): **`20.00 TPS`** with **~1.1–1.6 GB** post-GC live heap, zero Full GC.
+- **450 dispersed active players** (3 dimensions): **`40.08 ms`** avg / **`36.10 ms`** P50 MSPT at **`51.7%`** CPU, zero Full GC.
+- **204-mod 9.0 GB production save** (15 MineColonies + 5 Create hubs): **`29.07 ms`** avg MSPT (**`20.00 TPS`**, main thread **`29.8%`** vs `95.3%` baseline); **`35.2 ms`** (**`20.00 TPS`**) with **28 Bukkit/Spigot/Paper plugins** loaded concurrently.
+- **Paper 1.21.1 compatibility**: `paper-api:1.21.1` + pure `paper-plugin.yml` (`PluginLoader` / `PluginBootstrap` / Mojang-mapped plugins).
+- **8,000 normal-AI entities** (10-minute soaks): **`20.00 TPS`**, ~1.1–1.6 GB post-GC live heap, zero Full GC.
 - **Multi-core worldgen & saves**: **`430.9 chunks/s`** pure NeoForge (`5.2×–5.7×`) and **`182.5 chunks/s`** steady on a 204-mod pack (`7.19×`), bit-identical terrain and biomes.
 
-Currently at `0.1.0-SNAPSHOT` — core parallel domains, the mod/plugin parallel compatibility layer, and Paper 1.21.1 plugin support are implemented; the project has entered its **long-term stability verification** phase.
+Currently at `0.1.0-SNAPSHOT` — core parallel domains, mod/plugin parallelism, and Paper 1.21.1 support are in place; now in **long-term stability verification**.
 
 ## Architecture
 
@@ -38,9 +38,9 @@ Modded entities, block entities, scheduled ticks, and custom AI are governed by 
 | 2026-12 | **Chunk, Lighting, Save & Explosion Parallelism** | Done | Parallel chunk generation, region I/O, deduplicated lighting, background saves, bit-identical worldgen optimizations, and parallel explosion raycasts/exposure |
 | 2026-12 | **Block Entities, Scheduled Ticks, Multi-World & Player Regions** | Done | Island-partitioned block/fluid scheduled ticks and random ticks, device-graph parallel block entities, concurrent multi-world ticking, and 32×32 parallel player-region moves/ticks |
 | 2026-12 | **Throughput Tuning & Heavy-Modpack Hardening** | Done | Lock-free primitive caches, zero-alloc worldgen/fluid hot paths, full-speed high-speed flight chunk loading, `minecraft:` command aliases, grouped `prts-config/`, and 200+ modpack stability hardening; 450-player 3-dim MSPT down to `40.08 ms` |
-| 2026-12 | **Mod & Plugin Parallel Compatibility Layer** | Done | Opt-in `mod-parallel` tiered wave runtime (`L0`/`L1`/`L1.5`/`L2`), method-level ASM safety prover, per-class circuit breakers, adaptive footprints, declarative network rules (Create/AE2/MineColonies/Mekanism/RS/FunctionalStorage), per-section hard-collision index, and vanilla/mod concurrency hardening (`Ingredient`, `CapabilityListenerHolder`, Alternate Current); 9.0 GB 204-mod save down from `46.89 ms` to `35.37 ms` |
-| 2026-12 | **Paper API 1.21.1 & Plugin Compatibility** | Done | Switched to official `paper-api:1.21.1-R0.1-SNAPSHOT`, added pure `paper-plugin.yml` `PluginLoader` / `PluginBootstrap` / Mojang-mapped plugin support, bridged CraftBukkit ABI differences, and verified 28 mainstream plugins (LuckPerms, EssentialsX, WorldEdit, WorldGuard, CoreProtect, TAB, HuskHomes, GriefPrevention, AuraSkills, DecentHolograms, MiniPlaceholders, FancyHolograms, FancyNpcs, ViaVersion, packetevents, SkinsRestorer, etc.) under 20-bot interactive load and on the 204-mod 9.0 GB save |
-| Current | **Long-Term Verification & Stability Hardening** | In Progress | Extended production server soaks, real-world modpack/plugin edge-case regression testing, and qualifying verified domains for default-on promotion |
+| 2026-12 | **Mod & Plugin Parallel Compatibility Layer** | Done | Opt-in `mod-parallel` tiered wave runtime (`L0`–`L2`), ASM safety prover, per-class circuit breakers, adaptive footprints, and built-in rules for Create, AE2, MineColonies, Mekanism, RS, and FunctionalStorage |
+| 2026-12 | **Paper 1.21.1 & Plugin Compatibility** | Done | Official `paper-api:1.21.1`, pure `paper-plugin.yml` / Mojang-mapped plugin loading, CraftBukkit ABI bridges, verified across 28 mainstream plugins |
+| Current | **Long-Term Stability Verification** | In Progress | Production server soaks, real-world modpack/plugin edge-case fixes, and default-on qualification |
 | Optional | **C++20 Native Acceleration & Multi-Instance Logical Server** | Optional | Optional native hot-path offload and multi-instance scaling toward 1,000+ players |
 
 ## Benchmarks

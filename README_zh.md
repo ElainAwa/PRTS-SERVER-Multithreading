@@ -4,13 +4,13 @@
 
 基于 Arclight 改造的 **Minecraft 1.21.1** 多线程服务端，运行在 **NeoForge 21.1.250** 上，同时加载 NeoForge 模组与 Bukkit / Spigot / Paper 插件。PRTS 将服务端各核心子系统的真实逻辑按域迁移至多核并行内核，在大幅抬高并发吞吐的同时保持低内存分配与低常驻堆：
 
-- **450 名分散活跃玩家跨三维度（主世界/下界/末地）**：稳态 MSPT 均值 **`40.08 ms`**、P50 **`36.10 ms`**，服务端 CPU 占用 **`51.7%`**，全程零 Full GC。
-- **204 模组重型真实生产存档（9.0 GB，15 座殖民地 + 5 座机械动力工业区全强加载）**：全并行稳态 MSPT 均值 **`29.07 ms`**（**`20.00 TPS`**，主线程占用由 `95.3%` 降至 **`29.8%`**，MSPT 较单线程基线 `44.97 ms` 降低 **`35.4%`**）；同时叠加 **28 款 Bukkit/Spigot/Paper 插件** 仍稳定 **`20.00 TPS`**（均值 **`35.2 ms`**，0 异常）。
-- **Paper 1.21.1 插件生态兼容**：基于官方 `paper-api:1.21.1-R0.1-SNAPSHOT`，完整支持纯 `paper-plugin.yml`（`PluginLoader` / `PluginBootstrap` / Mojang 映射插件），已通过 28 款主流插件的 20 假人并发交互与 204 模组 9.0 GB 实档联测。
-- **8,000 正常 AI 实体（10 分钟长稳，1,400–2,300+ 加载区块）**：稳定 **`20.00 TPS`**，常驻堆约 **1.1–1.6 GB**，零 Full GC。
-- **多核区块生成与落盘**：纯净 NeoForge 均速 **`430.9 chunks/s`**（`5.2×–5.7×`），204 模组重型整合包稳态 **`182.5 chunks/s`**（`7.19×`），地形与生物群系逐位一致。
+- **450 名分散活跃玩家（三维度）**：稳态 MSPT 均值 **`40.08 ms`**、P50 **`36.10 ms`**，CPU **`51.7%`**，零 Full GC。
+- **204 模组 9.0 GB 生产存档（15 殖民地 + 5 机械动力工业区）**：全并行 **`29.07 ms`**（**`20.00 TPS`**，主线程 **`29.8%`** vs `95.3%` 基线）；叠加 **28 款插件** 仍稳定 **`35.2 ms` / `20.00 TPS`**。
+- **Paper 1.21.1 插件兼容**：基于官方 `paper-api:1.21.1`，支持纯 `paper-plugin.yml`（`PluginLoader` / `PluginBootstrap` / Mojang 映射插件）。
+- **8,000 正常 AI 实体（10 分钟长稳）**：稳定 **`20.00 TPS`**，常驻堆约 1.1–1.6 GB，零 Full GC。
+- **多核区块生成与落盘**：纯净 NeoForge **`430.9 chunks/s`**（`5.2×–5.7×`），204 模组整合包稳态 **`182.5 chunks/s`**（`7.19×`），地形与生物群系逐位一致。
 
-当前版本为 `0.1.0-SNAPSHOT`——各核心并行域、模组/插件并行兼容层与 Paper 1.21.1 插件兼容已全部落地，项目现已进入**长期稳定性验证**阶段。
+当前版本 `0.1.0-SNAPSHOT`——核心并行域、模组并行层与 Paper 1.21.1 插件兼容均已落地，现进入**长期稳定性验证**阶段。
 
 ## 架构概览
 
@@ -38,9 +38,9 @@
 | 2026-12 | **区块、光照、存档与爆炸并行化** | 已完成 | 多核区块生成流水线、并发区文件 I/O、去重并行光照、后台存档编码、逐位一致世界生成优化与并行爆炸计算 |
 | 2026-12 | **方块实体、计划刻、多世界与玩家区并行** | 已完成 | 岛屿并查集并行方块/流体计划刻与随机刻、装置图并行方块实体、多维度并发 tick、32×32 玩家区并行移动与 tick |
 | 2026-12 | **吞吐深优与重型整合包稳定加固** | 已完成 | 无锁原始表、世界生成与流体零分配关键路径、全速高速跑图区块加载、原版 `minecraft:` 命令别名、分组化 `prts-config/` 与 200+ 模组重型整合包稳定性加固；450 人三维度 MSPT 压至 `40.08 ms` |
-| 2026-12 | **模组/插件并行兼容层** | 已完成 | 可选 `mod-parallel` 分级并行波次引擎（`L0`/`L1`/`L1.5`/`L2`）、方法级 ASM 安全证明、单类细粒度熔断、自适应足迹、主流网络模组声明式规则（Create/AE2/MineColonies/Mekanism/RS/FunctionalStorage）、分节硬碰撞实体索引，以及原版/模组底层并发加固（`Ingredient`、`CapabilityListenerHolder`、Alternate Current）；9.0 GB 204 模组实档均值由 `46.89 ms` 降至 `35.37 ms` |
-| 2026-12 | **Paper API 1.21.1 与插件生态兼容** | 已完成 | 切换至官方 `paper-api:1.21.1-R0.1-SNAPSHOT` 底座，落地纯 `paper-plugin.yml` `PluginLoader`/`PluginBootstrap` 与 Mojang 映射插件加载、补齐 CraftBukkit ABI 桥接；完成 28 款主流插件（LuckPerms、EssentialsX、WorldEdit、WorldGuard、CoreProtect、TAB、HuskHomes、GriefPrevention、AuraSkills、DecentHolograms、MiniPlaceholders、FancyHolograms、FancyNpcs、ViaVersion、packetevents、SkinsRestorer 等）的 20 假人并发交互与 204 模组 9.0 GB 实档联测 |
-| 当前阶段 | **长期验证与生产稳定加固** | 进行中 | 长期真实开服长稳验证、多样化整合包与插件边界回归，以及已验证域的默认启用评估 |
+| 2026-12 | **模组/插件并行兼容层** | 已完成 | 可选 `mod-parallel` 分级并行波（`L0`–`L2`）、ASM 安全证明、单类熔断、自适应足迹，内置 Create / AE2 / MineColonies / Mekanism / RS / FunctionalStorage 规则 |
+| 2026-12 | **Paper 1.21.1 与插件兼容** | 已完成 | 官方 `paper-api:1.21.1`、纯 `paper-plugin.yml` / Mojang 映射插件加载与 CraftBukkit ABI 桥接，通过 28 款主流插件实测 |
+| 当前阶段 | **长期稳定性验证** | 进行中 | 真实生产服长稳、整合包与插件边界问题修复，以及默认启用资格评估 |
 | 远期可选 | **C++20 原生加速与多实例逻辑服** | 可选 | 按需下沉计算热点至 C++20，并探索多实例协同冲击千人服 |
 
 ## 压测数据
