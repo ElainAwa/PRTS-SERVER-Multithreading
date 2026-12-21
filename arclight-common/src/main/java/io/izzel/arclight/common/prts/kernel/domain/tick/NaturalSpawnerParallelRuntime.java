@@ -760,6 +760,7 @@ public final class NaturalSpawnerParallelRuntime {
                 OwnerReadDemand.enterWaveDeferral();
                 try {
                     int spins = 0;
+                    long parkNanos = 50_000L;
                     while (!waveDone.isDone()) {
                         boolean serviced = OwnerReadDemand.service();
                         if (onHost) {
@@ -770,12 +771,15 @@ public final class NaturalSpawnerParallelRuntime {
                         if (!waveDone.isDone()) {
                             if (serviced) {
                                 spins = 0;
+                                parkNanos = 50_000L;
                                 Thread.onSpinWait();
-                            } else if (spins < 32) {
-                                spins++;
+                            } else if (++spins < 32) {
                                 Thread.onSpinWait();
                             } else {
-                                java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                                java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
+                                if (parkNanos < 500_000L) {
+                                    parkNanos = Math.min(500_000L, parkNanos << 1);
+                                }
                             }
                         }
                     }

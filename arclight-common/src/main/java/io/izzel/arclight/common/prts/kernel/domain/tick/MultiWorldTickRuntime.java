@@ -262,20 +262,31 @@ public final class MultiWorldTickRuntime {
 
     private static void awaitAllAndCheck(MinecraftServer server, LaunchState state) {
         int n = state.active.size();
+        Thread waiter = Thread.currentThread();
         for (int i = 0; i < n; i++) {
             CompletableFuture<Void> f = state.futures[i];
+            if (!f.isDone()) {
+                f.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
+            }
             int spins = 0;
+            long parkNanos = 50_000L;
             while (!f.isDone()) {
                 boolean serviced = OwnerReadDemand.service();
                 OwnerHostEventDispatch.service();
                 io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                     .drainWorkerSupportQueue(server);
                 if (!f.isDone()) {
-                    if (serviced || spins < 64) {
-                        spins++;
+                    if (serviced) {
+                        spins = 0;
+                        parkNanos = 50_000L;
+                        Thread.onSpinWait();
+                    } else if (++spins < 32) {
                         Thread.onSpinWait();
                     } else {
-                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                        java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
+                        if (parkNanos < 500_000L) {
+                            parkNanos = Math.min(500_000L, parkNanos << 1);
+                        }
                     }
                 }
             }

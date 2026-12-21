@@ -1229,7 +1229,7 @@ public final class TickParallelRuntime {
         int speed = batch.randomTickSpeed;
         WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (count < MIN_PARALLEL_RANDOM_CHUNKS || speed <= 0 || pool == null
-            || !pool.accepting() || pool.count() <= 4) {
+            || !pool.accepting() || pool.count() < 3) {
             return null;
         }
         ACTIVE_RANDOM_BATCH.remove();
@@ -1250,7 +1250,7 @@ public final class TickParallelRuntime {
         AtomicInteger cursor = new AtomicInteger(0);
         AtomicInteger remaining = new AtomicInteger(totalSlices);
         CompletableFuture<Void> samplingDone = new CompletableFuture<>();
-        int workers = Math.min(Math.max(1, pool.count() / 3), totalSlices);
+        int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
         int submitted = 0;
         for (int w = 0; w < workers; w++) {
             WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
@@ -1752,6 +1752,7 @@ public final class TickParallelRuntime {
         OwnerReadDemand.enterWaveDeferral();
         try {
             int spins = 0;
+            long parkNanos = 50_000L;
             while (!waveDone.isDone()) {
                 if (primary) {
                     boolean served = OwnerReadDemand.service();
@@ -1761,20 +1762,31 @@ public final class TickParallelRuntime {
                     if (!waveDone.isDone()) {
                         if (served) {
                             spins = 0;
+                            parkNanos = 50_000L;
                             Thread.onSpinWait();
-                        } else if (++spins < 64) {
+                        } else if (++spins < 32) {
                             Thread.onSpinWait();
                         } else {
-                            java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                            java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
+                            if (parkNanos < 500_000L) {
+                                parkNanos = Math.min(500_000L, parkNanos << 1);
+                            }
                         }
                     }
                 } else {
                     boolean served = OwnerReadDemand.serviceOwnedByCurrentThread();
                     if (!waveDone.isDone()) {
-                        if (served || ++spins < 32) {
+                        if (served) {
+                            spins = 0;
+                            parkNanos = 50_000L;
+                            Thread.onSpinWait();
+                        } else if (++spins < 32) {
                             Thread.onSpinWait();
                         } else {
-                            java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                            java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
+                            if (parkNanos < 500_000L) {
+                                parkNanos = Math.min(500_000L, parkNanos << 1);
+                            }
                         }
                     }
                 }

@@ -170,7 +170,10 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
             this.prts$pendingTrackerFuture = null;
             MinecraftServer server = this.level.getServer();
             boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
+            Thread waiter = Thread.currentThread();
+            f.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
             int spins = 0;
+            long parkNanos = 50_000L;
             while (!f.isDone()) {
                 boolean served = io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                     .serviceFor((ServerChunkCache) (Object) this);
@@ -180,10 +183,17 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
                         .drainWorkerSupportQueue(server);
                 }
                 if (!f.isDone()) {
-                    if (served || ++spins < 32) {
+                    if (served) {
+                        spins = 0;
+                        parkNanos = 50_000L;
+                        Thread.onSpinWait();
+                    } else if (++spins < 32) {
                         Thread.onSpinWait();
                     } else {
-                        java.util.concurrent.locks.LockSupport.parkNanos(25_000L);
+                        java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
+                        if (parkNanos < 500_000L) {
+                            parkNanos = Math.min(500_000L, parkNanos << 1);
+                        }
                     }
                 }
             }
@@ -564,9 +574,6 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
     }
 
     @Unique
-    private final java.util.ArrayList<ChunkHolder> prts$dirtyRetryScratch = new java.util.ArrayList<>(16);
-
-    @Unique
     private void prts$flushDirtyBroadcasts() {
         if (!KernelSettings.entityOrChunkParallelFast()) {
             this.prts$broadcastHolders = null;
@@ -577,36 +584,19 @@ public abstract class PrtsServerChunkCacheTickChunksMixin {
         if ((Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
             java.util.concurrent.ConcurrentLinkedQueue<ChunkHolder> dirtyQueue = bridge.prts$dirtyBroadcastHolders();
             if (dirtyQueue != null) {
-                int limit = dirtyQueue.size();
-                java.util.ArrayList<ChunkHolder> retry = this.prts$dirtyRetryScratch;
-                retry.clear();
-                PrtsChunkMapAccessor mapAccessor = (PrtsChunkMapAccessor) this.chunkMap;
-                for (int i = 0; i < limit; i++) {
-                    ChunkHolder h = dirtyQueue.poll();
-                    if (h == null) {
-                        break;
-                    }
+                ChunkHolder h;
+                int drained = 0;
+                while (drained++ < 65536 && (h = dirtyQueue.poll()) != null) {
                     if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db) {
                         db.prts$clearBroadcastEnqueue();
                         if (db.prts$isDirtyBroadcast()) {
                             LevelChunk lc = db.prts$resolveBroadcastChunk();
                             if (lc != null) {
                                 h.broadcastChanges(lc);
-                            } else if (mapAccessor.prts$visibleChunk(h.getPos().toLong()) == h) {
-                                retry.add(h);
                             }
                         }
                     }
                 }
-                for (int i = 0, n = retry.size(); i < n; i++) {
-                    ChunkHolder h = retry.get(i);
-                    if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db
-                        && db.prts$isDirtyBroadcast()
-                        && db.prts$tryRequeueDirtyBroadcast()) {
-                        dirtyQueue.add(h);
-                    }
-                }
-                retry.clear();
                 return;
             }
         }

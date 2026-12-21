@@ -49,6 +49,9 @@ public abstract class PrtsChunkHolderFastMixin
     private final AtomicBoolean prts$enqueuedForBroadcast = new AtomicBoolean();
 
     @Unique
+    private final AtomicBoolean prts$fullBroadcastHookArmed = new AtomicBoolean();
+
+    @Unique
     private volatile LevelChunk prts$cachedTickingChunk;
 
     @Override
@@ -86,6 +89,26 @@ public abstract class PrtsChunkHolderFastMixin
             return;
         }
         this.prts$dirtyBroadcast = true;
+        if (this.prts$resolveBroadcastChunk() == null) {
+            CompletableFuture<ChunkResult<LevelChunk>> fullFuture = this.getFullChunkFuture();
+            if (fullFuture == null) {
+                return;
+            }
+            if (!fullFuture.isDone()) {
+                if (this.prts$fullBroadcastHookArmed.compareAndSet(false, true)) {
+                    fullFuture.whenComplete((res, err) -> {
+                        this.prts$fullBroadcastHookArmed.set(false);
+                        if (err == null && res != null && res.orElse(null) != null && this.prts$dirtyBroadcast) {
+                            this.prts$markDirtyAndEnqueue();
+                        }
+                    });
+                }
+                return;
+            }
+            if (fullFuture.getNow(UNLOADED_LEVEL_CHUNK).orElse(null) == null) {
+                return;
+            }
+        }
         if (this.prts$enqueuedForBroadcast.compareAndSet(false, true)) {
             if ((Object) this.playerProvider instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid.SpatialTrackerBridge stb) {
                 stb.prts$enqueueDirtyHolder((ChunkHolder) (Object) this);
@@ -143,5 +166,8 @@ public abstract class PrtsChunkHolderFastMixin
         at = @At("RETURN"))
     private void prts$refreshCachedTickingChunk(ChunkMap map, Executor executor, CallbackInfo ci) {
         this.prts$cachedTickingChunk = this.getTickingChunkFuture().getNow(UNLOADED_LEVEL_CHUNK).orElse(null);
+        if (this.prts$dirtyBroadcast) {
+            this.prts$markDirtyAndEnqueue();
+        }
     }
 }
