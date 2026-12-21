@@ -68,4 +68,9 @@ public abstract class ChunkMap_TrackedEntityMixin implements ChunkMap_TrackedEnt
     public void bridge$setLastSectionPos(SectionPos pos) {
         this.lastSectionPos = pos;
     }
+
+    @Override
+    public Set<ServerPlayerConnection> bridge$getSeenBy() {
+        return this.seenBy;
+    }
 }

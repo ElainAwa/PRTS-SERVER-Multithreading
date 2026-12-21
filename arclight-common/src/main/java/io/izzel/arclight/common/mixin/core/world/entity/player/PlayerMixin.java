@@ -58,6 +58,7 @@ import org.bukkit.event.entity.EntityExhaustionEvent;
 import org.bukkit.event.entity.EntityKnockbackEvent;
 import org.bukkit.event.entity.EntityPotionEffectEvent;
 import org.bukkit.event.entity.EntityRegainHealthEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.player.PlayerBedLeaveEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerVelocityEvent;
@@ -67,6 +68,7 @@ import org.objectweb.asm.tree.FrameNode;
 import org.spigotmc.SpigotWorldConfig;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -101,6 +103,8 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
     @Shadow public abstract CompoundTag getShoulderEntityRight();
     @Shadow public abstract CompoundTag getShoulderEntityLeft();
     @Shadow public int experienceLevel;
+    @Shadow @Mutable @Final
+    private com.mojang.authlib.GameProfile gameProfile;
     @Shadow @Final private Inventory inventory;
     @Shadow public AbstractContainerMenu containerMenu;
     @Shadow @Final public InventoryMenu inventoryMenu;
@@ -125,10 +129,12 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
     @Shadow public abstract boolean isCreative();
     @Shadow public abstract FoodData getFoodData();
     @Shadow @Nullable public abstract ItemEntity drop(ItemStack arg, boolean bl, boolean bl2);
+    @Shadow protected float hurtDir;
     // @formatter:on
 
     public boolean fauxSleeping;
     public int oldLevel;
+    private InventoryCloseEvent.Reason arclight$inventoryCloseReason;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void arclight$init(CallbackInfo ci) {
@@ -370,13 +376,19 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
     }
 
     private boolean respawnEntityOnShoulder(final CompoundTag nbttagcompound) {
-        return this.level().isClientSide || nbttagcompound.isEmpty() || EntityType.create(nbttagcompound, this.level()).map(entity -> {
+        return this.level().isClientSide || nbttagcompound.isEmpty() || this.spawnShoulderEntity(nbttagcompound) != null
+            || EntityType.create(nbttagcompound, this.level()).isEmpty();
+    }
+
+    private Entity spawnShoulderEntity(CompoundTag tag) {
+        return EntityType.create(tag, this.level()).map(entity -> {
             if (entity instanceof TamableAnimal) {
                 ((TamableAnimal) entity).setOwnerUUID(this.uuid);
             }
             entity.setPos(this.getX(), this.getY() + 0.699999988079071, this.getZ());
-            return ((ServerLevelBridge) this.level()).bridge$addEntitySerialized(entity, CreatureSpawnEvent.SpawnReason.SHOULDER_ENTITY);
-        }).orElse(true);
+            return ((ServerLevelBridge) this.level()).bridge$addEntitySerialized(entity, CreatureSpawnEvent.SpawnReason.SHOULDER_ENTITY)
+                ? entity : null;
+        }).orElse(null);
     }
 
     public CraftHumanEntity getBukkitEntity() {
@@ -433,6 +445,45 @@ public abstract class PlayerMixin extends LivingEntityMixin implements PlayerBri
     @Override
     public double bridge$platform$getBlockReach() {
         return isCreative() ? 5 : 4.5;
+    }
+
+    @Override
+    public void bridge$setHurtDir(float hurtDir) {
+        this.hurtDir = hurtDir;
+    }
+
+    @Override
+    public Entity bridge$releaseShoulderEntity(boolean left) {
+        CompoundTag tag = left ? this.getShoulderEntityLeft() : this.getShoulderEntityRight();
+        if (tag.isEmpty() || this.level().isClientSide) {
+            return null;
+        }
+        Entity entity = this.spawnShoulderEntity(tag);
+        if (entity != null) {
+            if (left) {
+                this.setShoulderEntityLeft(new CompoundTag());
+            } else {
+                this.setShoulderEntityRight(new CompoundTag());
+            }
+        }
+        return entity;
+    }
+
+    @Override
+    public void bridge$pushInventoryCloseReason(InventoryCloseEvent.Reason reason) {
+        this.arclight$inventoryCloseReason = reason;
+    }
+
+    @Override
+    public InventoryCloseEvent.Reason bridge$takeInventoryCloseReason() {
+        InventoryCloseEvent.Reason reason = this.arclight$inventoryCloseReason;
+        this.arclight$inventoryCloseReason = null;
+        return reason;
+    }
+
+    @Override
+    public void bridge$setGameProfile(com.mojang.authlib.GameProfile profile) {
+        this.gameProfile = profile;
     }
 
 }

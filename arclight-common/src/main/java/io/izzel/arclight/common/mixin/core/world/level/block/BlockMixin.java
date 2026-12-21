@@ -5,12 +5,14 @@ import io.izzel.arclight.common.bridge.core.world.level.block.BlockBridge;
 import io.izzel.arclight.common.mixin.core.world.level.block.state.BlockBehaviourMixin;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.mod.util.DistValidate;
+import io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.valueproviders.IntProvider;
 import net.minecraft.util.valueproviders.UniformInt;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -20,6 +22,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 import org.bukkit.craftbukkit.v.CraftWorld;
 import org.bukkit.craftbukkit.v.block.CraftBlock;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
@@ -57,6 +60,23 @@ public abstract class BlockMixin extends BlockBehaviourMixin implements BlockBri
         return this.bridge$getExpDrop(blockState, world, blockPos, itemStack);
     }
 
+    @Redirect(
+        method = "popExperience",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/ExperienceOrb;award("
+                + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/Vec3;I)V"
+        )
+    )
+    private void arclight$blockBreakExperience(ServerLevel level, Vec3 pos, int amount) {
+        if (PaperExperienceOrbSpawns.hasPending()) {
+            ExperienceOrb.award(level, pos, amount);
+            return;
+        }
+        PaperExperienceOrbSpawns.award(
+            level, pos, amount, org.bukkit.entity.ExperienceOrb.SpawnReason.BLOCK_BREAK, null, null);
+    }
+
     protected int tryDropExperience(ServerLevel worldserver, BlockPos blockposition, ItemStack itemstack, IntProvider intprovider) {
         int i = EnchantmentHelper.processBlockExperience(worldserver, itemstack, intprovider.sample(worldserver.getRandom()));
         if (i > 0) {
@@ -73,6 +93,33 @@ public abstract class BlockMixin extends BlockBehaviourMixin implements BlockBri
     @Override
     public int bridge$getExpDrop(BlockState blockState, ServerLevel world, BlockPos blockPos, ItemStack itemStack) {
         return this.bridge$tryDropExperience(world, blockPos, itemStack, UniformInt.of(1, 5));
+    }
+
+    // Player breaks drop experience from playerDestroy, not from destroyBlock.
+    @Inject(method = "playerDestroy", at = @At("HEAD"))
+    private void arclight$pushBlockBreakSpawn(
+        Level level,
+        Player player,
+        BlockPos pos,
+        BlockState state,
+        BlockEntity blockEntity,
+        ItemStack tool,
+        CallbackInfo ci
+    ) {
+        PaperExperienceOrbSpawns.push(org.bukkit.entity.ExperienceOrb.SpawnReason.BLOCK_BREAK, player, null);
+    }
+
+    @Inject(method = "playerDestroy", at = @At("RETURN"))
+    private void arclight$popBlockBreakSpawn(
+        Level level,
+        Player player,
+        BlockPos pos,
+        BlockState state,
+        BlockEntity blockEntity,
+        ItemStack tool,
+        CallbackInfo ci
+    ) {
+        PaperExperienceOrbSpawns.pop();
     }
 
     @Inject(method = "playerDestroy", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/player/Player;causeFoodExhaustion(F)V"))

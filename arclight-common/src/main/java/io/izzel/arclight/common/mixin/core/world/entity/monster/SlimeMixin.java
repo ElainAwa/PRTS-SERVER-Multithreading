@@ -1,7 +1,9 @@
 package io.izzel.arclight.common.mixin.core.world.entity.monster;
 
+import io.izzel.arclight.common.bridge.core.world.entity.monster.SlimeBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.MobMixin;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -15,11 +17,15 @@ import org.bukkit.event.entity.SlimeSplitEvent;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
 
 @Mixin(net.minecraft.world.entity.monster.Slime.class)
-public abstract class SlimeMixin extends MobMixin {
+public abstract class SlimeMixin extends MobMixin implements SlimeBridge {
 
     // @formatter:off
     @Shadow public abstract int getSize();
@@ -27,6 +33,31 @@ public abstract class SlimeMixin extends MobMixin {
     // @formatter:on
 
     private transient ArrayList<LivingEntity> arclight$slimes;
+
+    @Unique
+    private boolean arclight$canWander = true;
+
+    @Override
+    public boolean bridge$canWander() {
+        return this.arclight$canWander;
+    }
+
+    @Override
+    public void bridge$setWander(boolean canWander) {
+        this.arclight$canWander = canWander;
+    }
+
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writeWander(CompoundTag compound, CallbackInfo ci) {
+        compound.putBoolean("Paper.canWander", this.arclight$canWander);
+    }
+
+    @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$readWander(CompoundTag compound, CallbackInfo ci) {
+        if (compound.contains("Paper.canWander")) {
+            this.arclight$canWander = compound.getBoolean("Paper.canWander");
+        }
+    }
 
     /**
      * @author IzzelAliz

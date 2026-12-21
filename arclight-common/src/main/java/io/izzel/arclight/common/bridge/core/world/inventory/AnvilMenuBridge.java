@@ -19,4 +19,11 @@ public interface AnvilMenuBridge {
     void arclight$allowZeroCost();
 
     boolean arclight$isZeroCostAllowed();
+
+    default boolean bridge$bypassesEnchantmentLevelRestriction() {
+        return false;
+    }
+
+    default void bridge$setBypassEnchantmentLevelRestriction(boolean bypass) {
+    }
 }

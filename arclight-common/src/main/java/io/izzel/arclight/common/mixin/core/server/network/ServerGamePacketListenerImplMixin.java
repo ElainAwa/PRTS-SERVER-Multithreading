@@ -10,6 +10,7 @@ import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerGameModeBridge;
 import io.izzel.arclight.common.bridge.core.server.players.PlayerListBridge;
 import io.izzel.arclight.common.mod.ArclightConstants;
+import io.izzel.arclight.common.prts.support.PaperAsyncChat;
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.common.mod.util.thread.RunnableInPlace;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
@@ -1145,6 +1146,9 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
             AsyncPlayerChatEvent event = new AsyncPlayerChatEvent(async, thisPlayer, s, new LazyPlayerSet(this.server));
             String originalFormat = event.getFormat(), originalMessage = event.getMessage();
             this.cserver.getPluginManager().callEvent(event);
+            // Fires the paper chat event after the legacy event and before the string broadcast.
+            // A paper cancellation cancels the legacy event. A renderer exception leaves this call.
+            PaperAsyncChat.fire(this.cserver.getPluginManager(), event, async);
             if (PlayerChatEvent.getHandlerList().getRegisteredListeners().length != 0) {
                 PlayerChatEvent queueEvent = new PlayerChatEvent(thisPlayer, event.getMessage(), event.getFormat(), event.getRecipients());
                 queueEvent.setCancelled(event.isCancelled());
@@ -1156,6 +1160,9 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                         if (queueEvent.isCancelled()) {
                             return null;
                         }
+                        if (PaperAsyncChat.deliverCustom(event, queueEvent.getRecipients())) {
+                            return null;
+                        }
                         String message = String.format(queueEvent.getFormat(), queueEvent.getPlayer().getDisplayName(), queueEvent.getMessage());
                         if (((LazyPlayerSet) queueEvent.getRecipients()).isLazy()) {
                             if (!org.spigotmc.SpigotConfig.bungee && originalFormat.equals(queueEvent.getFormat()) && originalMessage.equals(queueEvent.getMessage()) && queueEvent.getPlayer().getName().equalsIgnoreCase(queueEvent.getPlayer().getDisplayName())) { // Spigot
@@ -1163,11 +1170,12 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                                 return null;
                             }
                             for (ServerPlayer recipient : server.getPlayerList().players) {
-                                ((ServerPlayerBridge) recipient).bridge$getBukkitEntity().sendMessage(player.getUUID(), message);
+                                PaperAsyncChat.sendFormatted(
+                                    ((ServerPlayerBridge) recipient).bridge$getBukkitEntity(), message);
                             }
                         } else {
                             for (Player player2 : queueEvent.getRecipients()) {
-                                player2.sendMessage(thisPlayer.getUniqueId(), message);
+                                PaperAsyncChat.sendFormatted(player2, message);
                             }
                         }
                         Bukkit.getConsoleSender().sendMessage(message);
@@ -1193,6 +1201,9 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
             if (event.isCancelled()) {
                 return;
             }
+            if (PaperAsyncChat.deliverCustom(event, event.getRecipients())) {
+                return;
+            }
 
             s = String.format(event.getFormat(), event.getPlayer().getDisplayName(), event.getMessage());
             if (((LazyPlayerSet) event.getRecipients()).isLazy()) {
@@ -1202,11 +1213,11 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                 }
 
                 for (ServerPlayer recipient : server.getPlayerList().players) {
-                    ((ServerPlayerBridge) recipient).bridge$getBukkitEntity().sendMessage(player.getUUID(), s);
+                    PaperAsyncChat.sendFormatted(((ServerPlayerBridge) recipient).bridge$getBukkitEntity(), s);
                 }
             } else {
                 for (Player recipient : event.getRecipients()) {
-                    recipient.sendMessage(player.getUUID(), s);
+                    PaperAsyncChat.sendFormatted(recipient, s);
                 }
             }
             Bukkit.getConsoleSender().sendMessage(s);

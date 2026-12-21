@@ -2,6 +2,7 @@ package io.izzel.arclight.common.mixin.core.world.entity;
 
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.MobBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.monster.AbstractSkeletonBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.mixin.Decorate;
@@ -61,6 +62,7 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
     @Shadow @Nullable public abstract <T extends Mob> T convertTo(EntityType<T> p_233656_1_, boolean p_233656_2_);
     @Shadow @Nullable protected abstract SoundEvent getAmbientSound();
     @Shadow public abstract void setTarget(@org.jetbrains.annotations.Nullable LivingEntity livingEntity);
+    @Shadow protected abstract boolean isSunBurnTick();
     // @formatter:on
 
     public boolean aware;
@@ -166,6 +168,13 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
         compound.putBoolean("Bukkit.Aware", this.aware);
     }
 
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writeSkeletonBurn(CompoundTag compound, CallbackInfo ci) {
+        if ((Object) this instanceof AbstractSkeletonBridge skeleton) {
+            compound.putBoolean("Paper.ShouldBurnInDay", skeleton.bridge$shouldBurnInDay());
+        }
+    }
+
     @Inject(method = "readAdditionalSaveData", at = @At("HEAD"))
     private void arclight$readAware(CompoundTag compound, CallbackInfo ci) {
         if (compound.contains("Bukkit.Aware")) {
@@ -186,8 +195,12 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
         }
     }
 
-    @Inject(method = "pickUpItem", at = @At("HEAD"))
+    @Inject(method = "pickUpItem", cancellable = true, at = @At("HEAD"))
     private void arclight$captureItemEntity(ItemEntity itemEntity, CallbackInfo ci) {
+        if (!((io.izzel.arclight.common.bridge.core.world.entity.item.ItemEntityBridge) itemEntity).bridge$canMobPickup()) {
+            ci.cancel();
+            return;
+        }
         arclight$item = itemEntity;
     }
 
@@ -308,5 +321,10 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
     @Override
     public boolean bridge$common$animalTameEvent(Player player) {
         return !CraftEventFactory.callEntityTameEvent((Mob) (Object) this, player).isCancelled();
+    }
+
+    @Override
+    public boolean bridge$isSunBurnTick() {
+        return this.isSunBurnTick();
     }
 }

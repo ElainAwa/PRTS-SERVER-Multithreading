@@ -27,4 +27,33 @@ public interface ServerLevelBridge extends WorldBridge {
     boolean bridge$addAllEntitiesSafely(Entity entity, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason reason);
 
     LevelStorageSource.LevelStorageAccess bridge$getConvertable();
+
+    default java.util.Optional<BlockPos> bridge$findLightningRod(BlockPos pos) {
+        return java.util.Optional.empty();
+    }
+
+    default BlockPos bridge$findLightningTargetAround(BlockPos pos) {
+        return pos;
+    }
+
+    default boolean bridge$isVoidDamageEnabled() {
+        return true;
+    }
+
+    default void bridge$setVoidDamageEnabled(boolean enabled) {
+    }
+
+    default float bridge$getVoidDamageAmount() {
+        return 4.0F;
+    }
+
+    default void bridge$setVoidDamageAmount(float amount) {
+    }
+
+    default double bridge$getVoidDamageMinBuildHeightOffset() {
+        return -64.0D;
+    }
+
+    default void bridge$setVoidDamageMinBuildHeightOffset(double offset) {
+    }
 }

@@ -9,4 +9,8 @@ public interface PiglinBridge {
     Set<Item> bridge$getAllowedBarterItems();
 
     Set<Item> bridge$getInterestItems();
+
+    default boolean bridge$isChargingCrossbow() {
+        return false;
+    }
 }

@@ -46,6 +46,45 @@ public interface ServerPlayerBridge extends PlayerBridge {
 
     boolean bridge$initialized();
 
+    default long bridge$getLastLogin() {
+        throw new AssertionError();
+    }
+
+    default void bridge$setLastLogin(long lastLogin) {
+        throw new AssertionError();
+    }
+
+    default org.bukkit.event.player.PlayerResourcePackStatusEvent.Status bridge$getResourcePackStatus() {
+        return null;
+    }
+
+    default void bridge$setResourcePackStatus(
+        org.bukkit.event.player.PlayerResourcePackStatusEvent.Status status
+    ) {
+    }
+
+    default java.util.Set<java.util.UUID> bridge$getUnlistedPlayers() {
+        throw new AssertionError();
+    }
+
+    default boolean bridge$getAffectsSpawning() {
+        return true;
+    }
+
+    default void bridge$setAffectsSpawning(boolean affectsSpawning) {
+    }
+
+    default net.kyori.adventure.util.TriState bridge$getFlyingFallDamage() {
+        return net.kyori.adventure.util.TriState.NOT_SET;
+    }
+
+    default void bridge$setFlyingFallDamage(net.kyori.adventure.util.TriState flyingFallDamage) {
+    }
+
+    default boolean bridge$hasSentListPacket() {
+        return false;
+    }
+
     boolean bridge$isTrackerDirty();
 
     void bridge$setTrackerDirty(boolean flag);

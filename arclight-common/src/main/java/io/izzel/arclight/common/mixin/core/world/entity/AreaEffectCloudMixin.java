@@ -33,6 +33,7 @@ public abstract class AreaEffectCloudMixin extends EntityMixin implements AreaEf
     // @formatter:off
     @Shadow @Final private Map<Entity, Integer> victims;
     @Shadow @Nullable public abstract LivingEntity getOwner();
+    @Shadow private java.util.UUID ownerUUID;
     // @formatter:on
 
     @SuppressWarnings("unchecked")
@@ -85,5 +86,15 @@ public abstract class AreaEffectCloudMixin extends EntityMixin implements AreaEf
     @Inject(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/AreaEffectCloud;discard()V"))
     private void arclight$discard(CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DESPAWN);
+    }
+
+    @Override
+    public java.util.UUID bridge$getOwnerUUID() {
+        return this.ownerUUID;
+    }
+
+    @Override
+    public void bridge$setOwnerUUID(java.util.UUID ownerUuid) {
+        this.ownerUUID = ownerUuid;
     }
 }

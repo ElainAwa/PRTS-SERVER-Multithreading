@@ -120,4 +120,30 @@ public interface EntityBridge extends CommandSourceBridge, InjectEntityBridge {
      */
     @SuppressWarnings("JavadocReference")
     void arclight$onAddedToLevel();
+
+    boolean bridge$isInRain();
+
+    boolean bridge$isInBubbleColumn();
+
+    boolean bridge$isFreezeLocked();
+
+    void bridge$setFreezeLocked(boolean locked);
+
+    boolean bridge$hasFixedPose();
+
+    void bridge$setFixedPose(boolean fixed);
+
+    void bridge$setPersistentInvisibility(boolean invisible);
+
+    void bridge$teleportPassengers();
+
+    org.bukkit.Location bridge$getOrigin();
+
+    CreatureSpawnEvent.SpawnReason bridge$getEntitySpawnReason();
+
+    void bridge$setEntitySpawnReason(CreatureSpawnEvent.SpawnReason reason);
+
+    void bridge$setLevel(net.minecraft.world.level.Level level);
+
+    void bridge$setRot(float yaw, float pitch);
 }

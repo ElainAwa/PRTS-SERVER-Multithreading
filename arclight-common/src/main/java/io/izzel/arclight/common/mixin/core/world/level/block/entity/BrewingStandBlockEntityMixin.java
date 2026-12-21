@@ -1,12 +1,15 @@
 package io.izzel.arclight.common.mixin.core.world.level.block.entity;
 
 import io.izzel.arclight.common.bridge.core.world.level.block.entity.BlockEntityBridge;
+import io.izzel.arclight.common.bridge.core.world.level.block.entity.BrewingStandBlockEntityBridge;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.NonNullList;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.alchemy.PotionBrewing;
 import net.minecraft.world.level.Level;
@@ -24,15 +27,19 @@ import org.bukkit.inventory.InventoryHolder;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.ArrayList;
 import java.util.List;
 
 @Mixin(BrewingStandBlockEntity.class)
-public abstract class BrewingStandBlockEntityMixin extends BaseContainerBlockEntityMixin {
+public abstract class BrewingStandBlockEntityMixin extends BaseContainerBlockEntityMixin
+    implements BrewingStandBlockEntityBridge {
 
     // @formatter:off
     @Shadow private NonNullList<ItemStack> items;
@@ -40,6 +47,42 @@ public abstract class BrewingStandBlockEntityMixin extends BaseContainerBlockEnt
 
     public List<HumanEntity> transaction = new ArrayList<>();
     private int maxStack = MAX_STACK;
+
+    @Unique
+    private int arclight$recipeBrewTime = 400;
+
+    @Override
+    public int bridge$getRecipeBrewTime() {
+        return this.arclight$recipeBrewTime;
+    }
+
+    @Override
+    public void bridge$setRecipeBrewTime(int recipeBrewTime) {
+        this.arclight$recipeBrewTime = recipeBrewTime;
+    }
+
+    @ModifyConstant(method = "serverTick", constant = @Constant(intValue = 400))
+    private static int arclight$recipeBrewTime(
+            int original,
+            Level level,
+            BlockPos pos,
+            BlockState state,
+            BrewingStandBlockEntity entity
+    ) {
+        return ((BrewingStandBlockEntityBridge) entity).bridge$getRecipeBrewTime();
+    }
+
+    @Inject(method = "saveAdditional", at = @At("RETURN"))
+    private void arclight$writeRecipeBrewTime(CompoundTag tag, HolderLookup.Provider registries, CallbackInfo ci) {
+        tag.putInt("Paper.RecipeBrewTime", this.arclight$recipeBrewTime);
+    }
+
+    @Inject(method = "loadAdditional", at = @At("RETURN"))
+    private void arclight$readRecipeBrewTime(CompoundTag tag, HolderLookup.Provider registries, CallbackInfo ci) {
+        if (tag.contains("Paper.RecipeBrewTime")) {
+            this.arclight$recipeBrewTime = tag.getInt("Paper.RecipeBrewTime");
+        }
+    }
 
     @Decorate(method = "serverTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;shrink(I)V"))
     private static void arclight$brewFuel(ItemStack stack, int count, Level level, BlockPos pos, BlockState state, BrewingStandBlockEntity entity) throws Throwable {
@@ -60,9 +103,13 @@ public abstract class BrewingStandBlockEntityMixin extends BaseContainerBlockEnt
 
     @Inject(method = "serverTick", at = @At(value = "FIELD", opcode = Opcodes.PUTFIELD, target = "Lnet/minecraft/world/level/block/entity/BrewingStandBlockEntity;ingredient:Lnet/minecraft/world/item/Item;"))
     private static void arclight$brewBegin(Level level, BlockPos pos, BlockState p_155288_, BrewingStandBlockEntity entity, CallbackInfo ci) {
-        var event = new BrewingStartEvent(CraftBlock.at(level, pos), CraftItemStack.asCraftMirror(entity.getItem(3)), entity.brewTime);
+        var event = new BrewingStartEvent(
+            CraftBlock.at(level, pos), CraftItemStack.asCraftMirror(entity.getItem(3)), entity.brewTime
+        );
+        event.setRecipeBrewTime(((BrewingStandBlockEntityBridge) entity).bridge$getRecipeBrewTime());
         Bukkit.getPluginManager().callEvent(event);
-        entity.brewTime = event.getTotalBrewTime();
+        ((BrewingStandBlockEntityBridge) entity).bridge$setRecipeBrewTime(event.getRecipeBrewTime());
+        entity.brewTime = event.getBrewingTime();
     }
 
     @Decorate(method = "doBrew", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;potionBrewing()Lnet/minecraft/world/item/alchemy/PotionBrewing;"))

@@ -7,6 +7,7 @@ import io.izzel.arclight.common.bridge.bukkit.JavaPluginLoaderBridge;
 import io.izzel.arclight.common.bridge.bukkit.PluginClassLoaderBridge;
 import io.izzel.arclight.common.mod.mixins.annotation.CreateConstructor;
 import io.izzel.arclight.common.mod.mixins.annotation.ShadowConstructor;
+import io.izzel.arclight.common.mod.util.log.ArclightPluginLogger;
 import io.izzel.arclight.common.mod.util.remapper.ArclightRemapConfig;
 import io.izzel.arclight.common.mod.util.remapper.ArclightRemapper;
 import io.izzel.arclight.common.mod.util.remapper.ClassLoaderRemapper;
@@ -19,6 +20,7 @@ import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.SimplePluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.java.JavaPluginLoader;
+import org.bukkit.plugin.java.PluginClassLoader;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.*;
@@ -40,7 +42,7 @@ import java.util.jar.Manifest;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-@Mixin(targets = "org.bukkit.plugin.java.PluginClassLoader", remap = false)
+@Mixin(value = PluginClassLoader.class, remap = false)
 public abstract class PluginClassLoaderMixin extends URLClassLoader implements RemappingClassLoader, PluginClassLoaderBridge {
 
     // @formatter:off
@@ -55,6 +57,7 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
     @Mutable @Shadow @Final private ClassLoader libraryLoader;
     @Mutable @Shadow @Final private JavaPlugin plugin;
     @Mutable @Shadow @Final private Set<String> seenIllegalAccess;
+    @Shadow private Logger logger;
     // @formatter:on
 
     @Shadow
@@ -81,6 +84,9 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
         this.manifest = this.jar.getManifest();
         this.url = file.toURI().toURL();
         this.libraryLoader = libraryLoader;
+        // Paper init copies this logger onto the plugin. Leaving it null makes getLogger() return null.
+        String prefix = description.getPrefix();
+        this.logger = ArclightPluginLogger.getLogger(prefix == null ? description.getName() : prefix);
 
         Class<?> jarClass;
         try {
@@ -147,6 +153,11 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
     @Override
     public Logger arclight$systemLogger() {
         return ((JavaPluginLoaderBridge)(Object) loader).arclight$server().getLogger();
+    }
+
+    @Override
+    public org.bukkit.plugin.PluginLoader arclight$pluginLoader() {
+        return loader;
     }
 
     public PluginClassLoaderMixin(URL[] urls) {

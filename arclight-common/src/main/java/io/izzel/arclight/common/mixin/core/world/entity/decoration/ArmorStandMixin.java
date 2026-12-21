@@ -2,12 +2,14 @@ package io.izzel.arclight.common.mixin.core.world.entity.decoration;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.decoration.ArmorStandBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.LivingEntityMixin;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.damagesource.DamageSource;
@@ -25,6 +27,7 @@ import org.bukkit.inventory.EquipmentSlot;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -34,14 +37,24 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.ArrayList;
 
 @Mixin(net.minecraft.world.entity.decoration.ArmorStand.class)
-public abstract class ArmorStandMixin extends LivingEntityMixin {
+public abstract class ArmorStandMixin extends LivingEntityMixin implements ArmorStandBridge {
 
     // @formatter:off
     @Shadow private boolean invisible;
     @Shadow public abstract ItemStack getItemBySlot(net.minecraft.world.entity.EquipmentSlot slotIn);
     @Shadow @Final private NonNullList<ItemStack> handItems;
     @Shadow @Final private NonNullList<ItemStack> armorItems;
+    @Shadow private int disabledSlots;
+    @Shadow
+    private boolean isDisabled(net.minecraft.world.entity.EquipmentSlot slot) {
+        throw new AssertionError();
+    }
     // @formatter:on
+
+    // Vanilla armor stands always move and tick; Paper plugins toggle these flags at runtime.
+    @Unique private boolean arclight$canMove = true;
+    @Unique private boolean arclight$canTick = true;
+    @Unique private boolean arclight$canTickSetByAPI;
 
     @Override
     public float getBukkitYaw() {
@@ -124,5 +137,63 @@ public abstract class ArmorStandMixin extends LivingEntityMixin {
             case HAND -> this.bridge$playEquipSound(slot, this.handItems.set(slot.getIndex(), stack), stack, silent);
             case HUMANOID_ARMOR -> this.bridge$playEquipSound(slot, this.armorItems.set(slot.getIndex(), stack), stack, silent);
         }
+    }
+
+    @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
+    private void arclight$skipTickWhenDisabled(CallbackInfo ci) {
+        if (!this.arclight$canTick) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writeCanTick(CompoundTag compound, CallbackInfo ci) {
+        if (this.arclight$canTickSetByAPI) {
+            compound.putBoolean("Paper.CanTickOverride", this.arclight$canTick);
+        }
+    }
+
+    @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$readCanTick(CompoundTag compound, CallbackInfo ci) {
+        if (compound.contains("Paper.CanTickOverride")) {
+            this.arclight$canTick = compound.getBoolean("Paper.CanTickOverride");
+            this.arclight$canTickSetByAPI = true;
+        }
+    }
+
+    @Override
+    public boolean bridge$canMove() {
+        return this.arclight$canMove;
+    }
+
+    @Override
+    public void bridge$setCanMove(boolean move) {
+        this.arclight$canMove = move;
+    }
+
+    @Override
+    public boolean bridge$canTick() {
+        return this.arclight$canTick;
+    }
+
+    @Override
+    public void bridge$setCanTick(boolean tick) {
+        this.arclight$canTick = tick;
+        this.arclight$canTickSetByAPI = true;
+    }
+
+    @Override
+    public int bridge$getDisabledSlots() {
+        return this.disabledSlots;
+    }
+
+    @Override
+    public void bridge$setDisabledSlots(int disabledSlots) {
+        this.disabledSlots = disabledSlots;
+    }
+
+    @Override
+    public boolean bridge$isSlotDisabled(net.minecraft.world.entity.EquipmentSlot slot) {
+        return this.isDisabled(slot);
     }
 }

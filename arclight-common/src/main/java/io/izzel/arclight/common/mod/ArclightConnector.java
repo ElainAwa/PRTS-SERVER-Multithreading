@@ -23,7 +23,10 @@ public class ArclightConnector implements IMixinConnector {
         switch (ArclightPlatform.current()) {
             case VANILLA -> Mixins.addConfiguration("mixins.arclight.vanilla.json");
             case FORGE -> Mixins.addConfiguration("mixins.arclight.forge.json");
-            case NEOFORGE -> Mixins.addConfiguration("mixins.arclight.neoforge.json");
+            case NEOFORGE -> {
+                Mixins.addConfiguration("mixins.arclight.neoforge.json");
+                Mixins.addConfiguration("prts-paper.mixins.json");
+            }
         }
         LOGGER.info("mixin-load.core");
         Mixins.addConfiguration("mixins.arclight.impl.optimization.json");

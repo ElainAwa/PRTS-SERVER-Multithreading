@@ -21,4 +21,13 @@ public interface ExplosionBridge {
     float bridge$getYield();
 
     default void bridge$forge$onExplosionDetonate(Level level, Explosion explosion, List<Entity> list, double diameter) {}
+
+    ThreadLocal<Boolean> PAPER_EXCLUDE_SOURCE = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    default boolean bridge$excludeSourceFromDamage() {
+        return false;
+    }
+
+    default void bridge$setExcludeSourceFromDamage(boolean exclude) {
+    }
 }

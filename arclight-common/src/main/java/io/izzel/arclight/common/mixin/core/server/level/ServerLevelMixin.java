@@ -689,6 +689,10 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             return;
         }
         ((EntityBridge) entityIn).arclight$onAddedToLevel();
+        if (reason != null) {
+            // Keep a spawn reason restored from entity NBT when the add path has no explicit reason.
+            ((EntityBridge) entityIn).bridge$setEntitySpawnReason(spawnReason);
+        }
         if (!CraftEventFactory.doEntityAddEventCalling((ServerLevel) (Object) this, entityIn, spawnReason)) {
             cir.setReturnValue(false);
         }
@@ -904,5 +908,57 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
     private Entity arclight$resetTickingPassenger(Entity entity) {
         ArclightCaptures.resetTickingEntity();
         return entity;
+    }
+
+    @Shadow
+    private java.util.Optional<BlockPos> findLightningRod(BlockPos pos) {
+        throw new AssertionError();
+    }
+
+    @Shadow
+    protected abstract BlockPos findLightningTargetAround(BlockPos pos);
+
+    private boolean arclight$voidDamageEnabled = true;
+    private float arclight$voidDamageAmount = 4.0F;
+    private double arclight$voidDamageMinBuildHeightOffset = -64.0D;
+
+    @Override
+    public java.util.Optional<BlockPos> bridge$findLightningRod(BlockPos pos) {
+        return this.findLightningRod(pos);
+    }
+
+    @Override
+    public BlockPos bridge$findLightningTargetAround(BlockPos pos) {
+        return this.findLightningTargetAround(pos);
+    }
+
+    @Override
+    public boolean bridge$isVoidDamageEnabled() {
+        return this.arclight$voidDamageEnabled;
+    }
+
+    @Override
+    public void bridge$setVoidDamageEnabled(boolean enabled) {
+        this.arclight$voidDamageEnabled = enabled;
+    }
+
+    @Override
+    public float bridge$getVoidDamageAmount() {
+        return this.arclight$voidDamageAmount;
+    }
+
+    @Override
+    public void bridge$setVoidDamageAmount(float amount) {
+        this.arclight$voidDamageAmount = amount;
+    }
+
+    @Override
+    public double bridge$getVoidDamageMinBuildHeightOffset() {
+        return this.arclight$voidDamageMinBuildHeightOffset;
+    }
+
+    @Override
+    public void bridge$setVoidDamageMinBuildHeightOffset(double offset) {
+        this.arclight$voidDamageMinBuildHeightOffset = offset;
     }
 }

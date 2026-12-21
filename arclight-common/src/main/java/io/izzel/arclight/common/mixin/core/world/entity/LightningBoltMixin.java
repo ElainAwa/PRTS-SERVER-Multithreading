@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.world.entity;
 
+import io.izzel.arclight.common.bridge.core.world.entity.LightningBoltBridge;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
@@ -17,9 +18,10 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(LightningBolt.class)
-public abstract class LightningBoltMixin extends EntityMixin {
+public abstract class LightningBoltMixin extends EntityMixin implements LightningBoltBridge {
 
     @Shadow private int life;
+    @Shadow private int flashes;
 
     public boolean isSilent = false;
 
@@ -55,5 +57,15 @@ public abstract class LightningBoltMixin extends EntityMixin {
     @Inject(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;thunderHit(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LightningBolt;)V"))
     private void arclight$onLightning(CallbackInfo ci) {
         ArclightCaptures.captureDamageEventEntity((LightningBolt) (Object) this);
+    }
+
+    @Override
+    public int bridge$getFlashes() {
+        return this.flashes;
+    }
+
+    @Override
+    public void bridge$setFlashes(int flashes) {
+        this.flashes = flashes;
     }
 }

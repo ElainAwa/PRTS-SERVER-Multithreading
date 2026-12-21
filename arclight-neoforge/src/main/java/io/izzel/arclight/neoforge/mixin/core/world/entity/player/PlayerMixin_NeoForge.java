@@ -1,5 +1,6 @@
 package io.izzel.arclight.neoforge.mixin.core.world.entity.player;
 
+import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.mod.util.ArclightDamageContainer;
@@ -11,7 +12,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.neoforged.neoforge.common.CommonHooks;
@@ -22,6 +23,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -93,5 +95,20 @@ public abstract class PlayerMixin_NeoForge extends LivingEntityMixin_NeoForge im
     @Override
     public boolean bridge$platform$mayfly() {
         return this.mayFly();
+    }
+
+    // NeoForge replaces the abilities.mayfly read with mayFly() and fires onPlayerFall before returning.
+    @Redirect(
+        method = "causeFallDamage",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/player/Player;mayFly()Z")
+    )
+    private boolean paper$mayflyFallDamage(Player player) {
+        if (!player.mayFly()) {
+            return false;
+        }
+        if (player instanceof ServerPlayer serverPlayer) {
+            return !((ServerPlayerBridge) serverPlayer).bridge$getFlyingFallDamage().toBooleanOrElse(false);
+        }
+        return true;
     }
 }

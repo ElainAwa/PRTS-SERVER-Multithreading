@@ -93,6 +93,12 @@ public abstract class ChunkMapMixin implements ChunkMapBridge {
     }
 
     @Override
+    public ChunkMap.TrackedEntity bridge$trackedEntity(int entityId) {
+        Object tracked = entityMap.get(entityId);
+        return tracked instanceof ChunkMap.TrackedEntity entity ? entity : null;
+    }
+
+    @Override
     public void bridge$setChunkGenerator(ChunkGenerator generator) {
         var rg = generator;
         if (rg instanceof CustomChunkGenerator custom) {
@@ -106,5 +112,18 @@ public abstract class ChunkMapMixin implements ChunkMapBridge {
         this.chunkGeneratorState = generator.createState(level.registryAccess().lookupOrThrow(Registries.STRUCTURE_SET), this.randomState, level.getSeed());
         var old = this.worldGenContext;
         this.worldGenContext = new WorldGenContext(old.level(), generator, old.structureManager(), old.lightEngine(), old.mainThreadMailBox());
+    }
+
+    @Inject(method = "playerIsCloseEnoughForSpawning", at = @At("RETURN"), cancellable = true)
+    private void paper$affectsSpawning(
+        net.minecraft.server.level.ServerPlayer player,
+        net.minecraft.world.level.ChunkPos chunkPos,
+        org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir
+    ) {
+        if (cir.getReturnValueZ()
+            && !((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player)
+                .bridge$getAffectsSpawning()) {
+            cir.setReturnValue(false);
+        }
     }
 }

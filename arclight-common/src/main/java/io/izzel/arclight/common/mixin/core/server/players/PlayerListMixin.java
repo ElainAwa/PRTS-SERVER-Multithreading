@@ -140,6 +140,16 @@ public abstract class PlayerListMixin implements PlayerListBridge {
         cserver = ArclightServer.createOrLoad((DedicatedServer) minecraftServer, (PlayerList) (Object) this);
     }
 
+    @Inject(method = "placeNewPlayer", at = @At("HEAD"))
+    private void paper$recordLogin(
+        Connection connection,
+        ServerPlayer player,
+        net.minecraft.server.network.CommonListenerCookie cookie,
+        CallbackInfo ci
+    ) {
+        ((ServerPlayerBridge) player).bridge$setLastLogin(System.currentTimeMillis());
+    }
+
     @Redirect(method = "placeNewPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getLevel(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;"))
     private ServerLevel arclight$spawnLocationEvent(MinecraftServer minecraftServer, ResourceKey<Level> dimension, Connection netManager, ServerPlayer playerIn) {
         CraftPlayer player = ((ServerPlayerBridge) playerIn).bridge$getBukkitEntity();

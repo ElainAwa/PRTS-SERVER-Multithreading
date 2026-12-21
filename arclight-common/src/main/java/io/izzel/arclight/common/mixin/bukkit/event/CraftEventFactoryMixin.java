@@ -45,7 +45,9 @@ import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.NotePlayEvent;
 import org.bukkit.event.entity.*;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.player.PlayerSignOpenEvent;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.PluginManager;
 import org.spongepowered.asm.mixin.Mixin;
@@ -54,6 +56,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import javax.annotation.Nullable;
@@ -326,5 +329,25 @@ public abstract class CraftEventFactoryMixin {
         PlayerSignOpenEvent event = new PlayerSignOpenEvent(player, sign, side, cause);
         Bukkit.getPluginManager().callEvent(event);
         return !event.isCancelled();
+    }
+
+    // NEW targets need the constructed type; a bare constructor descriptor matches nothing.
+    @Redirect(
+        method = "handleInventoryCloseEvent",
+        at = @At(
+            value = "NEW",
+            target = "(Lorg/bukkit/inventory/InventoryView;)Lorg/bukkit/event/inventory/InventoryCloseEvent;"
+        )
+    )
+    private static InventoryCloseEvent arclight$closeReason(InventoryView view) {
+        InventoryCloseEvent.Reason reason = InventoryCloseEvent.Reason.UNKNOWN;
+        if (view.getPlayer() instanceof org.bukkit.craftbukkit.v.entity.CraftHumanEntity human
+            && human.getHandle() instanceof io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge bridge) {
+            InventoryCloseEvent.Reason pushed = bridge.bridge$takeInventoryCloseReason();
+            if (pushed != null) {
+                reason = pushed;
+            }
+        }
+        return new InventoryCloseEvent(view, reason);
     }
 }

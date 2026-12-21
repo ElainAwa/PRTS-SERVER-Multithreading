@@ -64,6 +64,7 @@ public abstract class ExplosionMixin implements ExplosionBridge {
 
     public float yield;
     public boolean wasCanceled = false;
+    public boolean paper$excludeSourceFromDamage;
 
     @Override
     public float bridge$getYield() {
@@ -80,6 +81,17 @@ public abstract class ExplosionMixin implements ExplosionBridge {
         this.radius = Math.max(radius, 0F);
         this.yield = this.blockInteraction == Explosion.BlockInteraction.DESTROY_WITH_DECAY ? 1.0F / this.radius : 1.0F;
         this.damageSource = ((DamageSourceBridge) (this.damageSource == null ? level.damageSources().explosion((Explosion) (Object) this) : this.damageSource)).bridge$customCausingEntity(entity);
+        this.paper$excludeSourceFromDamage = Boolean.TRUE.equals(ExplosionBridge.PAPER_EXCLUDE_SOURCE.get());
+    }
+
+    @Override
+    public boolean bridge$excludeSourceFromDamage() {
+        return this.paper$excludeSourceFromDamage;
+    }
+
+    @Override
+    public void bridge$setExcludeSourceFromDamage(boolean exclude) {
+        this.paper$excludeSourceFromDamage = exclude;
     }
 
     @Inject(method = "explode", cancellable = true, at = @At("HEAD"))
@@ -98,6 +110,9 @@ public abstract class ExplosionMixin implements ExplosionBridge {
         // - Damaging EntityEnderDragon does nothing
         // - EntityEnderDragon hitbock always covers the other parts and is therefore always present
         if (((EntityBridge) entity).bridge$forge$isPartEntity()) {
+            throw DecorationOps.jumpToLoopStart();
+        }
+        if (this.paper$excludeSourceFromDamage && entity == this.source) {
             throw DecorationOps.jumpToLoopStart();
         }
 
@@ -126,6 +141,9 @@ public abstract class ExplosionMixin implements ExplosionBridge {
         slice = @Slice(from = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/ExplosionDamageCalculator;getKnockbackMultiplier(Lnet/minecraft/world/entity/Entity;)F")))
     private Vec3 arclight$knockBack(double d, double e, double f, @Local(ordinal = -1) Entity entity) throws Throwable {
         var vec3 = (Vec3) DecorationOps.callsite().invoke(d, e, f);
+        if (this.paper$excludeSourceFromDamage && entity == this.source) {
+            return Vec3.ZERO;
+        }
         double dx = entity.getX() - this.x;
         double dy = entity.getEyeY() - this.y;
         double dz = entity.getZ() - this.z;

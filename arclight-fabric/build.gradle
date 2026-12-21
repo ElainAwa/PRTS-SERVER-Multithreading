@@ -27,6 +27,7 @@ dependencies {
     implementation libs.mixin.tools
     annotationProcessor(libs.mixin.tools) { transitive = false }
 
+    compileOnly libs.paper.api
     implementation(libs.bundles.spigot.shade) { transitive = false }
     shadowBundle(libs.bundles.spigot.shade) { transitive = false }
     implementation rootProject.ext.generatedSpigot

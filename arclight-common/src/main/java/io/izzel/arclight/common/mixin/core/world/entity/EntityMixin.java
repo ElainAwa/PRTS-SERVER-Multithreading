@@ -3,6 +3,7 @@ package io.izzel.arclight.common.mixin.core.world.entity;
 import com.google.common.collect.ImmutableList;
 import io.izzel.arclight.common.bridge.core.command.CommandSourceBridge;
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.decoration.ArmorStandBridge;
 import io.izzel.arclight.common.bridge.core.entity.InternalEntityBridge;
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.bridge.core.network.syncher.SynchedEntityDataBridge;
@@ -122,6 +123,7 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Shadow public abstract void unRide();
     @Shadow @Final protected SynchedEntityData entityData;
     @Shadow @Final private static EntityDataAccessor<Integer> DATA_AIR_SUPPLY_ID;
+    @Shadow @Final private static java.util.concurrent.atomic.AtomicInteger ENTITY_COUNTER;
     @Shadow @Nullable public abstract MinecraftServer getServer();
     @Shadow public abstract Vec3 getDeltaMovement();
     @Shadow public abstract EntityType<?> getType();
@@ -140,6 +142,10 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Shadow public abstract BlockPos blockPosition();
     @Shadow public boolean onGround;
     @Shadow public abstract boolean isInWater();
+    @Shadow private boolean isInRain() { return false; }
+    @Shadow private boolean isInBubbleColumn() { return false; }
+    @Shadow private void teleportPassengers() {}
+    @Shadow protected net.minecraft.nbt.ListTag newDoubleList(double... values) { return null; }
     @Shadow public abstract boolean isPassenger();
     @Shadow public float fallDistance;
     @Shadow public abstract boolean isSprinting();
@@ -209,6 +215,7 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Shadow public abstract SoundSource getSoundSource();
     @Shadow public abstract int getPortalCooldown();
     @Shadow public abstract void checkBelowWorld();
+    @Shadow protected abstract void onBelowWorld();
     @Shadow protected abstract void setLevel(Level p_285201_);
     @Shadow protected abstract void lerpPositionAndRotationStep(int p_298722_, double p_297490_, double p_300716_, double p_298684_, double p_300659_, double p_298926_);
     @Shadow protected abstract void reapplyPosition();
@@ -333,6 +340,11 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
 
     @Unique private transient CreatureSpawnEvent.SpawnReason arclight$spawnReason;
     @Unique private transient ArclightSpawnReason arclight$extraSpawnReason;
+    @Unique private CreatureSpawnEvent.SpawnReason arclight$entitySpawnReason = CreatureSpawnEvent.SpawnReason.DEFAULT;
+    @Unique private boolean arclight$freezeLocked;
+    @Unique private boolean arclight$fixedPose;
+    @Unique private org.bukkit.util.Vector arclight$origin;
+    @Unique private UUID arclight$originWorld;
 
     @Override
     public CreatureSpawnEvent.SpawnReason arclight$getAddEntityReason() {
@@ -376,6 +388,23 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DEATH);
     }
 
+    @Inject(method = "checkBelowWorld", at = @At("HEAD"), cancellable = true)
+    private void arclight$checkBelowWorld(CallbackInfo ci) {
+        Level level = this.level();
+        if (!(level instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge bridge =
+            (io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge) serverLevel;
+        ci.cancel();
+        if (!bridge.bridge$isVoidDamageEnabled()) {
+            return;
+        }
+        if (this.getY() < level.getMinBuildHeight() + bridge.bridge$getVoidDamageMinBuildHeightOffset()) {
+            this.onBelowWorld();
+        }
+    }
+
     @Inject(method = "onBelowWorld", at = @At("HEAD"))
     private void arclight$outOfWorld(CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.OUT_OF_WORLD);
@@ -394,6 +423,13 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Inject(method = "getMaxAirSupply", cancellable = true, at = @At("RETURN"))
     private void arclight$useBukkitMaxAir(CallbackInfoReturnable<Integer> cir) {
         cir.setReturnValue(this.maxAirTicks);
+    }
+
+    @Inject(method = "setPose", cancellable = true, at = @At("HEAD"))
+    private void arclight$keepFixedPose(Pose poseIn, CallbackInfo callbackInfo) {
+        if (this.arclight$fixedPose) {
+            callbackInfo.cancel();
+        }
     }
 
     @Inject(method = "setPose", cancellable = true, at = @At(value = "INVOKE", target = "Lnet/minecraft/network/syncher/SynchedEntityData;set(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;)V"))
@@ -559,6 +595,14 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         setSecondsOnFire(tick, callEvent);
     }
 
+    @Inject(method = "move", at = @At("HEAD"), cancellable = true)
+    private void arclight$skipArmorStandMove(MoverType type, Vec3 movement, CallbackInfo ci) {
+        // Armor stands inherit Entity.move; cancel here so a plugin can freeze their position.
+        if ((Object) this instanceof ArmorStandBridge stand && !stand.bridge$canMove()) {
+            ci.cancel();
+        }
+    }
+
     @ModifyArg(method = "move", index = 1, at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/Block;stepOn(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/Entity;)V"))
     private BlockPos arclight$captureBlockWalk(BlockPos pos) {
         ArclightCaptures.captureDamageEventBlock(pos);
@@ -677,6 +721,18 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         if (this.persistentInvisibility) {
             compound.putBoolean("Bukkit.invisible", this.persistentInvisibility);
         }
+        if (this.arclight$entitySpawnReason != null && this.arclight$entitySpawnReason != CreatureSpawnEvent.SpawnReason.DEFAULT) {
+            compound.putString("Bukkit.spawnReason", this.arclight$entitySpawnReason.name());
+        }
+        if (this.arclight$freezeLocked) {
+            compound.putBoolean("Bukkit.freezeLock", true);
+        }
+        if (this.arclight$origin != null) {
+            compound.put("Bukkit.origin", this.newDoubleList(this.arclight$origin.getX(), this.arclight$origin.getY(), this.arclight$origin.getZ()));
+            if (this.arclight$originWorld != null) {
+                compound.putUUID("Bukkit.originWorld", this.arclight$originWorld);
+            }
+        }
         if (maxAirTicks != getDefaultMaxAirSupply()) {
             compound.putInt("Bukkit.MaxAirSupply", getMaxAirSupply());
         }
@@ -735,6 +791,23 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         }
         if (compound.contains("Bukkit.MaxAirSupply")) {
             maxAirTicks = compound.getInt("Bukkit.MaxAirSupply");
+        }
+        if (compound.contains("Bukkit.spawnReason")) {
+            try {
+                this.arclight$entitySpawnReason = CreatureSpawnEvent.SpawnReason.valueOf(compound.getString("Bukkit.spawnReason"));
+            } catch (IllegalArgumentException ignored) {
+                this.arclight$entitySpawnReason = CreatureSpawnEvent.SpawnReason.DEFAULT;
+            }
+        }
+        this.arclight$freezeLocked = compound.getBoolean("Bukkit.freezeLock");
+        if (compound.contains("Bukkit.origin")) {
+            var originTag = compound.getList("Bukkit.origin", 6);
+            if (originTag.size() == 3) {
+                this.arclight$origin = new org.bukkit.util.Vector(originTag.getDouble(0), originTag.getDouble(1), originTag.getDouble(2));
+                if (compound.hasUUID("Bukkit.originWorld")) {
+                    this.arclight$originWorld = compound.getUUID("Bukkit.originWorld");
+                }
+            }
         }
         // CraftBukkit end
     }
@@ -1098,6 +1171,103 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     @Override
     public void arclight$onAddedToLevel() {
         this.arclight$addedEventCalled = true;
+        if (this.arclight$origin == null) {
+            this.arclight$origin = new org.bukkit.util.Vector(this.getX(), this.getY(), this.getZ());
+            Level level = this.level();
+            CraftWorld craftWorld = level == null ? null : ((InjectLevelBridge) level).bridge$getWorldOrNull();
+            this.arclight$originWorld = craftWorld == null ? null : craftWorld.getUID();
+        }
+    }
+
+    @Redirect(method = "baseTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;setTicksFrozen(I)V"))
+    private void arclight$keepFrozenWhenLocked(Entity entity, int ticks) {
+        if (!this.arclight$freezeLocked) {
+            entity.setTicksFrozen(ticks);
+        }
+    }
+
+    @Override
+    public boolean bridge$isInRain() {
+        return this.isInRain();
+    }
+
+    @Override
+    public boolean bridge$isInBubbleColumn() {
+        return this.isInBubbleColumn();
+    }
+
+    @Override
+    public boolean bridge$isFreezeLocked() {
+        return this.arclight$freezeLocked;
+    }
+
+    @Override
+    public void bridge$setFreezeLocked(boolean locked) {
+        this.arclight$freezeLocked = locked;
+    }
+
+    @Override
+    public boolean bridge$hasFixedPose() {
+        return this.arclight$fixedPose;
+    }
+
+    @Override
+    public void bridge$setFixedPose(boolean fixed) {
+        this.arclight$fixedPose = fixed;
+    }
+
+    @Override
+    public void bridge$setPersistentInvisibility(boolean invisible) {
+        this.persistentInvisibility = invisible;
+    }
+
+    @Override
+    public void bridge$teleportPassengers() {
+        this.teleportPassengers();
+    }
+
+    @Override
+    public Location bridge$getOrigin() {
+        if (this.arclight$origin == null) {
+            return null;
+        }
+        org.bukkit.World world = null;
+        if (this.arclight$originWorld != null) {
+            world = Bukkit.getWorld(this.arclight$originWorld);
+        }
+        if (world == null) {
+            CraftWorld craftWorld = this.level() == null ? null : ((InjectLevelBridge) this.level()).bridge$getWorldOrNull();
+            world = craftWorld;
+        }
+        return world == null ? null : this.arclight$origin.toLocation(world);
+    }
+
+    @Override
+    public CreatureSpawnEvent.SpawnReason bridge$getEntitySpawnReason() {
+        return this.arclight$entitySpawnReason == null
+            ? CreatureSpawnEvent.SpawnReason.DEFAULT
+            : this.arclight$entitySpawnReason;
+    }
+
+    @Override
+    public void bridge$setEntitySpawnReason(CreatureSpawnEvent.SpawnReason reason) {
+        this.arclight$entitySpawnReason = reason == null ? CreatureSpawnEvent.SpawnReason.DEFAULT : reason;
+    }
+
+    @Override
+    public void bridge$setLevel(Level level) {
+        this.setLevel(level);
+    }
+
+    @Override
+    public void bridge$setRot(float yaw, float pitch) {
+        this.setRot(yaw, pitch);
+    }
+
+    // Mixin rejects a non-private static method merged onto the target class.
+    @Unique
+    private static int arclight$nextEntityId() {
+        return ENTITY_COUNTER.incrementAndGet();
     }
 
 }

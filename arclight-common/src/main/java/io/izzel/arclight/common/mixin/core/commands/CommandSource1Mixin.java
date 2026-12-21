@@ -2,6 +2,7 @@ package io.izzel.arclight.common.mixin.core.commands;
 
 import io.izzel.arclight.common.bridge.core.command.CommandSourceBridge;
 import net.minecraft.commands.CommandSourceStack;
+import net.kyori.adventure.text.Component;
 import org.bukkit.command.CommandSender;
 import org.bukkit.craftbukkit.v.command.ServerCommandSender;
 import org.jetbrains.annotations.NotNull;
@@ -38,6 +39,12 @@ public class CommandSource1Mixin implements CommandSourceBridge {
             @Override
             public String getName() {
                 return "NULL";
+            }
+
+            @NotNull
+            @Override
+            public Component name() {
+                return Component.text(this.getName());
             }
         };
     }

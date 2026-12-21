@@ -35,14 +35,6 @@ public abstract class StandardMessengerMixin implements Messenger, MessengerBrid
     @Unique
     private SetMultimap<Plugin, ResourceLocation> arclight$crossSend;
 
-    @ModifyConstant(
-            method = "validateAndCorrectChannel",
-            constant = @Constant(intValue = Messenger.MAX_CHANNEL_SIZE)
-    )
-    private static int arclight$modifyMaxChannelSize(int original) {
-        return 256;
-    }
-
     @Override
     public ArclightPluginChannel<?> arclight$getAndCheckCrossSend(Plugin src, ResourceLocation channel) {
         var arclight = this.arclight$registry.get(channel);

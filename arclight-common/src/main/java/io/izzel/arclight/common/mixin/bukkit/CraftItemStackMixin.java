@@ -49,6 +49,26 @@ public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack
         }
     }
 
+    // Paper ItemStack.clone copies craftDelegate. CraftItemStack leaves that field null, so clone
+    // has to copy this object without calling ItemStack.clone.
+    @Overwrite
+    public CraftItemStack clone() {
+        try {
+            CraftItemStack copy = (CraftItemStack) ((ItemStackCloneMixin) (Object) this).arclight$objectClone();
+            if (this.handle != null) {
+                ((CraftItemStackMixin) (Object) copy).handle = this.handle.copy();
+            }
+            return copy;
+        } catch (CloneNotSupportedException exception) {
+            throw new IllegalStateException("Unable to clone CraftItemStack", exception);
+        }
+    }
+
+    // Paper ItemStack.isEmpty reads craftDelegate, which CraftItemStack does not set.
+    public boolean isEmpty() {
+        return this.handle == null || this.handle.isEmpty();
+    }
+
     @Unique
     private ItemEntity arclight$itemEntity;
 
@@ -63,5 +83,10 @@ public abstract class CraftItemStackMixin extends org.bukkit.inventory.ItemStack
             arclight$itemEntity.setItem(this.handle);
         }
         return arclight$itemEntity;
+    }
+
+    @Override
+    public ItemStack bridge$getHandle() {
+        return this.handle;
     }
 }

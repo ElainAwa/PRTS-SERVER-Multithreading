@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.world.level.block.entity;
 
+import io.izzel.arclight.common.bridge.core.world.level.block.entity.ShulkerBoxBlockEntityBridge;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -17,7 +18,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 @Mixin(ShulkerBoxBlockEntity.class)
-public abstract class ShulkerBoxBlockEntityMixin extends BaseContainerBlockEntityMixin {
+public abstract class ShulkerBoxBlockEntityMixin extends BaseContainerBlockEntityMixin
+    implements ShulkerBoxBlockEntityBridge {
 
     // @formatter:off
     @Shadow private NonNullList<ItemStack> itemStacks;
@@ -70,5 +72,10 @@ public abstract class ShulkerBoxBlockEntityMixin extends BaseContainerBlockEntit
     @Override
     public void setMaxStackSize(int size) {
         this.maxStack = size;
+    }
+
+    @Override
+    public boolean bridge$isOpened() {
+        return this.opened;
     }
 }

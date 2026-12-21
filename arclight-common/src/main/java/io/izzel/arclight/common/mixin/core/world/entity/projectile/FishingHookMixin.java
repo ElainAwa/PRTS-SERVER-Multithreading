@@ -40,6 +40,7 @@ public abstract class FishingHookMixin extends ProjectileMixin implements Fishin
     @Shadow public abstract Player getPlayerOwner();
     @Shadow private int timeUntilHooked;
     @Shadow private int timeUntilLured;
+    @Shadow private float fishAngle;
     @Shadow @Final private int lureSpeed;
     @Shadow public abstract void pullEntity(Entity p_150156_);
     // @formatter:on
@@ -53,6 +54,54 @@ public abstract class FishingHookMixin extends ProjectileMixin implements Fishin
     public boolean applyLure = true;
     public boolean rainInfluenced = true;
     public boolean skyInfluenced = true;
+
+    @Override
+    public int bridge$getTimeUntilLured() {
+        return this.timeUntilLured;
+    }
+
+    @Override
+    public void bridge$setTimeUntilLured(int ticks) {
+        this.timeUntilLured = ticks;
+    }
+
+    @Override
+    public int bridge$getTimeUntilHooked() {
+        return this.timeUntilHooked;
+    }
+
+    @Override
+    public void bridge$setTimeUntilHooked(int ticks) {
+        this.timeUntilHooked = ticks;
+    }
+
+    @Override
+    public float bridge$getFishAngle() {
+        return this.fishAngle;
+    }
+
+    @Override
+    public void bridge$setFishAngle(float angle) {
+        this.fishAngle = angle;
+    }
+
+    @Override
+    public float bridge$getMinLureAngle() {
+        return this.minLureAngle;
+    }
+
+    @Override
+    public float bridge$getMaxLureAngle() {
+        return this.maxLureAngle;
+    }
+
+    @Override
+    public void bridge$resetTimeUntilLured() {
+        this.timeUntilLured = Mth.nextInt(this.random, this.minWaitTime, this.maxWaitTime);
+        this.timeUntilLured -= this.applyLure
+            ? (this.lureSpeed >= this.maxWaitTime ? this.timeUntilLured - 1 : this.lureSpeed)
+            : 0;
+    }
 
     @Inject(method = "catchingFish", at = @At(value = "FIELD", shift = At.Shift.AFTER, ordinal = 0, target = "Lnet/minecraft/world/entity/projectile/FishingHook;timeUntilHooked:I"))
     private void arclight$attemptFail(BlockPos blockPos, CallbackInfo ci) {
@@ -140,6 +189,13 @@ public abstract class FishingHookMixin extends ProjectileMixin implements Fishin
                 return false;
             }
             orb.value = expToDrop;
+            io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge bridge =
+                (io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge) orb;
+            bridge.bridge$setSpawnReason(org.bukkit.entity.ExperienceOrb.SpawnReason.FISHING);
+            if (this.getPlayerOwner() != null) {
+                bridge.bridge$setTriggerEntityId(this.getPlayerOwner().getUUID());
+            }
+            bridge.bridge$setSourceEntityId(((FishingHook) (Object) this).getUUID());
         }
         return (boolean) DecorationOps.callsite().invoke(instance, entity);
     }

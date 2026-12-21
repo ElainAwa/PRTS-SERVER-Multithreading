@@ -13,4 +13,15 @@ public interface AbstractFurnaceBlockEntityBridge {
     int bridge$getBurnDuration(ItemStack stack);
 
     boolean bridge$isLit();
+
+    default it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap<net.minecraft.resources.ResourceLocation> bridge$getRecipesUsed() {
+        throw new AssertionError();
+    }
+
+    default double bridge$getCookSpeedMultiplier() {
+        return 1.0D;
+    }
+
+    default void bridge$setCookSpeedMultiplier(double cookSpeedMultiplier) {
+    }
 }

@@ -29,7 +29,13 @@ public abstract class ThrownExperienceBottleMixin extends ThrowableItemProjectil
             if (event.getShowEffect()) {
                 this.level().levelEvent(2002, this.blockPosition(), PotionContents.getColor(Potions.WATER));
             }
-            ExperienceOrb.award((ServerLevel) this.level(), this.position(), i);
+            io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+                (ServerLevel) this.level(),
+                this.position(),
+                i,
+                org.bukkit.entity.ExperienceOrb.SpawnReason.EXP_BOTTLE,
+                this.getOwner(),
+                (ThrownExperienceBottle) (Object) this);
             this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.HIT);
             this.discard();
         }

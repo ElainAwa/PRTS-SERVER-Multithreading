@@ -32,8 +32,8 @@ dependencies {
     implementation libs.arclight.api
     implementation libs.mixin.tools
 
-    implementation(libs.bundles.spigot.shade) { transitive = false }
-    shadowBundle(libs.bundles.spigot.shade) { transitive = false }
+    implementation(libs.bundles.paper.shade) { transitive = false }
+    shadowBundle(libs.bundles.paper.shade) { transitive = false }
     implementation rootProject.ext.generatedSpigot
     shadowBundle rootProject.ext.generatedSpigot
 
@@ -83,6 +83,9 @@ shadowJar {
 
     configurations = [project.configurations.shadowBundle]
     archiveClassifier = 'dev-shadow'
+    from(rootProject.file('THIRD-PARTY.md')) {
+        into 'META-INF'
+    }
 }
 
 remapJar {

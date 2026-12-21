@@ -1,9 +1,11 @@
 package io.izzel.arclight.common.mixin.core.world.entity.item;
 
+import io.izzel.arclight.common.bridge.core.world.entity.item.FallingBlockEntityBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.EntityMixin;
 import io.izzel.arclight.common.mod.mixins.annotation.TransformAccess;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -14,19 +16,61 @@ import org.bukkit.event.entity.EntityRemoveEvent;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 
 @Mixin(FallingBlockEntity.class)
-public abstract class FallingBlockEntityMixin extends EntityMixin {
+public abstract class FallingBlockEntityMixin extends EntityMixin implements FallingBlockEntityBridge {
 
     // @formatter:off
     @Shadow private BlockState blockState;
+    @Shadow public CompoundTag blockData;
     @Shadow public static FallingBlockEntity fall(Level p_201972_, BlockPos p_201973_, BlockState p_201974_) { return null; }
     // @formatter:on
+
+    @Unique
+    private boolean arclight$autoExpire = true;
+
+    @Override
+    public BlockState bridge$getBlockState() {
+        return this.blockState;
+    }
+
+    @Override
+    public void bridge$setBlockState(BlockState state) {
+        this.blockState = state;
+    }
+
+    @Override
+    public CompoundTag bridge$getBlockData() {
+        return this.blockData;
+    }
+
+    @Override
+    public void bridge$setBlockData(CompoundTag data) {
+        this.blockData = data;
+    }
+
+    @Override
+    public boolean bridge$doesAutoExpire() {
+        return this.arclight$autoExpire;
+    }
+
+    @Override
+    public void bridge$setAutoExpire(boolean autoExpire) {
+        this.arclight$autoExpire = autoExpire;
+    }
+
+    @Redirect(method = "tick", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
+        target = "Lnet/minecraft/world/level/Level;isClientSide:Z", ordinal = 1))
+    private boolean arclight$autoExpire(Level level) {
+        return level.isClientSide || !this.arclight$autoExpire;
+    }
 
     @Inject(method = "tick", at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/minecraft/world/entity/item/FallingBlockEntity;discard()V"))
     private void arclight$despawn1(CallbackInfo ci) {

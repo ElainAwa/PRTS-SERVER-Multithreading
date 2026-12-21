@@ -21,4 +21,6 @@ public interface ChunkMapBridge {
 
     /** Sends one tracked entity's pending changes now; the skipped ownership commit is the caller. */
     boolean bridge$syncTrackedEntity(Entity entity);
+
+    net.minecraft.server.level.ChunkMap.TrackedEntity bridge$trackedEntity(int entityId);
 }

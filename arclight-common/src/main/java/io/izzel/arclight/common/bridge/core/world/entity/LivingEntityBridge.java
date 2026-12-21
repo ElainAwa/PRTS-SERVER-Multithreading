@@ -76,4 +76,28 @@ public interface LivingEntityBridge extends EntityBridge {
 
     @Nullable
     EntityDamageEvent arclight$fireEntityDamageEvent(DamageSource source, float original);
+
+    boolean bridge$isJumping();
+
+    int bridge$getUseItemRemaining();
+
+    void bridge$setUseItemRemaining(int ticks);
+
+    void bridge$completeUsingItem();
+
+    void bridge$setArrowCount(int count, boolean fireEvent);
+
+    byte bridge$entityEventForEquipmentBreak(EquipmentSlot slot);
+
+    int bridge$getShieldBlockingDelay();
+
+    void bridge$setShieldBlockingDelay(int delay);
+
+    net.kyori.adventure.util.TriState bridge$getFrictionState();
+
+    void bridge$setFrictionState(net.kyori.adventure.util.TriState state);
+
+    void bridge$registerAttribute(Holder<net.minecraft.world.entity.ai.attributes.Attribute> attribute);
+
+    void bridge$setLastHurtByPlayerTime(int time);
 }

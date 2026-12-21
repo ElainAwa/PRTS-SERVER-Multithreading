@@ -1,6 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.entity.projectile;
 
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.projectile.ShulkerBulletBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.EntityMixin;
 import net.minecraft.core.Direction;
 import net.minecraft.world.damagesource.DamageSource;
@@ -23,13 +24,59 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import javax.annotation.Nullable;
 
 @Mixin(ShulkerBullet.class)
-public abstract class ShulkerBulletMixin extends EntityMixin {
+public abstract class ShulkerBulletMixin extends EntityMixin implements ShulkerBulletBridge {
 
     // @formatter:off
     @Shadow private Entity finalTarget;
     @Shadow @Nullable private Direction currentMoveDirection;
+    @Shadow private int flightSteps;
+    @Shadow private double targetDeltaX;
+    @Shadow private double targetDeltaY;
+    @Shadow private double targetDeltaZ;
     @Shadow protected abstract void selectNextMoveDirection(@Nullable Direction.Axis p_184569_1_);
     // @formatter:on
+
+    @Override
+    public Direction bridge$getCurrentMoveDirection() {
+        return this.currentMoveDirection;
+    }
+
+    @Override
+    public void bridge$setCurrentMoveDirection(Direction direction) {
+        this.currentMoveDirection = direction;
+    }
+
+    @Override
+    public int bridge$getFlightSteps() {
+        return this.flightSteps;
+    }
+
+    @Override
+    public void bridge$setFlightSteps(int steps) {
+        this.flightSteps = steps;
+    }
+
+    @Override
+    public double bridge$getTargetDeltaX() {
+        return this.targetDeltaX;
+    }
+
+    @Override
+    public double bridge$getTargetDeltaY() {
+        return this.targetDeltaY;
+    }
+
+    @Override
+    public double bridge$getTargetDeltaZ() {
+        return this.targetDeltaZ;
+    }
+
+    @Override
+    public void bridge$setTargetDelta(double x, double y, double z) {
+        this.targetDeltaX = x;
+        this.targetDeltaY = y;
+        this.targetDeltaZ = z;
+    }
 
     @Inject(method = "<init>(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/core/Direction$Axis;)V", at = @At("RETURN"))
     private void arclight$init(Level worldIn, LivingEntity ownerIn, Entity targetIn, Direction.Axis p_i46772_4_, CallbackInfo ci) {

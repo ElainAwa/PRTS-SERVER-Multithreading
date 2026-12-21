@@ -11,6 +11,7 @@ import net.minecraft.world.inventory.AnvilMenu;
 import net.minecraft.world.inventory.DataSlot;
 import net.minecraft.world.inventory.ResultContainer;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.Enchantment;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.bukkit.craftbukkit.v.inventory.CraftInventoryAnvil;
@@ -42,6 +43,26 @@ public abstract class AnvilMenuMixin extends ItemCombinerMenuMixin implements An
     private CraftAnvilView bukkitEntity;
 
     private boolean arclight$zeroCostAllowed = false;
+    private boolean arclight$bypassEnchantmentLevelRestriction = false;
+
+    @Override
+    public boolean bridge$bypassesEnchantmentLevelRestriction() {
+        return this.arclight$bypassEnchantmentLevelRestriction;
+    }
+
+    @Override
+    public void bridge$setBypassEnchantmentLevelRestriction(boolean bypass) {
+        this.arclight$bypassEnchantmentLevelRestriction = bypass;
+    }
+
+    @Redirect(method = "createResult", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/world/item/enchantment/Enchantment;getMaxLevel()I"))
+    private int arclight$bypassMaxLevel(Enchantment enchantment) {
+        if (this.arclight$bypassEnchantmentLevelRestriction) {
+            return Integer.MAX_VALUE;
+        }
+        return enchantment.getMaxLevel();
+    }
 
     @Override
     public void arclight$allowZeroCost() {

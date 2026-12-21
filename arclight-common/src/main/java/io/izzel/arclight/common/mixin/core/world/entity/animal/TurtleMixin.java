@@ -24,6 +24,8 @@ public abstract class TurtleMixin extends AnimalMixin implements TurtleBridge {
     @Invoker("setLayingEgg") public abstract void bridge$setDigging(boolean digging);
     @Accessor("layEggCounter") public abstract void bridge$setDigging(int i);
     @Invoker("setHasEgg") public abstract void bridge$setHasEgg(boolean b);
+    @Invoker("getHomePos") public abstract net.minecraft.core.BlockPos bridge$getHomePos();
+    @Invoker("isGoingHome") public abstract boolean bridge$isGoingHome();
     // @formatter:on
 
     @Inject(method = "ageBoundaryReached", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/animal/Turtle;spawnAtLocation(Lnet/minecraft/world/level/ItemLike;I)Lnet/minecraft/world/entity/item/ItemEntity;"))

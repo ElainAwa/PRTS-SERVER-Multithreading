@@ -252,7 +252,14 @@ public class EntityClassLookup {
             org.bukkit.entity.Breedable.class,
             org.bukkit.entity.Steerable.class,
             org.bukkit.entity.Enemy.class,
-            org.bukkit.entity.ComplexLivingEntity.class
+            org.bukkit.entity.ComplexLivingEntity.class,
+            // Paper capability interfaces extend Entity but have no Craft type of their own.
+            io.papermc.paper.entity.CollarColorable.class,
+            io.papermc.paper.entity.Shearable.class,
+            io.papermc.paper.entity.Leashable.class,
+            io.papermc.paper.entity.Bucketable.class,
+            io.papermc.paper.entity.SchoolableFish.class,
+            com.destroystokyo.paper.entity.RangedEntity.class
         );
         boolean error = false;
         for (Class<?> entityClass : allEntityClasses) {

@@ -25,4 +25,12 @@ public interface CraftServerBridge {
     World.Environment bridge$consumeEnvironmentCache(String name);
 
     void bridge$offerEnvironmentCache(String name, World.Environment environment);
+
+    default boolean bridge$reloadCommandAliases() {
+        throw new AssertionError();
+    }
+
+    default void bridge$reloadPermissions() {
+        throw new AssertionError();
+    }
 }

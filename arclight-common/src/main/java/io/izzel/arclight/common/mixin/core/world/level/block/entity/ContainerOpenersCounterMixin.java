@@ -1,5 +1,6 @@
 package io.izzel.arclight.common.mixin.core.world.level.block.entity;
 
+import io.izzel.arclight.common.bridge.core.world.level.block.entity.ContainerOpenersCounterBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
@@ -14,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ContainerOpenersCounter.class)
-public abstract class ContainerOpenersCounterMixin {
+public abstract class ContainerOpenersCounterMixin implements ContainerOpenersCounterBridge {
 
     // @formatter:off
     @Shadow private int openCount;
@@ -24,6 +25,11 @@ public abstract class ContainerOpenersCounterMixin {
     // @formatter:on
 
     public boolean opened;
+
+    @Override
+    public boolean bridge$isOpened() {
+        return this.opened;
+    }
 
     public void onAPIOpen(Level world, BlockPos blockposition, BlockState iblockdata) {
         onOpen(world, blockposition, iblockdata);

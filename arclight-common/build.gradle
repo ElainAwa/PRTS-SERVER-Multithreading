@@ -24,8 +24,7 @@ dependencies {
     implementation libs.mixin.tools
     annotationProcessor(libs.mixin.tools) { transitive = false }
 
-    // spigot
-    implementation libs.spigot.api
+    implementation libs.paper.api
     implementation libs.jline
     implementation libs.terminalconsoleappender
     implementation libs.specialsource

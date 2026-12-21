@@ -1,7 +1,7 @@
 package io.izzel.arclight.common.mixin.core.server;
 
+import com.destroystokyo.paper.event.server.ServerTickStartEvent;
 import com.mojang.datafixers.DataFixer;
-import io.izzel.arclight.api.ArclightVersion;
 import io.izzel.arclight.common.bridge.bukkit.CraftServerBridge;
 import io.izzel.arclight.common.bridge.core.command.CommandSourceBridge;
 import io.izzel.arclight.common.bridge.core.server.MinecraftServerBridge;
@@ -155,6 +155,23 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
     @Override
     public boolean bridge$hasStopped() {
         return this.hasStopped();
+    }
+
+    @Override
+    public double[] bridge$recentTps() {
+        return this.recentTps.clone();
+    }
+
+    @Override
+    public int bridge$currentTick() {
+        return currentTick;
+    }
+
+    private boolean arclight$tickingWorlds;
+
+    @Override
+    public boolean bridge$isTickingWorlds() {
+        return this.arclight$tickingWorlds;
     }
 
     @Inject(method = "<init>", at = @At("RETURN"))
@@ -483,9 +500,15 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
 
     @Inject(method = "tickChildren", at = @At("HEAD"))
     public void arclight$runScheduler(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        this.arclight$tickingWorlds = true;
         ArclightConstants.currentTick = (int) (System.currentTimeMillis() / 50);
         this.server.getScheduler().mainThreadHeartbeat(this.tickCount);
         this.bridge$drainQueuedTasks();
+    }
+
+    @Inject(method = "tickChildren", at = @At("RETURN"))
+    public void arclight$finishTickingWorlds(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        this.arclight$tickingWorlds = false;
     }
 
     @Inject(method = "stopServer", at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/server/MinecraftServer;saveAllChunks(ZZZ)Z"))
@@ -536,6 +559,16 @@ public abstract class MinecraftServerMixin extends ReentrantBlockableEventLoop<T
     @Inject(method = "tickServer", at = @At("HEAD"))
     private void arclight$tickWatchdog(CallbackInfo ci) {
         arclight$tickSpigotWatchdogInternal();
+    }
+
+    // Fired after tickCount increments, so listeners see this tick.
+    @Inject(method = "tickServer", at = @At(value = "FIELD", opcode = Opcodes.PUTFIELD, shift = At.Shift.AFTER,
+            target = "Lnet/minecraft/server/MinecraftServer;tickCount:I"))
+    private void arclight$fireTickStart(CallbackInfo ci) {
+        if (this.server == null || ServerTickStartEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            return;
+        }
+        this.server.getPluginManager().callEvent(new ServerTickStartEvent(this.tickCount));
     }
 
     @Override

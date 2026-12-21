@@ -1,0 +1,29 @@
+Paper API 1.21.1 support on this server. Levels are SUPPORTED, PARTIAL, or NOT_SUPPORTED.
+An instance of the server was not run for this list.
+
+SUPPORTED
+- Bukkit scheduler main-thread and async tasks, through the existing scheduler.
+- Existing Bukkit commands, events, items, and inventories that this server already implemented.
+- paper-api supplies the Bukkit classes, including join-message components, sign line components, chunk keys, and SimpleCommandMap.getKnownCommands().
+
+PARTIAL
+- Async chunk lookup uses World.getChunkAtAsync(int, int, boolean, boolean). The main thread starts the load without waiting, and the future completes on the server thread. urgent=true fails.
+- Adventure chat: one renderer pass for the speaker, and component broadcasts that use the existing string broadcast. A custom renderer that returns a full line is written back without wrapping the player name again.
+- ServerTickStartEvent fires after the tick count increments, and only when the server exists and a listener is registered.
+- Player profiles can be read. A created profile may omit the id or the name. Profile mutation and completion calls fail.
+- Item display name, lore, and item name read or rewrite fields the stack already stores. A missing custom name reads as null.
+- Server methods that read the Minecraft version, worlds by key, component broadcasts, component inventory titles, the motd, the shutdown message, TPS, the command map, profile constructors, the current tick, and whether the server is stopping.
+- World entity count, player count, chunk count, entity lookup by id, daytime, fixed time, coordinate scale, and send view distance read data the world already has.
+- Player display name and list name read or rewrite the existing strings. Last seen reads last played. Connection state reads the current connection.
+- Offline last seen reads last played. An offline wrapper reports connected when a live player object exists.
+- A jar that has only paper-plugin.yml is refused.
+- HumanEntity work-block inventory openers and the pickup-attempt event use the paper-api classes.
+- paper-api supplies PlayerAttemptPickupItemEvent and Bukkit.getMinecraftVersion().
+
+NOT_SUPPORTED
+- Other paper-api methods added on Craft classes throw UnsupportedOperationException.
+- Folia region schedulers, timings, Paper brigadier commands, and paper plugin bootstrap.
+- Per-viewer chat rendering.
+- Urgent chunk loads.
+- AdvancementDisplay from CraftAdvancement.getDisplay().
+- Offline last login, offline persistent data, and PotionBrewer.

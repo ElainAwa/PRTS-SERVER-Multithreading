@@ -2,12 +2,14 @@ package io.izzel.arclight.common.mixin.core.world.entity.monster;
 
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.MobBridge;
+import io.izzel.arclight.common.bridge.core.world.entity.monster.ZombieBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.PathfinderMobMixin;
 import io.izzel.arclight.common.mod.mixins.annotation.TransformAccess;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.DifficultyInstance;
@@ -28,14 +30,51 @@ import org.bukkit.event.entity.EntityTargetEvent;
 import org.bukkit.event.entity.EntityTransformEvent;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 
 @Mixin(net.minecraft.world.entity.monster.Zombie.class)
-public abstract class ZombieMixin extends PathfinderMobMixin {
+public abstract class ZombieMixin extends PathfinderMobMixin implements ZombieBridge {
+
+    @Shadow
+    protected abstract boolean isSunSensitive();
+
+    @Unique
+    private boolean arclight$shouldBurnInDay = true;
+
+    @Override
+    public boolean bridge$isSunSensitive() {
+        return this.arclight$shouldBurnInDay && this.isSunSensitive();
+    }
+
+    @Override
+    public void bridge$setShouldBurnInDay(boolean shouldBurnInDay) {
+        this.arclight$shouldBurnInDay = shouldBurnInDay;
+    }
+
+    @Redirect(method = "aiStep", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/world/entity/monster/Zombie;isSunSensitive()Z"))
+    private boolean arclight$shouldBurnInDay(net.minecraft.world.entity.monster.Zombie zombie) {
+        return this.bridge$isSunSensitive();
+    }
+
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writeBurn(CompoundTag compound, CallbackInfo ci) {
+        compound.putBoolean("Paper.ShouldBurnInDay", this.arclight$shouldBurnInDay);
+    }
+
+    @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$readBurn(CompoundTag compound, CallbackInfo ci) {
+        if (compound.contains("Paper.ShouldBurnInDay")) {
+            this.arclight$shouldBurnInDay = compound.getBoolean("Paper.ShouldBurnInDay");
+        }
+    }
 
     @Inject(method = "convertToZombieType", at = @At("HEAD"))
     private void arclight$transformReason(EntityType<? extends net.minecraft.world.entity.monster.Zombie> entityType, CallbackInfo ci) {

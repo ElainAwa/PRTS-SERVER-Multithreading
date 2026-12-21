@@ -1,11 +1,14 @@
 package io.izzel.arclight.common.mixin.core.world.entity;
 
+import io.izzel.arclight.common.bridge.core.world.entity.ExperienceOrbBridge;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerPickupConservation;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerPickupWiring;
+import io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.ExperienceOrb;
@@ -13,8 +16,10 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.EnchantedItemInUse;
+import net.minecraft.world.level.Level;
 import org.bukkit.craftbukkit.v.entity.CraftLivingEntity;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
+import org.bukkit.entity.ExperienceOrb.SpawnReason;
 import org.bukkit.event.entity.EntityRemoveEvent;
 import org.bukkit.event.entity.EntityTargetEvent;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
@@ -22,6 +27,7 @@ import org.bukkit.event.player.PlayerExpCooldownChangeEvent;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -29,15 +35,110 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Optional;
+import java.util.UUID;
 
 @Mixin(ExperienceOrb.class)
-public abstract class ExperienceOrbMixin extends EntityMixin {
+public abstract class ExperienceOrbMixin extends EntityMixin implements ExperienceOrbBridge {
 
     // @formatter:off
     @Shadow private Player followingPlayer;
     @Shadow public abstract boolean hurt(DamageSource source, float amount);
     @Shadow public int value;
+    @Shadow private int count;
     // @formatter:on
+
+    @Override
+    public int bridge$getCount() {
+        return this.count;
+    }
+
+    @Override
+    public void bridge$setCount(int count) {
+        this.count = count;
+    }
+
+    @Unique
+    private UUID arclight$sourceEntityId;
+
+    @Unique
+    private UUID arclight$triggerEntityId;
+
+    @Unique
+    private SpawnReason arclight$spawnReason = SpawnReason.UNKNOWN;
+
+    @Override
+    public UUID bridge$getSourceEntityId() {
+        return this.arclight$sourceEntityId;
+    }
+
+    @Override
+    public void bridge$setSourceEntityId(UUID sourceEntityId) {
+        this.arclight$sourceEntityId = sourceEntityId;
+    }
+
+    @Override
+    public UUID bridge$getTriggerEntityId() {
+        return this.arclight$triggerEntityId;
+    }
+
+    @Override
+    public void bridge$setTriggerEntityId(UUID triggerEntityId) {
+        this.arclight$triggerEntityId = triggerEntityId;
+    }
+
+    @Override
+    public SpawnReason bridge$getSpawnReason() {
+        return this.arclight$spawnReason;
+    }
+
+    @Override
+    public void bridge$setSpawnReason(SpawnReason spawnReason) {
+        this.arclight$spawnReason = spawnReason == null ? SpawnReason.UNKNOWN : spawnReason;
+    }
+
+    @Inject(
+        method = "<init>(Lnet/minecraft/world/level/Level;DDDI)V",
+        at = @At("RETURN")
+    )
+    private void arclight$applySpawn(Level level, double x, double y, double z, int value, CallbackInfo ci) {
+        PaperExperienceOrbSpawns.apply((ExperienceOrb) (Object) this);
+    }
+
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writeSpawn(CompoundTag compound, CallbackInfo ci) {
+        CompoundTag data = new CompoundTag();
+        if (this.arclight$sourceEntityId != null) {
+            data.putUUID("source", this.arclight$sourceEntityId);
+        }
+        if (this.arclight$triggerEntityId != null) {
+            data.putUUID("trigger", this.arclight$triggerEntityId);
+        }
+        if (this.arclight$spawnReason != null && this.arclight$spawnReason != SpawnReason.UNKNOWN) {
+            data.putString("reason", this.arclight$spawnReason.name());
+        }
+        compound.put("Paper.ExpData", data);
+    }
+
+    @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$readSpawn(CompoundTag compound, CallbackInfo ci) {
+        if (!compound.contains("Paper.ExpData", CompoundTag.TAG_COMPOUND)) {
+            return;
+        }
+        CompoundTag data = compound.getCompound("Paper.ExpData");
+        if (data.hasUUID("source")) {
+            this.arclight$sourceEntityId = data.getUUID("source");
+        }
+        if (data.hasUUID("trigger")) {
+            this.arclight$triggerEntityId = data.getUUID("trigger");
+        }
+        if (data.contains("reason")) {
+            try {
+                this.arclight$spawnReason = SpawnReason.valueOf(data.getString("reason"));
+            } catch (IllegalArgumentException ignored) {
+                this.arclight$spawnReason = SpawnReason.UNKNOWN;
+            }
+        }
+    }
 
     private transient Player arclight$lastPlayer;
 

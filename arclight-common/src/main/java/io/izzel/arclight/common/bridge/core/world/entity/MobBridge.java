@@ -32,4 +32,6 @@ public interface MobBridge extends LivingEntityBridge {
     }
 
     boolean bridge$common$animalTameEvent(Player player);
+
+    boolean bridge$isSunBurnTick();
 }

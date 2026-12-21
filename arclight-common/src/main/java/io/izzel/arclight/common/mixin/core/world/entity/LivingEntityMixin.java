@@ -81,7 +81,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.Slice;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -150,6 +152,13 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Shadow public abstract EquipmentSlot getEquipmentSlotForItem(ItemStack itemStack);
     @Shadow protected abstract void dropAllDeathLoot(ServerLevel serverLevel, DamageSource damageSource);
     @Shadow public abstract void onEquipItem(EquipmentSlot slot, ItemStack original, ItemStack newStack);
+    @Shadow protected boolean jumping;
+    @Shadow protected int useItemRemaining;
+    @Shadow protected abstract void completeUsingItem();
+    @Shadow private boolean discardFriction;
+    @Shadow public abstract void setArrowCount(int count);
+    @Invoker("entityEventForEquipmentBreak")
+    static byte arclight$entityEventForEquipmentBreak(EquipmentSlot slot) { return 0; }
     // @formatter:on
 
     @Shadow public abstract boolean isDamageSourceBlocked(DamageSource arg);
@@ -166,6 +175,8 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
 
     public int expToDrop;
     public CraftAttributeMap craftAttributes;
+    @Unique private int arclight$shieldBlockingDelay = 5;
+    @Unique private net.kyori.adventure.util.TriState arclight$frictionState = net.kyori.adventure.util.TriState.NOT_SET;
     public boolean collides;
     public boolean bukkitPickUpLoot;
     public Set<UUID> collidableExemptions = new HashSet<>();
@@ -215,7 +226,16 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
         // if (!this.world.isRemote && (this.isPlayer() || this.recentlyHit > 0 && this.canDropLoot() && this.world.getGameRules().getBoolean(GameRules.DO_MOB_LOOT))) {
         if (!((Object) this instanceof EnderDragon)) {
             int reward = this.bridge$forge$getExperienceDrop((LivingEntity) (Object) this, this.lastHurtByPlayer, this.expToDrop);
-            ExperienceOrb.award((ServerLevel) this.level(), this.position(), reward);
+            org.bukkit.entity.ExperienceOrb.SpawnReason reason = (Object) this instanceof ServerPlayer
+                ? org.bukkit.entity.ExperienceOrb.SpawnReason.PLAYER_DEATH
+                : org.bukkit.entity.ExperienceOrb.SpawnReason.ENTITY_DEATH;
+            io.izzel.arclight.common.prts.support.PaperExperienceOrbSpawns.award(
+                (ServerLevel) this.level(),
+                this.position(),
+                reward,
+                reason,
+                entity,
+                (LivingEntity) (Object) this);
             bridge$setExpToDrop(0);
         }
     }
@@ -417,6 +437,30 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Override
     public int bridge$getExpToDrop() {
         return this.expToDrop;
+    }
+
+    @Inject(method = "addAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$writePaperLivingState(CompoundTag compound, CallbackInfo ci) {
+        if (this.arclight$frictionState != net.kyori.adventure.util.TriState.NOT_SET) {
+            compound.putString("Paper.FrictionState", this.arclight$frictionState.toString());
+        }
+        if (this.arclight$shieldBlockingDelay != 5) {
+            compound.putInt("Bukkit.shieldBlockingDelay", this.arclight$shieldBlockingDelay);
+        }
+    }
+
+    @Inject(method = "readAdditionalSaveData", at = @At("RETURN"))
+    private void arclight$readPaperLivingState(CompoundTag compound, CallbackInfo ci) {
+        if (compound.contains("Paper.FrictionState")) {
+            try {
+                this.arclight$frictionState = net.kyori.adventure.util.TriState.valueOf(compound.getString("Paper.FrictionState"));
+            } catch (IllegalArgumentException ignored) {
+                this.arclight$frictionState = net.kyori.adventure.util.TriState.NOT_SET;
+            }
+        }
+        if (compound.contains("Bukkit.shieldBlockingDelay")) {
+            this.arclight$shieldBlockingDelay = compound.getInt("Bukkit.shieldBlockingDelay");
+        }
     }
 
     @Inject(method = "readAdditionalSaveData", at = @At("HEAD"))
@@ -872,5 +916,104 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Inject(method = "tickDeath", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;remove(Lnet/minecraft/world/entity/Entity$RemovalReason;)V"))
     private void arclight$killedCause(CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DEATH);
+    }
+
+    @Redirect(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;setTicksFrozen(I)V"))
+    private void arclight$keepFrozenWhenLocked(LivingEntity entity, int ticks) {
+        if (!((io.izzel.arclight.common.bridge.core.entity.EntityBridge) entity).bridge$isFreezeLocked()) {
+            entity.setTicksFrozen(ticks);
+        }
+    }
+
+    @ModifyConstant(method = "isBlocking", constant = @Constant(intValue = 5))
+    private int arclight$shieldDelay(int original) {
+        return this.arclight$shieldBlockingDelay;
+    }
+
+    @Overwrite
+    public boolean shouldDiscardFriction() {
+        return !this.arclight$frictionState.toBooleanOrElse(!this.discardFriction);
+    }
+
+    @Override
+    public boolean bridge$isJumping() {
+        return this.jumping;
+    }
+
+    @Override
+    public int bridge$getUseItemRemaining() {
+        return this.useItemRemaining;
+    }
+
+    @Override
+    public void bridge$setUseItemRemaining(int ticks) {
+        this.useItemRemaining = ticks;
+    }
+
+    @Override
+    public void bridge$completeUsingItem() {
+        this.completeUsingItem();
+    }
+
+    @Override
+    public void bridge$setArrowCount(int count, boolean fireEvent) {
+        if (fireEvent) {
+            this.setArrowCount(count);
+        } else {
+            this.entityData.set(DATA_ARROW_COUNT_ID, count);
+        }
+    }
+
+    @Override
+    public byte bridge$entityEventForEquipmentBreak(EquipmentSlot slot) {
+        return arclight$entityEventForEquipmentBreak(slot);
+    }
+
+    @Override
+    public int bridge$getShieldBlockingDelay() {
+        return this.arclight$shieldBlockingDelay;
+    }
+
+    @Override
+    public void bridge$setShieldBlockingDelay(int delay) {
+        this.arclight$shieldBlockingDelay = delay;
+    }
+
+    @Override
+    public net.kyori.adventure.util.TriState bridge$getFrictionState() {
+        return this.arclight$frictionState;
+    }
+
+    @Override
+    public void bridge$setFrictionState(net.kyori.adventure.util.TriState state) {
+        this.arclight$frictionState = state;
+    }
+
+    @Override
+    public void bridge$registerAttribute(Holder<Attribute> attribute) {
+        ((io.izzel.arclight.common.bridge.core.world.entity.ai.attributes.AttributeMapBridge) this.attributes)
+            .bridge$registerAttribute(attribute);
+    }
+
+    @Override
+    public void bridge$setLastHurtByPlayerTime(int time) {
+        this.lastHurtByPlayerTime = time;
+    }
+
+    @Inject(method = "onBelowWorld", at = @At("HEAD"), cancellable = true)
+    private void arclight$voidDamage(CallbackInfo ci) {
+        if (!(this.level() instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge bridge =
+            (io.izzel.arclight.common.bridge.core.server.level.ServerLevelBridge) serverLevel;
+        ci.cancel();
+        if (!bridge.bridge$isVoidDamageEnabled()) {
+            return;
+        }
+        ((LivingEntity) (Object) this).hurt(
+            ((LivingEntity) (Object) this).damageSources().fellOutOfWorld(),
+            bridge.bridge$getVoidDamageAmount()
+        );
     }
 }
