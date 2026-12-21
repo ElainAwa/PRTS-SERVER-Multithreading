@@ -1134,25 +1134,34 @@ public final class RegionEntityBatchRuntime {
         OwnerReadDemand.enterWaveDeferral();
         try {
             int spins = 0;
+            long parkNanos = 50_000L;
             while (!waveDone.isDone()) {
                 if (onHostThread) {
                     boolean serviced = OwnerReadDemand.service();
                     OwnerHostEventDispatch.service();
                     ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
                     if (!waveDone.isDone()) {
-                        if (serviced || spins < 64) {
-                            spins++;
+                        if (serviced) {
+                            spins = 0;
+                            parkNanos = 50_000L;
+                            Thread.onSpinWait();
+                        } else if (++spins < 32) {
                             Thread.onSpinWait();
                         } else {
-                            LockSupport.parkNanos(25_000L);
+                            LockSupport.parkNanos(parkNanos);
+                            if (parkNanos < 500_000L) {
+                                parkNanos = Math.min(500_000L, parkNanos << 1);
+                            }
                         }
                     }
                 } else {
-                    if (spins < 32) {
-                        spins++;
+                    if (++spins < 32) {
                         Thread.onSpinWait();
                     } else {
-                        LockSupport.parkNanos(25_000L);
+                        LockSupport.parkNanos(parkNanos);
+                        if (parkNanos < 500_000L) {
+                            parkNanos = Math.min(500_000L, parkNanos << 1);
+                        }
                     }
                 }
             }
