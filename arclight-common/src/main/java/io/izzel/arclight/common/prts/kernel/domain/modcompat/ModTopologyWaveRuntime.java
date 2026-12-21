@@ -385,7 +385,6 @@ public final class ModTopologyWaveRuntime {
     }
 
     private static final int MAX_MUTEX_MERGE_ISLAND_UNITS = 64;
-    private static final int HOST_HELPER_MAX_ISLAND_UNITS = 32;
     private static final long INITIAL_WAIT_PARK_NANOS = 50_000L;
     private static final long MAX_WAIT_PARK_NANOS = 500_000L;
 
@@ -766,12 +765,12 @@ public final class ModTopologyWaveRuntime {
         try {
             if (prepared.allMutexFree) {
                 int workerCount = Math.min(islandCount, pool.count());
-                AtomicLong range = new AtomicLong(packRange(0, islandCount - 1));
+                AtomicInteger nextIndex = new AtomicInteger(0);
                 int submitted = 0;
                 for (int w = 0; w < workerCount; w++) {
                     WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
                         int idx;
-                        while ((idx = claimFront(range)) >= 0) {
+                        while ((idx = nextIndex.getAndIncrement()) < islandCount) {
                             try {
                                 executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
                             } finally {
@@ -787,14 +786,12 @@ public final class ModTopologyWaveRuntime {
                 }
                 if (submitted == 0) {
                     int idx;
-                    while ((idx = claimFront(range)) >= 0) {
+                    while ((idx = nextIndex.getAndIncrement()) < islandCount) {
                         runInlineOrdered(islands[idx].units());
                         if (remaining.decrementAndGet() == 0) {
                             waveDone.complete(null);
                         }
                     }
-                } else if (islandCount > workerCount) {
-                    helpSmallIslandsOnCaller(worldId, islands, scopes, null, range, remaining, waveDone);
                 }
             } else {
                 int[] freeIndices = new int[islandCount];
@@ -826,13 +823,14 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
                 if (freeCount > 0) {
-                    int workerCount = Math.min(freeCount, pool.count());
-                    AtomicLong range = new AtomicLong(packRange(0, freeCount - 1));
+                    final int totalFree = freeCount;
+                    int workerCount = Math.min(totalFree, pool.count());
+                    AtomicInteger nextFree = new AtomicInteger(0);
                     int submitted = 0;
                     for (int w = 0; w < workerCount; w++) {
                         WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
                             int pos;
-                            while ((pos = claimFront(range)) >= 0) {
+                            while ((pos = nextFree.getAndIncrement()) < totalFree) {
                                 int idx = freeIndices[pos];
                                 try {
                                     executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
@@ -849,15 +847,13 @@ public final class ModTopologyWaveRuntime {
                     }
                     if (submitted == 0) {
                         int pos;
-                        while ((pos = claimFront(range)) >= 0) {
+                        while ((pos = nextFree.getAndIncrement()) < totalFree) {
                             int idx = freeIndices[pos];
                             runInlineOrdered(islands[idx].units());
                             if (remaining.decrementAndGet() == 0) {
                                 waveDone.complete(null);
                             }
                         }
-                    } else if (freeCount > workerCount) {
-                        helpSmallIslandsOnCaller(worldId, islands, scopes, freeIndices, range, remaining, waveDone);
                     }
                 }
             }
@@ -978,62 +974,6 @@ public final class ModTopologyWaveRuntime {
         } finally {
             if (localExecuted > 0) {
                 UNITS_EXECUTED.addAndGet(localExecuted);
-            }
-        }
-    }
-
-    private static long packRange(int head, int tail) {
-        return (((long) head) << 32) | (tail & 0xFFFFFFFFL);
-    }
-
-    private static int claimFront(AtomicLong range) {
-        while (true) {
-            long cur = range.get();
-            int head = (int) (cur >>> 32);
-            int tail = (int) cur;
-            if (head > tail) {
-                return -1;
-            }
-            if (range.compareAndSet(cur, packRange(head + 1, tail))) {
-                return head;
-            }
-        }
-    }
-
-    private static int claimSmallBack(AtomicLong range, SuperIsland[] islands, int[] freeIndices) {
-        while (true) {
-            long cur = range.get();
-            int head = (int) (cur >>> 32);
-            int tail = (int) cur;
-            if (head > tail) {
-                return -1;
-            }
-            int idx = freeIndices != null ? freeIndices[tail] : tail;
-            if (islands[idx].units().size() > HOST_HELPER_MAX_ISLAND_UNITS) {
-                return -1;
-            }
-            if (range.compareAndSet(cur, packRange(head, tail - 1))) {
-                return tail;
-            }
-        }
-    }
-
-    private static void helpSmallIslandsOnCaller(String worldId, SuperIsland[] islands, ModWaveScope[] scopes,
-                                                 int[] freeIndices, AtomicLong range, AtomicInteger remaining,
-                                                 CompletableFuture<Void> waveDone) {
-        java.util.function.BooleanSupplier pump = cooperativePump;
-        int pos;
-        while (!waveDone.isDone() && (pos = claimSmallBack(range, islands, freeIndices)) >= 0) {
-            if (pump != null) {
-                pump.getAsBoolean();
-            }
-            int idx = freeIndices != null ? freeIndices[pos] : pos;
-            try {
-                executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
-            } finally {
-                if (remaining.decrementAndGet() == 0) {
-                    waveDone.complete(null);
-                }
             }
         }
     }

@@ -39,8 +39,11 @@ public abstract class PrtsEntityWaitSiteMixin {
             return;
         }
         Entity self = (Entity) (Object) this;
-        if (io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active()
-            && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.active()) {
+        if (io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active()) {
+            if (!io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.active()) {
+                original.call(x, y, z);
+                return;
+            }
             BlockPos cur = self.blockPosition();
             if (!(self instanceof net.minecraft.server.level.ServerPlayer)
                 && (net.minecraft.util.Mth.floor(x) >> 4) == (cur.getX() >> 4)
