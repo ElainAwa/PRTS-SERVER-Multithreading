@@ -17,6 +17,7 @@
     "create.PrtsCreateFunnelPickupGuardMixin",
     "create.PrtsCreateTorquePropagatorMixin",
     "create.PrtsCreateTreeCutterMixin",
+    "functionalstorage.PrtsFunctionalStorageConnectedDrawersMixin",
     "paper.PrtsItemPickupAttemptMixin",
     "minecolonies.PrtsMineColoniesDiscoverMixin",
     "minecolonies.PrtsMineColoniesColonyTickMixin",
