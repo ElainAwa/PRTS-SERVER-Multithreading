@@ -248,11 +248,11 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
         if (this.level.players().isEmpty() && this.playerMap.getAllPlayers().isEmpty()) {
             return java.util.concurrent.CompletableFuture.completedFuture(null);
         }
-        if (!KernelSettings.entityParallel() || this.entityMap.size() < 256) {
+        if (!KernelSettings.entityParallel() || this.entityMap.size() < 128) {
             return null;
         }
         WorkerPool pool = SharedRuntime.shared().pool();
-        if (pool == null || !pool.accepting() || pool.count() < 10) {
+        if (pool == null || !pool.accepting() || pool.count() < 2) {
             return null;
         }
         for (ServerPlayer player : this.playerMap.getAllPlayers()) {

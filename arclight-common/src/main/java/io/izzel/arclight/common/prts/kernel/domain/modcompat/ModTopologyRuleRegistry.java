@@ -191,16 +191,30 @@ public final class ModTopologyRuleRegistry {
     private ModTopologyRuleRegistry() {
     }
 
+    public static final String CREATE_KINETIC_SHARD_PROPERTY = "arclight.prts.createKineticShard";
+    public static final String MINECOLONIES_CITIZEN_SHARD_PROPERTY = "arclight.prts.minecoloniesCitizenShard";
+
+    private static boolean createKineticShardingEnabled() {
+        String raw = System.getProperty(CREATE_KINETIC_SHARD_PROPERTY);
+        return raw == null || !raw.equalsIgnoreCase("false");
+    }
+
+    private static boolean minecoloniesCitizenShardingEnabled() {
+        String raw = System.getProperty(MINECOLONIES_CITIZEN_SHARD_PROPERTY);
+        return raw == null || !raw.equalsIgnoreCase("false");
+    }
+
     private static void registerBuiltInRules() {
         // Create trains/signals share a cross-dimension TrackGraph: isolate on one dedicated L1 lane.
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
             new String[0], "create:trains", 1, true, "create:trains", ModDomain.Tier.L1_LANE));
-        // Create kinetic network covers Create core + all kinetic addons inheriting KineticBlockEntity.
-        // Connected machines already merge via their shared KineticNetwork id + border-adjacent seeds.
+        // Create kinetic BEs: with per-KineticNetwork locks active, shard spatially per chunk
+        // (border BEs still merge via buildBlockEntitySeedChunks) to eliminate 2,600-BE single islands.
         RULES.add(new Rule(
             "create-kinetics", "com.simibubi.create.content.kinetics.base.KineticBlockEntity", "",
-            new String[]{"network"}, "create:kinetic", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+            createKineticShardingEnabled() ? new String[0] : new String[]{"network"},
+            "create:kinetic", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create chunk-local processing, fluid, steam engine, crusher, and local item logistics BEs
         // use optimistic radius 0 with chunk-border adjacency seeds; AdaptiveFootprintRegistry
         // auto-expands on any cross-island write.
@@ -261,14 +275,17 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
             new String[]{"getId()"}, "create:contraption", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // MineColonies buildings and citizens share the same colony topology key as Colony.onWorldTick.
+        // MineColonies buildings keep colony-level topology; citizens shard into 2x2-chunk cells
+        // when concurrent colony collection guards are enabled, with circuit-breaker fallback.
         RULES.add(new Rule(
             "minecolonies-building", "com.minecolonies.api.tileentities.AbstractTileEntityColonyBuilding", "",
             new String[]{"getColonyId()"}, "minecolonies:colony", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "minecolonies-citizen", "com.minecolonies.api.entity.citizen.AbstractEntityCitizen", "",
-            new String[]{"getCitizenColonyHandler()", "getColonyId()"},
-            "minecolonies:colony", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+            minecoloniesCitizenShardingEnabled()
+                ? new String[0] : new String[]{"getCitizenColonyHandler()", "getColonyId()"},
+            minecoloniesCitizenShardingEnabled() ? "minecolonies:citizen-cell" : "minecolonies:colony",
+            minecoloniesCitizenShardingEnabled() ? 0 : 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // AE2 networked block entities share an IGrid across chunks and quantum-linked dimensions.
         RULES.add(new Rule(
             "ae2-grid-be", "appeng.blockentity.grid.AENetworkedBlockEntity", "",
@@ -379,8 +396,13 @@ public final class ModTopologyRuleRegistry {
                     ? r.keyPrefix() + ":" + extracted
                     : r.keyPrefix() + ":" + worldId + ":" + extracted;
             } else if (pos != null) {
-                long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                topoKey = r.keyPrefix() + ":" + worldId + ":chunk:" + ck;
+                if ("minecolonies:citizen-cell".equals(r.keyPrefix())) {
+                    long cell = ChunkPos.asLong(pos.getX() >> 5, pos.getZ() >> 5);
+                    topoKey = r.keyPrefix() + ":" + worldId + ":cell:" + cell;
+                } else {
+                    long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                    topoKey = r.keyPrefix() + ":" + worldId + ":chunk:" + ck;
+                }
             } else {
                 topoKey = "lane:" + laneGroup;
             }

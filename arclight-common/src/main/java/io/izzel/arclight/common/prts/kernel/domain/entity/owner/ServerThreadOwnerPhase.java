@@ -133,6 +133,9 @@ public final class ServerThreadOwnerPhase {
     private static final List<WorkerPool.GenericHandle> IN_FLIGHT =
         new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> postReplay;
+    private static volatile java.util.function.Predicate<net.minecraft.world.entity.Entity> workerPreDispatcher;
+    private static volatile java.util.function.Predicate<net.minecraft.world.entity.Entity> hostOnlyPreDispatcher;
+    private static volatile java.util.function.BooleanSupplier hostPreRequiredCheck;
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> workerPostDispatcher;
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> hostOnlyPostReplay;
     private static volatile java.util.function.BooleanSupplier hostPostRequiredCheck;
@@ -912,6 +915,17 @@ public final class ServerThreadOwnerPhase {
         postReplay = replay;
     }
 
+    /** Binds optional worker-local EntityTickEvent.Pre execution so ASM-verified stateless
+     * Pre listeners run directly on worker threads while host-only Pre listeners stay on host. */
+    public static void setWorkerPreDispatcher(
+            java.util.function.Predicate<net.minecraft.world.entity.Entity> workerDispatcher,
+            java.util.function.Predicate<net.minecraft.world.entity.Entity> hostOnlyPre,
+            java.util.function.BooleanSupplier hostPreRequired) {
+        workerPreDispatcher = workerDispatcher;
+        hostOnlyPreDispatcher = hostOnlyPre;
+        hostPreRequiredCheck = hostPreRequired;
+    }
+
     /** Binds optional worker-local EntityTickEvent.Post execution so ASM-verified stateless
      * listeners run directly on worker threads while host-only listeners remain on server thread. */
     public static void setWorkerPostDispatcher(
@@ -962,6 +976,28 @@ public final class ServerThreadOwnerPhase {
     static boolean dispatchRegionBatchPreAllowed(net.minecraft.world.entity.Entity entity) {
         java.util.function.Predicate<net.minecraft.world.entity.Entity> dispatcher = preDispatcher;
         return dispatcher != null && dispatcher.test(entity);
+    }
+
+    static boolean hasHostPreListeners() {
+        java.util.function.BooleanSupplier check = hostPreRequiredCheck;
+        return check == null || check.getAsBoolean();
+    }
+
+    static boolean hasWorkerPreDispatcher() {
+        return workerPreDispatcher != null;
+    }
+
+    static boolean dispatchRegionBatchHostOnlyPreAllowed(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Predicate<net.minecraft.world.entity.Entity> hostOnly = hostOnlyPreDispatcher;
+        if (hostOnly != null) {
+            return hostOnly.test(entity);
+        }
+        return dispatchRegionBatchPreAllowed(entity);
+    }
+
+    static boolean dispatchWorkerPreAllowed(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Predicate<net.minecraft.world.entity.Entity> worker = workerPreDispatcher;
+        return worker == null || worker.test(entity);
     }
 
     static void dispatchRegionBatchPost(net.minecraft.world.entity.Entity entity) {

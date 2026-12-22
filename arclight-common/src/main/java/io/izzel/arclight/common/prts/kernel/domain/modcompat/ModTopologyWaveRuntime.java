@@ -118,6 +118,30 @@ public final class ModTopologyWaveRuntime {
             return islands.length == 1 && islands[0].footprintChunks().contains(chunkKey) ? 0 : -1;
         }
 
+        public SuperIsland[] islands() {
+            return islands;
+        }
+
+        public Long2IntOpenHashMap declaredOwnerMap() {
+            return declaredOwner;
+        }
+
+        public boolean allMutexFree() {
+            return allMutexFree;
+        }
+
+        public int[] dispatchOrderSnapshot() {
+            return dispatchOrder;
+        }
+
+        public void recordIslandCostExternal(int islandIdx, long elapsedNanos) {
+            recordIslandCost(islandIdx, elapsedNanos);
+        }
+
+        public void refreshOrderExternal(String resolvedWorld, ModDomain.Kind domain) {
+            refreshOrderAndSnapshot(resolvedWorld, domain);
+        }
+
         void recordIslandCost(int islandIdx, long elapsedNanos) {
             long clamped = Math.max(1L, elapsedNanos);
             long prev = islandCostNanos[islandIdx];
@@ -863,30 +887,154 @@ public final class ModTopologyWaveRuntime {
         runPreparedWaveOnPool(pool, level, domain, prepared, null);
     }
 
-    /** Executes a pre-partitioned {@link PreparedWave} on {@code pool} with optional host-thread
-     * overlap work whose chunks are provably disjoint from every island in {@code prepared}. */
-    public static void runPreparedWaveOnPool(WorkerPool pool, ServerLevel level,
-                                             ModDomain.Kind domain, PreparedWave prepared,
-                                             Runnable hostOverlapWork) {
-        if (prepared == null || prepared.islands.length == 0) {
-            if (hostOverlapWork != null) {
-                hostOverlapWork.run();
+    /** Live asynchronous wave handle enabling overlapping waves, host tail-stealing, and region DAGs. */
+    public static final class ActiveWave {
+        private final ServerLevel level;
+        private final String worldId;
+        private final ModDomain.Kind domain;
+        private final PreparedWave prepared;
+        private final SuperIsland[] islands;
+        private final int[] freeOrder;
+        private final ModWaveScope[] scopes;
+        private final AtomicLong freeDeque;
+        private final AtomicInteger remaining;
+        private final CompletableFuture<Void> waveDone;
+        private final List<SuperIsland> rejected;
+        private final Runnable deferExit;
+        private final boolean deferEntered;
+        private boolean finished;
+
+        ActiveWave(ServerLevel level, String worldId, ModDomain.Kind domain, PreparedWave prepared,
+                   SuperIsland[] islands, int[] freeOrder, ModWaveScope[] scopes, AtomicLong freeDeque,
+                   AtomicInteger remaining, CompletableFuture<Void> waveDone, List<SuperIsland> rejected,
+                   Runnable deferExit, boolean deferEntered) {
+            this.level = level;
+            this.worldId = worldId;
+            this.domain = domain;
+            this.prepared = prepared;
+            this.islands = islands;
+            this.freeOrder = freeOrder;
+            this.scopes = scopes;
+            this.freeDeque = freeDeque;
+            this.remaining = remaining;
+            this.waveDone = waveDone;
+            this.rejected = rejected;
+            this.deferExit = deferExit;
+            this.deferEntered = deferEntered;
+        }
+
+        public boolean isDone() {
+            return waveDone.isDone();
+        }
+
+        public CompletableFuture<Void> future() {
+            return waveDone;
+        }
+
+        /** Steals at most one lightest mutex-free island from the tail on the calling host thread. */
+        public boolean tryStealTailOnHost() {
+            if (freeDeque == null || freeOrder == null || waveDone.isDone()) {
+                return false;
             }
-            return;
+            int slot = claimTail(freeDeque);
+            if (slot < 0) {
+                return false;
+            }
+            int idx = freeOrder[slot];
+            long t0 = System.nanoTime();
+            try {
+                executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
+            } finally {
+                prepared.recordIslandCost(idx, System.nanoTime() - t0);
+                if (remaining.decrementAndGet() == 0) {
+                    waveDone.complete(null);
+                }
+            }
+            return true;
+        }
+
+        /** Awaits completion cooperatively (tail-stealing while work remains), flushes scopes, and runs rejected islands. */
+        public void awaitAndFinishOnHost() {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            try {
+                if (!waveDone.isDone()) {
+                    awaitWaveCooperatively(waveDone, this::tryStealTailOnHost);
+                }
+                prepared.refreshOrderAndSnapshot(worldId, domain);
+                int islandCount = islands.length;
+                int comparatorIslands = 0;
+                for (int i = 0; i < islandCount; i++) {
+                    if (scopes[i].hasDeferredComparators()) {
+                        comparatorIslands++;
+                    }
+                }
+                LongOpenHashSet waveComparatorDedupe = comparatorIslands > 1 ? new LongOpenHashSet(16) : null;
+                for (int i = 0; i < islandCount; i++) {
+                    scopes[i].flushOnHost(waveComparatorDedupe);
+                }
+            } finally {
+                if (deferEntered && deferExit != null) {
+                    deferExit.run();
+                }
+            }
+            if (rejected != null) {
+                for (SuperIsland island : rejected) {
+                    runInlineOrdered(island.units());
+                }
+            }
+        }
+    }
+
+    private static int claimHead(AtomicLong deque) {
+        while (true) {
+            long cur = deque.get();
+            int head = (int) (cur >>> 32);
+            int tail = (int) cur;
+            if (head >= tail) {
+                return -1;
+            }
+            long next = (((long) (head + 1)) << 32) | (tail & 0xFFFFFFFFL);
+            if (deque.compareAndSet(cur, next)) {
+                return head;
+            }
+        }
+    }
+
+    private static int claimTail(AtomicLong deque) {
+        while (true) {
+            long cur = deque.get();
+            int head = (int) (cur >>> 32);
+            int tail = (int) cur;
+            if (head >= tail) {
+                return -1;
+            }
+            // Keep slot 0 (heaviest LPT island) for workers when more than one island remains so
+            // the host stays responsive to cooperative pumps.
+            int nextTail = tail - 1;
+            if (nextTail == 0 && head == 0 && tail > 1) {
+                return -1;
+            }
+            long next = (((long) head) << 32) | (nextTail & 0xFFFFFFFFL);
+            if (deque.compareAndSet(cur, next)) {
+                return nextTail;
+            }
+        }
+    }
+
+    /** Launches a pre-partitioned {@link PreparedWave} asynchronously on {@code pool}, returning a
+     * handle for concurrent overlap and host tail-stealing, or {@code null} when inline fallback is required. */
+    public static ActiveWave launchPreparedWaveAsync(WorkerPool pool, ServerLevel level,
+                                                     ModDomain.Kind domain, PreparedWave prepared,
+                                                     boolean manageDeferral) {
+        if (prepared == null || prepared.islands.length == 0 || pool == null || !pool.accepting()
+            || pool.count() < 1 || ModWaveScope.active()) {
+            return null;
         }
         SuperIsland[] islands = prepared.islands;
         int islandCount = islands.length;
-        boolean canParallel = pool != null && pool.accepting() && !ModWaveScope.active()
-            && ((islandCount > 1 && pool.count() > 1) || (islandCount == 1 && hostOverlapWork != null && pool.count() >= 1));
-        if (!canParallel) {
-            for (int i = 0; i < islandCount; i++) {
-                runInlineOrdered(islands[i].units());
-            }
-            if (hostOverlapWork != null) {
-                hostOverlapWork.run();
-            }
-            return;
-        }
         String worldId = level != null ? level.dimension().location().toString() : prepared.worldId;
         long gameTime = level != null ? level.getGameTime() : 0L;
         int[] order = prepared.dispatchOrder();
@@ -905,20 +1053,26 @@ public final class ModTopologyWaveRuntime {
         AtomicInteger remaining = new AtomicInteger(islandCount);
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
         List<SuperIsland> rejected = null;
-        Runnable deferEnter = waveDeferralEnter;
-        Runnable deferExit = waveDeferralExit;
+        Runnable deferEnter = manageDeferral ? waveDeferralEnter : null;
+        Runnable deferExit = manageDeferral ? waveDeferralExit : null;
+        boolean deferEntered = false;
         if (deferEnter != null) {
             deferEnter.run();
+            deferEntered = true;
         }
+        int[] freeOrder = null;
+        AtomicLong freeDeque = null;
         try {
             if (prepared.allMutexFree) {
+                freeOrder = order;
+                freeDeque = new AtomicLong(islandCount & 0xFFFFFFFFL);
+                final AtomicLong dequeRef = freeDeque;
                 int workerCount = Math.min(islandCount, pool.count());
-                AtomicInteger nextIndex = new AtomicInteger(0);
                 int submitted = 0;
                 for (int w = 0; w < workerCount; w++) {
                     WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
                         int slot;
-                        while ((slot = nextIndex.getAndIncrement()) < islandCount) {
+                        while ((slot = claimHead(dequeRef)) >= 0) {
                             int idx = order[slot];
                             long t0 = System.nanoTime();
                             try {
@@ -937,7 +1091,7 @@ public final class ModTopologyWaveRuntime {
                 }
                 if (submitted == 0) {
                     int slot;
-                    while ((slot = nextIndex.getAndIncrement()) < islandCount) {
+                    while ((slot = claimHead(dequeRef)) >= 0) {
                         int idx = order[slot];
                         runInlineOrdered(islands[idx].units());
                         if (remaining.decrementAndGet() == 0) {
@@ -983,14 +1137,15 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
                 if (freeCount > 0) {
-                    final int totalFree = freeCount;
-                    int workerCount = Math.min(totalFree, pool.count());
-                    AtomicInteger nextFree = new AtomicInteger(0);
+                    freeOrder = freeIndices;
+                    freeDeque = new AtomicLong(freeCount & 0xFFFFFFFFL);
+                    final AtomicLong dequeRef = freeDeque;
+                    int workerCount = Math.min(freeCount, pool.count());
                     int submitted = 0;
                     for (int w = 0; w < workerCount; w++) {
                         WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
                             int pos;
-                            while ((pos = nextFree.getAndIncrement()) < totalFree) {
+                            while ((pos = claimHead(dequeRef)) >= 0) {
                                 int idx = freeIndices[pos];
                                 long t0 = System.nanoTime();
                                 try {
@@ -1009,7 +1164,7 @@ public final class ModTopologyWaveRuntime {
                     }
                     if (submitted == 0) {
                         int pos;
-                        while ((pos = nextFree.getAndIncrement()) < totalFree) {
+                        while ((pos = claimHead(dequeRef)) >= 0) {
                             int idx = freeIndices[pos];
                             runInlineOrdered(islands[idx].units());
                             if (remaining.decrementAndGet() == 0) {
@@ -1019,33 +1174,56 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
             }
+        } catch (Throwable failure) {
+            if (deferEntered && deferExit != null) {
+                deferExit.run();
+            }
+            throw failure;
+        }
+        return new ActiveWave(level, worldId, domain, prepared, islands, freeOrder, scopes,
+            freeDeque, remaining, waveDone, rejected, deferExit, deferEntered);
+    }
 
+    /** Executes a pre-partitioned {@link PreparedWave} on {@code pool} with optional host-thread
+     * overlap work whose chunks are provably disjoint from every island in {@code prepared}. */
+    public static void runPreparedWaveOnPool(WorkerPool pool, ServerLevel level,
+                                             ModDomain.Kind domain, PreparedWave prepared,
+                                             Runnable hostOverlapWork) {
+        if (prepared == null || prepared.islands.length == 0) {
             if (hostOverlapWork != null) {
                 hostOverlapWork.run();
             }
-            if (!waveDone.isDone()) {
-                awaitWaveCooperatively(waveDone);
-            }
-            prepared.refreshOrderAndSnapshot(worldId, domain);
-            int comparatorIslands = 0;
+            return;
+        }
+        SuperIsland[] islands = prepared.islands;
+        int islandCount = islands.length;
+        boolean canParallel = pool != null && pool.accepting() && !ModWaveScope.active()
+            && ((islandCount > 1 && pool.count() > 1) || (islandCount == 1 && hostOverlapWork != null && pool.count() >= 1));
+        if (!canParallel) {
             for (int i = 0; i < islandCount; i++) {
-                if (scopes[i].hasDeferredComparators()) {
-                    comparatorIslands++;
-                }
+                runInlineOrdered(islands[i].units());
             }
-            LongOpenHashSet waveComparatorDedupe = comparatorIslands > 1 ? new LongOpenHashSet(16) : null;
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
+            return;
+        }
+        ActiveWave active = launchPreparedWaveAsync(pool, level, domain, prepared, true);
+        if (active == null) {
             for (int i = 0; i < islandCount; i++) {
-                scopes[i].flushOnHost(waveComparatorDedupe);
+                runInlineOrdered(islands[i].units());
+            }
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
+            return;
+        }
+        try {
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
             }
         } finally {
-            if (deferExit != null) {
-                deferExit.run();
-            }
-        }
-        if (rejected != null) {
-            for (SuperIsland island : rejected) {
-                runInlineOrdered(island.units());
-            }
+            active.awaitAndFinishOnHost();
         }
     }
 
@@ -1146,7 +1324,21 @@ public final class ModTopologyWaveRuntime {
         }
     }
 
-    private static void awaitWaveCooperatively(CompletableFuture<Void> waveDone) {
+    /** Executes one super-island under its bound ModWaveScope on the calling thread (worker or host). */
+    public static void executeIslandOnCurrentThread(String worldId, SuperIsland island, ModWaveScope scope) {
+        executeIslandOnWorker(worldId, island, scope);
+    }
+
+    /** Awaits {@code future} cooperatively on the calling thread while pumping host callbacks and stealing work. */
+    public static void awaitFutureCooperatively(CompletableFuture<Void> future,
+                                                java.util.function.BooleanSupplier stealWork) {
+        if (future != null && !future.isDone()) {
+            awaitWaveCooperatively(future, stealWork);
+        }
+    }
+
+    private static void awaitWaveCooperatively(CompletableFuture<Void> waveDone,
+                                               java.util.function.BooleanSupplier stealWork) {
         java.util.function.BooleanSupplier pump = cooperativePump;
         Thread waiter = Thread.currentThread();
         waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
@@ -1154,6 +1346,11 @@ public final class ModTopologyWaveRuntime {
         long parkNanos = INITIAL_WAIT_PARK_NANOS;
         while (!waveDone.isDone()) {
             boolean served = pump != null && pump.getAsBoolean();
+            if (!waveDone.isDone() && !served && stealWork != null && stealWork.getAsBoolean()) {
+                spins = 0;
+                parkNanos = INITIAL_WAIT_PARK_NANOS;
+                continue;
+            }
             if (!waveDone.isDone()) {
                 if (served) {
                     spins = 0;

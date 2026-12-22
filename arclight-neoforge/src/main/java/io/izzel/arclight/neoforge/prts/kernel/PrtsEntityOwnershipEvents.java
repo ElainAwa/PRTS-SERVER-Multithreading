@@ -80,6 +80,10 @@ public final class PrtsEntityOwnershipEvents {
                 .setPreDispatcher(PrtsEntityOwnershipEvents::dispatchPreAllowed);
             net.neoforged.bus.ListenerList preList = listenerListOf(EntityTickEvent.Pre.class);
             net.neoforged.bus.ListenerList postList = listenerListOf(EntityTickEvent.Post.class);
+            net.neoforged.bus.ListenerList playerPreList =
+                listenerListOf(net.neoforged.neoforge.event.tick.PlayerTickEvent.Pre.class);
+            net.neoforged.bus.ListenerList playerPostList =
+                listenerListOf(net.neoforged.neoforge.event.tick.PlayerTickEvent.Post.class);
             java.util.Set<net.neoforged.bus.api.EventListener> beforePre = snapshotListeners(preList);
             java.util.Set<net.neoforged.bus.api.EventListener> beforePost = snapshotListeners(postList);
             NeoForge.EVENT_BUS.register(INSTANCE);
@@ -88,8 +92,15 @@ public final class PrtsEntityOwnershipEvents {
             postListenerList = postList;
             soloPreListener = findAddedListener(preList, beforePre);
             soloPostListener = findAddedListener(postList, beforePost);
-            EntityTickEventPartitioner.bind(postList, soloPostListener,
-                PrtsEntityOwnershipEvents::recordPrtsPostAccounting);
+            EntityTickEventPartitioner.bindAll(
+                preList, soloPreListener, PrtsEntityOwnershipEvents::recordPrtsPreAccounting,
+                postList, soloPostListener, PrtsEntityOwnershipEvents::recordPrtsPostAccounting,
+                playerPreList, playerPostList);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setWorkerPreDispatcher(
+                    EntityTickEventPartitioner::dispatchWorkerPreAllowed,
+                    EntityTickEventPartitioner::dispatchHostPreAllowed,
+                    EntityTickEventPartitioner::hasHostPreListeners);
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                 .setWorkerPostDispatcher(
                     EntityTickEventPartitioner::dispatchWorkerPost,
@@ -99,6 +110,8 @@ public final class PrtsEntityOwnershipEvents {
             soloPreListener = null;
             soloPostListener = null;
             EntityTickEventPartitioner.unbind();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setWorkerPreDispatcher(null, null, null);
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                 .setWorkerPostDispatcher(null, null, null);
             NeoForge.EVENT_BUS.unregister(INSTANCE);
@@ -115,6 +128,10 @@ public final class PrtsEntityOwnershipEvents {
             return true;
         }
         return !EventHooks.fireEntityTickPre(entity).isCanceled();
+    }
+
+    private static void recordPrtsPreAccounting(net.minecraft.world.entity.Entity entity) {
+        ENTITY_PRE.increment();
     }
 
     /** Direct post replay: skips event object allocation and bus dispatch when PRTS is the only

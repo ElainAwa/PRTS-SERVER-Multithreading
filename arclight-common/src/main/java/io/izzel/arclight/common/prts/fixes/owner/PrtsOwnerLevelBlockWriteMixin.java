@@ -235,7 +235,19 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
                 return;
             }
         }
-        if (!self.getBlockState(pos).hasBlockEntity()) {
+        if (entityWorker || tickWorker) {
+            net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
+                .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null) {
+                cir.setReturnValue(null);
+                return;
+            }
+            BlockEntity existing = chunk.getBlockEntities().get(pos);
+            if (existing != null || !chunk.getBlockState(pos).hasBlockEntity()) {
+                cir.setReturnValue(existing);
+                return;
+            }
+        } else if (!self.getBlockState(pos).hasBlockEntity()) {
             cir.setReturnValue(null);
             return;
         }

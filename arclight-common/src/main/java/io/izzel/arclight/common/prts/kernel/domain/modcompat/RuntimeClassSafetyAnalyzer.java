@@ -103,6 +103,26 @@ public final class RuntimeClassSafetyAnalyzer {
         return analyze(type).isStatelessLocal();
     }
 
+    /** Returns true iff the named event listener method accepting {@code eventInternalName}
+     * (and its depth-1 non-core callees) is proven stateless-local. */
+    public static boolean isEventMethodStatelessLocalByEvent(Class<?> owner, String methodName,
+                                                             String eventInternalName) {
+        if (owner == null || methodName == null || methodName.isEmpty()
+                || eventInternalName == null || eventInternalName.isEmpty()) {
+            return false;
+        }
+        if (isTrustedCoreClassName(owner.getName())) {
+            return true;
+        }
+        String internal = owner.getName().replace('.', '/');
+        byte[] bytes = readClassBytes(owner.getClassLoader(), internal);
+        if (bytes == null) {
+            return false;
+        }
+        String paramFragment = "L" + eventInternalName + ";";
+        return scanEventMethods(bytes, internal, owner.getClassLoader(), null, methodName, paramFragment);
+    }
+
     /** Returns true iff the specific event listener method (and its depth-1 non-core callees) is
      * proven free of static writes, listener-instance field writes, non-concurrent static
      * collections, and server-global/Bukkit/hazardous calls. */
@@ -118,7 +138,7 @@ public final class RuntimeClassSafetyAnalyzer {
         if (bytes == null) {
             return false;
         }
-        return scanEventMethods(bytes, internal, owner.getClassLoader(), methodName + methodDesc, null);
+        return scanEventMethods(bytes, internal, owner.getClassLoader(), methodName + methodDesc, null, null);
     }
 
     /** Returns true iff {@code owner} declares at least one method accepting {@code eventInternalName}
@@ -137,11 +157,12 @@ public final class RuntimeClassSafetyAnalyzer {
             return false;
         }
         String paramFragment = "L" + eventInternalName + ";";
-        return scanEventMethods(bytes, internal, owner.getClassLoader(), null, paramFragment);
+        return scanEventMethods(bytes, internal, owner.getClassLoader(), null, null, paramFragment);
     }
 
     private static boolean scanEventMethods(byte[] bytes, String selfInternal, ClassLoader loader,
-                                            String exactKey, String paramFragment) {
+                                            String exactKey, String matchMethodName,
+                                            String paramFragment) {
         try {
             ClassReader reader = new ClassReader(bytes);
             final int[] matched = new int[1];
@@ -154,9 +175,15 @@ public final class RuntimeClassSafetyAnalyzer {
                     if ("<clinit>".equals(name) || "<init>".equals(name)) {
                         return null;
                     }
-                    boolean targetMatch = exactKey != null
-                        ? exactKey.equals(name + descriptor)
-                        : (descriptor != null && descriptor.contains(paramFragment));
+                    boolean targetMatch;
+                    if (exactKey != null) {
+                        targetMatch = exactKey.equals(name + descriptor);
+                    } else if (matchMethodName != null) {
+                        targetMatch = matchMethodName.equals(name)
+                            && descriptor != null && descriptor.contains(paramFragment);
+                    } else {
+                        targetMatch = descriptor != null && descriptor.contains(paramFragment);
+                    }
                     if (!targetMatch) {
                         return null;
                     }
@@ -199,9 +226,11 @@ public final class RuntimeClassSafetyAnalyzer {
                                 unsafe[0] = true;
                                 return;
                             }
-                            if (owner != null && !selfInternal.equals(owner)
-                                    && !isTrustedCoreInternalName(owner)) {
-                                if (callees.size() < 16) {
+                            if (owner != null && !isTrustedCoreInternalName(owner)) {
+                                if (selfInternal.equals(owner) && name.equals(mName) && descriptor.equals(mDesc)) {
+                                    return;
+                                }
+                                if (callees.size() < 24) {
                                     callees.add(new MethodRef(owner, mName, mDesc));
                                 } else {
                                     unsafe[0] = true;

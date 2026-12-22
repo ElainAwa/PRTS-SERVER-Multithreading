@@ -33,11 +33,13 @@ public abstract class EventHooksMixin {
             return;
         }
         if (io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.hasNeoForgePlayerTickPreListeners()) {
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
-                net.neoforged.neoforge.common.NeoForge.EVENT_BUS.post(
-                    new net.neoforged.neoforge.event.tick.PlayerTickEvent.Pre(player));
-                return null;
-            });
+            io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchWorkerPlayerPre(player);
+            if (io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.hasHostPlayerPreListeners()) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
+                    io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchHostPlayerPre(player);
+                    return null;
+                });
+            }
         }
         ci.cancel();
     }
@@ -49,11 +51,13 @@ public abstract class EventHooksMixin {
             return;
         }
         if (io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.hasNeoForgePlayerTickPostListeners()) {
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
-                net.neoforged.neoforge.common.NeoForge.EVENT_BUS.post(
-                    new net.neoforged.neoforge.event.tick.PlayerTickEvent.Post(player));
-                return null;
-            });
+            io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchWorkerPlayerPost(player);
+            if (io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.hasHostPlayerPostListeners()) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
+                    io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchHostPlayerPost(player);
+                    return null;
+                });
+            }
         }
         ci.cancel();
     }

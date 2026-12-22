@@ -6,11 +6,15 @@ import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModDomain;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.RuntimeClassSafetyAnalyzer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.neoforged.bus.ConsumerEventHandler;
 import net.neoforged.bus.ListenerList;
+import net.neoforged.bus.api.Event;
 import net.neoforged.bus.api.EventListener;
+import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.event.tick.EntityTickEvent;
+import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,24 +28,68 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
- * Partitions NeoForge {@link EntityTickEvent.Post} listeners into ASM-verified worker-local
- * listeners (run directly on entity worker threads) and host-serial listeners (replayed on server
- * thread). Any runtime fault permanently demotes that listener back to host-serial execution.
+ * Partitions NeoForge {@link EntityTickEvent.Pre}, {@link EntityTickEvent.Post},
+ * {@link PlayerTickEvent.Pre}, and {@link PlayerTickEvent.Post} listeners into ASM-verified
+ * worker-local listeners and host-serial listeners. Any runtime fault permanently demotes that
+ * listener back to host-serial execution.
  */
 public final class EntityTickEventPartitioner {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(EntityTickEventPartitioner.class);
-    private static final String POST_EVENT_INTERNAL =
-        "net/neoforged/neoforge/event/tick/EntityTickEvent$Post";
+    private static final String ENTITY_PRE_INTERNAL = "net/neoforged/neoforge/event/tick/EntityTickEvent$Pre";
+    private static final String ENTITY_POST_INTERNAL = "net/neoforged/neoforge/event/tick/EntityTickEvent$Post";
+    private static final String PLAYER_PRE_INTERNAL = "net/neoforged/neoforge/event/tick/PlayerTickEvent$Pre";
+    private static final String PLAYER_POST_INTERNAL = "net/neoforged/neoforge/event/tick/PlayerTickEvent$Post";
     private static final EventListener[] EMPTY = new EventListener[0];
 
     private record Partition(EventListener[] rawSnapshot, long demotionVer,
                              EventListener[] workerListeners, EventListener[] hostListeners) {
     }
 
-    /** Diagnostic snapshot for partitioned EntityTickEvent.Post listeners. */
+    /** Diagnostic snapshot for partitioned tick event listeners. */
     public record Stats(int workerListeners, int hostListeners, int demotedListeners,
                         long workerInvocations) {
+    }
+
+    private static final class Channel {
+        final String label;
+        final String eventInternal;
+        volatile ListenerList list;
+        volatile EventListener solo;
+        volatile Partition cached;
+
+        Channel(String label, String eventInternal) {
+            this.label = label;
+            this.eventInternal = eventInternal;
+        }
+
+        void bind(ListenerList l, EventListener s) {
+            this.list = l;
+            this.solo = s;
+            this.cached = null;
+        }
+
+        void unbind() {
+            this.list = null;
+            this.solo = null;
+            this.cached = null;
+        }
+
+        Partition current() {
+            ListenerList l = this.list;
+            if (l == null) {
+                return null;
+            }
+            EventListener[] live = l.getListeners();
+            long ver = DEMOTION_VERSION.get();
+            Partition cur = this.cached;
+            if (cur != null && cur.rawSnapshot == live && cur.demotionVer == ver) {
+                return cur;
+            }
+            Partition built = buildPartition(live, ver, this.solo, this.eventInternal);
+            this.cached = built;
+            return built;
+        }
     }
 
     private static final Set<EventListener> DEMOTED =
@@ -49,34 +97,108 @@ public final class EntityTickEventPartitioner {
     private static final AtomicLong DEMOTION_VERSION = new AtomicLong(1L);
     private static final AtomicLong WORKER_INVOCATIONS = new AtomicLong();
 
+    private static final Channel ENTITY_PRE = new Channel("EntityTickEvent.Pre", ENTITY_PRE_INTERNAL);
+    private static final Channel ENTITY_POST = new Channel("EntityTickEvent.Post", ENTITY_POST_INTERNAL);
+    private static final Channel PLAYER_PRE = new Channel("PlayerTickEvent.Pre", PLAYER_PRE_INTERNAL);
+    private static final Channel PLAYER_POST = new Channel("PlayerTickEvent.Post", PLAYER_POST_INTERNAL);
+
     private static volatile Field consumerField;
     private static volatile Field readableField;
     private static volatile Field handlerField;
     private static volatile boolean fieldsResolved;
-
-    private static volatile ListenerList boundList;
-    private static volatile EventListener boundSolo;
+    private static volatile Consumer<Entity> prtsPreAccounting;
     private static volatile Consumer<Entity> prtsPostAccounting;
-    private static volatile Partition cachedPartition;
 
     private EntityTickEventPartitioner() {
     }
 
-    /** Binds the live NeoForge EntityTickEvent.Post listener list and PRTS accounting callback. */
-    public static void bind(ListenerList list, EventListener soloListener,
-                            Consumer<Entity> prtsAccounting) {
-        boundList = list;
-        boundSolo = soloListener;
-        prtsPostAccounting = prtsAccounting;
-        cachedPartition = null;
+    /** Binds live NeoForge Entity/Player tick ListenerLists and PRTS accounting callbacks. */
+    public static void bindAll(ListenerList entityPreList, EventListener entityPreSolo,
+                               Consumer<Entity> preAccounting,
+                               ListenerList entityPostList, EventListener entityPostSolo,
+                               Consumer<Entity> postAccounting,
+                               ListenerList playerPreList, ListenerList playerPostList) {
+        ENTITY_PRE.bind(entityPreList, entityPreSolo);
+        ENTITY_POST.bind(entityPostList, entityPostSolo);
+        PLAYER_PRE.bind(playerPreList, null);
+        PLAYER_POST.bind(playerPostList, null);
+        prtsPreAccounting = preAccounting;
+        prtsPostAccounting = postAccounting;
     }
 
-    /** Unbinds listener partitioning when kernel ownership unsubscribes. */
+    /** Backwards-compatible bind for Post-only callers and unit tests. */
+    public static void bind(ListenerList list, EventListener soloListener,
+                            Consumer<Entity> prtsAccounting) {
+        ENTITY_POST.bind(list, soloListener);
+        prtsPostAccounting = prtsAccounting;
+    }
+
+    /** Unbinds all listener channels when kernel ownership unsubscribes. */
     public static void unbind() {
-        boundList = null;
-        boundSolo = null;
+        ENTITY_PRE.unbind();
+        ENTITY_POST.unbind();
+        PLAYER_PRE.unbind();
+        PLAYER_POST.unbind();
+        prtsPreAccounting = null;
         prtsPostAccounting = null;
-        cachedPartition = null;
+    }
+
+    public static boolean hasHostPreListeners() {
+        if (!KernelSettings.modParallelFast()) {
+            return true;
+        }
+        Partition part = ENTITY_PRE.current();
+        return part == null || part.hostListeners.length > 0;
+    }
+
+    /** Runs host-only EntityTickEvent.Pre listeners; returns true if the entity tick is not canceled. */
+    public static boolean dispatchHostPreAllowed(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        if (!KernelSettings.modParallelFast()) {
+            return !EventHooks.fireEntityTickPre(entity).isCanceled();
+        }
+        Partition part = ENTITY_PRE.current();
+        if (part == null) {
+            return !EventHooks.fireEntityTickPre(entity).isCanceled();
+        }
+        Consumer<Entity> acc = prtsPreAccounting;
+        if (acc != null) {
+            acc.accept(entity);
+        }
+        EventListener[] host = part.hostListeners;
+        if (host.length == 0) {
+            return true;
+        }
+        EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
+        for (int i = 0; i < host.length; i++) {
+            host[i].invoke(event);
+        }
+        return !event.isCanceled();
+    }
+
+    /** Runs worker-local EntityTickEvent.Pre listeners on a worker thread; returns true if not canceled. */
+    public static boolean dispatchWorkerPreAllowed(Entity entity) {
+        if (entity == null || !KernelSettings.modParallelFast()) {
+            return true;
+        }
+        Partition part = ENTITY_PRE.current();
+        if (part == null || part.workerListeners.length == 0) {
+            return true;
+        }
+        EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
+        EventListener[] listeners = part.workerListeners;
+        for (int i = 0; i < listeners.length; i++) {
+            EventListener listener = listeners[i];
+            try {
+                listener.invoke(event);
+            } catch (Throwable fault) {
+                demoteListener(ENTITY_PRE, listener, fault);
+            }
+        }
+        WORKER_INVOCATIONS.incrementAndGet();
+        return !event.isCanceled();
     }
 
     /** Executes worker-local EntityTickEvent.Post listeners on the calling worker thread. */
@@ -84,21 +206,12 @@ public final class EntityTickEventPartitioner {
         if (entity == null || !KernelSettings.modParallelFast()) {
             return;
         }
-        Partition part = currentPartition();
+        Partition part = ENTITY_POST.current();
         if (part == null || part.workerListeners.length == 0) {
             return;
         }
         EntityTickEvent.Post event = new EntityTickEvent.Post(entity);
-        EventListener[] listeners = part.workerListeners;
-        for (int i = 0; i < listeners.length; i++) {
-            EventListener listener = listeners[i];
-            try {
-                listener.invoke(event);
-            } catch (Throwable fault) {
-                demoteListener(listener, fault);
-            }
-        }
-        WORKER_INVOCATIONS.incrementAndGet();
+        invokeWorkerListeners(ENTITY_POST, part.workerListeners, event);
     }
 
     /** True when at least one non-PRTS Post listener still requires server-thread replay. */
@@ -106,7 +219,7 @@ public final class EntityTickEventPartitioner {
         if (!KernelSettings.modParallelFast()) {
             return true;
         }
-        Partition part = currentPartition();
+        Partition part = ENTITY_POST.current();
         return part == null || part.hostListeners.length > 0;
     }
 
@@ -119,7 +232,7 @@ public final class EntityTickEventPartitioner {
             EventHooks.fireEntityTickPost(entity);
             return;
         }
-        Partition part = currentPartition();
+        Partition part = ENTITY_POST.current();
         if (part == null) {
             EventHooks.fireEntityTickPost(entity);
             return;
@@ -138,9 +251,85 @@ public final class EntityTickEventPartitioner {
         }
     }
 
-    /** Returns live diagnostic counts for worker vs host partitioned listeners. */
+    public static boolean hasHostPlayerPreListeners() {
+        if (!KernelSettings.modParallelFast()) {
+            return true;
+        }
+        Partition part = PLAYER_PRE.current();
+        return part == null || part.hostListeners.length > 0;
+    }
+
+    public static void dispatchWorkerPlayerPre(Player player) {
+        if (player == null || !KernelSettings.modParallelFast()) {
+            return;
+        }
+        Partition part = PLAYER_PRE.current();
+        if (part == null || part.workerListeners.length == 0) {
+            return;
+        }
+        invokeWorkerListeners(PLAYER_PRE, part.workerListeners, new PlayerTickEvent.Pre(player));
+    }
+
+    public static void dispatchHostPlayerPre(Player player) {
+        if (player == null) {
+            return;
+        }
+        Partition part = PLAYER_PRE.current();
+        if (part == null) {
+            NeoForge.EVENT_BUS.post(new PlayerTickEvent.Pre(player));
+            return;
+        }
+        EventListener[] host = part.hostListeners;
+        if (host.length == 0) {
+            return;
+        }
+        PlayerTickEvent.Pre event = new PlayerTickEvent.Pre(player);
+        for (int i = 0; i < host.length; i++) {
+            host[i].invoke(event);
+        }
+    }
+
+    public static boolean hasHostPlayerPostListeners() {
+        if (!KernelSettings.modParallelFast()) {
+            return true;
+        }
+        Partition part = PLAYER_POST.current();
+        return part == null || part.hostListeners.length > 0;
+    }
+
+    public static void dispatchWorkerPlayerPost(Player player) {
+        if (player == null || !KernelSettings.modParallelFast()) {
+            return;
+        }
+        Partition part = PLAYER_POST.current();
+        if (part == null || part.workerListeners.length == 0) {
+            return;
+        }
+        invokeWorkerListeners(PLAYER_POST, part.workerListeners, new PlayerTickEvent.Post(player));
+    }
+
+    public static void dispatchHostPlayerPost(Player player) {
+        if (player == null) {
+            return;
+        }
+        Partition part = PLAYER_POST.current();
+        if (part == null) {
+            NeoForge.EVENT_BUS.post(new PlayerTickEvent.Post(player));
+            return;
+        }
+        EventListener[] host = part.hostListeners;
+        if (host.length == 0) {
+            return;
+        }
+        PlayerTickEvent.Post event = new PlayerTickEvent.Post(player);
+        for (int i = 0; i < host.length; i++) {
+            host[i].invoke(event);
+        }
+    }
+
+    /** Returns live diagnostic counts for worker vs host partitioned EntityTickEvent.Post listeners. */
     public static Stats stats() {
-        Partition part = currentPartition();
+        Partition part = ENTITY_POST.current();
         if (part == null) {
             return new Stats(0, 0, DEMOTED.size(), WORKER_INVOCATIONS.get());
         }
@@ -149,36 +338,37 @@ public final class EntityTickEventPartitioner {
     }
 
     static boolean isListenerWorkerSafe(EventListener listener) {
+        return isListenerWorkerSafe(listener, ENTITY_POST_INTERNAL);
+    }
+
+    static boolean isListenerWorkerSafe(EventListener listener, String eventInternal) {
         if (listener == null || DEMOTED.contains(listener)) {
             return false;
         }
         ensureFields();
         if (listener instanceof ConsumerEventHandler) {
-            return classifyConsumerHandler(listener);
+            return classifyConsumerHandler(listener, eventInternal);
         }
         if ("net.neoforged.bus.SubscribeEventListener".equals(listener.getClass().getName())) {
-            return classifySubscribeListener(listener);
+            return classifySubscribeListener(listener, eventInternal);
         }
         return false;
     }
 
-    private static Partition currentPartition() {
-        ListenerList list = boundList;
-        if (list == null) {
-            return null;
+    private static void invokeWorkerListeners(Channel ch, EventListener[] listeners, Event event) {
+        for (int i = 0; i < listeners.length; i++) {
+            EventListener listener = listeners[i];
+            try {
+                listener.invoke(event);
+            } catch (Throwable fault) {
+                demoteListener(ch, listener, fault);
+            }
         }
-        EventListener[] live = list.getListeners();
-        long ver = DEMOTION_VERSION.get();
-        Partition cur = cachedPartition;
-        if (cur != null && cur.rawSnapshot == live && cur.demotionVer == ver) {
-            return cur;
-        }
-        Partition built = buildPartition(live, ver, boundSolo);
-        cachedPartition = built;
-        return built;
+        WORKER_INVOCATIONS.incrementAndGet();
     }
 
-    private static Partition buildPartition(EventListener[] live, long ver, EventListener solo) {
+    private static Partition buildPartition(EventListener[] live, long ver,
+                                            EventListener solo, String eventInternal) {
         List<EventListener> worker = new ArrayList<>(live.length);
         List<EventListener> host = new ArrayList<>(live.length);
         for (int i = 0; i < live.length; i++) {
@@ -186,7 +376,7 @@ public final class EntityTickEventPartitioner {
             if (listener == null || listener == solo) {
                 continue;
             }
-            if (isListenerWorkerSafe(listener)) {
+            if (isListenerWorkerSafe(listener, eventInternal)) {
                 worker.add(listener);
             } else {
                 host.add(listener);
@@ -198,7 +388,7 @@ public final class EntityTickEventPartitioner {
             host.isEmpty() ? EMPTY : host.toArray(new EventListener[0]));
     }
 
-    private static boolean classifyConsumerHandler(EventListener listener) {
+    private static boolean classifyConsumerHandler(EventListener listener, String eventInternal) {
         Field cf = consumerField;
         if (cf == null) {
             return false;
@@ -214,7 +404,7 @@ public final class EntityTickEventPartitioner {
             if (lambdaIdx > 0) {
                 String ownerName = name.substring(0, lambdaIdx);
                 Class<?> owner = Class.forName(ownerName, false, consumerClass.getClassLoader());
-                return RuntimeClassSafetyAnalyzer.areEventMethodsStatelessLocal(owner, POST_EVENT_INTERNAL);
+                return RuntimeClassSafetyAnalyzer.areEventMethodsStatelessLocal(owner, eventInternal);
             }
             return RuntimeClassSafetyAnalyzer.isEventMethodStatelessLocal(
                 consumerClass, "accept", "(Ljava/lang/Object;)V");
@@ -223,7 +413,7 @@ public final class EntityTickEventPartitioner {
         }
     }
 
-    private static boolean classifySubscribeListener(EventListener listener) {
+    private static boolean classifySubscribeListener(EventListener listener, String eventInternal) {
         Field rf = readableField;
         if (rf == null) {
             return false;
@@ -237,28 +427,39 @@ public final class EntityTickEventPartitioner {
             if (descStart <= 0) {
                 return false;
             }
-            String desc = readable.substring(descStart);
-            int spaceBeforeMethod = readable.lastIndexOf(' ', descStart);
-            if (spaceBeforeMethod <= 0) {
+            String desc = readable.substring(descStart).trim();
+            String beforeParen = readable.substring(0, descStart).trim();
+            String className;
+            String methodName;
+            int spaceBeforeMethod = beforeParen.lastIndexOf(' ');
+            String lastToken = spaceBeforeMethod >= 0
+                ? beforeParen.substring(spaceBeforeMethod + 1).trim() : beforeParen;
+            int dotInToken = lastToken.lastIndexOf('.');
+            if (dotInToken > 0) {
+                className = lastToken.substring(0, dotInToken);
+                methodName = lastToken.substring(dotInToken + 1);
+            } else if (spaceBeforeMethod > 0) {
+                methodName = lastToken;
+                className = extractClassName(beforeParen.substring(0, spaceBeforeMethod).trim());
+            } else {
                 return false;
             }
-            String methodName = readable.substring(spaceBeforeMethod + 1, descStart).trim();
-            String prefix = readable.substring(0, spaceBeforeMethod).trim();
-            String className = extractClassName(prefix);
             if (className == null || className.isEmpty() || methodName.isEmpty()) {
                 return false;
             }
             ClassLoader loader = resolveLoader(listener);
             Class<?> owner = Class.forName(className, false, loader);
-            return RuntimeClassSafetyAnalyzer.isEventMethodStatelessLocal(owner, methodName, desc);
+            if (desc.startsWith("(") && desc.contains(";)")) {
+                return RuntimeClassSafetyAnalyzer.isEventMethodStatelessLocal(owner, methodName, desc);
+            }
+            return RuntimeClassSafetyAnalyzer.isEventMethodStatelessLocalByEvent(
+                owner, methodName, eventInternal);
         } catch (Throwable ignored) {
             return false;
         }
     }
 
     private static String extractClassName(String prefix) {
-        // SubscribeEventListener.readable formats target as "@SubscribeEvent: class foo.Bar"
-        // or "@SubscribeEvent: foo.Bar@hex" depending on static vs instance registration.
         int classIdx = prefix.lastIndexOf("class ");
         String candidate = classIdx >= 0 ? prefix.substring(classIdx + 6).trim() : prefix;
         int colonIdx = candidate.lastIndexOf(':');
@@ -291,14 +492,14 @@ public final class EntityTickEventPartitioner {
         return ctx != null ? ctx : listener.getClass().getClassLoader();
     }
 
-    private static void demoteListener(EventListener listener, Throwable fault) {
+    private static void demoteListener(Channel ch, EventListener listener, Throwable fault) {
         if (DEMOTED.add(listener)) {
             DEMOTION_VERSION.incrementAndGet();
-            cachedPartition = null;
+            ch.cached = null;
             ModCircuitBreaker.recordFailure("event:" + listener.getClass().getSimpleName(),
                 ModDomain.Kind.ENTITY, ModDomain.Tier.L1_LANE, fault);
-            LOGGER.warn("[PRTS-event] demoted EntityTickEvent.Post listener {} to server thread after worker fault: {}",
-                listener, fault.toString());
+            LOGGER.warn("[PRTS-event] demoted {} listener {} to server thread after worker fault: {}",
+                ch.label, listener, fault.toString());
         }
     }
 
