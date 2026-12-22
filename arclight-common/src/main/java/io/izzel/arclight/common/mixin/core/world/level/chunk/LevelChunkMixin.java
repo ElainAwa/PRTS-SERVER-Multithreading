@@ -132,13 +132,25 @@ public abstract class LevelChunkMixin extends ChunkAccessMixin implements LevelC
         }
         if (this.level instanceof ServerLevel serverLevel
             && !io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()) {
-            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.runOnHostWithLevel(
-                serverLevel, () -> {
-                    this.loadCallback();
-                    return null;
-                });
-            return;
+            // Invoke the non-reentrant body helper so an inline fallback never recurses back into loadCallback.
+            if (io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.eventShape()) {
+                io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.runOnHostWithLevel(
+                    serverLevel, () -> {
+                        this.arclight$runLoadCallbackBody();
+                        return null;
+                    });
+                return;
+            }
+            net.minecraft.server.MinecraftServer mcServer = serverLevel.getServer();
+            if (mcServer != null && mcServer.isRunning()) {
+                mcServer.execute(this::arclight$runLoadCallbackBody);
+                return;
+            }
         }
+        this.arclight$runLoadCallbackBody();
+    }
+
+    private void arclight$runLoadCallbackBody() {
         org.bukkit.World world = ((io.izzel.arclight.common.bridge.inject.InjectLevelBridge) this.level).bridge$getWorldOrNull();
         if (!ChunkHookCompat.runChunkEventHook(world, "load", () -> this.arclight$loadChunkEvents(world))) {
             return;
@@ -178,15 +190,32 @@ public abstract class LevelChunkMixin extends ChunkAccessMixin implements LevelC
         if (server == null) {
             return;
         }
-        if (this.level instanceof ServerLevel serverLevel
-            && !io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()) {
-            io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.runOnHostWithLevel(
-                serverLevel, () -> {
-                    this.unloadCallback();
-                    return null;
-                });
+        if (this.level instanceof ServerLevel
+            && io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                .deferChunkLifecycleIfInWave(this::unloadCallback)) {
             return;
         }
+        if (this.level instanceof ServerLevel serverLevel
+            && !io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread()) {
+            // Invoke the non-reentrant body helper so an inline fallback never recurses back into unloadCallback.
+            if (io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.eventShape()) {
+                io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime.runOnHostWithLevel(
+                    serverLevel, () -> {
+                        this.arclight$runUnloadCallbackBody();
+                        return null;
+                    });
+                return;
+            }
+            net.minecraft.server.MinecraftServer mcServer = serverLevel.getServer();
+            if (mcServer != null && mcServer.isRunning()) {
+                mcServer.execute(this::arclight$runUnloadCallbackBody);
+                return;
+            }
+        }
+        this.arclight$runUnloadCallbackBody();
+    }
+
+    private void arclight$runUnloadCallbackBody() {
         org.bukkit.World world = ((io.izzel.arclight.common.bridge.inject.InjectLevelBridge) this.level).bridge$getWorldOrNull();
         if (!ChunkHookCompat.runChunkEventHook(world, "unload", this::arclight$unloadChunkEvents)) {
             return;
