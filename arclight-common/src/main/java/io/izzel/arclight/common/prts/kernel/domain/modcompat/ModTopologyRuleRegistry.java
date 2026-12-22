@@ -426,7 +426,7 @@ public final class ModTopologyRuleRegistry {
         ModEventAndPluginRouter.Stats ev = ModEventAndPluginRouter.stats();
         RuntimeClassSafetyAnalyzer.Stats asmStats = RuntimeClassSafetyAnalyzer.stats();
 
-        lines.add(TAG + "§b§l=== Mod Parallel Compatibility ===");
+        lines.add(TAG + "§b=== Mod Parallel Compatibility ===");
         if (!active) {
             lines.add(TAG + "§7Status: §eDisabled §7(set §ffeatures.mod-parallel: true §7in prts-config/kernel.yml)");
             lines.add(TAG + "§7Built-in Rules: §f" + RULES.size()
@@ -434,14 +434,18 @@ public final class ModTopologyRuleRegistry {
             return lines;
         }
 
-        lines.add(TAG + "§7Status: §aActive §8| §f" + collapse.totalMods()
-            + " §7mods active §7(" + RULES.size() + " built-in rules)");
+        lines.add(TAG + "§7Status: §aActive §7| §f" + collapse.totalMods()
+            + " §7mods active (" + RULES.size() + " built-in rules)");
 
         long waves = wave.wavesExecuted();
         long avgIslands = waves > 0L ? Math.round((double) wave.islandsExecuted() / waves) : 0L;
         lines.add(TAG + "§7Throughput: §f" + formatCount(wave.unitsExecuted())
-            + " §7ticks offloaded §8| §f" + formatCount(waves)
-            + " §7waves §7(avg §f" + avgIslands + " §7islands/wave)");
+            + " §7ticks offloaded | §f" + formatCount(waves)
+            + " §7waves (avg §f" + avgIslands + " §7islands/wave)");
+        appendHeaviestIslandLine(lines, "Top BE Island",
+            ModTopologyWaveRuntime.heaviestIsland(ModDomain.Kind.BLOCK_ENTITY));
+        appendHeaviestIslandLine(lines, "Top Entity Island",
+            ModTopologyWaveRuntime.heaviestIsland(ModDomain.Kind.ENTITY));
 
         List<Map.Entry<String, ModDomain.Tier>> downgrades = new ArrayList<>();
         for (Map.Entry<String, ModDomain.Tier> entry : cb.activeOverrides().entrySet()) {
@@ -468,19 +472,50 @@ public final class ModTopologyRuleRegistry {
         }
 
         if (asmStats.analyzedClasses() > 0L) {
-            lines.add(TAG + "§7Auto-Analysis: §a" + asmStats.statelessClasses() + " §7parallel-safe §8| §e"
-                + asmStats.statefulClasses() + " §7lane-isolated §8| §7" + asmStats.unsafeClasses()
-                + " main-thread only");
+            lines.add(TAG + "§7Auto-Analysis: §a" + asmStats.statelessClasses() + " §7parallel-safe | §e"
+                + asmStats.statefulClasses() + " §7lane-isolated | §f" + asmStats.unsafeClasses()
+                + " §7main-thread only");
         }
         int admitted = ev.admittedPlugins().size();
         if (admitted > 0 || ev.pluginLaneDispatched() > 0L) {
-            lines.add(TAG + "§7Plugins: §f" + admitted + " §7admitted §7("
+            lines.add(TAG + "§7Plugins: §f" + admitted + " §7admitted ("
                 + formatCount(ev.pluginLaneDispatched()) + " parallel, "
                 + formatCount(ev.pluginHostFallbacks()) + " host)");
         } else {
-            lines.add(TAG + "§7Plugins: §80 admitted for parallel events");
+            lines.add(TAG + "§7Plugins: §70 admitted for parallel events");
         }
         return lines;
+    }
+
+    private static void appendHeaviestIslandLine(List<String> lines, String title,
+                                                 ModTopologyWaveRuntime.HeaviestIsland top) {
+        if (top == null || top.waveTotalNanos() <= 0L) {
+            return;
+        }
+        double sharePct = (100.0d * top.emaNanos()) / top.waveTotalNanos();
+        double ms = top.emaNanos() / 1_000_000.0d;
+        String shareColor = sharePct >= 50.0d ? "§c" : (sharePct >= 35.0d ? "§e" : "§a");
+        lines.add(String.format(java.util.Locale.ROOT,
+            TAG + "§7%s: §f%s §7(%d units, %d chunks, ~x=%d z=%d) | %s%.2f ms/t (%.0f%% of %d islands)",
+            title, shortIslandLabel(top.label()), top.units(), top.chunks(),
+            top.centerBlockX(), top.centerBlockZ(), shareColor, ms, sharePct, top.waveIslands()));
+    }
+
+    private static String shortIslandLabel(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "unknown";
+        }
+        String s = raw.startsWith("cls:") ? raw.substring(4) : raw;
+        int dot = s.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < s.length() && s.indexOf(':') < 0) {
+            return s.substring(dot + 1);
+        }
+        int idx = s.indexOf(":minecraft:");
+        if (idx > 0) {
+            return s.substring(0, idx);
+        }
+        int c2 = s.indexOf(':', s.indexOf(':') + 1);
+        return c2 > 0 ? s.substring(0, c2) : s;
     }
 
     private static String formatCount(long count) {

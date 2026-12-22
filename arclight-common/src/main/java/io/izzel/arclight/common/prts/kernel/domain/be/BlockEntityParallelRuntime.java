@@ -173,6 +173,7 @@ public final class BlockEntityParallelRuntime {
         final TickingBlockEntity[] tickers;
         final ModTopologyWaveRuntime.PreparedWave boundedWave;
         final ModTopologyWaveRuntime.PreparedWave laneWave;
+        final TickingBlockEntity[] overlapInlineTickers;
         final TickingBlockEntity[] inlineTickers;
         final long mutationEpoch;
         final int ruleVersion;
@@ -184,12 +185,14 @@ public final class BlockEntityParallelRuntime {
         CachedModWave(TickingBlockEntity[] tickers,
                       ModTopologyWaveRuntime.PreparedWave boundedWave,
                       ModTopologyWaveRuntime.PreparedWave laneWave,
+                      TickingBlockEntity[] overlapInlineTickers,
                       TickingBlockEntity[] inlineTickers,
                       long mutationEpoch, int ruleVersion, long circuitVersion,
                       long adaptiveVersion, long builtAtTick, long lastMutationTick) {
             this.tickers = tickers;
             this.boundedWave = boundedWave;
             this.laneWave = laneWave;
+            this.overlapInlineTickers = overlapInlineTickers;
             this.inlineTickers = inlineTickers;
             this.mutationEpoch = mutationEpoch;
             this.ruleVersion = ruleVersion;
@@ -1079,10 +1082,37 @@ public final class BlockEntityParallelRuntime {
                 laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
             }
         }
-        TickingBlockEntity[] inlineArr = inlineTickers == null || inlineTickers.isEmpty()
-            ? null : inlineTickers.toArray(new TickingBlockEntity[0]);
+        TickingBlockEntity[] overlapArr = null;
+        TickingBlockEntity[] inlineArr = null;
+        if (inlineTickers != null && !inlineTickers.isEmpty()) {
+            if (boundedWave != null && boundedWave.islandCount() > 1) {
+                List<TickingBlockEntity> disjoint = null;
+                List<TickingBlockEntity> postWave = null;
+                for (int i = 0, in = inlineTickers.size(); i < in; i++) {
+                    TickingBlockEntity ticker = inlineTickers.get(i);
+                    BlockPos pos = ticker.getPos();
+                    long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                    // Require a +/-2 chunk buffer around every worker island before overlapping on host.
+                    if (!boundedWave.ownsChunkWithinRadius(ck, 2)) {
+                        if (disjoint == null) {
+                            disjoint = new ArrayList<>(8);
+                        }
+                        disjoint.add(ticker);
+                    } else {
+                        if (postWave == null) {
+                            postWave = new ArrayList<>(8);
+                        }
+                        postWave.add(ticker);
+                    }
+                }
+                overlapArr = disjoint == null ? null : disjoint.toArray(new TickingBlockEntity[0]);
+                inlineArr = postWave == null ? null : postWave.toArray(new TickingBlockEntity[0]);
+            } else {
+                inlineArr = inlineTickers.toArray(new TickingBlockEntity[0]);
+            }
+        }
 
-        CachedModWave built = new CachedModWave(snapshot, boundedWave, laneWave, inlineArr,
+        CachedModWave built = new CachedModWave(snapshot, boundedWave, laneWave, overlapArr, inlineArr,
             epoch, ruleVer, circuitVer, adaptiveVer, gameTime, state.lastMutationTick);
         state.cachedModWave = built;
         executeCachedModWave(level, built);
@@ -1119,7 +1149,11 @@ public final class BlockEntityParallelRuntime {
 
     private static void executeCachedModWave(ServerLevel level, CachedModWave wave) {
         if (wave.boundedWave != null) {
-            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave);
+            TickingBlockEntity[] overlap = wave.overlapInlineTickers;
+            Runnable hostOverlap = overlap == null ? null : () -> runOverlapInlineTickers(overlap);
+            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, hostOverlap);
+        } else if (wave.overlapInlineTickers != null) {
+            runOverlapInlineTickers(wave.overlapInlineTickers);
         }
         if (wave.laneWave != null) {
             ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.laneWave);
@@ -1131,6 +1165,18 @@ public final class BlockEntityParallelRuntime {
                 if (!ticker.isRemoved()) {
                     ticker.tick();
                 }
+            }
+        }
+    }
+
+    private static void runOverlapInlineTickers(TickingBlockEntity[] overlap) {
+        for (int i = 0; i < overlap.length; i++) {
+            TickingBlockEntity ticker = overlap[i];
+            if (!ticker.isRemoved()) {
+                ticker.tick();
+            }
+            if ((i & 7) == 7) {
+                ModTopologyWaveRuntime.pumpCooperativeHostOnce();
             }
         }
     }

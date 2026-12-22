@@ -47,7 +47,13 @@ public final class ModTopologyWaveRuntime {
                         long isolatedFailures, long crossIslandConflicts) {
     }
 
-    /** Pre-partitioned, largest-first wave plan reusable across steady-state ticks with zero
+    /** Snapshot of the heaviest island observed in a multi-island wave for operator diagnostics. */
+    public record HeaviestIsland(String worldId, ModDomain.Kind domain, String label,
+                                 int units, int chunks, int centerBlockX, int centerBlockZ,
+                                 long emaNanos, long waveTotalNanos, int waveIslands) {
+    }
+
+    /** Pre-partitioned, cost-adaptive LPT wave plan reusable across steady-state ticks with zero
      * per-tick union-find or footprint rebuilding. */
     public static final class PreparedWave {
         private final String worldId;
@@ -55,6 +61,9 @@ public final class ModTopologyWaveRuntime {
         private final Long2IntOpenHashMap declaredOwner;
         private final boolean allMutexFree;
         private final int totalUnits;
+        private final long[] islandCostNanos;
+        private final int[] dispatchOrder;
+        private int waveRuns;
 
         PreparedWave(String worldId, SuperIsland[] islands, Long2IntOpenHashMap declaredOwner,
                      boolean allMutexFree, int totalUnits) {
@@ -63,6 +72,12 @@ public final class ModTopologyWaveRuntime {
             this.declaredOwner = declaredOwner;
             this.allMutexFree = allMutexFree;
             this.totalUnits = totalUnits;
+            int n = islands.length;
+            this.islandCostNanos = new long[n];
+            this.dispatchOrder = new int[n];
+            for (int i = 0; i < n; i++) {
+                this.dispatchOrder[i] = i;
+            }
         }
 
         public int islandCount() {
@@ -78,12 +93,100 @@ public final class ModTopologyWaveRuntime {
             return ownerIslandOf(chunkKey) >= 0;
         }
 
+        /** Returns true when any chunk within {@code radius} Chebyshev chunks of {@code chunkKey} is owned. */
+        public boolean ownsChunkWithinRadius(long chunkKey, int radius) {
+            if (radius <= 0) {
+                return ownsChunk(chunkKey);
+            }
+            int cx = ChunkPos.getX(chunkKey);
+            int cz = ChunkPos.getZ(chunkKey);
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (ownsChunk(ChunkPos.asLong(cx + dx, cz + dz))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         /** Returns the island index owning {@code chunkKey}, or -1 when unclaimed. */
         public int ownerIslandOf(long chunkKey) {
             if (declaredOwner != null) {
                 return declaredOwner.get(chunkKey);
             }
             return islands.length == 1 && islands[0].footprintChunks().contains(chunkKey) ? 0 : -1;
+        }
+
+        void recordIslandCost(int islandIdx, long elapsedNanos) {
+            long clamped = Math.max(1L, elapsedNanos);
+            long prev = islandCostNanos[islandIdx];
+            islandCostNanos[islandIdx] = prev == 0L ? clamped : ((prev * 7L + clamped) >>> 3);
+        }
+
+        int[] dispatchOrder() {
+            return dispatchOrder;
+        }
+
+        /** Re-sorts {@code dispatchOrder} by EWMA execution cost descending (LPT) on the host thread
+         * after a wave barrier and optionally publishes the heaviest island diagnostic snapshot. */
+        void refreshOrderAndSnapshot(String resolvedWorld, ModDomain.Kind domain) {
+            int n = islands.length;
+            if (n < 2) {
+                return;
+            }
+            int run = ++waveRuns;
+            if (run != 1 && (run & 15) != 0) {
+                return;
+            }
+            // Insertion sort on dispatchOrder (typically <= 100 islands): zero allocation.
+            for (int i = 1; i < n; i++) {
+                int keyIdx = dispatchOrder[i];
+                long keyCost = islandCostNanos[keyIdx];
+                int keyUnits = islands[keyIdx].units().size();
+                int j = i - 1;
+                while (j >= 0) {
+                    int prevIdx = dispatchOrder[j];
+                    long prevCost = islandCostNanos[prevIdx];
+                    if (prevCost > keyCost
+                        || (prevCost == keyCost && islands[prevIdx].units().size() >= keyUnits)) {
+                        break;
+                    }
+                    dispatchOrder[j + 1] = prevIdx;
+                    j--;
+                }
+                dispatchOrder[j + 1] = keyIdx;
+            }
+            long totalNanos = 0L;
+            for (int i = 0; i < n; i++) {
+                totalNanos += islandCostNanos[i];
+            }
+            if (totalNanos <= 0L) {
+                return;
+            }
+            int topIdx = dispatchOrder[0];
+            SuperIsland top = islands[topIdx];
+            long sumX = 0L;
+            long sumZ = 0L;
+            int chunks = top.footprintChunks().size();
+            var it = top.footprintChunks().iterator();
+            while (it.hasNext()) {
+                long ck = it.nextLong();
+                sumX += ChunkPos.getX(ck);
+                sumZ += ChunkPos.getZ(ck);
+            }
+            int centerX = chunks > 0 ? (int) ((sumX * 16L) / chunks + 8L) : 0;
+            int centerZ = chunks > 0 ? (int) ((sumZ * 16L) / chunks + 8L) : 0;
+            String label = top.primaryFootprintKey() != null && !top.primaryFootprintKey().isEmpty()
+                ? top.primaryFootprintKey() : top.primaryCircuitGroup();
+            HeaviestIsland snap = new HeaviestIsland(resolvedWorld, domain, label,
+                top.units().size(), chunks, centerX, centerZ,
+                islandCostNanos[topIdx], totalNanos, n);
+            if (domain == ModDomain.Kind.BLOCK_ENTITY) {
+                heaviestBlockEntityIsland = snap;
+            } else if (domain == ModDomain.Kind.ENTITY) {
+                heaviestEntityIsland = snap;
+            }
         }
     }
 
@@ -138,11 +241,32 @@ public final class ModTopologyWaveRuntime {
     private static final AtomicLong UNITS_EXECUTED = new AtomicLong();
     private static final AtomicLong ISOLATED_FAILURES = new AtomicLong();
     private static final AtomicLong CROSS_ISLAND_CONFLICTS = new AtomicLong();
+    private static volatile HeaviestIsland heaviestBlockEntityIsland;
+    private static volatile HeaviestIsland heaviestEntityIsland;
     private static volatile java.util.function.BooleanSupplier cooperativePump;
     private static volatile Runnable waveDeferralEnter;
     private static volatile Runnable waveDeferralExit;
 
     private ModTopologyWaveRuntime() {
+    }
+
+    /** Services one iteration of the host cooperative pump if installed. */
+    public static void pumpCooperativeHostOnce() {
+        java.util.function.BooleanSupplier pump = cooperativePump;
+        if (pump != null) {
+            pump.getAsBoolean();
+        }
+    }
+
+    /** Returns the latest heaviest-island diagnostic snapshot for {@code domain}, or null. */
+    public static HeaviestIsland heaviestIsland(ModDomain.Kind domain) {
+        if (domain == ModDomain.Kind.BLOCK_ENTITY) {
+            return heaviestBlockEntityIsland;
+        }
+        if (domain == ModDomain.Kind.ENTITY) {
+            return heaviestEntityIsland;
+        }
+        return null;
     }
 
     /** Installs the host/worker cooperative read-demand and event-dispatch pump callback. */
@@ -722,14 +846,32 @@ public final class ModTopologyWaveRuntime {
 
     /** Executes a pre-partitioned {@link PreparedWave} on the shared {@link WorkerPool}. */
     public static void runPreparedWave(ServerLevel level, ModDomain.Kind domain, PreparedWave prepared) {
-        runPreparedWaveOnPool(SharedRuntime.shared().pool(), level, domain, prepared);
+        runPreparedWaveOnPool(SharedRuntime.shared().pool(), level, domain, prepared, null);
+    }
+
+    /** Executes a pre-partitioned {@link PreparedWave} on the shared {@link WorkerPool}, running
+     * optional spatially disjoint host work on the calling thread while workers execute the wave. */
+    public static void runPreparedWave(ServerLevel level, ModDomain.Kind domain,
+                                       PreparedWave prepared, Runnable hostOverlapWork) {
+        runPreparedWaveOnPool(SharedRuntime.shared().pool(), level, domain, prepared, hostOverlapWork);
     }
 
     /** Executes a pre-partitioned {@link PreparedWave} on {@code pool}, using lock-free LPT
      * work-stealing when all islands are mutex-free and {@link ModLaneCoordinator} otherwise. */
     public static void runPreparedWaveOnPool(WorkerPool pool, ServerLevel level,
                                              ModDomain.Kind domain, PreparedWave prepared) {
+        runPreparedWaveOnPool(pool, level, domain, prepared, null);
+    }
+
+    /** Executes a pre-partitioned {@link PreparedWave} on {@code pool} with optional host-thread
+     * overlap work whose chunks are provably disjoint from every island in {@code prepared}. */
+    public static void runPreparedWaveOnPool(WorkerPool pool, ServerLevel level,
+                                             ModDomain.Kind domain, PreparedWave prepared,
+                                             Runnable hostOverlapWork) {
         if (prepared == null || prepared.islands.length == 0) {
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
             return;
         }
         SuperIsland[] islands = prepared.islands;
@@ -738,10 +880,14 @@ public final class ModTopologyWaveRuntime {
             for (int i = 0; i < islandCount; i++) {
                 runInlineOrdered(islands[i].units());
             }
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
             return;
         }
         String worldId = level != null ? level.dimension().location().toString() : prepared.worldId;
         long gameTime = level != null ? level.getGameTime() : 0L;
+        int[] order = prepared.dispatchOrder();
 
         ModWaveScope.WaveClaimBoard claimBoard = new ModWaveScope.WaveClaimBoard(worldId, prepared.declaredOwner);
         ModWaveScope[] scopes = new ModWaveScope[islandCount];
@@ -769,11 +915,14 @@ public final class ModTopologyWaveRuntime {
                 int submitted = 0;
                 for (int w = 0; w < workerCount; w++) {
                     WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
-                        int idx;
-                        while ((idx = nextIndex.getAndIncrement()) < islandCount) {
+                        int slot;
+                        while ((slot = nextIndex.getAndIncrement()) < islandCount) {
+                            int idx = order[slot];
+                            long t0 = System.nanoTime();
                             try {
                                 executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
                             } finally {
+                                prepared.recordIslandCost(idx, System.nanoTime() - t0);
                                 if (remaining.decrementAndGet() == 0) {
                                     waveDone.complete(null);
                                 }
@@ -785,8 +934,9 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
                 if (submitted == 0) {
-                    int idx;
-                    while ((idx = nextIndex.getAndIncrement()) < islandCount) {
+                    int slot;
+                    while ((slot = nextIndex.getAndIncrement()) < islandCount) {
+                        int idx = order[slot];
                         runInlineOrdered(islands[idx].units());
                         if (remaining.decrementAndGet() == 0) {
                             waveDone.complete(null);
@@ -796,7 +946,8 @@ public final class ModTopologyWaveRuntime {
             } else {
                 int[] freeIndices = new int[islandCount];
                 int freeCount = 0;
-                for (int i = 0; i < islandCount; i++) {
+                for (int slot = 0; slot < islandCount; slot++) {
+                    int i = order[slot];
                     if (islands[i].processMutexKeys().length == 0) {
                         freeIndices[freeCount++] = i;
                         continue;
@@ -804,7 +955,11 @@ public final class ModTopologyWaveRuntime {
                     final int idx = i;
                     final SuperIsland island = islands[idx];
                     final ModWaveScope scope = scopes[idx];
+                    final long[] startRef = new long[1];
                     Runnable onComplete = () -> {
+                        if (startRef[0] != 0L) {
+                            prepared.recordIslandCost(idx, System.nanoTime() - startRef[0]);
+                        }
                         if (remaining.decrementAndGet() == 0) {
                             waveDone.complete(null);
                         }
@@ -812,7 +967,10 @@ public final class ModTopologyWaveRuntime {
                     boolean accepted = ModLaneCoordinator.submitExclusive(
                         pool,
                         island.processMutexKeys(),
-                        () -> executeIslandOnWorker(worldId, island, scope),
+                        () -> {
+                            startRef[0] = System.nanoTime();
+                            executeIslandOnWorker(worldId, island, scope);
+                        },
                         onComplete);
                     if (!accepted) {
                         if (rejected == null) {
@@ -832,9 +990,11 @@ public final class ModTopologyWaveRuntime {
                             int pos;
                             while ((pos = nextFree.getAndIncrement()) < totalFree) {
                                 int idx = freeIndices[pos];
+                                long t0 = System.nanoTime();
                                 try {
                                     executeIslandOnWorker(worldId, islands[idx], scopes[idx]);
                                 } finally {
+                                    prepared.recordIslandCost(idx, System.nanoTime() - t0);
                                     if (remaining.decrementAndGet() == 0) {
                                         waveDone.complete(null);
                                     }
@@ -858,9 +1018,13 @@ public final class ModTopologyWaveRuntime {
                 }
             }
 
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
             if (!waveDone.isDone()) {
                 awaitWaveCooperatively(waveDone);
             }
+            prepared.refreshOrderAndSnapshot(worldId, domain);
             int comparatorIslands = 0;
             for (int i = 0; i < islandCount; i++) {
                 if (scopes[i].hasDeferredComparators()) {
@@ -916,6 +1080,8 @@ public final class ModTopologyWaveRuntime {
         UNITS_EXECUTED.set(0);
         ISOLATED_FAILURES.set(0);
         CROSS_ISLAND_CONFLICTS.set(0);
+        heaviestBlockEntityIsland = null;
+        heaviestEntityIsland = null;
     }
 
     private static void executeIslandOnWorker(String worldId, SuperIsland island, ModWaveScope scope) {
