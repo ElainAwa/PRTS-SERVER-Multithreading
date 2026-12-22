@@ -88,9 +88,19 @@ public final class PrtsEntityOwnershipEvents {
             postListenerList = postList;
             soloPreListener = findAddedListener(preList, beforePre);
             soloPostListener = findAddedListener(postList, beforePost);
+            EntityTickEventPartitioner.bind(postList, soloPostListener,
+                PrtsEntityOwnershipEvents::recordPrtsPostAccounting);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setWorkerPostDispatcher(
+                    EntityTickEventPartitioner::dispatchWorkerPost,
+                    EntityTickEventPartitioner::dispatchHostPost,
+                    EntityTickEventPartitioner::hasHostPostListeners);
         } else {
             soloPreListener = null;
             soloPostListener = null;
+            EntityTickEventPartitioner.unbind();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setWorkerPostDispatcher(null, null, null);
             NeoForge.EVENT_BUS.unregister(INSTANCE);
             subscribed = false;
         }
@@ -112,16 +122,20 @@ public final class PrtsEntityOwnershipEvents {
      * {@link EventHooks#fireEntityTickPost} the moment any other listener registers. */
     private static void replayPost(net.minecraft.world.entity.Entity entity) {
         if (isSoloPostListener()) {
-            ENTITY_POST.increment();
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                .notePost(entity);
-            EntityTickOwnership.endLegacyPoiScope();
-            if (PrtsHostTickCalls.ARMED) {
-                PrtsHostTickCalls.notePath(entity);
-            }
+            recordPrtsPostAccounting(entity);
             return;
         }
         EventHooks.fireEntityTickPost(entity);
+    }
+
+    private static void recordPrtsPostAccounting(net.minecraft.world.entity.Entity entity) {
+        ENTITY_POST.increment();
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+            .notePost(entity);
+        EntityTickOwnership.endLegacyPoiScope();
+        if (PrtsHostTickCalls.ARMED) {
+            PrtsHostTickCalls.notePath(entity);
+        }
     }
 
     /** Records a batch of solo-listener Post replays with one adder update. */

@@ -276,6 +276,12 @@ public abstract class ServerLoginPacketListenerImplMixin implements ServerLoginP
             return;
         }
         callPlayerPreLoginEvents(gameProfile);
+        if (this.connection.isConnected() && gameProfile.getId() != null) {
+            // Decode advancement JSON and DataFixer migrations on the async authenticator thread
+            // so ServerPlayer construction does not stall the main tick loop on login.
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerAdvancementsPreloader
+                .preloadOnAuthThread(this.server, gameProfile.getId());
+        }
         LOGGER.info("UUID of player {} is {}", gameProfile.getName(), gameProfile.getId());
         this.startClientVerification(gameProfile);
     }

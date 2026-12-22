@@ -174,8 +174,9 @@ public final class BlockEntityParallelRuntime {
         final ModTopologyWaveRuntime.PreparedWave boundedWave;
         final ModTopologyWaveRuntime.PreparedWave laneWave;
         final TickingBlockEntity[] overlapInlineTickers;
+        final TickingBlockEntity[] laneOverlapInlineTickers;
         final TickingBlockEntity[] inlineTickers;
-        final long mutationEpoch;
+        final long compatEpoch;
         final int ruleVersion;
         final long circuitVersion;
         final long adaptiveVersion;
@@ -186,15 +187,17 @@ public final class BlockEntityParallelRuntime {
                       ModTopologyWaveRuntime.PreparedWave boundedWave,
                       ModTopologyWaveRuntime.PreparedWave laneWave,
                       TickingBlockEntity[] overlapInlineTickers,
+                      TickingBlockEntity[] laneOverlapInlineTickers,
                       TickingBlockEntity[] inlineTickers,
-                      long mutationEpoch, int ruleVersion, long circuitVersion,
+                      long compatEpoch, int ruleVersion, long circuitVersion,
                       long adaptiveVersion, long builtAtTick, long lastMutationTick) {
             this.tickers = tickers;
             this.boundedWave = boundedWave;
             this.laneWave = laneWave;
             this.overlapInlineTickers = overlapInlineTickers;
+            this.laneOverlapInlineTickers = laneOverlapInlineTickers;
             this.inlineTickers = inlineTickers;
-            this.mutationEpoch = mutationEpoch;
+            this.compatEpoch = compatEpoch;
             this.ruleVersion = ruleVersion;
             this.circuitVersion = circuitVersion;
             this.adaptiveVersion = adaptiveVersion;
@@ -204,13 +207,13 @@ public final class BlockEntityParallelRuntime {
 
         boolean matches(List<TickingBlockEntity> live, long epoch, int ruleVer,
                         long circuitVer, long adaptiveVer, long gameTime) {
-            if (this.mutationEpoch != epoch
+            if (this.compatEpoch != epoch
                 || this.ruleVersion != ruleVer
                 || this.circuitVersion != circuitVer
                 || this.adaptiveVersion != adaptiveVer) {
                 return false;
             }
-            long refreshWindow = (gameTime - this.lastMutationTick) < 40L ? 10L : 80L;
+            long refreshWindow = (gameTime - this.lastMutationTick) < 80L ? 80L : 240L;
             if (gameTime - this.builtAtTick >= refreshWindow || gameTime < this.builtAtTick) {
                 return false;
             }
@@ -332,8 +335,10 @@ public final class BlockEntityParallelRuntime {
         final IncrementalGraphEngine graph = new IncrementalGraphEngine();
         final LongGenerationTable generations = new LongGenerationTable();
         final LongOpenHashSet deviceNodes = new LongOpenHashSet(64);
+        final LongOpenHashSet compatPositions = new LongOpenHashSet(64);
         volatile LongOpenHashSet deviceNodesSnapshot = EMPTY_LONG_SET;
         final AtomicLong mutationEpoch = new AtomicLong(1L);
+        final AtomicLong compatStructureEpoch = new AtomicLong(1L);
         long lastComputedRevision = -1L;
         long ordinal;
         Map<Long, Long> cachedComponents = Map.of();
@@ -347,6 +352,39 @@ public final class BlockEntityParallelRuntime {
         long bumpGeneration(long posLong) {
             mutationEpoch.incrementAndGet();
             return generations.increment(posLong);
+        }
+
+        void trackCompatAdded(long posLong) {
+            synchronized (compatPositions) {
+                compatPositions.add(posLong);
+            }
+            compatStructureEpoch.incrementAndGet();
+        }
+
+        void trackCompatRemoved(long posLong) {
+            boolean removed;
+            synchronized (compatPositions) {
+                removed = compatPositions.remove(posLong);
+            }
+            if (removed) {
+                compatStructureEpoch.incrementAndGet();
+            }
+        }
+
+        void trackCompatRemovedBatch(Collection<BlockPos> positions) {
+            boolean removedAny = false;
+            synchronized (compatPositions) {
+                if (!compatPositions.isEmpty()) {
+                    for (BlockPos pos : positions) {
+                        if (compatPositions.remove(pos.asLong())) {
+                            removedAny = true;
+                        }
+                    }
+                }
+            }
+            if (removedAny) {
+                compatStructureEpoch.incrementAndGet();
+            }
         }
 
         long currentGeneration(long posLong) {
@@ -576,8 +614,12 @@ public final class BlockEntityParallelRuntime {
         WorldGraphState state = worldState(serverLevel);
         BlockPos pos = be.getBlockPos();
         state.bumpGeneration(pos.asLong());
+        if (!be.getClass().getName().startsWith("net.minecraft.")) {
+            state.trackCompatAdded(pos.asLong());
+        }
         if (isTransferDevice(be)) {
             state.addDeviceNode(pos);
+            state.compatStructureEpoch.incrementAndGet();
         }
     }
 
@@ -589,6 +631,7 @@ public final class BlockEntityParallelRuntime {
         WorldGraphState state = worldState(serverLevel);
         long posLong = pos.asLong();
         state.bumpGeneration(posLong);
+        state.trackCompatRemoved(posLong);
         state.removeDeviceNode(posLong);
     }
 
@@ -603,6 +646,7 @@ public final class BlockEntityParallelRuntime {
             state.bumpGeneration(posLong);
             state.removeDeviceNode(posLong);
         }
+        state.trackCompatRemovedBatch(positions);
     }
 
     /** Fast lock-free lookup of an already-materialized BlockEntity inside the active BE component. */
@@ -983,82 +1027,149 @@ public final class BlockEntityParallelRuntime {
         }
         long gameTime = level.getGameTime();
         long epoch = state.mutationEpoch.get();
+        long compatEpoch = state.compatStructureEpoch.get();
         int ruleVer = ModTopologyRuleRegistry.version();
         long circuitVer = ModCircuitBreaker.version();
         long adaptiveVer = AdaptiveFootprintRegistry.version();
 
         CachedModWave cached = state.cachedModWave;
-        if (cached != null && cached.matches(compatTickers, epoch, ruleVer, circuitVer, adaptiveVer, gameTime)) {
+        if (cached != null && cached.matches(compatTickers, compatEpoch, ruleVer, circuitVer, adaptiveVer, gameTime)) {
             executeCachedModWave(level, cached);
             COMPAT_BES_EXECUTED.addAndGet(count);
             return;
         }
-        if (cached == null || cached.mutationEpoch != epoch) {
+        if (cached == null || cached.compatEpoch != compatEpoch) {
             state.lastMutationTick = gameTime;
         }
 
         String worldId = level.dimension().location().toString();
-        Map<Long, Long> deviceComponents = null;
         List<ModTopologyWaveRuntime.WorkUnit> boundedUnits = new ArrayList<>(count);
         List<ModTopologyWaveRuntime.WorkUnit> laneUnits = null;
         List<TickingBlockEntity> laneTickers = null;
         List<TickingBlockEntity> inlineTickers = null;
         TickingBlockEntity[] snapshot = new TickingBlockEntity[count];
-        for (int i = 0; i < count; i++) {
-            TickingBlockEntity ticker = compatTickers.get(i);
-            snapshot[i] = ticker;
-            if (ticker == null || ticker.isRemoved()) {
-                continue;
-            }
-            BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-            if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
-                if (inlineTickers == null) {
-                    inlineTickers = new ArrayList<>(8);
-                }
-                inlineTickers.add(ticker);
-                continue;
-            }
-            BlockPos pos = ticker.getPos();
-            long posLong = pos.asLong();
-            long expectedGen = state.currentGeneration(posLong);
-            long spatialComp = Long.MIN_VALUE;
-            if (state.containsDeviceNode(posLong)) {
-                if (deviceComponents == null) {
-                    deviceComponents = state.components();
-                }
-                spatialComp = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
-            }
-            ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
-                be, worldId, pos, spatialComp, ModDomain.Kind.BLOCK_ENTITY);
-            if (!res.tier().allowsParallelWave()) {
-                if (inlineTickers == null) {
-                    inlineTickers = new ArrayList<>(8);
-                }
-                inlineTickers.add(ticker);
-                continue;
-            }
-            long[] seedChunk = buildBlockEntitySeedChunks(pos, res.footprintRadius());
-            String circuitKey = res.circuitKey();
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (count >= 128 && pool != null && pool.accepting() && pool.count() >= 2) {
+            final Map<Long, Long> precomputedComponents = state.deviceNodesSnapshot.isEmpty()
+                ? Map.of() : state.components();
+            final ModTopologyWaveRuntime.WorkUnit[] resolvedUnits = new ModTopologyWaveRuntime.WorkUnit[count];
+            final byte[] kinds = new byte[count];
             final long expectedEpoch = epoch;
-            ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
-                worldId, circuitKey, ModDomain.Kind.BLOCK_ENTITY, res.tier(),
-                res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
-                () -> {
-                    if (!ticker.isRemoved() && !be.isRemoved()
-                        && (state.mutationEpoch.get() == expectedEpoch
-                            || state.currentGeneration(posLong) == expectedGen)) {
-                        ticker.tick();
+            for (int i = 0; i < count; i++) {
+                snapshot[i] = compatTickers.get(i);
+            }
+            pool.parallelForIndexed(count, 64, Math.min(8, pool.count()), (slot, from, to) -> {
+                for (int i = from; i < to; i++) {
+                    TickingBlockEntity ticker = snapshot[i];
+                    if (ticker == null || ticker.isRemoved()) {
+                        continue;
                     }
-                });
-            if (res.tier() == ModDomain.Tier.L1_LANE) {
-                if (laneUnits == null) {
-                    laneUnits = new ArrayList<>(32);
-                    laneTickers = new ArrayList<>(32);
+                    BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+                    if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                        kinds[i] = 1;
+                        continue;
+                    }
+                    BlockPos pos = ticker.getPos();
+                    long posLong = pos.asLong();
+                    long expectedGen = state.currentGeneration(posLong);
+                    long spatialComp = state.containsDeviceNode(posLong)
+                        ? precomputedComponents.getOrDefault(posLong, Long.MIN_VALUE) : Long.MIN_VALUE;
+                    ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
+                        be, worldId, pos, spatialComp, ModDomain.Kind.BLOCK_ENTITY);
+                    if (!res.tier().allowsParallelWave()) {
+                        kinds[i] = 1;
+                        continue;
+                    }
+                    long[] seedChunk = buildBlockEntitySeedChunks(pos, res.footprintRadius());
+                    resolvedUnits[i] = new ModTopologyWaveRuntime.WorkUnit(
+                        worldId, res.circuitKey(), ModDomain.Kind.BLOCK_ENTITY, res.tier(),
+                        res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                        () -> {
+                            if (!ticker.isRemoved() && !be.isRemoved()
+                                && (state.mutationEpoch.get() == expectedEpoch
+                                    || state.currentGeneration(posLong) == expectedGen)) {
+                                ticker.tick();
+                            }
+                        });
+                    kinds[i] = res.tier() == ModDomain.Tier.L1_LANE ? (byte) 3 : (byte) 2;
                 }
-                laneUnits.add(unit);
-                laneTickers.add(ticker);
-            } else {
-                boundedUnits.add(unit);
+            });
+            for (int i = 0; i < count; i++) {
+                byte k = kinds[i];
+                if (k == 2) {
+                    boundedUnits.add(resolvedUnits[i]);
+                } else if (k == 3) {
+                    if (laneUnits == null) {
+                        laneUnits = new ArrayList<>(32);
+                        laneTickers = new ArrayList<>(32);
+                    }
+                    laneUnits.add(resolvedUnits[i]);
+                    laneTickers.add(snapshot[i]);
+                } else if (k == 1) {
+                    if (inlineTickers == null) {
+                        inlineTickers = new ArrayList<>(8);
+                    }
+                    inlineTickers.add(snapshot[i]);
+                }
+            }
+        } else {
+            Map<Long, Long> deviceComponents = null;
+            for (int i = 0; i < count; i++) {
+                TickingBlockEntity ticker = compatTickers.get(i);
+                snapshot[i] = ticker;
+                if (ticker == null || ticker.isRemoved()) {
+                    continue;
+                }
+                BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+                if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                    if (inlineTickers == null) {
+                        inlineTickers = new ArrayList<>(8);
+                    }
+                    inlineTickers.add(ticker);
+                    continue;
+                }
+                BlockPos pos = ticker.getPos();
+                long posLong = pos.asLong();
+                long expectedGen = state.currentGeneration(posLong);
+                long spatialComp = Long.MIN_VALUE;
+                if (state.containsDeviceNode(posLong)) {
+                    if (deviceComponents == null) {
+                        deviceComponents = state.components();
+                    }
+                    spatialComp = deviceComponents.getOrDefault(posLong, Long.MIN_VALUE);
+                }
+                ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
+                    be, worldId, pos, spatialComp, ModDomain.Kind.BLOCK_ENTITY);
+                if (!res.tier().allowsParallelWave()) {
+                    if (inlineTickers == null) {
+                        inlineTickers = new ArrayList<>(8);
+                    }
+                    inlineTickers.add(ticker);
+                    continue;
+                }
+                long[] seedChunk = buildBlockEntitySeedChunks(pos, res.footprintRadius());
+                String circuitKey = res.circuitKey();
+                final long expectedEpoch = epoch;
+                ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
+                    worldId, circuitKey, ModDomain.Kind.BLOCK_ENTITY, res.tier(),
+                    res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                    () -> {
+                        if (!ticker.isRemoved() && !be.isRemoved()
+                            && (state.mutationEpoch.get() == expectedEpoch
+                                || state.currentGeneration(posLong) == expectedGen)) {
+                            ticker.tick();
+                        }
+                    });
+                if (res.tier() == ModDomain.Tier.L1_LANE) {
+                    if (laneUnits == null) {
+                        laneUnits = new ArrayList<>(32);
+                        laneTickers = new ArrayList<>(32);
+                    }
+                    laneUnits.add(unit);
+                    laneTickers.add(ticker);
+                } else {
+                    boundedUnits.add(unit);
+                }
             }
         }
 
@@ -1083,13 +1194,15 @@ public final class BlockEntityParallelRuntime {
             }
         }
         TickingBlockEntity[] overlapArr = null;
+        TickingBlockEntity[] laneOverlapArr = null;
         TickingBlockEntity[] inlineArr = null;
         if (inlineTickers != null && !inlineTickers.isEmpty()) {
-            if (boundedWave != null && boundedWave.islandCount() > 1) {
+            List<TickingBlockEntity> remainingInline = inlineTickers;
+            if (boundedWave != null && boundedWave.islandCount() >= 1) {
                 List<TickingBlockEntity> disjoint = null;
                 List<TickingBlockEntity> postWave = null;
-                for (int i = 0, in = inlineTickers.size(); i < in; i++) {
-                    TickingBlockEntity ticker = inlineTickers.get(i);
+                for (int i = 0, in = remainingInline.size(); i < in; i++) {
+                    TickingBlockEntity ticker = remainingInline.get(i);
                     BlockPos pos = ticker.getPos();
                     long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                     // Require a +/-2 chunk buffer around every worker island before overlapping on host.
@@ -1106,14 +1219,36 @@ public final class BlockEntityParallelRuntime {
                     }
                 }
                 overlapArr = disjoint == null ? null : disjoint.toArray(new TickingBlockEntity[0]);
-                inlineArr = postWave == null ? null : postWave.toArray(new TickingBlockEntity[0]);
-            } else {
-                inlineArr = inlineTickers.toArray(new TickingBlockEntity[0]);
+                remainingInline = postWave;
             }
+            if (remainingInline != null && !remainingInline.isEmpty() && laneWave != null && laneWave.islandCount() >= 1) {
+                List<TickingBlockEntity> laneDisjoint = null;
+                List<TickingBlockEntity> postLane = null;
+                for (int i = 0, in = remainingInline.size(); i < in; i++) {
+                    TickingBlockEntity ticker = remainingInline.get(i);
+                    BlockPos pos = ticker.getPos();
+                    long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                    if (!laneWave.ownsChunkWithinRadius(ck, 2)) {
+                        if (laneDisjoint == null) {
+                            laneDisjoint = new ArrayList<>(8);
+                        }
+                        laneDisjoint.add(ticker);
+                    } else {
+                        if (postLane == null) {
+                            postLane = new ArrayList<>(8);
+                        }
+                        postLane.add(ticker);
+                    }
+                }
+                laneOverlapArr = laneDisjoint == null ? null : laneDisjoint.toArray(new TickingBlockEntity[0]);
+                remainingInline = postLane;
+            }
+            inlineArr = remainingInline == null || remainingInline.isEmpty()
+                ? null : remainingInline.toArray(new TickingBlockEntity[0]);
         }
 
-        CachedModWave built = new CachedModWave(snapshot, boundedWave, laneWave, overlapArr, inlineArr,
-            epoch, ruleVer, circuitVer, adaptiveVer, gameTime, state.lastMutationTick);
+        CachedModWave built = new CachedModWave(snapshot, boundedWave, laneWave, overlapArr, laneOverlapArr,
+            inlineArr, compatEpoch, ruleVer, circuitVer, adaptiveVer, gameTime, state.lastMutationTick);
         state.cachedModWave = built;
         executeCachedModWave(level, built);
         COMPAT_BES_EXECUTED.addAndGet(count);
@@ -1156,7 +1291,11 @@ public final class BlockEntityParallelRuntime {
             runOverlapInlineTickers(wave.overlapInlineTickers);
         }
         if (wave.laneWave != null) {
-            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.laneWave);
+            TickingBlockEntity[] laneOverlap = wave.laneOverlapInlineTickers;
+            Runnable hostLaneOverlap = laneOverlap == null ? null : () -> runOverlapInlineTickers(laneOverlap);
+            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.laneWave, hostLaneOverlap);
+        } else if (wave.laneOverlapInlineTickers != null) {
+            runOverlapInlineTickers(wave.laneOverlapInlineTickers);
         }
         TickingBlockEntity[] inline = wave.inlineTickers;
         if (inline != null) {

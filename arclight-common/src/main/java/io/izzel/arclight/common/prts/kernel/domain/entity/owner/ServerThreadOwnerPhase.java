@@ -133,6 +133,9 @@ public final class ServerThreadOwnerPhase {
     private static final List<WorkerPool.GenericHandle> IN_FLIGHT =
         new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> postReplay;
+    private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> workerPostDispatcher;
+    private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> hostOnlyPostReplay;
+    private static volatile java.util.function.BooleanSupplier hostPostRequiredCheck;
     private static volatile java.util.function.BooleanSupplier soloPostCheck;
     private static volatile java.util.function.IntConsumer soloPostBatchRecorder;
     private static volatile java.util.function.BooleanSupplier soloPreCheck;
@@ -909,6 +912,17 @@ public final class ServerThreadOwnerPhase {
         postReplay = replay;
     }
 
+    /** Binds optional worker-local EntityTickEvent.Post execution so ASM-verified stateless
+     * listeners run directly on worker threads while host-only listeners remain on server thread. */
+    public static void setWorkerPostDispatcher(
+            java.util.function.Consumer<net.minecraft.world.entity.Entity> workerDispatcher,
+            java.util.function.Consumer<net.minecraft.world.entity.Entity> hostOnlyReplay,
+            java.util.function.BooleanSupplier hostPostRequired) {
+        workerPostDispatcher = workerDispatcher;
+        hostOnlyPostReplay = hostOnlyReplay;
+        hostPostRequiredCheck = hostPostRequired;
+    }
+
     /** Optional solo-listener batch post hook allowing batch counter aggregation when no external
      * EntityTickEvent.Post listener is registered. */
     public static void setPostReplayBatch(java.util.function.BooleanSupplier isSolo,
@@ -955,6 +969,29 @@ public final class ServerThreadOwnerPhase {
         if (replay != null) {
             replay.accept(entity);
         }
+    }
+
+    static void dispatchRegionBatchHostOnlyPost(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Consumer<net.minecraft.world.entity.Entity> replay = hostOnlyPostReplay;
+        if (replay != null) {
+            replay.accept(entity);
+        } else {
+            dispatchRegionBatchPost(entity);
+        }
+    }
+
+    static boolean dispatchWorkerPost(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Consumer<net.minecraft.world.entity.Entity> dispatcher = workerPostDispatcher;
+        if (dispatcher != null) {
+            dispatcher.accept(entity);
+            return true;
+        }
+        return false;
+    }
+
+    static boolean hasHostPostListeners() {
+        java.util.function.BooleanSupplier check = hostPostRequiredCheck;
+        return check == null || check.getAsBoolean();
     }
 
     static void recordRegionBatchPostCount(int count) {

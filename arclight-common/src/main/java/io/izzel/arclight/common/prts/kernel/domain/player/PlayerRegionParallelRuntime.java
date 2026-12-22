@@ -96,7 +96,7 @@ public final class PlayerRegionParallelRuntime {
     private static final int REGION_SHIFT = 5; // 32x32 block spatial cells; 8-adjacent cells merge (64-block isolation)
     public static final String PLAYER_TICK_WITH_LISTENERS_MIN_PROPERTY =
         "arclight.prts.playerTickWithListenersMinPlayers";
-    private static final int DEFAULT_PLAYER_TICK_WITH_LISTENERS_MIN = 32;
+    private static final int DEFAULT_PLAYER_TICK_WITH_LISTENERS_MIN = 12;
     private static final AtomicInteger NON_WORKER_ACTIVE = new AtomicInteger();
     private static final ThreadLocal<Boolean> FALLBACK_WORKER = new ThreadLocal<>();
 
@@ -207,9 +207,8 @@ public final class PlayerRegionParallelRuntime {
         if (flushingMoves || isWorkerActive() || !KernelSettings.entityParallel()) {
             return false;
         }
-        if ((hasNeoForgePlayerTickPreListeners() || hasNeoForgePlayerTickPostListeners())
-            && handler != null && handler.player != null
-            && handler.player.serverLevel().getServer().getPlayerCount() < 16) {
+        if (handler != null && handler.player != null
+            && handler.player.serverLevel().getServer().getPlayerCount() < 2) {
             return false;
         }
         WorkerPool pool = SharedRuntime.shared().pool();

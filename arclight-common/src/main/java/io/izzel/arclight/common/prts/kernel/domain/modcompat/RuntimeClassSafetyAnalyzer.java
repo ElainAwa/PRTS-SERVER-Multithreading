@@ -103,6 +103,139 @@ public final class RuntimeClassSafetyAnalyzer {
         return analyze(type).isStatelessLocal();
     }
 
+    /** Returns true iff the specific event listener method (and its depth-1 non-core callees) is
+     * proven free of static writes, listener-instance field writes, non-concurrent static
+     * collections, and server-global/Bukkit/hazardous calls. */
+    public static boolean isEventMethodStatelessLocal(Class<?> owner, String methodName, String methodDesc) {
+        if (owner == null || methodName == null || methodDesc == null) {
+            return false;
+        }
+        if (isTrustedCoreClassName(owner.getName())) {
+            return true;
+        }
+        String internal = owner.getName().replace('.', '/');
+        byte[] bytes = readClassBytes(owner.getClassLoader(), internal);
+        if (bytes == null) {
+            return false;
+        }
+        return scanEventMethods(bytes, internal, owner.getClassLoader(), methodName + methodDesc, null);
+    }
+
+    /** Returns true iff {@code owner} declares at least one method accepting {@code eventInternalName}
+     * and every such method (and its depth-1 non-core callees) is proven stateless-local. Used for
+     * synthetic lambda consumers whose generated bridge hides the target method name. */
+    public static boolean areEventMethodsStatelessLocal(Class<?> owner, String eventInternalName) {
+        if (owner == null || eventInternalName == null || eventInternalName.isEmpty()) {
+            return false;
+        }
+        if (isTrustedCoreClassName(owner.getName())) {
+            return true;
+        }
+        String internal = owner.getName().replace('.', '/');
+        byte[] bytes = readClassBytes(owner.getClassLoader(), internal);
+        if (bytes == null) {
+            return false;
+        }
+        String paramFragment = "L" + eventInternalName + ";";
+        return scanEventMethods(bytes, internal, owner.getClassLoader(), null, paramFragment);
+    }
+
+    private static boolean scanEventMethods(byte[] bytes, String selfInternal, ClassLoader loader,
+                                            String exactKey, String paramFragment) {
+        try {
+            ClassReader reader = new ClassReader(bytes);
+            final int[] matched = new int[1];
+            final boolean[] unsafe = new boolean[1];
+            final Set<MethodRef> callees = new HashSet<>(8);
+            reader.accept(new ClassVisitor(ASM_API) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    if ("<clinit>".equals(name) || "<init>".equals(name)) {
+                        return null;
+                    }
+                    boolean targetMatch = exactKey != null
+                        ? exactKey.equals(name + descriptor)
+                        : (descriptor != null && descriptor.contains(paramFragment));
+                    if (!targetMatch) {
+                        return null;
+                    }
+                    matched[0]++;
+                    return new MethodVisitor(ASM_API) {
+                        private boolean loadedCol;
+                        private boolean loadedArr;
+
+                        @Override
+                        public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
+                            if (opcode == Opcodes.PUTSTATIC
+                                    || (opcode == Opcodes.PUTFIELD && selfInternal.equals(owner))) {
+                                unsafe[0] = true;
+                            } else if (opcode == Opcodes.GETSTATIC) {
+                                if (isNonConcurrentCollectionDescriptor(fDesc)) {
+                                    loadedCol = true;
+                                } else if (fDesc != null && fDesc.startsWith("[")) {
+                                    loadedArr = true;
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void visitInsn(int opcode) {
+                            if (loadedArr && opcode >= Opcodes.IASTORE && opcode <= Opcodes.SASTORE) {
+                                unsafe[0] = true;
+                            }
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String mName,
+                                                    String mDesc, boolean isInterface) {
+                            if (isEventUnsafeCall(owner, mName)) {
+                                unsafe[0] = true;
+                                return;
+                            }
+                            if (loadedCol
+                                    && NON_CONCURRENT_COLLECTION_OWNERS.contains(owner)
+                                    && COLLECTION_MUTATORS.contains(mName)) {
+                                unsafe[0] = true;
+                                return;
+                            }
+                            if (owner != null && !selfInternal.equals(owner)
+                                    && !isTrustedCoreInternalName(owner)) {
+                                if (callees.size() < 16) {
+                                    callees.add(new MethodRef(owner, mName, mDesc));
+                                } else {
+                                    unsafe[0] = true;
+                                }
+                            }
+                        }
+                    };
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            if (matched[0] == 0 || unsafe[0]) {
+                return false;
+            }
+            for (MethodRef ref : callees) {
+                MethodEffect eff = inspectCalleeMethod(loader, ref);
+                if (eff == null || eff.writesStatic || eff.mutatesStaticCol || eff.hazardous) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isEventUnsafeCall(String owner, String name) {
+        if (isHazardousCall(owner, name)) {
+            return true;
+        }
+        return owner != null
+            && (owner.startsWith("org/bukkit/")
+                || owner.equals("net/minecraft/server/MinecraftServer")
+                || owner.equals("net/minecraft/server/players/PlayerList"));
+    }
+
     /** Returns diagnostic counters for runtime class safety analysis. */
     public static Stats stats() {
         return new Stats(

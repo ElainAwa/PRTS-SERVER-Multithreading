@@ -509,8 +509,8 @@ public final class ModTopologyWaveRuntime {
     }
 
     private static final int MAX_MUTEX_MERGE_ISLAND_UNITS = 64;
-    private static final long INITIAL_WAIT_PARK_NANOS = 50_000L;
-    private static final long MAX_WAIT_PARK_NANOS = 500_000L;
+    private static final long INITIAL_WAIT_PARK_NANOS = 10_000L;
+    private static final long MAX_WAIT_PARK_NANOS = 250_000L;
 
     /** Attaches non-bridging {@code L1_LANE} groups directly onto {@code boundedWave} in O(laneUnits)
      * without re-partitioning the already built bounded islands, appending spanning groups to
@@ -876,7 +876,9 @@ public final class ModTopologyWaveRuntime {
         }
         SuperIsland[] islands = prepared.islands;
         int islandCount = islands.length;
-        if (islandCount <= 1 || pool == null || !pool.accepting() || pool.count() <= 1 || ModWaveScope.active()) {
+        boolean canParallel = pool != null && pool.accepting() && !ModWaveScope.active()
+            && ((islandCount > 1 && pool.count() > 1) || (islandCount == 1 && hostOverlapWork != null && pool.count() >= 1));
+        if (!canParallel) {
             for (int i = 0; i < islandCount; i++) {
                 runInlineOrdered(islands[i].units());
             }
