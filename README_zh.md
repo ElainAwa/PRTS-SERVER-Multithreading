@@ -2,7 +2,7 @@
 
 > English: [README.md](README.md)
 
-基于 Arclight 改造的 **Minecraft 1.21.1** 多线程服务端，运行在 **NeoForge 21.1.250** 上，同时加载 NeoForge 模组与 Bukkit / Spigot / Paper 插件。PRTS 将服务端各核心子系统的真实逻辑按域迁移至多核并行内核，在大幅抬高并发吞吐的同时保持低内存分配与低常驻堆：
+基于 Arclight 改造的 **Minecraft 1.21.1** 多线程服务端，运行在 **NeoForge 21.1.268** 上，同时加载 NeoForge 模组与 Bukkit / Spigot / Paper 插件。PRTS 将服务端各核心子系统的真实逻辑按域迁移至多核并行内核，在大幅抬高并发吞吐的同时保持低内存分配与低常驻堆：
 
 - **450 名分散活跃玩家（三维度）**：稳态 MSPT 均值 **`40.08 ms`**、P50 **`36.10 ms`**，CPU **`51.7%`**，零 Full GC。
 - **204 模组 9.0 GB 生产存档（15 殖民地 + 5 机械动力工业区）**：全并行 **`29.07 ms`**（**`20.00 TPS`**，主线程 **`29.8%`** vs `95.3%` 基线）；叠加 **28 款插件** 仍稳定 **`35.2 ms` / `20.00 TPS`**。
@@ -17,12 +17,12 @@
 ### 并行内核
 原版服务端将实体、AI、区块、光照、方块实体、计划刻和网络处理全部压在单条主线程上，往往在多核 CPU 远未跑满前就跌穿 20 TPS。PRTS 不做外围近似模拟，而是让统一并行内核直接接管真实游戏逻辑的执行与提交。
 
-每帧由主线程冻结到期工作，按真实依赖（交互、战斗、POI 目标、区块/红石装置岛屿）做确定性分片：无冲突工作通过任务窃取工作池并发执行，存在依赖的集合归入极小有序分量推进。世界状态变更按确定性顺序收敛，并具备按实体/域生效的故障隔离、等待点边界和域预算控制。
+每帧由主线程冻结到期工作，按真实依赖（交互、战斗、POI 目标、区块/红石装置岛屿）做确定性分片：无冲突的原版实体、模组实体与互不相交的方块实体岛通过统一区域 DAG 与 64-bit CAS 主线程尾窃取并发执行，存在依赖的集合归入极小有序分量推进。世界状态变更按确定性顺序收敛，并具备按实体/域生效的故障隔离、等待点边界和域预算控制。
 
 ### 底座深度融合与兼容性
 仅在单线程宿主外围套锁会带来严重锁竞争、重复拷贝和内存膨胀。PRTS 将宿主热路径结构——实体索引与区段、区块可见性缓存、POI 存储、Brain/AI 表、光照与追踪网格——原地重构为无锁快照和并发原始结构，尽量压缩 GC 停顿。
 
-针对模组实体、方块实体、计划刻与自定义 AI，内核提供可选的**模组/插件并行兼容层**（`mod-parallel: false` 默认关闭）：只读方法级 ASM 字节码安全分析器自动证明无静态可变状态的模组类进入空间/拓扑并行波（`L1_5_TOPOLOGY`），内置声明式基类规则覆盖主流多方块与网络模组（Create、AE2、MineColonies、Mekanism、Refined Storage、FunctionalStorage，支持 `prts-config/mod-topology.yml` 热配），并配以按类生效的运行时熔断器与自适应区块足迹自动隔离并发异常、不拖累同模组健康类。NeoForge 与 Bukkit/Spigot 事件语义保持不变，并行内核默认关闭（`enabled: false`），未显式开启时行为与上游一致。
+针对模组实体、方块实体、计划刻与自定义 AI，内核提供可选的**模组/插件并行兼容层**（`mod-parallel: false` 默认关闭）：只读方法级 ASM 字节码安全分析器自动证明无静态可变状态的模组类与四通道事件监听器（`EntityTickEvent` / `PlayerTickEvent` Pre & Post）下沉至 Worker 并行执行（`L1_5_TOPOLOGY`），内置声明式规则与精细分片覆盖主流网络模组（Create、AE2、MineColonies、Mekanism、Refined Storage、FunctionalStorage，支持 `prts-config/mod-topology.yml` 热配），并配以按类生效的运行时熔断器与自适应区块足迹自动隔离并发异常、不拖累同模组健康类。NeoForge 与 Bukkit/Spigot 事件语义保持不变，并行内核默认关闭（`enabled: false`），未显式开启时行为与上游一致。
 
 ### 可选远期扩展
 - **C++20 原生加速**：对边界清晰、计算密集的原版底层热点提供可选 C++20 原生实现，按实测净收益启用，纯 JVM 路径始终保持完整自包含。
@@ -40,6 +40,7 @@
 | 2026-12 | **吞吐深优与重型整合包稳定加固** | 已完成 | 无锁原始表、世界生成与流体零分配关键路径、全速高速跑图区块加载、原版 `minecraft:` 命令别名、分组化 `prts-config/` 与 200+ 模组重型整合包稳定性加固；450 人三维度 MSPT 压至 `40.08 ms` |
 | 2026-12 | **模组/插件并行兼容层** | 已完成 | 可选 `mod-parallel` 分级并行波（`L0`–`L2`）、ASM 安全证明、单类熔断、自适应足迹，内置 Create / AE2 / MineColonies / Mekanism / RS / FunctionalStorage 规则 |
 | 2026-12 | **Paper 1.21.1 与插件兼容** | 已完成 | 官方 `paper-api:1.21.1`、纯 `paper-plugin.yml` / Mojang 映射插件加载与 CraftBukkit ABI 桥接，通过 28 款主流插件实测 |
+| 2026-12 | **统一区域 DAG 与 NeoForge 21.1.268** | 已完成 | 运行基座升级至 NeoForge `21.1.268`；落地 Entity–BE 区域 DAG 重叠调度、主线程尾窃取、Create/MineColonies 精细分片、四通道无状态事件并发、登录成就异步预加载与 `ChunkHolder` 广播并发保护 |
 | 当前阶段 | **长期稳定性验证** | 进行中 | 真实生产服长稳、整合包与插件边界问题修复，以及默认启用资格评估 |
 | 远期可选 | **C++20 原生加速与多实例逻辑服** | 可选 | 按需下沉计算热点至 C++20，并探索多实例协同冲击千人服 |
 
@@ -111,7 +112,7 @@
 
 ## 平台与分支
 
-- **仅支持 NeoForge 21.1.250**（Minecraft 1.21.1）。仓库保留了上游的 `arclight-fabric` 模块，但现阶段不做 Fabric 适配，也不支持 Forge。
+- **仅支持 NeoForge 21.1.268**（Minecraft 1.21.1）。仓库保留了上游的 `arclight-fabric` 模块，但现阶段不做 Fabric 适配，也不支持 Forge。
 - `base/new-kernel`：当前主开发分支。
 - `legacy/old-framework`：旧多线程原型存档分支。
 
@@ -132,7 +133,7 @@ java -Xms2G -Xmx6G -jar PRTS-neoforge-1.21.1-*.jar nogui
 
 - Bukkit / Spigot / Paper 插件（`plugin.yml` 或纯 `paper-plugin.yml`）放入 `plugins/`
 - NeoForge 模组放入 `mods/`
-- 配置文件位于 `prts-config/`（`fixes.yml`、`modsupport.yml`、`kernel.yml`，以及可选的自定义模组网络规则 `mod-topology.yml`）；`kernel.yml` 中的全部并行开关（`enabled`、`entity-parallel`、`chunk-parallel`、`mod-parallel`）默认均为 `false`，开启前行为与上游一致。可通过 `/prts status`、`/prts kernel` 与 `/prts reload` 实时查看线程/核心占用并热重载配置。
+- 配置文件位于 `prts-config/`（`fixes.yml`、`modsupport.yml`、`kernel.yml`，以及可选的自定义模组网络规则 `mod-topology.yml`）；`kernel.yml` 中的全部并行开关（`enabled`、`entity-parallel`、`chunk-parallel`、`mod-parallel`）默认均为 `false`，开启前行为与上游一致。可通过 `/prts status`、`/prts kernel`、`/prts kernel modcompat` 与 `/prts reload` 实时查看状态并热重载配置。
 - 运行 200+ 重型整合包时，建议使用 **分代 ZGC**（`-XX:+UseZGC -XX:+ZGenerational -XX:SoftMaxHeapSize=...`）以降低停顿并控制常驻内存占用。
 
 ## 链接与许可

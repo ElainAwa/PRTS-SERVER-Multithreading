@@ -2,7 +2,7 @@
 
 > 中文版：[README_zh.md](README_zh.md)
 
-A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.250**, running NeoForge mods and Bukkit / Spigot / Paper plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low:
+A multithreaded **Minecraft 1.21.1** server built on Arclight and **NeoForge 21.1.268**, running NeoForge mods and Bukkit / Spigot / Paper plugins side by side. PRTS migrates real server tick work domain by domain onto a multi-core parallel kernel while keeping hot-path allocations and steady-state heap footprint low:
 
 - **450 dispersed active players** (3 dimensions): **`40.08 ms`** avg / **`36.10 ms`** P50 MSPT at **`51.7%`** CPU, zero Full GC.
 - **204-mod 9.0 GB production save** (15 MineColonies + 5 Create hubs): **`29.07 ms`** avg MSPT (**`20.00 TPS`**, main thread **`29.8%`** vs `95.3%` baseline); **`35.2 ms`** (**`20.00 TPS`**) with **28 Bukkit/Spigot/Paper plugins** loaded concurrently.
@@ -17,12 +17,12 @@ Currently at `0.1.0-SNAPSHOT` — core parallel domains, mod/plugin parallelism,
 ### Parallel Kernel
 Vanilla Minecraft executes entities, AI, chunks, lighting, block entities, scheduled ticks, and networking on a single main thread, dropping TPS long before multi-core CPUs approach saturation. Rather than bolting on simplified off-thread approximations, PRTS moves real game execution and state commits onto a unified parallel kernel.
 
-Each tick, the main thread freezes due work and partitions actors deterministically by real dependencies (interactions, combat, POI targets, chunk/device islands). Disjoint work runs concurrently across a work-stealing pool while conflicting groups execute in small ordered components. World mutations converge deterministically with per-actor and per-domain fault isolation, bounded wait points, and per-domain tick budgets.
+Each tick, the main thread freezes due work and partitions actors deterministically by real dependencies (interactions, combat, POI targets, chunk/device islands). Disjoint vanilla entities, modded entities, and non-overlapping block-entity islands run concurrently through a unified region DAG with 64-bit CAS host tail-stealing, while conflicting groups execute in small ordered components. World mutations converge deterministically with per-actor and per-domain fault isolation, bounded wait points, and per-domain tick budgets.
 
 ### Deep Base Integration & Compatibility
 Wrapping a single-threaded host in coarse locks introduces contention, extra copies, and memory bloat. PRTS refactors hot host structures—entity lookups and sections, chunk visibility caches, POI storage, Brain/AI tables, lighting, and tracking grids—into lock-free snapshots and concurrent primitive structures to keep GC pauses low.
 
-Modded entities, block entities, scheduled ticks, and custom AI are governed by an opt-in **Mod & Plugin Parallel Compatibility Layer** (`mod-parallel: false` by default). A read-only method-level ASM safety analyzer automatically proves stateless local mod classes for spatial/topology parallel waves (`L1_5_TOPOLOGY`), declarative base-class rules cover major multi-block/network mods (Create, AE2, MineColonies, Mekanism, Refined Storage, FunctionalStorage, plus operator-configurable `prts-config/mod-topology.yml`), and per-class circuit breakers with adaptive chunk footprints automatically isolate unexpected concurrent faults without demoting healthy classes. NeoForge and Bukkit/Spigot event semantics remain intact, and parallel kernel features stay opt-in (`enabled: false` by default) so out-of-the-box behavior matches upstream.
+Modded entities, block entities, scheduled ticks, and custom AI are governed by an opt-in **Mod & Plugin Parallel Compatibility Layer** (`mod-parallel: false` by default). A read-only method-level ASM safety analyzer automatically proves stateless local mod classes and event listeners (`EntityTickEvent` / `PlayerTickEvent` Pre & Post) for worker-side execution (`L1_5_TOPOLOGY`), declarative rules with fine-grained sharding cover major network mods (Create, AE2, MineColonies, Mekanism, Refined Storage, FunctionalStorage, plus operator-configurable `prts-config/mod-topology.yml`), and per-class circuit breakers with adaptive chunk footprints isolate unexpected concurrent faults without demoting healthy classes. NeoForge and Bukkit/Spigot event semantics remain intact, and parallel kernel features stay opt-in (`enabled: false` by default) so out-of-the-box behavior matches upstream.
 
 ### Optional Long-Term Extensions
 - **C++20 Native Acceleration**: Optional native offload for well-bounded, compute-heavy vanilla hot paths where benchmarks show clear net gain, keeping the pure-JVM path self-contained.
@@ -40,6 +40,7 @@ Modded entities, block entities, scheduled ticks, and custom AI are governed by 
 | 2026-12 | **Throughput Tuning & Heavy-Modpack Hardening** | Done | Lock-free primitive caches, zero-alloc worldgen/fluid hot paths, full-speed high-speed flight chunk loading, `minecraft:` command aliases, grouped `prts-config/`, and 200+ modpack stability hardening; 450-player 3-dim MSPT down to `40.08 ms` |
 | 2026-12 | **Mod & Plugin Parallel Compatibility Layer** | Done | Opt-in `mod-parallel` tiered wave runtime (`L0`–`L2`), ASM safety prover, per-class circuit breakers, adaptive footprints, and built-in rules for Create, AE2, MineColonies, Mekanism, RS, and FunctionalStorage |
 | 2026-12 | **Paper 1.21.1 & Plugin Compatibility** | Done | Official `paper-api:1.21.1`, pure `paper-plugin.yml` / Mojang-mapped plugin loading, CraftBukkit ABI bridges, verified across 28 mainstream plugins |
+| 2026-12 | **Unified Region DAG & NeoForge 21.1.268** | Done | Upgraded runtime target to NeoForge `21.1.268`; added Entity–BE region DAG overlap, host tail-stealing, Create/MineColonies fine-grained sharding, 4-channel stateless event partitioning, async login advancement preload, and concurrent `ChunkHolder` broadcast protection |
 | Current | **Long-Term Stability Verification** | In Progress | Production server soaks, real-world modpack/plugin edge-case fixes, and default-on qualification |
 | Optional | **C++20 Native Acceleration & Multi-Instance Logical Server** | Optional | Optional native hot-path offload and multi-instance scaling toward 1,000+ players |
 
@@ -111,7 +112,7 @@ The 8,000 and dispersed runs used `-Xms8G -Xmx14G`, stayed at `8G` committed hea
 
 ## Platform & Branches
 
-- **NeoForge 21.1.250 only** (Minecraft 1.21.1). `arclight-fabric` stays in the tree from upstream but is not targeted; Forge is not supported.
+- **NeoForge 21.1.268 only** (Minecraft 1.21.1). `arclight-fabric` stays in the tree from upstream but is not targeted; Forge is not supported.
 - `base/new-kernel`: active development branch.
 - `legacy/old-framework`: archived legacy multithreading prototype.
 
@@ -132,7 +133,7 @@ java -Xms2G -Xmx6G -jar PRTS-neoforge-1.21.1-*.jar nogui
 
 - Put Bukkit / Spigot / Paper plugins (`plugin.yml` or pure `paper-plugin.yml`) in `plugins/`
 - Put NeoForge mods in `mods/`
-- Configuration files live in `prts-config/` (`fixes.yml`, `modsupport.yml`, `kernel.yml`, and optional `mod-topology.yml` for custom mod network rules); all parallel switches in `kernel.yml` (`enabled`, `entity-parallel`, `chunk-parallel`, `mod-parallel`) default to `false` until opted in. Use `/prts status`, `/prts kernel`, and `/prts reload` for live thread/core monitoring and config reload.
+- Configuration files live in `prts-config/` (`fixes.yml`, `modsupport.yml`, `kernel.yml`, and optional `mod-topology.yml` for custom mod network rules); all parallel switches in `kernel.yml` (`enabled`, `entity-parallel`, `chunk-parallel`, `mod-parallel`) default to `false` until opted in. Use `/prts status`, `/prts kernel`, `/prts kernel modcompat`, and `/prts reload` for live monitoring and config reload.
 - For heavy modpacks (200+ mods), **Generational ZGC** (`-XX:+UseZGC -XX:+ZGenerational -XX:SoftMaxHeapSize=...`) is recommended to keep pause times low and steady RSS compact.
 
 ## Links & License
