@@ -151,6 +151,17 @@ public abstract class PaperCraftServerMixin {
     private void paper$commandsLifecycle(PluginLoadOrder order, CallbackInfo ci) {
         if (order == PluginLoadOrder.POSTWORLD) {
             io.izzel.arclight.common.prts.papersupport.PaperPluginLifecycleManager.fireCommands();
+            org.bukkit.plugin.Plugin[] plugins = org.bukkit.Bukkit.getPluginManager() != null
+                ? org.bukkit.Bukkit.getPluginManager().getPlugins() : new org.bukkit.plugin.Plugin[0];
+            int paperCount = 0;
+            for (org.bukkit.plugin.Plugin plugin : plugins) {
+                if (plugin != null && io.izzel.arclight.common.prts.papersupport.PaperPluginLoaderRuntime
+                        .isPaperPlugin(plugin.getName())) {
+                    paperCount++;
+                }
+            }
+            io.izzel.arclight.common.prts.support.PrtsStartupLog.logPluginBridge(
+                plugins.length, paperCount, Math.max(0, plugins.length - paperCount));
         }
     }
 

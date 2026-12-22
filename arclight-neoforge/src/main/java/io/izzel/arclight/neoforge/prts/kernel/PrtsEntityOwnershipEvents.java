@@ -256,8 +256,10 @@ public final class PrtsEntityOwnershipEvents {
             org.apache.logging.log4j.LogManager.getLogger("PRTS").warn(
                 "owner batch bodies are still running while the server stops");
         }
-        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-            .stopSummary();
+        if (KernelSettings.diagnosticsLogging() || Boolean.getBoolean("arclight.prts.perTickDiag")) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .stopSummary();
+        }
         if (Boolean.getBoolean("arclight.prts.perTickDiag")) {
             io.izzel.arclight.common.prts.kernel.KernelModule module =
                 io.izzel.arclight.common.prts.kernel.KernelModule.instance();

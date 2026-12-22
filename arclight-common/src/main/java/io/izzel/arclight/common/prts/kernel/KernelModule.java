@@ -3918,7 +3918,9 @@ public final class KernelModule {
         }
         unloadStopEntry = stopEntry;
         keepUnloadRow(row);
-        System.out.println("[PRTS] unload delivery run=" + CloseSealWriter.forRun().runId() + " " + row.row());
+        if (KernelSettings.diagnosticsLogging() || CloseSealWriter.isDiagnosticDirConfigured()) {
+            System.out.println("[PRTS] unload delivery run=" + CloseSealWriter.forRun().runId() + " " + row.row());
+        }
         return row;
     }
 

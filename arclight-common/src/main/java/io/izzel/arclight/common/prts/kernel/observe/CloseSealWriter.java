@@ -142,6 +142,12 @@ public final class CloseSealWriter {
         }
     }
 
+    /** Whether an explicit diagnostic directory was configured via {@code -Dprts.diag.dir}. */
+    public static boolean isDiagnosticDirConfigured() {
+        String value = System.getProperty(DIAG_DIR_PROPERTY);
+        return value != null && !value.trim().isEmpty();
+    }
+
     /** The writer of this process, reused by every entry so one run holds exactly one entry record. */
     public static CloseSealWriter forRun() {
         if (RUNS.size() >= MAX_RUNS_KEPT) {

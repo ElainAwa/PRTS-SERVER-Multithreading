@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
@@ -38,7 +40,8 @@ public abstract class PrtsOwnerEntityPushMixin {
             return;
         }
         Entity self = (Entity) (Object) this;
-        if (ModWaveScope.active() && OwnerHostEventDispatch.active() && self.level() instanceof ServerLevel) {
+        if ((ModWaveScope.active() || TickParallelRuntime.active() || BlockEntityParallelRuntime.active())
+                && OwnerHostEventDispatch.active() && self.level() instanceof ServerLevel) {
             OwnerHostEventDispatch.callOnHost(() -> {
                 if (!self.isRemoved()) {
                     this.setRemoved(reason);

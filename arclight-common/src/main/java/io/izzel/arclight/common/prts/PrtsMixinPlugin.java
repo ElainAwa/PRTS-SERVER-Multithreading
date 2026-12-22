@@ -51,12 +51,14 @@ public class PrtsMixinPlugin implements IMixinConfigPlugin {
 
     private static final Set<String> KERNEL_MOD_PARALLEL_MIXINS = Set.of(
         "io.izzel.arclight.common.prts.modsupport.create.PrtsCreateTorquePropagatorMixin",
+        "io.izzel.arclight.common.prts.modsupport.create.PrtsCreateRnsClaimerHolderMixin",
+        "io.izzel.arclight.common.prts.modsupport.create.PrtsCreateRnsPlusMixedClaimsMixin",
+        "io.izzel.arclight.common.prts.modsupport.create.PrtsCreateRnsPlusSpawnerMiningMixin",
         "io.izzel.arclight.common.prts.modsupport.minecolonies.PrtsMineColoniesColonyTickMixin");
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        // Mod-parallel kernel hooks stay gated by core fixes rather than modsupport so disabling
-        // optional mod patches cannot silently disable Create/MineColonies concurrency guards.
+        // Gate mod-parallel concurrency guards by core fixes so disabling optional modsupport cannot turn them off.
         String gateCategory = KERNEL_MOD_PARALLEL_MIXINS.contains(mixinClassName)
             ? PrtsSwitches.FIXES : this.category;
         boolean apply = PrtsSwitches.enabled(gateCategory)

@@ -6,7 +6,11 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyLease;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import io.izzel.arclight.common.prts.support.PrtsWaitSites;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -39,8 +43,10 @@ public abstract class PrtsEntityWaitSiteMixin {
             return;
         }
         Entity self = (Entity) (Object) this;
-        if (io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active()) {
-            if (!io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.active()) {
+        if (ModWaveScope.active()
+                || TickParallelRuntime.active()
+                || BlockEntityParallelRuntime.active()) {
+            if (!OwnerHostEventDispatch.active()) {
                 original.call(x, y, z);
                 return;
             }
@@ -52,7 +58,7 @@ public abstract class PrtsEntityWaitSiteMixin {
                 original.call(x, y, z);
                 return;
             }
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
+            OwnerHostEventDispatch.callOnHost(() -> {
                 original.call(x, y, z);
                 return null;
             });

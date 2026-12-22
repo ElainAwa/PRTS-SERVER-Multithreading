@@ -34,6 +34,10 @@ public class ArclightMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (mixinClassName.contains(".compat.railways.")
+                && ArclightCommon.api() != null && !ArclightCommon.api().isModLoaded("create")) {
+            return false;
+        }
         return ShouldApplyProcessor.shouldApply(mixinClassName);
     }
 

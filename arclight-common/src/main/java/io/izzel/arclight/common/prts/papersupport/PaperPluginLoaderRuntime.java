@@ -31,8 +31,14 @@ import java.util.logging.Logger;
 public final class PaperPluginLoaderRuntime {
 
     private static final Logger LOGGER = Logger.getLogger("PaperPluginLoader");
+    private static final java.util.Set<String> PAPER_PLUGINS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private PaperPluginLoaderRuntime() {
+    }
+
+    /** @return whether the named plugin was loaded from an archive carrying {@code paper-plugin.yml} */
+    public static boolean isPaperPlugin(String pluginName) {
+        return pluginName != null && PAPER_PLUGINS.contains(pluginName);
     }
 
     /**
@@ -54,6 +60,9 @@ public final class PaperPluginLoaderRuntime {
             metadata = PaperPluginJars.readPaperMetadata(jarFile.toPath());
         } catch (Exception ex) {
             throw new InvalidPluginException("Failed reading paper-plugin.yml from " + jarFile.getName(), ex);
+        }
+        if (metadata != null) {
+            PAPER_PLUGINS.add(description.getName());
         }
         if (metadata == null || metadata.loaderClass() == null) {
             return baseLibraryLoader;

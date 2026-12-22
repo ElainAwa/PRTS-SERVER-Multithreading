@@ -5,18 +5,28 @@ import io.izzel.arclight.common.prts.kernel.KernelModule;
 import io.izzel.arclight.common.prts.kernel.WorldLifecycleWiring;
 import io.izzel.arclight.common.prts.config.PrtsConfigManager;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.config.OwnerScale;
+import io.izzel.arclight.common.prts.kernel.dispatch.DispatchPass;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.tick.GameEventFastTrack;
 import io.izzel.arclight.common.prts.kernel.observe.BukkitEventOrderObserver;
 import io.izzel.arclight.common.prts.kernel.observe.CloseSealWriter;
 import io.izzel.arclight.common.prts.kernel.wiring.KernelWiring;
+import io.izzel.arclight.common.prts.papersupport.PaperPluginLoaderRuntime;
 import io.izzel.arclight.common.prts.support.PrtsLoadWatcher;
+import io.izzel.arclight.common.prts.support.PrtsSeams;
+import io.izzel.arclight.common.prts.support.PrtsStartupLog;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.level.LevelEvent;
+import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
+import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import org.bukkit.Bukkit;
+import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,12 +40,52 @@ public final class PrtsKernelEvents {
     private static final PrtsKernelEvents INSTANCE = new PrtsKernelEvents();
     private static final ResourceTickListener RESOURCE_TICK_LISTENER = new ResourceTickListener();
 
-    /** Always-on low-overhead tick hook feeding the 2-second CPU and thread sampler for /prts status. */
+    /** Always-on low-overhead hook feeding the CPU sampler and emitting structured startup stages. */
     public static final class ResourceTickListener {
 
         @SubscribeEvent
         public void onTickPost(ServerTickEvent.Post event) {
             io.izzel.arclight.common.prts.kernel.observe.RuntimeResourceMonitor.onServerTick();
+        }
+
+        @SubscribeEvent
+        public void onServerAboutToStart(ServerAboutToStartEvent event) {
+            ModTopologyRuleRegistry.StartupSummary summary = ModTopologyRuleRegistry.startupSummary();
+            PrtsStartupLog.logModCompat(new PrtsStartupLog.ModCompatStage(
+                summary.builtInRules(), summary.customRules(), summary.customYamlLoaded(),
+                summary.pinnedL0Mods(), PrtsStartupLog.matchedKernelGuards(),
+                PrtsStartupLog.matchedModPatches()));
+        }
+
+        @SubscribeEvent
+        public void onServerStarted(ServerStartedEvent event) {
+            int totalPlugins = 0;
+            int paperPlugins = 0;
+            try {
+                if (Bukkit.getPluginManager() != null) {
+                    Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
+                    totalPlugins = plugins.length;
+                    for (Plugin plugin : plugins) {
+                        if (plugin != null && PaperPluginLoaderRuntime.isPaperPlugin(plugin.getName())) {
+                            paperPlugins++;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            PrtsStartupLog.logPluginBridge(totalPlugins, paperPlugins, Math.max(0, totalPlugins - paperPlugins));
+            List<String> worlds = new ArrayList<>();
+            for (ServerLevel level : event.getServer().getAllLevels()) {
+                String id = level.dimension().location().toString();
+                worlds.add(id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id);
+            }
+            int cores = Runtime.getRuntime().availableProcessors();
+            int effectiveWorkers = DispatchPass.DispatchSettings.workerCount(KernelSettings.workerCountDeclared(), cores);
+            boolean kernelOn = KernelSettings.enabled();
+            boolean anyParallel = kernelOn
+                && (KernelSettings.entityParallel() || KernelSettings.chunkParallel() || KernelSettings.modParallel());
+            PrtsStartupLog.logReady(new PrtsStartupLog.ReadyStage(kernelOn, anyParallel,
+                KernelModule.instance().activeWorkers(), effectiveWorkers, worlds));
         }
     }
     private static boolean reloadHookInstalled;
@@ -59,6 +109,24 @@ public final class PrtsKernelEvents {
             reloadHookInstalled = true;
         }
         syncSubscription();
+        logKernelWiringStage();
+    }
+
+    private static void logKernelWiringStage() {
+        List<PrtsSeams.SeamState> seamStates = PrtsSeams.states(KernelSettings::categoryEnabled);
+        List<String> unreachable = new ArrayList<>();
+        for (PrtsSeams.SeamState seam : seamStates) {
+            if (!seam.reachable()) {
+                unreachable.add(seam.seam().seamId());
+            }
+        }
+        int cores = Runtime.getRuntime().availableProcessors();
+        int declared = KernelSettings.workerCountDeclared();
+        int effective = DispatchPass.DispatchSettings.workerCount(declared, cores);
+        PrtsStartupLog.logKernelWired(new PrtsStartupLog.KernelStage(
+            KernelSettings.enabled(), KernelSettings.entityParallel(), KernelSettings.chunkParallel(),
+            KernelSettings.modParallel(), declared, effective, OwnerScale.workerCountMax(), cores,
+            seamStates.size() - unreachable.size(), seamStates.size(), unreachable));
     }
 
     private static void installVanillaGameEventProbe() {
@@ -251,18 +319,30 @@ public final class PrtsKernelEvents {
         for (ServerLevel level : event.getServer().getAllLevels()) {
             worlds.add(level.dimension().location().toString());
         }
-        CloseSealWriter seal = CloseSealWriter.forRun();
-        seal.entry(worlds, module);
+        boolean writeSeal = KernelSettings.diagnosticsLogging() || CloseSealWriter.isDiagnosticDirConfigured();
+        CloseSealWriter seal = writeSeal ? CloseSealWriter.forRun() : null;
+        if (seal != null) {
+            seal.entry(worlds, module);
+        }
         try {
-            seal.flushing();
+            if (seal != null) {
+                seal.flushing();
+            }
             WorldLifecycleWiring.onServerStopping(worlds);
-            seal.closed(module.closeCommitChain());
+            KernelModule.CommitClose close = module.closeCommitChain();
+            if (seal != null) {
+                seal.closed(close);
+            }
         } catch (RuntimeException error) {
-            seal.errored(error);
+            if (seal != null) {
+                seal.errored(error);
+            }
             throw error;
         } finally {
             try {
-                seal.terminal(worlds, module);
+                if (seal != null) {
+                    seal.terminal(worlds, module);
+                }
             } finally {
                 // The domains close after the world flush and the terminal snapshot: a pending pass
                 // is aborted, the arena is released and the owner settlement is written once.

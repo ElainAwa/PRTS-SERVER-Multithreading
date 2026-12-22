@@ -80,6 +80,14 @@ public final class ModTopologyRuleRegistry {
     private static final AtomicLong IDENTITY_SEQ = new AtomicLong(1L);
     private static final java.util.WeakHashMap<Object, Long> OBJECT_IDS = new java.util.WeakHashMap<>();
     private static final AtomicInteger VERSION = new AtomicInteger(1);
+    private static volatile int builtInRuleCount;
+    private static volatile int customRuleCount;
+    private static volatile int customPinnedL0Count;
+    private static volatile boolean customYamlLoaded;
+
+    /** Read-only startup summary of built-in and operator-supplied topology rules. */
+    public record StartupSummary(int builtInRules, int customRules, boolean customYamlLoaded, int pinnedL0Mods) {
+    }
 
     private static final class CachedEntry {
         final int version;
@@ -102,18 +110,31 @@ public final class ModTopologyRuleRegistry {
 
     static {
         registerBuiltInRules();
+        builtInRuleCount = RULES.size();
         reloadFromYaml(DEFAULT_TOPOLOGY_YAML);
         KernelModule.registerPolicyRefreshHook(() -> reloadFromYaml(DEFAULT_TOPOLOGY_YAML));
+    }
+
+    /** Returns a startup-safe summary of built-in and custom topology rules. */
+    public static StartupSummary startupSummary() {
+        return new StartupSummary(builtInRuleCount, customRuleCount, customYamlLoaded, customPinnedL0Count);
     }
 
     /** Loads optional operator-supplied topology rules, safe shared libraries, spatial-auto prefixes,
      * and hard L0 pins from {@code yamlPath} when present; never creates or modifies files. */
     public static void reloadFromYaml(Path yamlPath) {
         if (yamlPath == null || !Files.isRegularFile(yamlPath)) {
+            if (DEFAULT_TOPOLOGY_YAML.equals(yamlPath)) {
+                customYamlLoaded = false;
+                customRuleCount = 0;
+                customPinnedL0Count = 0;
+            }
             return;
         }
         try {
             YamlConfiguration yaml = YamlConfiguration.loadConfiguration(yamlPath.toFile());
+            int loadedRules = 0;
+            int loadedPins = 0;
             for (String lib : yaml.getStringList("safe-shared-libraries")) {
                 ModIdentityResolver.addSafeLibrary(lib);
             }
@@ -122,6 +143,7 @@ public final class ModTopologyRuleRegistry {
             }
             for (String pinned : yaml.getStringList("l0-pinned-mods")) {
                 ModCircuitBreaker.pinToMainThread(pinned);
+                loadedPins++;
             }
             for (String plugin : yaml.getStringList("admitted-plugins")) {
                 ModEventAndPluginRouter.admitPlugin(plugin);
@@ -143,7 +165,13 @@ public final class ModTopologyRuleRegistry {
                     ModDomain.Tier tier = parseTier(rs.getString("tier", "L1_5_TOPOLOGY"));
                     registerRule(new Rule(ruleId, baseClass, pkgPrefix,
                         chainList.toArray(new String[0]), keyPrefix, radius, crossDim, fixedKey, tier));
+                    loadedRules++;
                 }
+            }
+            if (DEFAULT_TOPOLOGY_YAML.equals(yamlPath)) {
+                customYamlLoaded = true;
+                customRuleCount = loadedRules;
+                customPinnedL0Count = loadedPins;
             }
         } catch (Throwable ignored) {
         }

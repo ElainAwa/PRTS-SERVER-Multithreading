@@ -113,6 +113,11 @@ public final class PrtsSeams {
         }
     }
 
+    /** @return whether the mixin plugin decided to apply the named mixin class */
+    public static boolean decidedToApply(String mixinClass) {
+        return mixinClass != null && Boolean.TRUE.equals(DECISIONS.get(mixinClass));
+    }
+
     /** @return one state per declared seam, in declaration order */
     public static List<SeamState> states(Predicate<String> categoryEnabled) {
         List<SeamState> states = new ArrayList<>(KERNEL_SEAMS.size());
