@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.support;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -32,6 +33,13 @@ public final class PrtsMineColoniesFarmSupport {
         }
     };
 
+    private static final ClassValue<Method> EXTENSION_POSITION = new ClassValue<>() {
+        @Override
+        protected Method computeValue(Class<?> type) {
+            return findNoArg(type, "getPosition");
+        }
+    };
+
     private PrtsMineColoniesFarmSupport() {
     }
 
@@ -59,6 +67,23 @@ public final class PrtsMineColoniesFarmSupport {
         try {
             Object world = getWorld.invoke(colony);
             return world instanceof Level level ? level : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Reads {@code IBuildingExtension.getPosition()} from an optional MineColonies extension. */
+    public static BlockPos extensionPosition(Object extension) {
+        if (extension == null) {
+            return null;
+        }
+        Method getPosition = EXTENSION_POSITION.get(extension.getClass());
+        if (getPosition == null) {
+            return null;
+        }
+        try {
+            Object pos = getPosition.invoke(extension);
+            return pos instanceof BlockPos blockPos ? blockPos : null;
         } catch (Throwable ignored) {
             return null;
         }
