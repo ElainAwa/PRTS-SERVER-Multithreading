@@ -1094,45 +1094,45 @@ public final class RegionEntityBatchRuntime {
             }
         };
 
-        int submitted = 0;
-        for (int w = 0; w < submitCount; w++) {
-            WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> workerBody.run(), NO_CANCEL);
-            if (h != null) {
-                submitted++;
-            }
-        }
-        if (!onHostThread) {
-            workerBody.run();
-        } else if (submitted == 0) {
-            for (int i = 0; i < count; i++) {
-                Entity e = entities[i];
-                if (!e.isRemoved()) {
-                    if (inactiveTickFlags != null && inactiveTickFlags[i]) {
-                        e.tickCount++;
-                        if (((EntityBridge) e).bridge$forge$canUpdate()) {
-                            ((io.izzel.arclight.common.bridge.optimization.EntityBridge_ActivationRange) e)
-                                .bridge$inactiveTick();
-                        }
-                    } else {
-                        if (!preAlreadyRan) {
-                            if (resetNoAction != null && resetNoAction[i] && e instanceof Mob mob) {
-                                mob.setNoActionTime(0);
-                            }
-                            e.setOldPosAndRot();
-                            e.tickCount++;
-                        }
-                        e.tick();
-                    }
-                }
-            }
-            return;
-        }
-
-        MinecraftServer server = level.getServer();
-        Thread waiter = Thread.currentThread();
-        waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
         OwnerReadDemand.enterWaveDeferral();
         try {
+            int submitted = 0;
+            for (int w = 0; w < submitCount; w++) {
+                WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> workerBody.run(), NO_CANCEL);
+                if (h != null) {
+                    submitted++;
+                }
+            }
+            if (!onHostThread) {
+                workerBody.run();
+            } else if (submitted == 0) {
+                for (int i = 0; i < count; i++) {
+                    Entity e = entities[i];
+                    if (!e.isRemoved()) {
+                        if (inactiveTickFlags != null && inactiveTickFlags[i]) {
+                            e.tickCount++;
+                            if (((EntityBridge) e).bridge$forge$canUpdate()) {
+                                ((io.izzel.arclight.common.bridge.optimization.EntityBridge_ActivationRange) e)
+                                    .bridge$inactiveTick();
+                            }
+                        } else {
+                            if (!preAlreadyRan) {
+                                if (resetNoAction != null && resetNoAction[i] && e instanceof Mob mob) {
+                                    mob.setNoActionTime(0);
+                                }
+                                e.setOldPosAndRot();
+                                e.tickCount++;
+                            }
+                            e.tick();
+                        }
+                    }
+                }
+                return;
+            }
+
+            MinecraftServer server = level.getServer();
+            Thread waiter = Thread.currentThread();
+            waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
             int spins = 0;
             long parkNanos = 50_000L;
             while (!waveDone.isDone()) {

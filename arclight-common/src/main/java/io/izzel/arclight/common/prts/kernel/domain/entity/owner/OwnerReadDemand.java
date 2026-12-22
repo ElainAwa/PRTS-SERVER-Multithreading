@@ -74,6 +74,11 @@ public final class OwnerReadDemand {
         }
     }
 
+    /** Whether any parallel wave or multi-world barrier currently defers host-side callbacks. */
+    public static boolean isWaveDeferralActive() {
+        return ACTIVE_WAVE_DEFERRALS.get() > 0 || MULTI_WORLD_BARRIER_ACTIVE;
+    }
+
     /** Marks entry into a parallel wave whose workers may hold mod locks while awaiting host chunk loads. */
     public static void enterWaveDeferral() {
         ACTIVE_WAVE_DEFERRALS.incrementAndGet();

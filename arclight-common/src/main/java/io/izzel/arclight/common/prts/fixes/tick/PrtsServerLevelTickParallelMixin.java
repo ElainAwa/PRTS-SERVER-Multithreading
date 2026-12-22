@@ -3,8 +3,11 @@ package io.izzel.arclight.common.prts.fixes.tick;
 
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.kernel.domain.tick.NaturalSpawnerParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
@@ -133,6 +136,30 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             ServerLevel self = (ServerLevel) (Object) this;
             BlockPos immutable = pos.immutable();
             modScope.deferPostAction(() -> self.sendBlockUpdated(immutable, oldState, newState, flags));
+            ci.cancel();
+            return;
+        }
+        if (OwnerBodyMarker.active()) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            BlockPos immutable = pos.immutable();
+            if (OwnerReadDemand.deferChunkLifecycleIfInWave(
+                () -> self.sendBlockUpdated(immutable, oldState, newState, flags))) {
+                ci.cancel();
+            }
+            return;
+        }
+        if (OwnerReadDemand.isWaveDeferralActive()) {
+            ServerLevel self = (ServerLevel) (Object) this;
+            this.getChunkSource().blockChanged(pos);
+            this.pathTypesByPosCache.invalidate(pos);
+            VoxelShape oldShape = oldState.getCollisionShape(self, pos);
+            VoxelShape newShape = newState.getCollisionShape(self, pos);
+            if (Shapes.joinIsNotEmpty(oldShape, newShape, BooleanOp.NOT_SAME)) {
+                BlockPos immutable = pos.immutable();
+                if (!OwnerReadDemand.deferChunkLifecycleIfInWave(() -> this.prts$recomputeNavigations(immutable))) {
+                    this.prts$recomputeNavigations(immutable);
+                }
+            }
             ci.cancel();
         }
     }
@@ -389,7 +416,12 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
     @Override
     public void prts$recomputeNavigations(BlockPos pos) {
         List<PathNavigation> toRecompute = new ObjectArrayList<>();
-        for (Mob mob : this.navigatingMobs) {
+        Iterable<Mob> candidates = this.navigatingMobs;
+        if (this.navigatingMobs.size() > 128
+            && (Object) this.getChunkSource().chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
+            candidates = bridge.prts$trackerGrid().collectNearMobsAt(pos.getX(), pos.getZ(), 128);
+        }
+        for (Mob mob : candidates) {
             PathNavigation nav = mob.getNavigation();
             if (nav.shouldRecomputePath(pos)) {
                 toRecompute.add(nav);
