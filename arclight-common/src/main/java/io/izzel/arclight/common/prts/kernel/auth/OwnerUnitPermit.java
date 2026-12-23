@@ -25,7 +25,7 @@ public final class OwnerUnitPermit {
         Capability.ENTITY_STATE, Capability.CHUNK_DEMAND, Capability.EVENT_HOST);
 
     private record Unit(String worldId, EnumSet<Capability> capabilities, boolean authorized,
-                        String leasedDomain) {
+                        String leasedDomain, Unit parent) {
     }
 
     private static final class Slot {
@@ -52,21 +52,26 @@ public final class OwnerUnitPermit {
     }
 
     /** Binds the calling thread as one owner unit without any right: nothing passes until a real
-     * lease receipt is bound by {@link #bindLease(String)}. */
+     * lease receipt is bound by {@link #bindLease(String)}. Nested scopes push onto the prior
+     * frame so inner wave exits never erase an outer multi-world lease. */
     public static void enter(String worldId) {
-        Unit unit = new Unit(worldId, DEFAULT_CAPABILITIES, false, "");
         if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
-            wt.ownerUnitPermit = unit;
+            Unit prior = (Unit) wt.ownerUnitPermit;
+            wt.ownerUnitPermit = new Unit(worldId, DEFAULT_CAPABILITIES, false, "", prior);
         } else {
-            CURRENT.get().unit = unit;
+            Slot slot = CURRENT.get();
+            slot.unit = new Unit(worldId, DEFAULT_CAPABILITIES, false, "", slot.unit);
         }
     }
 
     public static void exit() {
         if (Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread wt) {
-            wt.ownerUnitPermit = null;
+            Unit current = (Unit) wt.ownerUnitPermit;
+            wt.ownerUnitPermit = current != null ? current.parent() : null;
         } else {
-            CURRENT.get().unit = null;
+            Slot slot = CURRENT.get();
+            Unit current = slot.unit;
+            slot.unit = current != null ? current.parent() : null;
         }
     }
 
@@ -81,7 +86,7 @@ public final class OwnerUnitPermit {
             Unit unit = (Unit) wt.ownerUnitPermit;
             if (unit != null) {
                 wt.ownerUnitPermit = new Unit(unit.worldId(), unit.capabilities(), true,
-                    domainId == null ? "" : domainId);
+                    domainId == null ? "" : domainId, unit.parent());
             }
             return;
         }
@@ -89,7 +94,7 @@ public final class OwnerUnitPermit {
         Unit unit = slot.unit;
         if (unit != null) {
             slot.unit = new Unit(unit.worldId(), unit.capabilities(), true,
-                domainId == null ? "" : domainId);
+                domainId == null ? "" : domainId, unit.parent());
         }
     }
 

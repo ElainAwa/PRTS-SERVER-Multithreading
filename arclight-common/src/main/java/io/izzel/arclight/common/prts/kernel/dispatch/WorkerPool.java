@@ -43,6 +43,7 @@ public final class WorkerPool {
     public static final class PrtsWorkerThread extends Thread
             implements io.izzel.arclight.common.prts.support.PrtsChunkDemand.WorkerChunkCache {
         public boolean ownerBodyActive;
+        public int ownerBodyDepth;
         public boolean chunkDemandActive;
         public boolean playerRegionWorker;
         public Object ownerRandomContext;
