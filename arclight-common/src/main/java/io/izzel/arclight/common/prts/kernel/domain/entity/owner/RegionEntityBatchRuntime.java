@@ -135,6 +135,10 @@ public final class RegionEntityBatchRuntime {
         }
     }
 
+    record SeparatedEntityWaves(ModTopologyWaveRuntime.PreparedWave boundedWave,
+                                ModTopologyWaveRuntime.PreparedWave laneWave) {
+    }
+
     /** Captures a mod-entity wave overlapped with the primary vanilla entity wave to remove the
      * inter-wave barrier between vanilla and modded entities. */
     private static final class UnifiedModLaunch {
@@ -145,6 +149,7 @@ public final class RegionEntityBatchRuntime {
         final AtomicBoolean modAnyFx;
         final AtomicBoolean modAnyPortal;
         final ModTopologyWaveRuntime.PreparedWave preparedModWave;
+        final ModTopologyWaveRuntime.PreparedWave preparedLaneWave;
         final List<Entity> remainingHostSerial;
         ModTopologyWaveRuntime.ActiveWave activeWave;
 
@@ -152,6 +157,7 @@ public final class RegionEntityBatchRuntime {
                          boolean[] modWorkerPostRan, boolean[] modWorkerPreCanceled,
                          AtomicBoolean modAnyFx, AtomicBoolean modAnyPortal,
                          ModTopologyWaveRuntime.PreparedWave preparedModWave,
+                         ModTopologyWaveRuntime.PreparedWave preparedLaneWave,
                          List<Entity> remainingHostSerial) {
             this.modEntities = modEntities;
             this.modSideEffects = modSideEffects;
@@ -160,6 +166,7 @@ public final class RegionEntityBatchRuntime {
             this.modAnyFx = modAnyFx;
             this.modAnyPortal = modAnyPortal;
             this.preparedModWave = preparedModWave;
+            this.preparedLaneWave = preparedLaneWave;
             this.remainingHostSerial = remainingHostSerial;
         }
     }
@@ -578,9 +585,13 @@ public final class RegionEntityBatchRuntime {
                     }
                     if (modActive != null) {
                         modActive.awaitAndFinishOnHost();
-                    } else {
+                    } else if (unifiedModLaunch.preparedModWave != null) {
                         ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
                             unifiedModLaunch.preparedModWave);
+                    }
+                    if (unifiedModLaunch.preparedLaneWave != null) {
+                        ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
+                            unifiedModLaunch.preparedLaneWave);
                     }
                     if (disjointVanillaCount < pOut) {
                         executeParallelWave(level, parallelArr, resetNoAction, inactiveTickFlags,
@@ -943,8 +954,9 @@ public final class RegionEntityBatchRuntime {
             if (wave.soloPre) {
                 ServerThreadOwnerPhase.recordRegionBatchPreCount(mCount);
             }
-            ModTopologyWaveRuntime.PreparedWave preparedModWave =
-                ModTopologyWaveRuntime.prepareWave(worldId, units);
+            SeparatedEntityWaves separated = prepareSeparatedEntityWaves(worldId, units);
+            ModTopologyWaveRuntime.PreparedWave preparedModWave = separated.boundedWave();
+            ModTopologyWaveRuntime.PreparedWave preparedLaneWave = separated.laneWave();
             Runnable hostOverlapWork = null;
             List<Entity> postWaveHostSerial = hostSerial;
             if (preparedModWave != null && hostSerial != null && !hostSerial.isEmpty()) {
@@ -989,6 +1001,9 @@ public final class RegionEntityBatchRuntime {
                 ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY, preparedModWave, hostOverlapWork);
             } else if (hostOverlapWork != null) {
                 hostOverlapWork.run();
+            }
+            if (preparedLaneWave != null) {
+                ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY, preparedLaneWave);
             }
             hostSerial = postWaveHostSerial;
             BATCH_ENTITIES_PARALLEL.addAndGet(mCount);
@@ -1351,13 +1366,60 @@ public final class RegionEntityBatchRuntime {
         if (soloPre || !hostPreNeeded) {
             ServerThreadOwnerPhase.recordRegionBatchPreCount(mCount);
         }
-        ModTopologyWaveRuntime.PreparedWave preparedModWave =
-            ModTopologyWaveRuntime.prepareWave(worldId, units);
+        SeparatedEntityWaves separated = prepareSeparatedEntityWaves(worldId, units);
+        ModTopologyWaveRuntime.PreparedWave preparedModWave = separated.boundedWave();
+        ModTopologyWaveRuntime.PreparedWave preparedLaneWave = separated.laneWave();
         if (preparedModWave == null || preparedModWave.islandCount() == 0) {
-            return null;
+            if (preparedLaneWave == null || preparedLaneWave.islandCount() == 0) {
+                return null;
+            }
+            preparedModWave = preparedLaneWave;
+            preparedLaneWave = null;
         }
         return new UnifiedModLaunch(modEntities, modSideEffects, modWorkerPostRan, modWorkerPreCanceled,
-            modAnyFx, modAnyPortal, preparedModWave, hostSerial);
+            modAnyFx, modAnyPortal, preparedModWave, preparedLaneWave, hostSerial);
+    }
+
+    /** Separates L1_5/L2 bounded entity units from L1_LANE units before union-find partitioning so
+     * world-spanning L1_LANE classes cannot bridge distant bounded entity islands into one giant island. */
+    static SeparatedEntityWaves prepareSeparatedEntityWaves(String worldId,
+                                                            List<ModTopologyWaveRuntime.WorkUnit> units) {
+        if (units == null || units.isEmpty()) {
+            return new SeparatedEntityWaves(null, null);
+        }
+        boolean hasBounded = false;
+        boolean hasLane = false;
+        for (int i = 0, n = units.size(); i < n; i++) {
+            ModDomain.Tier t = units.get(i).tier();
+            if (t == ModDomain.Tier.L1_LANE) {
+                hasLane = true;
+            } else if (t == ModDomain.Tier.L1_5_TOPOLOGY || t == ModDomain.Tier.L2_REGION) {
+                hasBounded = true;
+            }
+            if (hasBounded && hasLane) {
+                break;
+            }
+        }
+        if (!hasBounded || !hasLane) {
+            return new SeparatedEntityWaves(ModTopologyWaveRuntime.prepareWave(worldId, units), null);
+        }
+        List<ModTopologyWaveRuntime.WorkUnit> boundedUnits = new ArrayList<>(units.size());
+        List<ModTopologyWaveRuntime.WorkUnit> laneUnits = new ArrayList<>(units.size() / 4 + 4);
+        for (int i = 0, n = units.size(); i < n; i++) {
+            ModTopologyWaveRuntime.WorkUnit u = units.get(i);
+            if (u.tier() == ModDomain.Tier.L1_LANE) {
+                laneUnits.add(u);
+            } else {
+                boundedUnits.add(u);
+            }
+        }
+        ModTopologyWaveRuntime.PreparedWave boundedWave =
+            ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
+        List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
+        boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
+        ModTopologyWaveRuntime.PreparedWave laneWave = deferredLane.isEmpty()
+            ? null : ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
+        return new SeparatedEntityWaves(boundedWave, laneWave);
     }
 
     /** Partitions {@code parallelArr[0..pOut)} in place so entries chunk-disjoint from
@@ -1703,13 +1765,7 @@ public final class RegionEntityBatchRuntime {
             OwnerReadDemand.enterWaveDeferral();
         }
         try {
-            int submitted = 0;
-            for (int w = 0; w < submitCount; w++) {
-                WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> workerBody.run(), NO_CANCEL);
-                if (h != null) {
-                    submitted++;
-                }
-            }
+            int submitted = pool.submitGenericFanout(submitCount, ignored -> workerBody.run(), NO_CANCEL);
             if (!onHostThread) {
                 workerBody.run();
             } else if (submitted == 0) {
@@ -1754,6 +1810,7 @@ public final class RegionEntityBatchRuntime {
             waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
             int spins = 0;
             long parkNanos = 10_000L;
+            long hostStealAfter = onHostThread ? System.nanoTime() + 15_000L : 0L;
             while (!waveDone.isDone()) {
                 if (onHostThread) {
                     boolean serviced = OwnerReadDemand.service();
@@ -1763,6 +1820,10 @@ public final class RegionEntityBatchRuntime {
                         if (serviced) {
                             spins = 0;
                             parkNanos = 10_000L;
+                            Thread.onSpinWait();
+                            continue;
+                        }
+                        if (System.nanoTime() < hostStealAfter) {
                             Thread.onSpinWait();
                             continue;
                         }

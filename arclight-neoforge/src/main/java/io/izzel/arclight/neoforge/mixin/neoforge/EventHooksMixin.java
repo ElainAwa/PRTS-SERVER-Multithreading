@@ -34,7 +34,8 @@ public abstract class EventHooksMixin {
         }
         if (io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.hasNeoForgePlayerTickPreListeners()) {
             io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchWorkerPlayerPre(player);
-            if (io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.hasHostPlayerPreListeners()) {
+            if (!io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isBatchedHostPlayerEventsActive()
+                && io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.hasHostPlayerPreListeners()) {
                 io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
                     io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchHostPlayerPre(player);
                     return null;
@@ -53,10 +54,15 @@ public abstract class EventHooksMixin {
         if (io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.hasNeoForgePlayerTickPostListeners()) {
             io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchWorkerPlayerPost(player);
             if (io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.hasHostPlayerPostListeners()) {
-                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
-                    io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchHostPlayerPost(player);
-                    return null;
-                });
+                if (io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isBatchedHostPlayerEventsActive()) {
+                    io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                        .recordDeferredHostPlayerPost(player);
+                } else {
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
+                        io.izzel.arclight.neoforge.prts.kernel.EntityTickEventPartitioner.dispatchHostPlayerPost(player);
+                        return null;
+                    });
+                }
             }
         }
         ci.cancel();

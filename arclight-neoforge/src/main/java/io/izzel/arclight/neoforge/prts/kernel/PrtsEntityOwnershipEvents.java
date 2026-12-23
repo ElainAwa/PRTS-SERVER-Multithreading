@@ -106,10 +106,18 @@ public final class PrtsEntityOwnershipEvents {
                     EntityTickEventPartitioner::dispatchWorkerPost,
                     EntityTickEventPartitioner::dispatchHostPost,
                     EntityTickEventPartitioner::hasHostPostListeners);
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .installHostPlayerEventDispatchers(
+                    EntityTickEventPartitioner::hasHostPlayerPreListeners,
+                    EntityTickEventPartitioner::dispatchHostPlayerPre,
+                    EntityTickEventPartitioner::hasHostPlayerPostListeners,
+                    EntityTickEventPartitioner::dispatchHostPlayerPost);
         } else {
             soloPreListener = null;
             soloPostListener = null;
             EntityTickEventPartitioner.unbind();
+            io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .installHostPlayerEventDispatchers(null, null, null, null);
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                 .setWorkerPreDispatcher(null, null, null);
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase

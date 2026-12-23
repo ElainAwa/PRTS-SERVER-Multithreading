@@ -698,33 +698,27 @@ public final class NaturalSpawnerParallelRuntime {
             java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(totalSlices);
             CompletableFuture<Void> waveDone = new CompletableFuture<>();
             int workers = Math.min(pool.count(), totalSlices);
-            int submitted = 0;
-            for (int w = 0; w < workers; w++) {
-                WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
-                    int doneLocal = 0;
-                    try {
-                        int s;
-                        while ((s = cursor.getAndIncrement()) < totalSlices) {
-                            int from = s * grain;
-                            try {
-                                sliceRunner.run(from, Math.min(count, from + grain));
-                            } catch (Throwable thrown) {
-                                failedSlices[s] = true;
-                                firstFailure.compareAndSet(null, thrown);
-                            } finally {
-                                doneLocal++;
-                            }
-                        }
-                    } finally {
-                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                            waveDone.complete(null);
+            int submitted = pool.submitGenericFanout(workers, ignored -> {
+                int doneLocal = 0;
+                try {
+                    int s;
+                    while ((s = cursor.getAndIncrement()) < totalSlices) {
+                        int from = s * grain;
+                        try {
+                            sliceRunner.run(from, Math.min(count, from + grain));
+                        } catch (Throwable thrown) {
+                            failedSlices[s] = true;
+                            firstFailure.compareAndSet(null, thrown);
+                        } finally {
+                            doneLocal++;
                         }
                     }
-                }, NO_CANCEL);
-                if (h != null) {
-                    submitted++;
+                } finally {
+                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                        waveDone.complete(null);
+                    }
                 }
-            }
+            }, NO_CANCEL);
             if (submitted == 0) {
                 sliceRunner.run(0, count);
             } else {
@@ -732,8 +726,18 @@ public final class NaturalSpawnerParallelRuntime {
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
                 Thread waiter = Thread.currentThread();
                 waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
-                // Cooperatively steal one slice at a time on the primary thread while servicing
-                // host channels between slices so the host helps finish the wave instead of parking.
+                // Give warm workers a brief head start before the host thread steals slices so the
+                // host does not consume most of a short wave while workers wake up.
+                long stealAfter = System.nanoTime() + 20_000L;
+                while (!waveDone.isDone() && System.nanoTime() < stealAfter) {
+                    OwnerReadDemand.service();
+                    if (onHost) {
+                        OwnerHostEventDispatch.service();
+                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                            .drainWorkerSupportQueue(server);
+                    }
+                    Thread.onSpinWait();
+                }
                 while (!waveDone.isDone()) {
                     OwnerReadDemand.service();
                     if (onHost) {

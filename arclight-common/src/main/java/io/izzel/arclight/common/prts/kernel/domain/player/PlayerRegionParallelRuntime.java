@@ -105,6 +105,13 @@ public final class PlayerRegionParallelRuntime {
 
     private static volatile BooleanSupplier neoForgePlayerTickPreProbe = () -> true;
     private static volatile BooleanSupplier neoForgePlayerTickPostProbe = () -> true;
+    private static volatile BooleanSupplier hostPlayerPrePresentProbe;
+    private static volatile BooleanSupplier hostPlayerPostPresentProbe;
+    private static volatile Consumer<net.minecraft.world.entity.player.Player> hostPlayerPreDispatcher;
+    private static volatile Consumer<net.minecraft.world.entity.player.Player> hostPlayerPostDispatcher;
+    private static volatile boolean batchedHostPlayerEventsActive;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<net.minecraft.world.entity.player.Player>
+        DEFERRED_HOST_PLAYER_POST = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
     private static final AtomicLong PARALLEL_MOVE_WAVES = new AtomicLong();
     private static final AtomicLong PARALLEL_MOVE_PACKETS = new AtomicLong();
@@ -158,6 +165,32 @@ public final class PlayerRegionParallelRuntime {
                                                        BooleanSupplier postProbe) {
         neoForgePlayerTickPreProbe = preProbe != null ? preProbe : () -> true;
         neoForgePlayerTickPostProbe = postProbe != null ? postProbe : () -> true;
+    }
+
+    /** Installs host-only PlayerTickEvent.Pre/Post batch dispatchers so worker player waves avoid
+     * 2xN synchronous callOnHost round-trips. */
+    public static void installHostPlayerEventDispatchers(
+            BooleanSupplier hasHostPre,
+            Consumer<net.minecraft.world.entity.player.Player> hostPre,
+            BooleanSupplier hasHostPost,
+            Consumer<net.minecraft.world.entity.player.Player> hostPost) {
+        hostPlayerPrePresentProbe = hasHostPre;
+        hostPlayerPreDispatcher = hostPre;
+        hostPlayerPostPresentProbe = hasHostPost;
+        hostPlayerPostDispatcher = hostPost;
+    }
+
+    /** True while a player connection wave has already pre-dispatched host Pre listeners and will
+     * batch-replay host Post listeners on the host thread after workers finish. */
+    public static boolean isBatchedHostPlayerEventsActive() {
+        return batchedHostPlayerEventsActive;
+    }
+
+    /** Records a player that reached PlayerTickEvent.Post on a worker for host-thread batch replay. */
+    public static void recordDeferredHostPlayerPost(net.minecraft.world.entity.player.Player player) {
+        if (player != null) {
+            DEFERRED_HOST_PLAYER_POST.add(player);
+        }
     }
 
     /** Whether any NeoForge mod listener is registered for PlayerTickEvent.Pre. */
@@ -580,22 +613,91 @@ public final class PlayerRegionParallelRuntime {
                 OwnerWorkerSideEffects[] sideEffects = new OwnerWorkerSideEffects[n];
                 Throwable[] failures = new Throwable[n];
 
-                dispatchClustersOnWorkers(pool, clusters, (from, to) -> {
-                    for (int c = from; c < to; c++) {
-                        int[] members = clusters[c];
-                        for (int m = 0; m < members.length; m++) {
-                            int idx = members[m];
-                            sideEffects[idx] = runConnectionTickOnWorker(
-                                parallelConns.get(idx), parallelPlayers.get(idx), failures, idx);
+                // Partition serial connections into spatially disjoint (can overlap on host while
+                // workers run parallel clusters) vs. nearby (must wait until after parallel wave).
+                List<Connection> overlapSerial = null;
+                List<Connection> postWaveSerial = serialConns;
+                if (!serialConns.isEmpty()) {
+                    List<Connection> disjoint = null;
+                    List<Connection> nearby = null;
+                    for (int i = 0, sn = serialConns.size(); i < sn; i++) {
+                        Connection sc = serialConns.get(i);
+                        if (sc == null) {
+                            continue;
+                        }
+                        if (isSerialConnDisjointFromParallel(sc, worldIds, cellXs, cellZs, n)) {
+                            if (disjoint == null) {
+                                disjoint = new ArrayList<>(4);
+                            }
+                            disjoint.add(sc);
+                        } else {
+                            if (nearby == null) {
+                                nearby = new ArrayList<>(4);
+                            }
+                            nearby.add(sc);
                         }
                     }
-                });
+                    if (disjoint != null && !disjoint.isEmpty()) {
+                        overlapSerial = disjoint;
+                        postWaveSerial = nearby != null ? nearby : List.of();
+                    }
+                }
+                Runnable hostOverlap = null;
+                if (overlapSerial != null) {
+                    final List<Connection> overlapList = overlapSerial;
+                    SERIAL_FALLBACK_CONNECTIONS.addAndGet(overlapList.size());
+                    hostOverlap = () -> {
+                        for (int i = 0, on = overlapList.size(); i < on; i++) {
+                            tickOneSerial.accept(overlapList.get(i));
+                        }
+                    };
+                }
+
+                Consumer<net.minecraft.world.entity.player.Player> hostPre = hostPlayerPreDispatcher;
+                Consumer<net.minecraft.world.entity.player.Player> hostPost = hostPlayerPostDispatcher;
+                boolean batchHostEvents = hostPre != null && hostPost != null
+                    && io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+                if (batchHostEvents) {
+                    BooleanSupplier preCheck = hostPlayerPrePresentProbe;
+                    if (hasNeoForgePlayerTickPreListeners() && (preCheck == null || preCheck.getAsBoolean())) {
+                        for (int i = 0; i < n; i++) {
+                            ServerPlayer sp = parallelPlayers.get(i);
+                            if (sp != null && !sp.isRemoved()) {
+                                hostPre.accept(sp);
+                            }
+                        }
+                    }
+                    DEFERRED_HOST_PLAYER_POST.clear();
+                    batchedHostPlayerEventsActive = true;
+                }
+                try {
+                    dispatchClustersOnWorkers(pool, clusters, (from, to) -> {
+                        for (int c = from; c < to; c++) {
+                            int[] members = clusters[c];
+                            for (int m = 0; m < members.length; m++) {
+                                int idx = members[m];
+                                sideEffects[idx] = runConnectionTickOnWorker(
+                                    parallelConns.get(idx), parallelPlayers.get(idx), failures, idx);
+                            }
+                        }
+                    }, hostOverlap);
+                } finally {
+                    batchedHostPlayerEventsActive = false;
+                }
                 PARALLEL_TICK_WAVES.incrementAndGet();
                 PARALLEL_TICK_CONNECTIONS.addAndGet(n);
 
                 for (int i = 0; i < n; i++) {
                     if (sideEffects[i] != null) {
                         sideEffects[i].flushOnServerThread();
+                    }
+                }
+                if (batchHostEvents) {
+                    net.minecraft.world.entity.player.Player deferredPlayer;
+                    while ((deferredPlayer = DEFERRED_HOST_PLAYER_POST.poll()) != null) {
+                        if (!deferredPlayer.isRemoved()) {
+                            hostPost.accept(deferredPlayer);
+                        }
                     }
                 }
                 for (int i = 0; i < n; i++) {
@@ -605,6 +707,7 @@ public final class PlayerRegionParallelRuntime {
                         tickOneSerial.accept(parallelConns.get(i));
                     }
                 }
+                serialConns = postWaveSerial;
             }
         } else {
             for (int i = 0; i < n; i++) {
@@ -875,10 +978,43 @@ public final class PlayerRegionParallelRuntime {
         void run(int from, int to);
     }
 
+    private static boolean isSerialConnDisjointFromParallel(Connection conn,
+                                                            long[] parallelWorlds,
+                                                            int[] parallelCellX,
+                                                            int[] parallelCellZ,
+                                                            int parallelCount) {
+        if (conn.isConnecting() || !conn.isConnected()) {
+            return true;
+        }
+        if (!(conn.getPacketListener() instanceof ServerGamePacketListenerImpl sgpl) || sgpl.player == null) {
+            return true;
+        }
+        ServerPlayer sp = sgpl.player;
+        long wid = worldIncarnationOf(sp.serverLevel());
+        int cx = sp.getBlockX() >> REGION_SHIFT;
+        int cz = sp.getBlockZ() >> REGION_SHIFT;
+        for (int i = 0; i < parallelCount; i++) {
+            if (parallelWorlds[i] == wid
+                && Math.abs(parallelCellX[i] - cx) <= 1
+                && Math.abs(parallelCellZ[i] - cz) <= 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static void dispatchClustersOnWorkers(WorkerPool pool, int[][] clusters,
                                                   RangeTask task) {
+        dispatchClustersOnWorkers(pool, clusters, task, null);
+    }
+
+    private static void dispatchClustersOnWorkers(WorkerPool pool, int[][] clusters,
+                                                  RangeTask task, Runnable hostOverlapWork) {
         int count = clusters.length;
         if (count == 0) {
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
             return;
         }
         int step = count >= 64 ? 4 : 1;
@@ -889,33 +1025,33 @@ public final class PlayerRegionParallelRuntime {
         java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
         java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(slices);
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
-        int submitted = 0;
-        for (int w = 0; w < workers; w++) {
-            WorkerPool.GenericHandle handle = pool.submitGeneric(ignored -> {
-                int doneLocal = 0;
-                try {
-                    int s;
-                    while ((s = cursor.getAndIncrement()) < slices) {
-                        int from = s * step;
-                        try {
-                            task.run(from, Math.min(count, from + step));
-                        } finally {
-                            doneLocal++;
-                        }
-                    }
-                } finally {
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
+        int submitted = pool.submitGenericFanout(workers, ignored -> {
+            int doneLocal = 0;
+            try {
+                int s;
+                while ((s = cursor.getAndIncrement()) < slices) {
+                    int from = s * step;
+                    try {
+                        task.run(from, Math.min(count, from + step));
+                    } finally {
+                        doneLocal++;
                     }
                 }
-            }, NO_CANCEL);
-            if (handle != null) {
-                submitted++;
+            } finally {
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    waveDone.complete(null);
+                }
             }
-        }
+        }, NO_CANCEL);
         if (submitted == 0) {
             task.run(0, count);
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
             return;
+        }
+        if (primary && hostOverlapWork != null) {
+            hostOverlapWork.run();
         }
         if (!primary) {
             int doneLocal = 0;

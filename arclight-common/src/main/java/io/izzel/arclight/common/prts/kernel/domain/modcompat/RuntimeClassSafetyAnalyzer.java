@@ -49,8 +49,9 @@ public final class RuntimeClassSafetyAnalyzer {
     private record MethodRef(String owner, String name, String desc) {
     }
 
-    private record MethodEffect(boolean writesStatic, boolean mutatesStaticCol, boolean hazardous) {
-        static final MethodEffect CLEAN = new MethodEffect(false, false, false);
+    private record MethodEffect(boolean writesStatic, boolean mutatesStaticCol, boolean hazardous,
+                                boolean eventUnsafe, Set<MethodRef> callees) {
+        static final MethodEffect CLEAN = new MethodEffect(false, false, false, false, Set.of());
     }
 
     private static final Set<String> COLLECTION_MUTATORS = Set.of(
@@ -69,6 +70,8 @@ public final class RuntimeClassSafetyAnalyzer {
         "it/unimi/dsi/fastutil/ints/Int2ObjectMap", "it/unimi/dsi/fastutil/ints/Int2ObjectOpenHashMap",
         "it/unimi/dsi/fastutil/objects/Object2IntOpenHashMap",
         "it/unimi/dsi/fastutil/objects/Object2ObjectOpenHashMap",
+        "it/unimi/dsi/fastutil/objects/Object2ObjectArrayMap",
+        "it/unimi/dsi/fastutil/objects/Object2BooleanOpenHashMap",
         "it/unimi/dsi/fastutil/objects/ObjectOpenHashSet");
 
     private static final AtomicInteger ANALYZED_COUNT = new AtomicInteger();
@@ -243,10 +246,28 @@ public final class RuntimeClassSafetyAnalyzer {
             if (matched[0] == 0 || unsafe[0]) {
                 return false;
             }
+            Set<MethodRef> visited = new HashSet<>(callees);
+            int inspected = 0;
             for (MethodRef ref : callees) {
-                MethodEffect eff = inspectCalleeMethod(loader, ref);
-                if (eff == null || eff.writesStatic || eff.mutatesStaticCol || eff.hazardous) {
+                if (++inspected > 32) {
                     return false;
+                }
+                MethodEffect eff = inspectCalleeMethod(loader, ref);
+                if (eff == null || eff.writesStatic || eff.mutatesStaticCol || eff.hazardous || eff.eventUnsafe) {
+                    return false;
+                }
+                for (MethodRef depth2 : eff.callees) {
+                    if (!visited.add(depth2)) {
+                        continue;
+                    }
+                    if (++inspected > 32) {
+                        return false;
+                    }
+                    MethodEffect eff2 = inspectCalleeMethod(loader, depth2);
+                    if (eff2 == null || eff2.writesStatic || eff2.mutatesStaticCol
+                            || eff2.hazardous || eff2.eventUnsafe) {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -402,12 +423,14 @@ public final class RuntimeClassSafetyAnalyzer {
         if (fallback == null) {
             return null;
         }
-        return new MethodEffect(fallback.writesStatic, fallback.mutatesStaticCol, fallback.hazardous);
+        return new MethodEffect(fallback.writesStatic, fallback.mutatesStaticCol, fallback.hazardous,
+            false, Set.of());
     }
 
     private static java.util.Map<String, MethodEffect> scanClassMethods(byte[] bytes) {
         try {
             ClassReader reader = new ClassReader(bytes);
+            String selfInternal = reader.getClassName();
             java.util.HashMap<String, MethodEffect> map = new java.util.HashMap<>();
             reader.accept(new ClassVisitor(ASM_API) {
                 @Override
@@ -421,8 +444,10 @@ public final class RuntimeClassSafetyAnalyzer {
                         private boolean wStatic;
                         private boolean mCol;
                         private boolean haz;
+                        private boolean evtUnsafe;
                         private boolean loadedCol;
                         private boolean loadedArr;
+                        private Set<MethodRef> subCallees;
 
                         @Override
                         public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
@@ -450,17 +475,35 @@ public final class RuntimeClassSafetyAnalyzer {
                             if (isHazardousCall(owner, mName)) {
                                 haz = true;
                             }
+                            if (isEventUnsafeCall(owner, mName)) {
+                                evtUnsafe = true;
+                            }
                             if (loadedCol
                                     && NON_CONCURRENT_COLLECTION_OWNERS.contains(owner)
                                     && COLLECTION_MUTATORS.contains(mName)) {
                                 mCol = true;
                             }
+                            if (owner != null && !isTrustedCoreInternalName(owner)) {
+                                if (selfInternal != null && selfInternal.equals(owner)
+                                        && name.equals(mName) && descriptor.equals(mDesc)) {
+                                    return;
+                                }
+                                if (subCallees == null) {
+                                    subCallees = new HashSet<>(4);
+                                }
+                                if (subCallees.size() < 12) {
+                                    subCallees.add(new MethodRef(owner, mName, mDesc));
+                                } else {
+                                    evtUnsafe = true;
+                                }
+                            }
                         }
 
                         @Override
                         public void visitEnd() {
-                            map.put(key, (wStatic || mCol || haz)
-                                ? new MethodEffect(wStatic, mCol, haz)
+                            Set<MethodRef> frozen = subCallees == null ? Set.of() : Set.copyOf(subCallees);
+                            map.put(key, (wStatic || mCol || haz || evtUnsafe || !frozen.isEmpty())
+                                ? new MethodEffect(wStatic, mCol, haz, evtUnsafe, frozen)
                                 : MethodEffect.CLEAN);
                         }
                     };

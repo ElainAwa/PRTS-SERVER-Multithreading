@@ -105,7 +105,11 @@ public final class EntityTickEventPartitioner {
     private static volatile Field consumerField;
     private static volatile Field readableField;
     private static volatile Field handlerField;
+    private static volatile Field factoryMapField;
+    private static volatile java.lang.reflect.Method lockHelperGetReadMap;
     private static volatile boolean fieldsResolved;
+    private static final ConcurrentHashMap<Class<?>, java.lang.reflect.Method> FACTORY_CLASS_TO_METHOD =
+        new ConcurrentHashMap<>();
     private static volatile Consumer<Entity> prtsPreAccounting;
     private static volatile Consumer<Entity> prtsPostAccounting;
 
@@ -349,8 +353,12 @@ public final class EntityTickEventPartitioner {
         if (listener instanceof ConsumerEventHandler) {
             return classifyConsumerHandler(listener, eventInternal);
         }
-        if ("net.neoforged.bus.SubscribeEventListener".equals(listener.getClass().getName())) {
+        String clsName = listener.getClass().getName();
+        if ("net.neoforged.bus.SubscribeEventListener".equals(clsName)) {
             return classifySubscribeListener(listener, eventInternal);
+        }
+        if (clsName.startsWith("net.neoforged.bus.EventListenerFactory$")) {
+            return classifyFactoryListener(listener, eventInternal);
         }
         return false;
     }
@@ -410,6 +418,54 @@ public final class EntityTickEventPartitioner {
                 consumerClass, "accept", "(Ljava/lang/Object;)V");
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    private static boolean classifyFactoryListener(EventListener listener, String eventInternal) {
+        Class<?> hiddenClass = listener.getClass();
+        java.lang.reflect.Method target = FACTORY_CLASS_TO_METHOD.get(hiddenClass);
+        if (target == null) {
+            refreshFactoryMethodIndex();
+            target = FACTORY_CLASS_TO_METHOD.get(hiddenClass);
+        }
+        if (target == null) {
+            return false;
+        }
+        try {
+            String desc = org.objectweb.asm.Type.getMethodDescriptor(target);
+            return RuntimeClassSafetyAnalyzer.isEventMethodStatelessLocal(
+                target.getDeclaringClass(), target.getName(), desc);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void refreshFactoryMethodIndex() {
+        Field fm = factoryMapField;
+        java.lang.reflect.Method readMapMethod = lockHelperGetReadMap;
+        if (fm == null || readMapMethod == null) {
+            return;
+        }
+        try {
+            Object helper = fm.get(null);
+            if (helper == null) {
+                return;
+            }
+            Object rawMap = readMapMethod.invoke(helper);
+            if (!(rawMap instanceof java.util.Map<?, ?> map)) {
+                return;
+            }
+            for (var entry : map.entrySet()) {
+                if (entry.getKey() instanceof java.lang.reflect.Method m
+                        && entry.getValue() instanceof java.lang.invoke.MethodHandle mh) {
+                    Class<?> ret = mh.type().returnType();
+                    if (ret != null) {
+                        FACTORY_CLASS_TO_METHOD.putIfAbsent(ret, m);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -521,6 +577,17 @@ public final class EntityTickEventPartitioner {
             Field hf = subCls.getDeclaredField("handler");
             hf.setAccessible(true);
             handlerField = hf;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> factoryCls = Class.forName("net.neoforged.bus.EventListenerFactory");
+            Field fmf = factoryCls.getDeclaredField("eventListenerFactories");
+            fmf.setAccessible(true);
+            factoryMapField = fmf;
+            Class<?> lockHelperCls = Class.forName("net.neoforged.bus.LockHelper");
+            java.lang.reflect.Method rmm = lockHelperCls.getDeclaredMethod("getReadMap");
+            rmm.setAccessible(true);
+            lockHelperGetReadMap = rmm;
         } catch (Throwable ignored) {
         }
         fieldsResolved = true;

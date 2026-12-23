@@ -366,32 +366,26 @@ public final class WorkerPool {
         CompletableFuture<Void> allDone = new CompletableFuture<>();
         java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
             new java.util.concurrent.atomic.AtomicReference<>();
-        int submitted = 0;
-        for (int w = 0; w < workers; w++) {
-            GenericHandle h = submitGeneric(ignored -> {
-                int doneLocal = 0;
-                try {
-                    int idx;
-                    while ((idx = sliceCursor.getAndIncrement()) < chunks) {
-                        int from = idx * chunk;
-                        task.run(from, Math.min(count, from + chunk));
-                        doneLocal++;
-                    }
-                } catch (Throwable t) {
-                    firstFailure.compareAndSet(null, t);
+        int submitted = submitGenericFanout(workers, ignored -> {
+            int doneLocal = 0;
+            try {
+                int idx;
+                while ((idx = sliceCursor.getAndIncrement()) < chunks) {
+                    int from = idx * chunk;
+                    task.run(from, Math.min(count, from + chunk));
                     doneLocal++;
-                    allDone.completeExceptionally(t);
-                    return;
-                } finally {
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        allDone.complete(null);
-                    }
                 }
-            }, PARALLEL_FOR_CANCEL);
-            if (h != null) {
-                submitted++;
+            } catch (Throwable t) {
+                firstFailure.compareAndSet(null, t);
+                doneLocal++;
+                allDone.completeExceptionally(t);
+                return;
+            } finally {
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    allDone.complete(null);
+                }
             }
-        }
+        }, PARALLEL_FOR_CANCEL);
         int doneLocal = 0;
         try {
             int idx;
@@ -439,10 +433,10 @@ public final class WorkerPool {
         CompletableFuture<Void> allDone = new CompletableFuture<>();
         java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
             new java.util.concurrent.atomic.AtomicReference<>();
-        int allocated = 1;
+        GenericJob[] jobs = new GenericJob[workers];
         for (int w = 0; w < workers; w++) {
-            int slot = allocated;
-            GenericHandle h = submitGeneric(ignored -> {
+            final int slot = w + 1;
+            jobs[w] = ignored -> {
                 int doneLocal = 0;
                 try {
                     int idx;
@@ -461,11 +455,9 @@ public final class WorkerPool {
                         allDone.complete(null);
                     }
                 }
-            }, PARALLEL_FOR_CANCEL);
-            if (h != null) {
-                allocated++;
-            }
+            };
         }
+        int allocated = 1 + submitGenericBatch(jobs, PARALLEL_FOR_CANCEL);
         int doneLocal = 0;
         try {
             int idx;
@@ -673,6 +665,92 @@ public final class WorkerPool {
         return submitGeneric(job, token, null);
     }
 
+    /** Submits {@code copies} identical generic jobs under a single lock and semaphore release so
+     * parallel waves avoid N separate futex wakeups. Returns the number of jobs actually admitted. */
+    public int submitGenericFanout(int copies, GenericJob job, GenericCancel token) {
+        if (copies <= 0 || job == null || token == null || !accepting.get() || active.get() <= 0) {
+            return 0;
+        }
+        if (copies == 1) {
+            return submitGeneric(job, token, null) != null ? 1 : 0;
+        }
+        int cap = spec.queueCap();
+        int admitted = reserveInFlightUpTo(copies, cap);
+        if (admitted <= 0) {
+            return 0;
+        }
+        drainLock.readLock().lock();
+        try {
+            if (!accepting.get()) {
+                inFlight.addAndGet(-admitted);
+                return 0;
+            }
+            tokens.add(token);
+            for (int i = 0; i < admitted; i++) {
+                genericQueue.offer(genericItem(job, token, null, new CompletableFuture<>()));
+            }
+            readings.noteQueueDepth(queued());
+            signals.release(admitted);
+            return admitted;
+        } finally {
+            drainLock.readLock().unlock();
+        }
+    }
+
+    /** Submits a batch of distinct generic jobs under a single lock and semaphore release. */
+    public int submitGenericBatch(GenericJob[] jobs, GenericCancel token) {
+        if (jobs == null || jobs.length == 0 || token == null || !accepting.get() || active.get() <= 0) {
+            return 0;
+        }
+        if (jobs.length == 1) {
+            return jobs[0] != null && submitGeneric(jobs[0], token, null) != null ? 1 : 0;
+        }
+        int admitted = reserveInFlightUpTo(jobs.length, spec.queueCap());
+        if (admitted <= 0) {
+            return 0;
+        }
+        drainLock.readLock().lock();
+        try {
+            if (!accepting.get()) {
+                inFlight.addAndGet(-admitted);
+                return 0;
+            }
+            tokens.add(token);
+            int offered = 0;
+            for (int i = 0; i < admitted; i++) {
+                GenericJob job = jobs[i];
+                if (job != null) {
+                    genericQueue.offer(genericItem(job, token, null, new CompletableFuture<>()));
+                    offered++;
+                }
+            }
+            if (offered < admitted) {
+                inFlight.addAndGet(offered - admitted);
+            }
+            if (offered > 0) {
+                readings.noteQueueDepth(queued());
+                signals.release(offered);
+            }
+            return offered;
+        } finally {
+            drainLock.readLock().unlock();
+        }
+    }
+
+    private int reserveInFlightUpTo(int wanted, int cap) {
+        while (true) {
+            int cur = inFlight.get();
+            int avail = cap - cur;
+            if (avail <= 0) {
+                return 0;
+            }
+            int take = Math.min(wanted, avail);
+            if (inFlight.compareAndSet(cur, cur + take)) {
+                return take;
+            }
+        }
+    }
+
     /** Submits one generic job and runs a completion hook after its in-flight slot is released. */
     public GenericHandle submitGeneric(GenericJob job, GenericCancel token, Runnable afterRelease) {
         if (job == null || token == null || !accepting.get() || active.get() <= 0) {
@@ -833,15 +911,15 @@ public final class WorkerPool {
             && lease.segment().equals(slot.segment());
     }
 
-    private static final long ADAPTIVE_SPIN_NANOS = 50_000L;
-    private static final long WIDE_POOL_SPIN_NANOS = 15_000L;
-    private static final long OVERSUBSCRIBED_SPIN_NANOS = 10_000L;
+    private static final long ADAPTIVE_SPIN_NANOS = 120_000L;
+    private static final long WIDE_POOL_SPIN_NANOS = 35_000L;
+    private static final long OVERSUBSCRIBED_SPIN_NANOS = 15_000L;
 
-    /** Computes worker spin budget in nanoseconds, backing off on wide pools so idle workers yield
-     * SMT sibling cores promptly instead of burning cycles polling the shared semaphore. */
+    /** Computes worker spin budget in nanoseconds, staying warm across intra-tick wave gaps when
+     * dedicated cores are available while backing off when workers approach the CPU quota. */
     public static long spinBudgetNanos(int workerCount, int availableProcessors) {
-        int headroomThreshold = Math.max(2, availableProcessors - 2);
-        if (workerCount >= headroomThreshold) {
+        int oversubThreshold = Math.max(2, availableProcessors - 1);
+        if (workerCount >= oversubThreshold) {
             return OVERSUBSCRIBED_SPIN_NANOS;
         }
         return workerCount >= 12 ? WIDE_POOL_SPIN_NANOS : ADAPTIVE_SPIN_NANOS;

@@ -67,11 +67,20 @@ public final class ModWaveScope {
     public static final class WaveClaimBoard {
         private final String worldId;
         private final Long2IntOpenHashMap declaredOwner;
+        private final Long2IntOpenHashMap secondaryDeclaredOwner;
+        private final int secondaryIdOffset;
         private volatile ConcurrentHashMap<Long, Integer> dynamicClaims;
 
         public WaveClaimBoard(String worldId, Long2IntOpenHashMap declaredOwner) {
+            this(worldId, declaredOwner, null, 0);
+        }
+
+        public WaveClaimBoard(String worldId, Long2IntOpenHashMap declaredOwner,
+                              Long2IntOpenHashMap secondaryDeclaredOwner, int secondaryIdOffset) {
             this.worldId = worldId;
             this.declaredOwner = declaredOwner;
+            this.secondaryDeclaredOwner = secondaryDeclaredOwner;
+            this.secondaryIdOffset = secondaryIdOffset;
         }
 
         /** Attempts to authorize island {@code islandId} to write {@code chunkKey}. Returns the
@@ -80,6 +89,12 @@ public final class ModWaveScope {
             int declared = declaredOwner != null ? declaredOwner.getOrDefault(chunkKey, -1) : -1;
             if (declared >= 0) {
                 return declared;
+            }
+            if (secondaryDeclaredOwner != null) {
+                int sec = secondaryDeclaredOwner.getOrDefault(chunkKey, -1);
+                if (sec >= 0) {
+                    return secondaryIdOffset + sec;
+                }
             }
             ConcurrentHashMap<Long, Integer> claims = dynamicClaims;
             if (claims == null) {
@@ -330,6 +345,45 @@ public final class ModWaveScope {
             deferredComparatorPositions.clear();
             deferredComparatorBlocks.clear();
             deferredComparatorKeys.clear();
+        }
+    }
+
+    /** Creates a thread-private sub-shard scope sharing this island's chunk ownership and claim
+     * board for safe intra-island checkerboard parallelism. */
+    public ModWaveScope forkSubShard() {
+        return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
+            domain, tier, gameTime, ownedChunks, claimBoard);
+    }
+
+    /** Merges deferred host actions and comparator updates collected by a sub-shard scope into
+     * this parent scope in deterministic shard order. */
+    public void mergeSubShard(ModWaveScope child) {
+        if (child == null || child == this) {
+            return;
+        }
+        if (child.deferredPostActions != null && !child.deferredPostActions.isEmpty()) {
+            if (this.deferredPostActions == null) {
+                this.deferredPostActions = new ArrayList<>(child.deferredPostActions.size());
+            }
+            this.deferredPostActions.addAll(child.deferredPostActions);
+            child.deferredPostActions.clear();
+        }
+        if (child.deferredComparatorPositions != null && !child.deferredComparatorPositions.isEmpty()) {
+            if (this.deferredComparatorKeys == null) {
+                this.deferredComparatorKeys = new LongOpenHashSet(child.deferredComparatorPositions.size());
+                this.deferredComparatorPositions = new ArrayList<>(child.deferredComparatorPositions.size());
+                this.deferredComparatorBlocks = new ArrayList<>(child.deferredComparatorPositions.size());
+            }
+            for (int i = 0, n = child.deferredComparatorPositions.size(); i < n; i++) {
+                BlockPos pos = child.deferredComparatorPositions.get(i);
+                if (this.deferredComparatorKeys.add(pos.asLong())) {
+                    this.deferredComparatorPositions.add(pos);
+                    this.deferredComparatorBlocks.add(child.deferredComparatorBlocks.get(i));
+                }
+            }
+            child.deferredComparatorPositions.clear();
+            child.deferredComparatorBlocks.clear();
+            child.deferredComparatorKeys.clear();
         }
     }
 

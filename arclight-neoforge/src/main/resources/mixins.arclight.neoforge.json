@@ -78,6 +78,7 @@
     "neoforge.NetworkRegistryMixin",
     "neoforge.PacketDistributorMixin",
     "neoforge.PermissionAPIMixin",
+    "prts.modsupport.PrtsCreateBeltHelperCacheMixin",
     "prts.modsupport.PrtsCreateCrafterGuardMixin",
     "prts.modsupport.PrtsCreateKineticNetworkMixin",
     "prts.modsupport.PrtsFtbUltimineGuardMixin",

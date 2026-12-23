@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.graph;
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import io.izzel.arclight.common.prts.kernel.jobs.RecomputeUnbounded;
 
 import java.util.ArrayList;
@@ -127,6 +128,36 @@ public final class IncrementalGraphEngine {
         RecomputeUnbounded.noteBudgetedBuild();
         computedIncremental++;
         return snapshot("incremental", affected.size());
+    }
+
+    /** Recomputes affected components under {@code budget} and writes primitive node-to-component
+     * mappings directly into a fastutil map without boxing or copying distance/load maps. */
+    public synchronized Long2LongOpenHashMap incrementalPrimitiveComponents(Identity identity, long budget) {
+        Objects.requireNonNull(identity, "identity");
+        if (identity.topologyRevision() != topologyRevision) {
+            return null;
+        }
+        if (budget <= 0L) {
+            RecomputeUnbounded.noteUnbudgetedStart();
+            refusedUnbudgeted++;
+            return null;
+        }
+        Set<Long> affected = affectedComponent();
+        if (affected.size() > budget) {
+            RecomputeUnbounded.noteUnbudgetedStart();
+            refusedUnbudgeted++;
+            return null;
+        }
+        recompute(affected);
+        dirty.clear();
+        RecomputeUnbounded.noteBudgetedBuild();
+        computedIncremental++;
+        Long2LongOpenHashMap out = new Long2LongOpenHashMap(Math.max(16, component.size()));
+        out.defaultReturnValue(Long.MIN_VALUE);
+        for (Map.Entry<Long, Long> entry : component.entrySet()) {
+            out.put(entry.getKey().longValue(), entry.getValue().longValue());
+        }
+        return out;
     }
 
     /** A full rebuild is admitted only with a budget that covers every node. */

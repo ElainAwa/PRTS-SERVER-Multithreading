@@ -42,7 +42,8 @@ final class TickRandomBatchRuntime {
 
     private static final int MIN_PARALLEL_RANDOM_CHUNKS = 32;
     private static final int RANDOM_TICK_COLORS = 9;
-    private static final int MIN_COLOR_PARALLEL_CHUNKS = 12;
+    private static final int MIN_COLOR_PARALLEL_CHUNKS = 6;
+    private static final long HOST_STEAL_YIELD_NANOS = 15_000L;
     private static final ThreadLocal<TickParallelRuntime.RandomTickBatch> ACTIVE_RANDOM_BATCH = new ThreadLocal<>();
     private static final AtomicLong RANDOM_BATCHES_PARALLEL = new AtomicLong();
     private static final AtomicLong RANDOM_HITS_PARALLEL = new AtomicLong();
@@ -122,31 +123,25 @@ final class TickRandomBatchRuntime {
         AtomicInteger remaining = new AtomicInteger(totalSlices);
         CompletableFuture<Void> samplingDone = new CompletableFuture<>();
         int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
-        int submitted = 0;
-        for (int w = 0; w < workers; w++) {
-            WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
-                int doneLocal = 0;
-                int s;
-                while ((s = cursor.getAndIncrement()) < totalSlices) {
-                    int from = s * grain;
-                    int to = Math.min(count, from + grain);
-                    for (int i = from; i < to; i++) {
-                        ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
-                            raining, thundering, thunderChance, emptyFluid);
-                        if (hit != null) {
-                            samples[i] = hit;
-                        }
+        int submitted = pool.submitGenericFanout(workers, ignored -> {
+            int doneLocal = 0;
+            int s;
+            while ((s = cursor.getAndIncrement()) < totalSlices) {
+                int from = s * grain;
+                int to = Math.min(count, from + grain);
+                for (int i = from; i < to; i++) {
+                    ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
+                        raining, thundering, thunderChance, emptyFluid);
+                    if (hit != null) {
+                        samples[i] = hit;
                     }
-                    doneLocal++;
                 }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    samplingDone.complete(null);
-                }
-            }, TickParallelRuntime.NO_CANCEL);
-            if (h != null) {
-                submitted++;
+                doneLocal++;
             }
-        }
+            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                samplingDone.complete(null);
+            }
+        }, TickParallelRuntime.NO_CANCEL);
         if (submitted == 0) {
             for (int i = 0; i < count; i++) {
                 ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
@@ -290,35 +285,37 @@ final class TickRandomBatchRuntime {
                 AtomicInteger remaining = new AtomicInteger(bSize);
                 CompletableFuture<Void> waveDone = new CompletableFuture<>();
                 int workers = Math.min(pool.count(), bSize);
-                int submitted = 0;
-                for (int w = 0; w < workers; w++) {
-                    WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
-                        int doneLocal = 0;
-                        try {
-                            int idx;
-                            while ((idx = cursor.getAndAdd(1)) < bSize) {
-                                try {
-                                    runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
-                                        failures, idx);
-                                } finally {
-                                    doneLocal++;
-                                }
-                            }
-                        } finally {
-                            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                                waveDone.complete(null);
+                int submitted = pool.submitGenericFanout(workers, ignored -> {
+                    int doneLocal = 0;
+                    try {
+                        int idx;
+                        while ((idx = cursor.getAndAdd(1)) < bSize) {
+                            try {
+                                runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
+                                    failures, idx);
+                            } finally {
+                                doneLocal++;
                             }
                         }
-                    }, TickParallelRuntime.NO_CANCEL);
-                    if (h != null) {
-                        submitted++;
+                    } finally {
+                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                            waveDone.complete(null);
+                        }
                     }
-                }
+                }, TickParallelRuntime.NO_CANCEL);
                 if (submitted == 0) {
                     for (int i = 0; i < bSize; i++) {
                         executeSampleOnServerThread(level, bucket.get(i), true);
                     }
                     continue;
+                }
+                long stealAfter = System.nanoTime() + HOST_STEAL_YIELD_NANOS;
+                while (!waveDone.isDone() && System.nanoTime() < stealAfter) {
+                    OwnerReadDemand.service();
+                    OwnerHostEventDispatch.service();
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                        .drainWorkerSupportQueueIfHost();
+                    Thread.onSpinWait();
                 }
                 while (!waveDone.isDone()) {
                     OwnerReadDemand.service();

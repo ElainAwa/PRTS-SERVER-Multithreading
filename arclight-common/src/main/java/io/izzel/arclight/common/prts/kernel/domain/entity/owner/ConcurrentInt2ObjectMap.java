@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
@@ -29,6 +30,7 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
 
     private final AtomicReferenceArray<AtomicReferenceArray<V>> pages =
         new AtomicReferenceArray<>(MAX_PAGES);
+    private final AtomicIntegerArray pageCounts = new AtomicIntegerArray(MAX_PAGES);
     private final ConcurrentHashMap<Integer, V> delegate = new ConcurrentHashMap<>();
     private final AtomicLong mutationVersion = new AtomicLong();
     private final AtomicInteger maxPageIndex = new AtomicInteger(-1);
@@ -76,7 +78,12 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
                 page = pages.compareAndSet(pageIdx, null, created) ? created : pages.get(pageIdx);
             }
             if (page != null) {
-                page.set(key & PAGE_MASK, value);
+                V oldSlot = page.getAndSet(key & PAGE_MASK, value);
+                if (oldSlot == null && value != null) {
+                    pageCounts.incrementAndGet(pageIdx);
+                } else if (oldSlot != null && value == null) {
+                    pageCounts.decrementAndGet(pageIdx);
+                }
             }
             if (value != null && pageIdx > maxPageIndex.get()) {
                 maxPageIndex.accumulateAndGet(pageIdx, Math::max);
@@ -92,9 +99,10 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
     @Override
     public V remove(int key) {
         if (key >= 0 && key < FAST_LIMIT) {
-            AtomicReferenceArray<V> page = pages.get(key >>> PAGE_SHIFT);
-            if (page != null) {
-                page.set(key & PAGE_MASK, null);
+            int pageIdx = key >>> PAGE_SHIFT;
+            AtomicReferenceArray<V> page = pages.get(pageIdx);
+            if (page != null && page.getAndSet(key & PAGE_MASK, null) != null) {
+                pageCounts.decrementAndGet(pageIdx);
             }
         }
         V previous = delegate.remove(key);
@@ -110,6 +118,7 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
         delegate.clear();
         for (int i = 0; i < MAX_PAGES; i++) {
             pages.set(i, null);
+            pageCounts.set(i, 0);
         }
         mutationVersion.incrementAndGet();
         valuesSnapshot = null;
@@ -133,6 +142,9 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
             Object[] buf = new Object[est + 32];
             int out = 0;
             for (int p = 0; p <= maxPage; p++) {
+                if (pageCounts.get(p) <= 0) {
+                    continue;
+                }
                 AtomicReferenceArray<V> page = pages.get(p);
                 if (page == null) {
                     continue;
