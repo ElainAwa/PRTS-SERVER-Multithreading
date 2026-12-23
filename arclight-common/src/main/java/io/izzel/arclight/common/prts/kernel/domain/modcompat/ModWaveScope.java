@@ -77,7 +77,7 @@ public final class ModWaveScope {
         /** Attempts to authorize island {@code islandId} to write {@code chunkKey}. Returns the
          * owning island id ({@code islandId} on success; another island id on true conflict). */
         int tryAuthorize(int islandId, long chunkKey) {
-            int declared = declaredOwner.getOrDefault(chunkKey, -1);
+            int declared = declaredOwner != null ? declaredOwner.getOrDefault(chunkKey, -1) : -1;
             if (declared >= 0) {
                 return declared;
             }
@@ -196,9 +196,12 @@ public final class ModWaveScope {
             return false;
         }
         long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-        if (ownedChunks.contains(chunkKey)
+        if ((ownedChunks != null && ownedChunks.contains(chunkKey))
             || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
             return true;
+        }
+        if (claimBoard == null) {
+            return false;
         }
         int winner = claimBoard.tryAuthorize(islandId, chunkKey);
         if (winner == islandId) {
@@ -225,11 +228,11 @@ public final class ModWaveScope {
 
     /** Authorizes a write against {@code chunkKey} in this scope's bound world. */
     public boolean authorizeChunkWrite(long chunkKey) {
-        if (ownedChunks.contains(chunkKey)
+        if ((ownedChunks != null && ownedChunks.contains(chunkKey))
             || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
             return true;
         }
-        int winner = claimBoard.tryAuthorize(islandId, chunkKey);
+        int winner = claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1;
         if (winner == islandId) {
             if (extraOwnedChunks == null) {
                 extraOwnedChunks = new LongOpenHashSet(4);

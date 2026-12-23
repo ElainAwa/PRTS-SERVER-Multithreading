@@ -61,7 +61,10 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         if (modScope != null) {
             Level self = (Level) (Object) this;
             boolean capturingSnapshots = self instanceof WorldBridge wb && wb.bridge$forge$captureBlockSnapshots();
-            if (!capturingSnapshots && modScope.tryAuthorizeWrite(self, pos)) {
+            BlockState existing = self.isOutsideBuildHeight(pos) ? null : self.getBlockState(pos);
+            boolean blockEntityTransition = (state.hasBlockEntity() || (existing != null && existing.hasBlockEntity()))
+                && (existing == null || existing.getBlock() != state.getBlock());
+            if (!capturingSnapshots && !blockEntityTransition && modScope.tryAuthorizeWrite(self, pos)) {
                 return original.call(pos, state, flags, recursionLeft);
             }
             if (!OwnerHostEventDispatch.active()) {

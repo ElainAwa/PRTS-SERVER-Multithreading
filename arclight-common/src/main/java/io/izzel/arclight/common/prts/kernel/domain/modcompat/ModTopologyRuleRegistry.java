@@ -209,6 +209,11 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
             new String[0], "create:trains", 1, true, "create:trains", ModDomain.Tier.L1_LANE));
+        // Create chain conveyors share mutable connection lists across linked conveyors:
+        // serialize on one dedicated L1 lane before the broader create-kinetics rule matches.
+        RULES.add(new Rule(
+            "create-chain-conveyor", "com.simibubi.create.content.kinetics.chainConveyor.ChainConveyorBlockEntity", "",
+            new String[0], "create:chain_conveyor", 0, false, "create:chain_conveyor", ModDomain.Tier.L1_LANE));
         // Create kinetic BEs: with per-KineticNetwork locks active, shard spatially per chunk
         // (border BEs still merge via buildBlockEntitySeedChunks) to eliminate 2,600-BE single islands.
         RULES.add(new Rule(
@@ -271,10 +276,11 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "lootr-be", "", "noobanidus.mods.lootr.common.block.entity.",
             new String[0], "lootr:be", 0, false, "lootr:be", ModDomain.Tier.L1_LANE));
-        // Create contraption entities carry private ContraptionWorld state per entity instance.
+        // Create contraption entities mark disassembled=true before multi-chunk setBlock placement;
+        // keep on host thread so no worker write guard fault can abort disassembly and lose blocks.
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
-            new String[]{"getId()"}, "create:contraption", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+            new String[0], "create:contraption", 0, false, "", ModDomain.Tier.L0_MAIN));
         // MineColonies buildings keep colony-level topology; citizens shard into 2x2-chunk cells
         // when concurrent colony collection guards are enabled, with circuit-breaker fallback.
         RULES.add(new Rule(
