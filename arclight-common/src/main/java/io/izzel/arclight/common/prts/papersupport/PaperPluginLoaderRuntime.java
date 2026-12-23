@@ -88,7 +88,66 @@ public final class PaperPluginLoaderRuntime {
                 "Failed converting resolved Paper library path to URL for " + description.getName(), ex);
         }
         ClassLoader libParent = baseLibraryLoader != null ? baseLibraryLoader : parentLoader;
-        return new URLClassLoader(urls, libParent);
+        return new PaperLibraryClassLoader(urls, libParent);
+    }
+
+    /** Child-first library classloader for Paper {@link PluginLoader} dependencies so resolved jars
+     * (such as configurate/kyori-option) never split packages with Arclight's parent module while
+     * keeping JVM, Minecraft, NeoForge, Bukkit, Paper, logging, and Adventure APIs parent-first. */
+    public static final class PaperLibraryClassLoader extends URLClassLoader {
+
+        private static final String[] PARENT_FIRST_PREFIXES = {
+            "java.", "javax.", "jdk.", "sun.", "com.sun.",
+            "org.bukkit.", "org.spigotmc.", "com.destroystokyo.paper.", "io.papermc.",
+            "net.minecraft.", "com.mojang.", "net.neoforged.", "cpw.mods.", "io.izzel.arclight.",
+            "org.apache.logging.log4j.", "org.slf4j.", "net.kyori.adventure."
+        };
+
+        static {
+            registerAsParallelCapable();
+        }
+
+        public PaperLibraryClassLoader(URL[] urls, ClassLoader parent) {
+            super(urls, parent);
+        }
+
+        public static boolean isParentFirst(String name) {
+            for (String prefix : PARENT_FIRST_PREFIXES) {
+                if (name.startsWith(prefix)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public Class<?> findOrLoadChildFirst(String name, boolean resolve) {
+            if (isParentFirst(name)) {
+                return null;
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> c = findLoadedClass(name);
+                if (c == null) {
+                    try {
+                        c = findClass(name);
+                    } catch (ClassNotFoundException ignored) {
+                        return null;
+                    }
+                }
+                if (resolve) {
+                    resolveClass(c);
+                }
+                return c;
+            }
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            Class<?> local = findOrLoadChildFirst(name, resolve);
+            if (local != null) {
+                return local;
+            }
+            return super.loadClass(name, resolve);
+        }
     }
 
     /**

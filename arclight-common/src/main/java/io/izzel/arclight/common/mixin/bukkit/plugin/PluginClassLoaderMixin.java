@@ -12,6 +12,7 @@ import io.izzel.arclight.common.mod.util.remapper.ArclightRemapConfig;
 import io.izzel.arclight.common.mod.util.remapper.ArclightRemapper;
 import io.izzel.arclight.common.mod.util.remapper.ClassLoaderRemapper;
 import io.izzel.arclight.common.mod.util.remapper.RemappingClassLoader;
+import io.izzel.arclight.common.prts.papersupport.PaperPluginLoaderRuntime;
 import io.izzel.arclight.i18n.ArclightConfig;
 import io.izzel.tools.product.Product2;
 import org.bukkit.Bukkit;
@@ -198,6 +199,13 @@ public abstract class PluginClassLoaderMixin extends URLClassLoader implements R
             if (c != null) {
                 if (resolve) resolveClass(c);
                 return c;
+            }
+            // Prefer Paper plugin library jars child-first for non-API packages to prevent split-package errors.
+            if (checkLibraries && this.libraryLoader instanceof PaperPluginLoaderRuntime.PaperLibraryClassLoader paperLib) {
+                c = paperLib.findOrLoadChildFirst(name, resolve);
+                if (c != null) {
+                    return c;
+                }
             }
             if (!ArclightConfig.spec().getCompat().isAdventureIsolatedFromML() || !name.startsWith("net.kyori.adventure.")) {
                 try {
