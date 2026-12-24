@@ -57,18 +57,24 @@ public final class EntityCollisionIndex {
     private EntityCollisionIndex() {
     }
 
-    /** Duck bridge on EntitySection exposing its copy-on-write hard-collidable entities. */
+    /** Duck bridge on EntitySection exposing its copy-on-write hard-collidable entities and O(1) item count. */
     public interface SectionBridge {
         EntityAccess[] prts$collidableEntities();
+
+        int prts$itemEntityCount();
     }
 
-    /** Duck bridge on EntitySectionStorage for zero-allocation hard-collision collection. */
+    /** Duck bridge on EntitySectionStorage for zero-allocation hard-collision and item checks. */
     public interface StorageBridge {
         List<VoxelShape> prts$collectHardEntityCollisions(
             double minX, double minY, double minZ,
             double maxX, double maxY, double maxZ,
             @Nullable Entity entity,
             @Nullable Collection<? extends Entity> partEntities);
+
+        boolean prts$hasItemEntitiesInBox(
+            double minX, double minY, double minZ,
+            double maxX, double maxY, double maxZ);
     }
 
     /** Returns true if the entity's class may return true from {@code Entity#canBeCollidedWith()}. */

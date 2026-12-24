@@ -205,6 +205,9 @@ public abstract class PrtsChunkDemandMixin {
                         return loaded;
                     }
                 }
+                if (!blocking) {
+                    return null;
+                }
                 return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                     .await((ServerChunkCache) (Object) this, x, z, status, blocking);
             }

@@ -2,7 +2,6 @@
 package io.izzel.arclight.common.prts.kernel.domain.modcompat;
 
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
-import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -15,18 +14,6 @@ import java.util.Map;
  * L1 mod lane or cross-dimension topology key across all dimensions and tick phases. Waiting work
  * stays queued off worker threads and chains directly on completion without lost wakeups. */
 public final class ModLaneCoordinator {
-
-    private static final GenericCancel NO_CANCEL = new GenericCancel() {
-        @Override
-        public boolean cancelled() {
-            return false;
-        }
-
-        @Override
-        public boolean cancel() {
-            return false;
-        }
-    };
 
     private static final class PendingItem {
         final String[] sortedKeys;
@@ -115,7 +102,7 @@ public final class ModLaneCoordinator {
     }
 
     private static boolean dispatchAcquired(PendingItem item, boolean inlineOnReject) {
-        WorkerPool.GenericHandle handle = item.pool.submitGeneric(ignored -> {
+        boolean accepted = item.pool.submitFast(() -> {
             try {
                 item.body.run();
             } finally {
@@ -124,8 +111,8 @@ public final class ModLaneCoordinator {
                     item.onComplete.run();
                 }
             }
-        }, NO_CANCEL);
-        if (handle != null) {
+        });
+        if (accepted) {
             return true;
         }
         if (inlineOnReject) {

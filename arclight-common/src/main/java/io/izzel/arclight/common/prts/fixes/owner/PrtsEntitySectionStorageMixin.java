@@ -401,4 +401,39 @@ public abstract class PrtsEntitySectionStorageMixin<T extends EntityAccess>
             partEntities, minX, minY, minZ, maxX, maxY, maxZ, entity, builder);
         return builder == null ? List.of() : builder.build();
     }
+
+    @Override
+    public boolean prts$hasItemEntitiesInBox(
+            double minX, double minY, double minZ,
+            double maxX, double maxY, double maxZ) {
+        int secMinX = SectionPos.posToSectionCoord(minX - 2.0D);
+        int secMinY = SectionPos.posToSectionCoord(minY - 2.0D);
+        int secMinZ = SectionPos.posToSectionCoord(minZ - 2.0D);
+        int secMaxX = SectionPos.posToSectionCoord(maxX + 2.0D);
+        int secMaxY = SectionPos.posToSectionCoord(maxY + 2.0D);
+        int secMaxZ = SectionPos.posToSectionCoord(maxZ + 2.0D);
+        for (int x = secMinX; x <= secMaxX; x++) {
+            for (int z = secMinZ; z <= secMaxZ; z++) {
+                ConcurrentLongObjectMap.SectionBucket<EntitySection<T>> bucket =
+                    this.prts$chunkBuckets.get(ChunkPos.asLong(x, z));
+                if (bucket == null) {
+                    continue;
+                }
+                int[] ys = bucket.ys();
+                EntitySection<T>[] chunkArr = bucket.sections();
+                for (int i = 0; i < ys.length; i++) {
+                    int y = ys[i];
+                    if (y < secMinY || y > secMaxY) {
+                        continue;
+                    }
+                    EntitySection<T> section = chunkArr[i];
+                    if (section != null && section.getStatus().isAccessible()
+                        && ((EntityCollisionIndex.SectionBridge) section).prts$itemEntityCount() > 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
 }

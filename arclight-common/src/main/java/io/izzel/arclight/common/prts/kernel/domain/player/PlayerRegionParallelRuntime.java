@@ -1154,37 +1154,8 @@ public final class PlayerRegionParallelRuntime {
                 }
             }
         }
-        Thread waiter = Thread.currentThread();
-        waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
-        OwnerReadDemand.enterWaveDeferral();
-        try {
-            int spins = 0;
-            while (!waveDone.isDone()) {
-                boolean serviced = OwnerReadDemand.service();
-                if (primary) {
-                    OwnerHostEventDispatch.service();
-                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                        .drainWorkerSupportQueueIfHost();
-                }
-                if (!waveDone.isDone()) {
-                    if (serviced || spins < 64) {
-                        spins++;
-                        Thread.onSpinWait();
-                    } else {
-                        LockSupport.parkNanos(25_000L);
-                    }
-                }
-            }
-            waveDone.join();
-            OwnerReadDemand.service();
-            if (primary) {
-                OwnerHostEventDispatch.service();
-                io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                    .drainWorkerSupportQueueIfHost();
-            }
-        } finally {
-            OwnerReadDemand.exitWaveDeferral();
-        }
+        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+            waveDone, true, true, null);
     }
 
     private static OwnerWorkerSideEffects runPlayerMoveOnWorker(ServerGamePacketListenerImpl handler,

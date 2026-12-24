@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.region;
 
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayList;
@@ -29,13 +30,56 @@ public final class RegionTopology {
         SHRANK
     }
 
+    /** Immutable lock-free macro-region lookup snapshot shared by production schedulers and readouts. */
+    public static final class MacroRegionSnapshot {
+        private final String worldId;
+        private final Long2IntOpenHashMap chunkToMacroRegion;
+        private final int regionCount;
+        private final long generation;
+
+        MacroRegionSnapshot(String worldId, Long2IntOpenHashMap chunkToMacroRegion,
+                            int regionCount, long generation) {
+            this.worldId = worldId;
+            this.chunkToMacroRegion = chunkToMacroRegion;
+            this.regionCount = regionCount;
+            this.generation = generation;
+        }
+
+        public String worldId() {
+            return worldId;
+        }
+
+        public int regionCount() {
+            return regionCount;
+        }
+
+        public long generation() {
+            return generation;
+        }
+
+        /** Returns the 0-based macro-region ID of {@code chunkPos}, or -1 if not present. */
+        public int macroRegionOf(long chunkPos) {
+            return chunkToMacroRegion.get(chunkPos);
+        }
+    }
+
     private final String worldId;
     private final Map<Long, Long> regionOfChunk = new LinkedHashMap<>();
     private final Map<Long, Long> generations = new LinkedHashMap<>();
     private final Set<Long> chunks = new LinkedHashSet<>();
+    private long snapshotGeneration;
+    private volatile MacroRegionSnapshot snapshot;
 
     public RegionTopology(String worldId) {
         this.worldId = worldId;
+        Long2IntOpenHashMap empty = new Long2IntOpenHashMap(4);
+        empty.defaultReturnValue(-1);
+        this.snapshot = new MacroRegionSnapshot(worldId, empty, 0, 0L);
+    }
+
+    /** Returns the latest lock-free macro-region snapshot for production scheduling. */
+    public MacroRegionSnapshot snapshot() {
+        return snapshot;
     }
 
     /** Loads one chunk; connecting two components merges them and bumps their generation. */
@@ -139,12 +183,18 @@ public final class RegionTopology {
         regionOfChunk.clear();
         int n = chunks.size();
         if (n == 0) {
+            Long2IntOpenHashMap empty = new Long2IntOpenHashMap(4);
+            empty.defaultReturnValue(-1);
+            this.snapshot = new MacroRegionSnapshot(worldId, empty, 0, ++snapshotGeneration);
             return;
         }
         LongOpenHashSet unvisited = new LongOpenHashSet(n);
         for (long c : chunks) {
             unvisited.add(c);
         }
+        Long2IntOpenHashMap chunkToMacro = new Long2IntOpenHashMap(Math.max(16, n * 2));
+        chunkToMacro.defaultReturnValue(-1);
+        int macroIdx = 0;
         LongArrayFIFOQueue queue = new LongArrayFIFOQueue(Math.min(n, 256));
         long[] compBuf = new long[Math.min(n, 256)];
         for (long seed : chunks) {
@@ -180,8 +230,11 @@ public final class RegionTopology {
             Long boxedRegion = Long.valueOf(regionId);
             for (int i = 0; i < compSize; i++) {
                 regionOfChunk.put(compBuf[i], boxedRegion);
+                chunkToMacro.put(compBuf[i], macroIdx);
             }
+            macroIdx++;
         }
+        this.snapshot = new MacroRegionSnapshot(worldId, chunkToMacro, macroIdx, ++snapshotGeneration);
     }
 
     private static List<Long> neighbours(long chunkPos) {

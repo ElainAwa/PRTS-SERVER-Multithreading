@@ -150,6 +150,22 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
         }
     }
 
+    @Inject(method = "getItemsAtAndAbove", at = @At("HEAD"), cancellable = true)
+    private static void prts$skipEmptyHopperItemScan(Level level, Hopper hopper,
+                                                     CallbackInfoReturnable<List<ItemEntity>> cir) {
+        if (level instanceof net.minecraft.server.level.ServerLevel serverLevel
+            && (Object) ((io.izzel.arclight.common.bridge.core.world.level.entity.PersistentEntitySectionManagerBridge)
+                serverLevel.entityManager).getSectionStorage()
+                instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityCollisionIndex.StorageBridge sb) {
+            double hx = hopper.getLevelX();
+            double hy = hopper.getLevelY();
+            double hz = hopper.getLevelZ();
+            if (!sb.prts$hasItemEntitiesInBox(hx - 0.5D, hy - 0.5D, hz - 0.5D, hx + 0.5D, hy + 1.5D, hz + 0.5D)) {
+                cir.setReturnValue(List.of());
+            }
+        }
+    }
+
     @Inject(method = "addItem(Lnet/minecraft/world/Container;Lnet/minecraft/world/entity/item/ItemEntity;)Z", cancellable = true, at = @At("HEAD"))
     private static void arclight$pickupItem(Container inventory, ItemEntity itemEntity, CallbackInfoReturnable<Boolean> cir) {
         InventoryPickupItemEvent event = new InventoryPickupItemEvent(((IInventoryBridge) inventory).getOwnerInventory(), (Item) itemEntity.bridge$getBukkitEntity());

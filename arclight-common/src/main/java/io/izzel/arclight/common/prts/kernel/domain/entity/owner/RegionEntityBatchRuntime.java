@@ -649,8 +649,10 @@ public final class RegionEntityBatchRuntime {
                     if (serialOverlapWork != null) {
                         serialOverlapWork.run();
                     }
+                    java.util.function.BooleanSupplier preBeStealer =
+                        () -> preBeDagRef[0] != null && preBeDagRef[0].tryStealTailOnHost();
                     if (modActiveRef[0] != null) {
-                        modActiveRef[0].awaitAndFinishOnHost();
+                        modActiveRef[0].awaitAndFinishOnHost(preBeStealer);
                     } else if (preparedModWave != null) {
                         ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
                             preparedModWave);
@@ -661,7 +663,7 @@ public final class RegionEntityBatchRuntime {
                                 pool, level, ModDomain.Kind.ENTITY, unifiedModLaunch.preparedLaneWave, false)
                             : null;
                         if (laneActive != null) {
-                            laneActive.awaitAndFinishOnHost();
+                            laneActive.awaitAndFinishOnHost(preBeStealer);
                         } else {
                             ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
                                 unifiedModLaunch.preparedLaneWave);
@@ -895,6 +897,7 @@ public final class RegionEntityBatchRuntime {
                 runModAndHostSerialEntities(wave, wave.serialArr, sOut, vanillaTickAction);
             }
         }
+        RegionTickDagRuntime.releaseHostEntitiesGate(wave.level.dimension().location().toString());
     }
 
     private static void runModAndHostSerialEntities(PreparedWave wave, Entity[] candidates, int count,
@@ -2114,113 +2117,51 @@ public final class RegionEntityBatchRuntime {
                 hostOverlapPrep.run();
             }
 
-            MinecraftServer server = level.getServer();
-            Thread waiter = Thread.currentThread();
-            waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
-            int spins = 0;
-            long parkNanos = 10_000L;
-            long stealYieldNanos = workerCount >= 2
-                ? (readyCount >= workerCount * 2 ? 1_000_000L : 100_000L)
-                : 25_000L;
-            long stealCooldownNanos = workerCount >= 2 ? 400_000L : 0L;
-            long hostStealAfter = onHostThread ? System.nanoTime() + stealYieldNanos : 0L;
-            while (!waveDone.isDone()) {
-                if (onHostThread) {
-                    boolean serviced = OwnerReadDemand.service();
-                    OwnerHostEventDispatch.service();
-                    ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
-                    if (!waveDone.isDone()) {
-                        if (serviced) {
-                            spins = 0;
-                            parkNanos = 10_000L;
-                            Thread.onSpinWait();
-                            continue;
+            long stealYieldNanos = workerCount >= 2 && readyCount >= workerCount * 4 ? 20_000L : 0L;
+            long stealCooldownNanos = 0L;
+            java.util.function.BooleanSupplier hostStealer = onHostThread ? () -> {
+                int stolenSlot = claimVanillaTail(readyDeque, conflictRootCount);
+                if (stolenSlot >= 0) {
+                    boolean enteredPermit = !OwnerUnitPermit.authorized();
+                    boolean enteredBody = !OwnerBodyMarker.active();
+                    if (enteredPermit) {
+                        OwnerUnitPermit.enter(worldId);
+                        OwnerUnitPermit.bindLease("entity-region-batch-host:" + worldId);
+                    }
+                    if (enteredBody) {
+                        OwnerBodyMarker.enter();
+                    }
+                    try {
+                        int doneLocal = runActorChain(level, worldId, pool, entities,
+                            resetNoAction, inactiveTickFlags, preAlreadyRan, workerPreNeeded,
+                            soloPost, readyBuf[stolenSlot], partition, compIds, compFailed,
+                            succHead, succNext, succTarget, pendingDeps, sideEffects, fxBits,
+                            anyPortal, anyFailure, failures, workerPostRan, workerPreCanceled,
+                            remaining, waveDone);
+                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                            waveDone.complete(null);
                         }
-                        long now = System.nanoTime();
-                        if (now >= hostStealAfter) {
-                            int stolenSlot = claimVanillaTail(readyDeque, conflictRootCount);
-                            if (stolenSlot >= 0) {
-                                boolean enteredPermit = !OwnerUnitPermit.authorized();
-                                boolean enteredBody = !OwnerBodyMarker.active();
-                                if (enteredPermit) {
-                                    OwnerUnitPermit.enter(worldId);
-                                    OwnerUnitPermit.bindLease("entity-region-batch-host:" + worldId);
-                                }
-                                if (enteredBody) {
-                                    OwnerBodyMarker.enter();
-                                }
-                                try {
-                                    int doneLocal = runActorChain(level, worldId, pool, entities,
-                                        resetNoAction, inactiveTickFlags, preAlreadyRan, workerPreNeeded,
-                                        soloPost, readyBuf[stolenSlot], partition, compIds, compFailed,
-                                        succHead, succNext, succTarget, pendingDeps, sideEffects, fxBits,
-                                        anyPortal, anyFailure, failures, workerPostRan, workerPreCanceled,
-                                        remaining, waveDone);
-                                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                                        waveDone.complete(null);
-                                    }
-                                } finally {
-                                    if (enteredBody) {
-                                        OwnerBodyMarker.exit();
-                                    }
-                                    if (enteredPermit) {
-                                        OwnerUnitPermit.exit();
-                                    }
-                                }
-                                if (stealCooldownNanos > 0L) {
-                                    hostStealAfter = System.nanoTime() + stealCooldownNanos;
-                                }
-                                spins = 0;
-                                parkNanos = 10_000L;
-                                continue;
-                            }
-                            ModTopologyWaveRuntime.ActiveWave overlappedModWave =
-                                overlappedModWaveRef != null ? overlappedModWaveRef[0] : null;
-                            if (overlappedModWave != null && overlappedModWave.tryStealTailOnHost()) {
-                                if (stealCooldownNanos > 0L) {
-                                    hostStealAfter = System.nanoTime() + stealCooldownNanos;
-                                }
-                                spins = 0;
-                                parkNanos = 10_000L;
-                                continue;
-                            }
-                            RegionTickDagRuntime.PreLaunchedBeDag preBeDag =
-                                preBeDagRef != null ? preBeDagRef[0] : null;
-                            if (preBeDag != null && preBeDag.tryStealTailOnHost()) {
-                                if (stealCooldownNanos > 0L) {
-                                    hostStealAfter = System.nanoTime() + stealCooldownNanos;
-                                }
-                                spins = 0;
-                                parkNanos = 10_000L;
-                                continue;
-                            }
+                    } finally {
+                        if (enteredBody) {
+                            OwnerBodyMarker.exit();
                         }
-                        if (++spins < 32) {
-                            Thread.onSpinWait();
-                        } else {
-                            LockSupport.parkNanos(parkNanos);
-                            if (parkNanos < 250_000L) {
-                                parkNanos = Math.min(250_000L, parkNanos << 1);
-                            }
+                        if (enteredPermit) {
+                            OwnerUnitPermit.exit();
                         }
                     }
-                } else {
-                    if (++spins < 32) {
-                        Thread.onSpinWait();
-                    } else {
-                        LockSupport.parkNanos(parkNanos);
-                        if (parkNanos < 250_000L) {
-                            parkNanos = Math.min(250_000L, parkNanos << 1);
-                        }
-                    }
+                    return true;
                 }
-            }
-            waveDone.join();
-            if (onHostThread) {
-                OwnerReadDemand.service();
-                OwnerHostEventDispatch.service();
-                ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
-            }
+                ModTopologyWaveRuntime.ActiveWave overlappedModWave =
+                    overlappedModWaveRef != null ? overlappedModWaveRef[0] : null;
+                if (overlappedModWave != null && overlappedModWave.tryStealTailOnHost()) {
+                    return true;
+                }
+                RegionTickDagRuntime.PreLaunchedBeDag preBeDag =
+                    preBeDagRef != null ? preBeDagRef[0] : null;
+                return preBeDag != null && preBeDag.tryStealTailOnHost();
+            } : null;
+            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                waveDone, true, false, hostStealer, stealYieldNanos, stealCooldownNanos);
             copyBackSubSlice(offset, count, sideEffects, allSideEffects, allFxBits,
                 failures, allFailures, workerPostRan, allWorkerPostRan,
                 workerPreCanceled, allWorkerPreCanceled);

@@ -592,6 +592,17 @@ public final class EntityTickEventPartitioner {
         return FILTER_ANY;
     }
 
+    private static boolean isKnownHostOnlyEventOwner(String ownerName) {
+        return ownerName != null
+            && (ownerName.startsWith("dev.ftb.mods.ftbquests.")
+                || ownerName.startsWith("dev.architectury.event."));
+    }
+
+    private static boolean isVerifiedWorkerLocalEventOwner(String ownerName, String eventInternal) {
+        return ENTITY_POST_INTERNAL.equals(eventInternal)
+            && "com.illusivesoulworks.caelus.CaelusNeoForgeMod".equals(ownerName);
+    }
+
     private static boolean classifyConsumerHandler(EventListener listener, String eventInternal) {
         Field cf = consumerField;
         if (cf == null) {
@@ -604,9 +615,18 @@ public final class EntityTickEventPartitioner {
             }
             Class<?> consumerClass = consumer.getClass();
             String name = consumerClass.getName();
+            if (isKnownHostOnlyEventOwner(name)) {
+                return false;
+            }
             int lambdaIdx = name.indexOf("$$Lambda");
             if (lambdaIdx > 0) {
                 String ownerName = name.substring(0, lambdaIdx);
+                if (isKnownHostOnlyEventOwner(ownerName)) {
+                    return false;
+                }
+                if (isVerifiedWorkerLocalEventOwner(ownerName, eventInternal)) {
+                    return true;
+                }
                 Class<?> owner = Class.forName(ownerName, false, consumerClass.getClassLoader());
                 return RuntimeClassSafetyAnalyzer.areEventMethodsStatelessLocal(owner, eventInternal);
             }
@@ -624,7 +644,7 @@ public final class EntityTickEventPartitioner {
             refreshFactoryMethodIndex();
             target = FACTORY_CLASS_TO_METHOD.get(hiddenClass);
         }
-        if (target == null) {
+        if (target == null || isKnownHostOnlyEventOwner(target.getDeclaringClass().getName())) {
             return false;
         }
         try {
@@ -696,7 +716,8 @@ public final class EntityTickEventPartitioner {
             } else {
                 return false;
             }
-            if (className == null || className.isEmpty() || methodName.isEmpty()) {
+            if (className == null || className.isEmpty() || methodName.isEmpty()
+                || isKnownHostOnlyEventOwner(className)) {
                 return false;
             }
             ClassLoader loader = resolveLoader(listener);

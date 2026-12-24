@@ -6,6 +6,7 @@ import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
@@ -34,17 +35,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Parallel random-tick sampling and 9-color wave execution backing TickParallelRuntime. */
+/** Parallel random-tick sampling and chunk-neighborhood DAG execution backing TickParallelRuntime. */
 final class TickRandomBatchRuntime {
 
     private TickRandomBatchRuntime() {
     }
 
     private static final int MIN_PARALLEL_RANDOM_CHUNKS = 32;
-    private static final int RANDOM_TICK_COLORS = 9;
-    private static final int MIN_COLOR_PARALLEL_CHUNKS = 3;
-    private static final long HOST_STEAL_YIELD_NANOS = 1_500_000L;
-    private static final long HOST_STEAL_COOLDOWN_NANOS = 500_000L;
+    private static final int MIN_DAG_PARALLEL_CHUNKS = 4;
     private static final ThreadLocal<TickParallelRuntime.RandomTickBatch> ACTIVE_RANDOM_BATCH = new ThreadLocal<>();
     private static final AtomicLong RANDOM_BATCHES_PARALLEL = new AtomicLong();
     private static final AtomicLong RANDOM_HITS_PARALLEL = new AtomicLong();
@@ -162,7 +160,8 @@ final class TickRandomBatchRuntime {
             return;
         }
         if (!prepared.samplingDone.isDone()) {
-            TickParallelRuntime.pumpHostUntilDone(prepared.samplingDone);
+            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                prepared.samplingDone, true, true, null);
         } else {
             prepared.samplingDone.join();
         }
@@ -218,9 +217,7 @@ final class TickRandomBatchRuntime {
 
     private static void executeSampledRandomBatch(ServerLevel level, String worldId,
                                                   ChunkSample[] samples, int count, WorkerPool pool) {
-
-        @SuppressWarnings("unchecked")
-        List<ChunkSample>[] colorBuckets = new List[RANDOM_TICK_COLORS];
+        List<ChunkSample> parallelSamples = new ArrayList<>(Math.min(count, 64));
         List<ChunkSample> mainThreadSamples = null;
 
         for (int i = 0; i < count; i++) {
@@ -237,12 +234,7 @@ final class TickRandomBatchRuntime {
                 }
             }
             if (s.parallelHits != null && !s.parallelHits.isEmpty()) {
-                ChunkPos cp = s.chunk.getPos();
-                int color = Math.floorMod(cp.x, 3) * 3 + Math.floorMod(cp.z, 3);
-                if (colorBuckets[color] == null) {
-                    colorBuckets[color] = new ArrayList<>(16);
-                }
-                colorBuckets[color].add(s);
+                parallelSamples.add(s);
             }
             if (s.mainThreadHits != null && !s.mainThreadHits.isEmpty()) {
                 if (mainThreadSamples == null) {
@@ -253,121 +245,45 @@ final class TickRandomBatchRuntime {
         }
 
         long parallelHitsTotal = 0L;
-        for (int color = 0; color < RANDOM_TICK_COLORS; color++) {
-            List<ChunkSample> bucket = colorBuckets[color];
-            if (bucket == null || bucket.isEmpty()) {
-                continue;
-            }
-            int bSize = bucket.size();
-            if (bSize < MIN_COLOR_PARALLEL_CHUNKS) {
-                for (int i = 0; i < bSize; i++) {
-                    executeSampleOnServerThread(level, bucket.get(i), true);
+        int pCount = parallelSamples.size();
+        if (pCount > 0) {
+            if (pCount < MIN_DAG_PARALLEL_CHUNKS || !pool.accepting() || pool.count() <= 1) {
+                for (int i = 0; i < pCount; i++) {
+                    ChunkSample s = parallelSamples.get(i);
+                    parallelHitsTotal += s.parallelHits.size();
+                    executeSampleOnServerThread(level, s, true);
                 }
-                continue;
-            }
-            TickParallelRuntime.Scope[] scopes = new TickParallelRuntime.Scope[bSize];
-            Throwable[] failures = new Throwable[bSize];
-            for (int i = 0; i < bSize; i++) {
-                ChunkPos cp = bucket.get(i).chunk.getPos();
-                scopes[i] = new TickParallelRuntime.Scope(level, SharedBlockMutex.Owner.RANDOM_TICK, cp.x, cp.z, 1, null, null);
-                parallelHitsTotal += bucket.get(i).parallelHits.size();
-            }
-
-            boolean onPrimary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
-            if (!onPrimary) {
-                pool.parallelFor(bSize, 8, (from, to) -> {
-                    for (int idx = from; idx < to; idx++) {
-                        runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
-                            failures, idx);
-                    }
-                });
             } else {
-                AtomicInteger cursor = new AtomicInteger(0);
-                AtomicInteger remaining = new AtomicInteger(bSize);
-                CompletableFuture<Void> waveDone = new CompletableFuture<>();
-                int workers = Math.min(pool.count(), bSize);
-                int submitted = pool.submitGenericFanout(workers, ignored -> {
-                    int doneLocal = 0;
-                    try {
-                        int idx;
-                        while ((idx = cursor.getAndAdd(1)) < bSize) {
-                            try {
-                                runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
-                                    failures, idx);
-                            } finally {
-                                doneLocal++;
-                            }
-                        }
-                    } finally {
-                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                            waveDone.complete(null);
-                        }
-                    }
-                }, TickParallelRuntime.NO_CANCEL);
-                if (submitted == 0) {
-                    for (int i = 0; i < bSize; i++) {
-                        executeSampleOnServerThread(level, bucket.get(i), true);
-                    }
-                    continue;
+                long[] chunkKeys = new long[pCount];
+                int[] weights = new int[pCount];
+                TickParallelRuntime.Scope[] scopes = new TickParallelRuntime.Scope[pCount];
+                Throwable[] failures = new Throwable[pCount];
+                for (int i = 0; i < pCount; i++) {
+                    ChunkSample s = parallelSamples.get(i);
+                    ChunkPos cp = s.chunk.getPos();
+                    chunkKeys[i] = cp.toLong();
+                    int hits = s.parallelHits.size();
+                    weights[i] = hits;
+                    parallelHitsTotal += hits;
+                    scopes[i] = new TickParallelRuntime.Scope(
+                        level, SharedBlockMutex.Owner.RANDOM_TICK, cp.x, cp.z, 1, null, null);
                 }
-                long yieldNanos = submitted >= 2 ? HOST_STEAL_YIELD_NANOS : 40_000L;
-                long cooldownNanos = submitted >= 2 ? HOST_STEAL_COOLDOWN_NANOS : 0L;
-                long stealAfter = System.nanoTime() + yieldNanos;
-                Thread waiter = Thread.currentThread();
-                waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
-                int spins = 0;
-                long parkNanos = 10_000L;
-                while (!waveDone.isDone()) {
-                    boolean serviced = OwnerReadDemand.service();
-                    OwnerHostEventDispatch.service();
-                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                        .drainWorkerSupportQueueIfHost();
-                    if (!waveDone.isDone()) {
-                        if (serviced) {
-                            spins = 0;
-                            parkNanos = 10_000L;
-                            Thread.onSpinWait();
-                            continue;
-                        }
-                        if (System.nanoTime() >= stealAfter) {
-                            int idx = cursor.getAndAdd(1);
-                            if (idx < bSize) {
-                                try {
-                                    runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
-                                        failures, idx);
-                                } finally {
-                                    if (remaining.decrementAndGet() == 0) {
-                                        waveDone.complete(null);
-                                    }
-                                }
-                                if (cooldownNanos > 0L) {
-                                    stealAfter = System.nanoTime() + cooldownNanos;
-                                }
-                                spins = 0;
-                                parkNanos = 10_000L;
-                                continue;
-                            }
-                        }
-                        if (++spins < 32) {
-                            Thread.onSpinWait();
-                        } else {
-                            java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
-                            if (parkNanos < 250_000L) {
-                                parkNanos = Math.min(250_000L, parkNanos << 1);
-                            }
-                        }
+                FlatDagScheduler.Graph graph =
+                    FlatDagScheduler.Graph.buildChunkNeighborhood(chunkKeys, weights, 2);
+                FlatDagScheduler.execute(
+                    pool,
+                    graph,
+                    idx -> runRandomChunkOnWorker(level, worldId, parallelSamples.get(idx),
+                        scopes[idx], failures, idx),
+                    true,
+                    true);
+                for (int i = 0; i < pCount; i++) {
+                    scopes[i].flushOnServerThread();
+                }
+                for (int i = 0; i < pCount; i++) {
+                    if (failures[i] != null) {
+                        TickParallelRuntime.rethrow(failures[i]);
                     }
-                }
-                if (!waveDone.isDone()) {
-                    TickParallelRuntime.pumpHostUntilDone(waveDone);
-                }
-            }
-            for (int i = 0; i < bSize; i++) {
-                scopes[i].flushOnServerThread();
-            }
-            for (int i = 0; i < bSize; i++) {
-                if (failures[i] != null) {
-                    TickParallelRuntime.rethrow(failures[i]);
                 }
             }
         }

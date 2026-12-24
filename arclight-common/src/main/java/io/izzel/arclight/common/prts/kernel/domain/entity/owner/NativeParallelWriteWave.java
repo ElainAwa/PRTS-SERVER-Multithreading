@@ -646,9 +646,7 @@ final class NativeParallelWriteWave {
                     spinStart = 0L;
                     continue;
                 }
-                OwnerReadDemand.service();
-                OwnerHostEventDispatch.service();
-                ServerThreadOwnerPhase.drainWorkerSupportQueue(server);
+                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.pumpOnce();
                 if (remainingActors.get() == 0) {
                     continue;
                 }

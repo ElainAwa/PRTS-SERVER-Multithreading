@@ -231,6 +231,10 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-ejector", "com.simibubi.create.content.logistics.depot.EjectorBlockEntity", "",
             new String[0], "create:ejector", 2, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create: Power Loader chunk loaders mutate an unsynchronized static ChunkLoadManager map.
+        RULES.add(new Rule(
+            "create-power-loader", "com.hlysine.create_power_loader.content.AbstractChunkLoaderBlockEntity", "",
+            new String[0], "create_power_loader:chunk_loader", 0, false, "create_power_loader:chunk_loader", ModDomain.Tier.L1_LANE));
         // Create: Rock & Stone deposit miners mutate world-level deposit claimer tables.
         RULES.add(new Rule(
             "create-rns-deposit", "", "com.bmaster.createrns.content.deposit.",
@@ -446,8 +450,7 @@ public final class ModTopologyRuleRegistry {
                     long cell = ChunkPos.asLong(pos.getX() >> 5, pos.getZ() >> 5);
                     topoKey = r.keyPrefix() + ":" + worldId + ":cell:" + cell;
                 } else {
-                    long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                    topoKey = r.keyPrefix() + ":" + worldId + ":chunk:" + ck;
+                    topoKey = "";
                 }
             } else {
                 topoKey = "lane:" + laneGroup;
@@ -461,10 +464,9 @@ public final class ModTopologyRuleRegistry {
             ModDomain.Tier effective = ModCircuitBreaker.effectiveTier(classKey, domain, ModDomain.Tier.L1_5_TOPOLOGY);
             effective = ModCircuitBreaker.effectiveTier(laneGroup, domain, effective);
             if (effective == ModDomain.Tier.L1_5_TOPOLOGY || effective == ModDomain.Tier.L2_REGION) {
-                long spatialKey = spatialComponentId != Long.MIN_VALUE
-                    ? spatialComponentId
-                    : ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                String topoKey = "spatial:" + worldId + ":" + laneGroup + ":" + spatialKey;
+                String topoKey = spatialComponentId != Long.MIN_VALUE
+                    ? "spatial:" + worldId + ":" + laneGroup + ":" + spatialComponentId
+                    : "";
                 return new Resolution(effective, modId, laneGroup, classKey, topoKey, "", 0, false);
             }
             if (effective == ModDomain.Tier.L0_MAIN) {
@@ -684,6 +686,19 @@ public final class ModTopologyRuleRegistry {
         }
         for (Rule r : RULES) {
             if (matchesRule(type, name, r)) {
+                if (requiresCrossModSubclassAudit(name, r)) {
+                    RuntimeClassSafetyAnalyzer.Profile subSafety =
+                        RuntimeClassSafetyAnalyzer.analyzeUntil(type, r.baseClassName());
+                    if (subSafety.tier() == RuntimeClassSafetyAnalyzer.SafetyTier.UNSAFE_HOST) {
+                        return new CompiledBinding(null, modId, classCircuitKey, false, true, new CompiledAccessor[0]);
+                    }
+                    if (!subSafety.isStatelessLocal()) {
+                        Rule laneRule = new Rule(
+                            r.ruleId() + ":addon-lane:" + modId, "", "",
+                            new String[0], modId, r.footprintRadius(), true, modId, ModDomain.Tier.L1_LANE);
+                        return new CompiledBinding(laneRule, modId, classCircuitKey, false, false, new CompiledAccessor[0]);
+                    }
+                }
                 CompiledAccessor[] chain = compileChain(type, r.accessorChain());
                 return new CompiledBinding(r, modId, classCircuitKey, false, false, chain);
             }
@@ -707,6 +722,49 @@ public final class ModTopologyRuleRegistry {
             }
         }
         return new CompiledBinding(null, modId, classCircuitKey, spatial, unsafeHost, new CompiledAccessor[0]);
+    }
+
+    private static boolean requiresCrossModSubclassAudit(String className, Rule rule) {
+        if (!rule.tier().allowsParallelWave() || rule.baseClassName().isEmpty()
+            || className.equals(rule.baseClassName())) {
+            return false;
+        }
+        return !sameModNamespace(className, rule.baseClassName());
+    }
+
+    private static boolean sameModNamespace(String a, String b) {
+        String nsA = modNamespaceOf(a);
+        String nsB = modNamespaceOf(b);
+        return !nsA.isEmpty() && nsA.equals(nsB);
+    }
+
+    private static String modNamespaceOf(String className) {
+        if (className == null || className.isEmpty()) {
+            return "";
+        }
+        int d1 = className.indexOf('.');
+        if (d1 < 0) {
+            return className;
+        }
+        int d2 = className.indexOf('.', d1 + 1);
+        if (d2 < 0) {
+            return className;
+        }
+        String first = className.substring(0, d1);
+        boolean genericTld = "com".equals(first) || "net".equals(first) || "org".equals(first)
+            || "io".equals(first) || "dev".equals(first) || "me".equals(first);
+        if (!genericTld) {
+            return className.substring(0, d2);
+        }
+        int d3 = className.indexOf('.', d2 + 1);
+        if (d3 < 0) {
+            return className.substring(0, d2);
+        }
+        String second = className.substring(d1 + 1, d2);
+        if ("minecolonies".equals(second)) {
+            return className.substring(0, d2);
+        }
+        return className.substring(0, d3);
     }
 
     private static boolean isClassPresent(ClassLoader loader, String className) {

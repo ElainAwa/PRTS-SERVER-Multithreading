@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.kernel.domain.dag;
 
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.AdaptiveFootprintRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker;
@@ -10,37 +11,28 @@ import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModLaneCoordinator;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
-import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
-/** Region-level intra-tick DAG scheduler that eliminates the global entity-to-block-entity wave
- * barrier. Cached mutex-free mod BE islands whose chunk footprints do not overlap active entities
- * launch concurrently with the entity wave (Tier A); islands overlapping only parallel entities
- * release immediately once parallel entities finish (Tier B); islands overlapping host-serial
- * entities or vanilla BEs remain for the BE phase (Tier C). */
+/**
+ * Region-level intra-tick DAG builder backed by {@link FlatDagScheduler}. Pre-launches disjoint
+ * Tier-A mod BE islands concurrently with the entity wave, unlocks Tier-B islands and eligible
+ * mod lanes via a held gate once parallel entities settle, and completes Tier-C/remaining lanes
+ * through a single unified DAG await without intermediate wave barriers.
+ */
 public final class RegionTickDagRuntime {
 
     public static final String DAG_ENABLED_PROPERTY = "arclight.prts.regionTickDag";
-
-    private static final GenericCancel NO_CANCEL = new GenericCancel() {
-        @Override
-        public boolean cancelled() {
-            return false;
-        }
-
-        @Override
-        public boolean cancel() {
-            return false;
-        }
-    };
 
     private record RegisteredBeWave(Object cacheToken,
                                     ModTopologyWaveRuntime.PreparedWave boundedWave,
@@ -52,7 +44,7 @@ public final class RegionTickDagRuntime {
                                     long circuitVer,
                                     long adaptiveVer) {
         boolean stillValid() {
-            return boundedWave != null && boundedWave.allMutexFree() && boundedWave.islandCount() >= 2
+            return isDagEligibleWave(boundedWave, laneWave)
                 && epochSupplier.getAsLong() == compatEpoch
                 && ModTopologyRuleRegistry.version() == ruleVer
                 && ModCircuitBreaker.version() == circuitVer
@@ -60,110 +52,166 @@ public final class RegionTickDagRuntime {
         }
     }
 
-    /** Live handle for BE islands pre-launched during the entity phase of one world tick. */
+    private static boolean isDagEligibleWave(ModTopologyWaveRuntime.PreparedWave boundedWave,
+                                             ModTopologyWaveRuntime.PreparedWave laneWave) {
+        if (boundedWave == null || !boundedWave.allMutexFree()) {
+            return false;
+        }
+        int count = boundedWave.islandCount();
+        return count >= 2
+            || (count == 1 && (boundedWave.hasChunkDagPlan(0)
+                || (laneWave != null && laneWave.islandCount() >= 1)));
+    }
+
+    /** Live single-DAG handle for BE and lane islands pre-launched during one world tick. */
     public static final class PreLaunchedBeDag {
         private final String worldId;
         private final Object cacheToken;
         private final ModTopologyWaveRuntime.PreparedWave prepared;
         private final LongSupplier epochSupplier;
         private final long expectedEpoch;
-        private final int[] tierBIndices;
-        private final int tierBCount;
-        private final int[] tierCIndices;
-        private final int tierCCount;
         private final ModWaveScope[] scopes;
         private final ModTopologyWaveRuntime.SuperIsland[] islands;
-        private final AtomicLong tierADeque;
-        private final int[] tierAIndices;
-        private final AtomicInteger tierARemaining;
-        private final CompletableFuture<Void> tierADone;
         private final WorkerPool pool;
         private final ModTopologyWaveRuntime.PreparedWave lanePrepared;
         private final ModTopologyWaveRuntime.SuperIsland[] laneIslands;
         private final ModWaveScope[] laneScopes;
-        private final int[][] boundedToLaneDeps;
-        private final boolean[] laneHitsParEntity;
-        private final boolean[] laneHitsHostOrVanilla;
-        private final AtomicInteger[] lanePendingDeps;
-        private final AtomicInteger laneRemaining;
-        private final CompletableFuture<Void> laneDone;
-        private final java.util.concurrent.ConcurrentLinkedQueue<ModTopologyWaveRuntime.SuperIsland> laneRejected;
-        private final boolean[] laneLaunchedFlags;
-        private final java.util.concurrent.atomic.AtomicBoolean[] laneExecutedFlags;
-        private final java.util.concurrent.atomic.AtomicBoolean[] boundedExecutedFlags;
-        private volatile AtomicLong tierBDeque;
-        private volatile AtomicInteger tierBRemaining;
-        private volatile CompletableFuture<Void> tierBDone;
+        private final ConcurrentLinkedQueue<ModTopologyWaveRuntime.SuperIsland> laneRejected;
+        private final ModWaveScope[][] chunkChildScopes;
+        private final AtomicLong[] chunkIslandCostAccum;
+        private final int[] nodeIsland;
+        private final int[] nodeShard;
+        private final int flatBoundedCount;
+        private final AtomicBoolean[] flatNodeExecutedFlags;
+        private final AtomicBoolean[] laneExecutedFlags;
+        private final boolean[] laneRejectedFlags;
+        private final int laneCount;
+        private final int gateParEntities;
+        private final int gateHostEntities;
+        private final int gateVanillaBe;
+        private final FlatDagScheduler.Execution execution;
         private volatile boolean tierBLaunched;
+        private volatile boolean hostEntitiesReleased;
         private volatile boolean laneWaveActive;
         private boolean consumed;
 
         PreLaunchedBeDag(String worldId, Object cacheToken,
                          ModTopologyWaveRuntime.PreparedWave prepared,
                          LongSupplier epochSupplier, long expectedEpoch,
-                         int[] tierAIndices, int tierACount,
-                         int[] tierBIndices, int tierBCount,
-                         int[] tierCIndices, int tierCCount,
-                         ModWaveScope[] scopes, WorkerPool pool,
+                         ModWaveScope[] scopes, ModWaveScope[][] chunkChildScopes,
+                         AtomicLong[] chunkIslandCostAccum,
+                         int[] nodeIsland, int[] nodeShard, int flatBoundedCount,
+                         WorkerPool pool,
                          ModTopologyWaveRuntime.PreparedWave lanePrepared,
                          ModWaveScope[] laneScopes,
-                         int[][] boundedToLaneDeps,
-                         boolean[] laneHitsParEntity,
-                         boolean[] laneHitsHostOrVanilla,
-                         int[] initialLaneDeps) {
+                         FlatDagScheduler.Graph graph,
+                         int gateParEntities, int gateHostEntities, int gateVanillaBe) {
             this.worldId = worldId;
             this.cacheToken = cacheToken;
             this.prepared = prepared;
             this.epochSupplier = epochSupplier;
             this.expectedEpoch = expectedEpoch;
-            this.tierAIndices = tierAIndices;
-            this.tierBIndices = tierBIndices;
-            this.tierBCount = tierBCount;
-            this.tierCIndices = tierCIndices;
-            this.tierCCount = tierCCount;
             this.scopes = scopes;
+            this.chunkChildScopes = chunkChildScopes;
+            this.chunkIslandCostAccum = chunkIslandCostAccum;
             this.islands = prepared.islands();
-            this.boundedExecutedFlags = new java.util.concurrent.atomic.AtomicBoolean[this.islands.length];
-            for (int i = 0; i < this.islands.length; i++) {
-                this.boundedExecutedFlags[i] = new java.util.concurrent.atomic.AtomicBoolean();
-            }
+            this.nodeIsland = nodeIsland;
+            this.nodeShard = nodeShard;
+            this.flatBoundedCount = flatBoundedCount;
             this.pool = pool;
-            this.tierADeque = new AtomicLong(tierACount & 0xFFFFFFFFL);
-            this.tierARemaining = new AtomicInteger(tierACount);
-            this.tierADone = tierACount == 0 ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
+            this.flatNodeExecutedFlags = new AtomicBoolean[flatBoundedCount];
+            for (int i = 0; i < flatBoundedCount; i++) {
+                this.flatNodeExecutedFlags[i] = new AtomicBoolean();
+            }
             this.lanePrepared = lanePrepared;
-            if (lanePrepared != null && laneScopes != null && initialLaneDeps != null) {
+            if (lanePrepared != null && laneScopes != null) {
                 this.laneIslands = lanePrepared.islands();
                 this.laneScopes = laneScopes;
-                this.boundedToLaneDeps = boundedToLaneDeps;
-                this.laneHitsParEntity = laneHitsParEntity;
-                this.laneHitsHostOrVanilla = laneHitsHostOrVanilla;
-                int ln = this.laneIslands.length;
-                this.lanePendingDeps = new AtomicInteger[ln];
-                for (int i = 0; i < ln; i++) {
-                    this.lanePendingDeps[i] = new AtomicInteger(initialLaneDeps[i]);
+                this.laneCount = this.laneIslands.length;
+                this.laneRejected = new ConcurrentLinkedQueue<>();
+                this.laneExecutedFlags = new AtomicBoolean[this.laneCount];
+                this.laneRejectedFlags = new boolean[this.laneCount];
+                for (int i = 0; i < this.laneCount; i++) {
+                    this.laneExecutedFlags[i] = new AtomicBoolean();
                 }
-                this.laneRemaining = new AtomicInteger(ln);
-                this.laneDone = ln == 0 ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
-                this.laneRejected = new java.util.concurrent.ConcurrentLinkedQueue<>();
-                this.laneLaunchedFlags = new boolean[ln];
-                this.laneExecutedFlags = new java.util.concurrent.atomic.AtomicBoolean[ln];
-                for (int i = 0; i < ln; i++) {
-                    this.laneExecutedFlags[i] = new java.util.concurrent.atomic.AtomicBoolean();
-                }
-                this.laneWaveActive = ln > 0;
+                this.laneWaveActive = this.laneCount > 0;
             } else {
                 this.laneIslands = null;
                 this.laneScopes = null;
-                this.boundedToLaneDeps = null;
-                this.laneHitsParEntity = null;
-                this.laneHitsHostOrVanilla = null;
-                this.lanePendingDeps = null;
-                this.laneRemaining = null;
-                this.laneDone = CompletableFuture.completedFuture(null);
+                this.laneCount = 0;
                 this.laneRejected = null;
-                this.laneLaunchedFlags = null;
                 this.laneExecutedFlags = null;
+                this.laneRejectedFlags = null;
+            }
+            this.gateParEntities = gateParEntities;
+            this.gateHostEntities = gateHostEntities;
+            this.gateVanillaBe = gateVanillaBe;
+            FlatDagScheduler.LaneGate laneGate = this.laneCount > 0 ? this::gateLaneNode : null;
+            this.execution = FlatDagScheduler.launchAsync(
+                pool,
+                graph,
+                this::runDagNode,
+                laneGate,
+                Math.max(1, pool.count()),
+                new int[]{gateParEntities, gateHostEntities, gateVanillaBe});
+        }
+
+        private boolean gateLaneNode(WorkerPool targetPool, int nodeId, Runnable body) {
+            if (nodeId < flatBoundedCount || nodeId >= flatBoundedCount + laneCount) {
+                return false;
+            }
+            int laneIdx = nodeId - flatBoundedCount;
+            String[] mutexes = laneIslands[laneIdx].processMutexKeys();
+            if (mutexes.length == 0) {
+                return false;
+            }
+            boolean accepted = ModLaneCoordinator.submitExclusive(targetPool, mutexes, body, null);
+            if (!accepted) {
+                laneRejectedFlags[laneIdx] = true;
+                laneRejected.add(laneIslands[laneIdx]);
+                body.run();
+            }
+            return true;
+        }
+
+        private void runDagNode(int nodeId) {
+            if (nodeId < flatBoundedCount) {
+                flatNodeExecutedFlags[nodeId].set(true);
+                int islandIdx = nodeIsland[nodeId];
+                int shard = nodeShard[nodeId];
+                long t0 = System.nanoTime();
+                try {
+                    if (shard == -1) {
+                        ModTopologyWaveRuntime.executeIslandOnCurrentThread(
+                            worldId, islands[islandIdx], scopes[islandIdx]);
+                    } else if (shard >= 0) {
+                        ModTopologyWaveRuntime.executeChunkDagShardOnCurrentThread(
+                            worldId, prepared, islandIdx, shard, chunkChildScopes[islandIdx][shard]);
+                    } else {
+                        ModTopologyWaveRuntime.executeChunkDagTailOnCurrentThread(
+                            worldId, prepared, islandIdx, scopes[islandIdx]);
+                    }
+                } finally {
+                    long elapsed = System.nanoTime() - t0;
+                    AtomicLong acc = chunkIslandCostAccum != null ? chunkIslandCostAccum[islandIdx] : null;
+                    if (acc != null) {
+                        acc.addAndGet(elapsed);
+                    } else {
+                        prepared.recordIslandCostExternal(islandIdx, elapsed);
+                    }
+                }
+                return;
+            }
+            int laneIdx = nodeId - flatBoundedCount;
+            if (laneIdx < laneCount && !laneRejectedFlags[laneIdx]) {
+                laneExecutedFlags[laneIdx].set(true);
+                long t0 = System.nanoTime();
+                try {
+                    ModTopologyWaveRuntime.executeIslandOnCurrentThread(
+                        worldId, laneIslands[laneIdx], laneScopes[laneIdx]);
+                } finally {
+                    lanePrepared.recordIslandCostExternal(laneIdx, System.nanoTime() - t0);
+                }
             }
         }
 
@@ -171,22 +219,7 @@ public final class RegionTickDagRuntime {
             return laneWaveActive;
         }
 
-        void startTierA() {
-            int count = (int) (tierADeque.get() & 0xFFFFFFFFL);
-            if (count > 0) {
-                submitSlice(tierAIndices, tierADeque, tierARemaining, tierADone, count);
-            }
-            if (lanePendingDeps != null) {
-                for (int i = 0; i < lanePendingDeps.length; i++) {
-                    if (lanePendingDeps[i].get() == 0) {
-                        submitLaneIsland(i);
-                    }
-                }
-            }
-        }
-
-        /** Releases Tier-B BE islands (disjoint from host-serial entities and vanilla BEs) once
-         * parallel entities complete, overlapping BE execution with host-serial entity flush. */
+        /** Releases Tier-B BE islands and parallel-entity-blocked lanes once parallel entities complete. */
         public void releaseTierBAfterParallelEntities() {
             if (tierBLaunched) {
                 return;
@@ -195,127 +228,25 @@ public final class RegionTickDagRuntime {
             if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
                 return;
             }
-            if (tierBCount > 0) {
-                AtomicLong deque = new AtomicLong(tierBCount & 0xFFFFFFFFL);
-                AtomicInteger rem = new AtomicInteger(tierBCount);
-                CompletableFuture<Void> done = new CompletableFuture<>();
-                this.tierBDeque = deque;
-                this.tierBRemaining = rem;
-                this.tierBDone = done;
-                submitSlice(tierBIndices, deque, rem, done, tierBCount);
-            }
-            if (laneHitsParEntity != null) {
-                for (int i = 0; i < laneHitsParEntity.length; i++) {
-                    if (laneHitsParEntity[i] && lanePendingDeps[i].decrementAndGet() == 0) {
-                        submitLaneIsland(i);
-                    }
-                }
-            }
+            execution.releaseGate(gateParEntities);
         }
 
-        private void submitLaneIsland(int laneIdx) {
-            synchronized (laneLaunchedFlags) {
-                if (laneLaunchedFlags[laneIdx]) {
-                    return;
-                }
-                laneLaunchedFlags[laneIdx] = true;
+        /** Releases BE shards/islands blocked only by host-serial entities once entity ticking finishes. */
+        public void releaseHostEntitiesGate() {
+            if (hostEntitiesReleased) {
+                return;
             }
-            laneExecutedFlags[laneIdx].set(true);
-            ModTopologyWaveRuntime.SuperIsland island = laneIslands[laneIdx];
-            ModWaveScope scope = laneScopes[laneIdx];
-            final long[] startRef = new long[1];
-            Runnable onComplete = () -> {
-                if (startRef[0] != 0L) {
-                    lanePrepared.recordIslandCostExternal(laneIdx, System.nanoTime() - startRef[0]);
-                }
-                if (laneRemaining.decrementAndGet() == 0) {
-                    laneDone.complete(null);
-                }
-            };
-            String[] mutexes = island.processMutexKeys();
-            boolean accepted;
-            if (mutexes.length > 0) {
-                accepted = ModLaneCoordinator.submitExclusive(pool, mutexes, () -> {
-                    startRef[0] = System.nanoTime();
-                    ModTopologyWaveRuntime.executeIslandOnCurrentThread(worldId, island, scope);
-                }, onComplete);
-            } else {
-                accepted = pool.submitGeneric(ignored -> {
-                    startRef[0] = System.nanoTime();
-                    try {
-                        ModTopologyWaveRuntime.executeIslandOnCurrentThread(worldId, island, scope);
-                    } finally {
-                        onComplete.run();
-                    }
-                }, NO_CANCEL) != null;
+            hostEntitiesReleased = true;
+            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+                return;
             }
-            if (!accepted) {
-                laneRejected.add(island);
-                onComplete.run();
-            }
+            execution.releaseGate(gateParEntities);
+            execution.releaseGate(gateHostEntities);
         }
 
-        private void submitSlice(int[] indices, AtomicLong deque, AtomicInteger remaining,
-                                 CompletableFuture<Void> done, int count) {
-            int workers = Math.min(count, Math.max(1, pool.count()));
-            int submitted = pool.submitGenericFanout(workers, ignored -> {
-                int slot;
-                while ((slot = claimHead(deque)) >= 0) {
-                    int idx = indices[slot];
-                    runOneIsland(idx, remaining, done);
-                }
-            }, NO_CANCEL);
-            if (submitted == 0) {
-                int slot;
-                while ((slot = claimHead(deque)) >= 0) {
-                    runOneIsland(indices[slot], remaining, done);
-                }
-            }
-        }
-
-        private void runOneIsland(int idx, AtomicInteger remaining, CompletableFuture<Void> done) {
-            boundedExecutedFlags[idx].set(true);
-            long t0 = System.nanoTime();
-            try {
-                ModTopologyWaveRuntime.executePreparedIslandOnCurrentThread(worldId, prepared, idx, scopes[idx]);
-            } finally {
-                prepared.recordIslandCostExternal(idx, System.nanoTime() - t0);
-                if (boundedToLaneDeps != null) {
-                    int[] deps = boundedToLaneDeps[idx];
-                    if (deps != null) {
-                        for (int i = 0; i < deps.length; i++) {
-                            int laneIdx = deps[i];
-                            if (lanePendingDeps[laneIdx].decrementAndGet() == 0) {
-                                submitLaneIsland(laneIdx);
-                            }
-                        }
-                    }
-                }
-                if (remaining.decrementAndGet() == 0) {
-                    done.complete(null);
-                }
-            }
-        }
-
-        /** Steals one lightweight Tier-A or Tier-B BE island on the host thread while awaiting waves. */
+        /** Steals one ready BE island or chunk-DAG shard on the host thread. */
         public boolean tryStealTailOnHost() {
-            if (!tierADone.isDone()) {
-                int slot = claimTail(tierADeque);
-                if (slot >= 0) {
-                    runOneIsland(tierAIndices[slot], tierARemaining, tierADone);
-                    return true;
-                }
-            }
-            CompletableFuture<Void> bDone = this.tierBDone;
-            AtomicLong bDeque = this.tierBDeque;
-            if (bDone != null && bDeque != null && !bDone.isDone()) {
-                int slot = claimTail(bDeque);
-                if (slot >= 0) {
-                    runOneIsland(tierBIndices[slot], tierBRemaining, bDone);
-                    return true;
-                }
-            }
-            return false;
+            return execution.tryStealOne();
         }
 
         public Object cacheToken() {
@@ -326,97 +257,32 @@ public final class RegionTickDagRuntime {
             return token != null && token == this.cacheToken;
         }
 
-        /** Finishes all pre-launched BE islands, runs remaining Tier-C (and unlaunched Tier-B)
-         * islands, and flushes all ModWaveScopes deterministically on the host thread. */
+        /** Opens remaining gates, overlaps host work, awaits the single DAG, and flushes all
+         * ModWaveScopes deterministically on the host thread. */
         public void finishRemainingOnHost(ServerLevel level, Runnable hostOverlapWork) {
             if (consumed) {
                 return;
             }
             consumed = true;
-            boolean runTierBNow = !tierBLaunched || tierBDone == null;
-            int remCount = tierCCount + (runTierBNow ? tierBCount : 0);
-            int[] remIndices = null;
-            AtomicLong remDeque = null;
-            AtomicInteger remPending = null;
-            CompletableFuture<Void> remDone = CompletableFuture.completedFuture(null);
-            if (remCount > 0) {
-                remIndices = new int[remCount];
-                int p = 0;
-                if (runTierBNow) {
-                    System.arraycopy(tierBIndices, 0, remIndices, p, tierBCount);
-                    p += tierBCount;
-                }
-                System.arraycopy(tierCIndices, 0, remIndices, p, tierCCount);
-                if (remCount > 1 && pool.accepting() && pool.count() > 1) {
-                    remDeque = new AtomicLong(remCount & 0xFFFFFFFFL);
-                    remPending = new AtomicInteger(remCount);
-                    remDone = new CompletableFuture<>();
-                    submitSlice(remIndices, remDeque, remPending, remDone, remCount);
-                } else {
-                    for (int i = 0; i < remCount; i++) {
-                        int idx = remIndices[i];
-                        long t0 = System.nanoTime();
-                        try {
-                            ModTopologyWaveRuntime.executePreparedIslandOnCurrentThread(worldId, prepared, idx, scopes[idx]);
-                        } finally {
-                            prepared.recordIslandCostExternal(idx, System.nanoTime() - t0);
-                            if (boundedToLaneDeps != null) {
-                                int[] deps = boundedToLaneDeps[idx];
-                                if (deps != null) {
-                                    for (int j = 0; j < deps.length; j++) {
-                                        int laneIdx = deps[j];
-                                        if (lanePendingDeps[laneIdx].decrementAndGet() == 0) {
-                                            submitLaneIsland(laneIdx);
-                                        }
-                                    }
-                                }
-                            }
+            execution.releaseGate(gateParEntities);
+            execution.releaseGate(gateHostEntities);
+            execution.releaseGate(gateVanillaBe);
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
+            execution.await(false, true);
+            if (chunkIslandCostAccum != null) {
+                for (int i = 0; i < chunkIslandCostAccum.length; i++) {
+                    AtomicLong acc = chunkIslandCostAccum[i];
+                    if (acc != null) {
+                        long elapsed = acc.get();
+                        if (elapsed > 0L) {
+                            prepared.recordIslandCostExternal(i, elapsed);
                         }
                     }
                 }
             }
-            if (laneHitsParEntity != null && !tierBLaunched) {
-                for (int i = 0; i < laneHitsParEntity.length; i++) {
-                    if (laneHitsParEntity[i] && lanePendingDeps[i].decrementAndGet() == 0) {
-                        submitLaneIsland(i);
-                    }
-                }
-            }
-            if (laneHitsHostOrVanilla != null) {
-                for (int i = 0; i < laneHitsHostOrVanilla.length; i++) {
-                    if (laneHitsHostOrVanilla[i] && lanePendingDeps[i].decrementAndGet() == 0) {
-                        submitLaneIsland(i);
-                    }
-                }
-            }
-            if (hostOverlapWork != null) {
-                hostOverlapWork.run();
-            }
-            final int[] fRemIndices = remIndices;
-            final AtomicLong fRemDeque = remDeque;
-            final AtomicInteger fRemPending = remPending;
-            final CompletableFuture<Void> fRemDone = remDone;
-            java.util.function.BooleanSupplier stealAll = () -> {
-                if (tryStealTailOnHost()) {
-                    return true;
-                }
-                if (fRemDeque != null && !fRemDone.isDone()) {
-                    int slot = claimTail(fRemDeque);
-                    if (slot >= 0) {
-                        runOneIsland(fRemIndices[slot], fRemPending, fRemDone);
-                        return true;
-                    }
-                }
-                return false;
-            };
-            ModTopologyWaveRuntime.awaitFutureCooperatively(tierADone, stealAll);
-            CompletableFuture<Void> bDone = this.tierBDone;
-            if (bDone != null) {
-                ModTopologyWaveRuntime.awaitFutureCooperatively(bDone, stealAll);
-            }
-            ModTopologyWaveRuntime.awaitFutureCooperatively(fRemDone, stealAll);
             if (laneWaveActive) {
-                ModTopologyWaveRuntime.awaitFutureCooperatively(laneDone, null);
                 lanePrepared.refreshOrderExternal(worldId, ModDomain.Kind.BLOCK_ENTITY);
             }
             prepared.refreshOrderExternal(worldId, ModDomain.Kind.BLOCK_ENTITY);
@@ -432,10 +298,9 @@ public final class RegionTickDagRuntime {
             }
         }
 
-        /** Returns true if at least one Tier-A/B or lane island was executed before draining. */
         boolean hadAnyExecutedWork() {
-            for (int i = 0; i < boundedExecutedFlags.length; i++) {
-                if (boundedExecutedFlags[i].get()) {
+            for (int i = 0; i < flatNodeExecutedFlags.length; i++) {
+                if (flatNodeExecutedFlags[i].get()) {
                     return true;
                 }
             }
@@ -449,38 +314,31 @@ public final class RegionTickDagRuntime {
             return false;
         }
 
-        /** Drains only already-launched islands when the BE cache token changed mid-tick. */
+        /** Cancels unstarted gated nodes and drains already-launched islands on cache mismatch. */
         public void drainLaunchedOnlyOnHost() {
             if (consumed) {
                 return;
             }
             consumed = true;
-            ModTopologyWaveRuntime.awaitFutureCooperatively(tierADone, this::tryStealTailOnHost);
-            CompletableFuture<Void> bDone = this.tierBDone;
-            if (bDone != null) {
-                ModTopologyWaveRuntime.awaitFutureCooperatively(bDone, this::tryStealTailOnHost);
-            }
-            if (laneLaunchedFlags != null) {
-                int unlaunched = 0;
-                synchronized (laneLaunchedFlags) {
-                    for (int i = 0; i < laneLaunchedFlags.length; i++) {
-                        if (!laneLaunchedFlags[i]) {
-                            laneLaunchedFlags[i] = true;
-                            unlaunched++;
-                        }
-                    }
-                }
-                if (unlaunched > 0 && laneRemaining.addAndGet(-unlaunched) == 0) {
-                    laneDone.complete(null);
-                }
-                ModTopologyWaveRuntime.awaitFutureCooperatively(laneDone, null);
-                laneWaveActive = false;
-            }
+            execution.cancelUnstartedAndReleaseGates(gateParEntities, gateHostEntities, gateVanillaBe);
+            execution.await(false, false);
+            laneWaveActive = false;
             flushAllScopes();
         }
 
         private void flushAllScopes() {
             int n = scopes.length;
+            if (chunkChildScopes != null) {
+                for (int i = 0; i < n; i++) {
+                    ModWaveScope[] children = chunkChildScopes[i];
+                    if (children != null) {
+                        ModWaveScope parent = scopes[i];
+                        for (int s = 0; s < children.length; s++) {
+                            parent.mergeSubShard(children[s]);
+                        }
+                    }
+                }
+            }
             int comparatorIslands = 0;
             for (int i = 0; i < n; i++) {
                 if (scopes[i].hasDeferredComparators()) {
@@ -525,8 +383,7 @@ public final class RegionTickDagRuntime {
         return raw == null || !raw.equalsIgnoreCase("false");
     }
 
-    /** Registers a world's cached mutex-free BE wave so subsequent ticks can pre-launch disjoint
-     * BE islands during the entity phase. */
+    /** Registers a world's cached mutex-free BE wave so subsequent ticks can pre-launch disjoint BE islands. */
     public static void registerCachedBeWave(String worldId, Object cacheToken,
                                             ModTopologyWaveRuntime.PreparedWave boundedWave,
                                             LongOpenHashSet vanillaBeChunks,
@@ -536,16 +393,14 @@ public final class RegionTickDagRuntime {
             epochSupplier, compatEpoch, ruleVer, circuitVer, adaptiveVer);
     }
 
-    /** Registers a world's cached mutex-free BE wave and optional overlapping lane wave so
-     * subsequent ticks can pre-launch disjoint BE and lane islands during the entity phase. */
+    /** Registers a world's cached mutex-free BE wave and optional overlapping lane wave. */
     public static void registerCachedBeWave(String worldId, Object cacheToken,
                                             ModTopologyWaveRuntime.PreparedWave boundedWave,
                                             ModTopologyWaveRuntime.PreparedWave laneWave,
                                             LongOpenHashSet vanillaBeChunks,
                                             LongSupplier epochSupplier, long compatEpoch,
                                             int ruleVer, long circuitVer, long adaptiveVer) {
-        if (worldId == null || cacheToken == null || boundedWave == null
-                || !boundedWave.allMutexFree() || boundedWave.islandCount() < 2) {
+        if (worldId == null || cacheToken == null || !isDagEligibleWave(boundedWave, laneWave)) {
             if (worldId != null) {
                 REGISTERED_BE.remove(worldId);
             }
@@ -567,8 +422,7 @@ public final class RegionTickDagRuntime {
         }
     }
 
-    /** Starts an intra-tick Entity->BE DAG for {@code worldId} when a valid cached BE wave exists.
-     * Immediately launches Tier-A BE islands (disjoint from all active entities and vanilla BEs). */
+    /** Starts an intra-tick Entity->BE DAG for {@code worldId} when a valid cached BE wave exists. */
     public static PreLaunchedBeDag beginEntityToBeDag(WorkerPool pool, ServerLevel level,
                                                       String worldId,
                                                       LongOpenHashSet parallelEntityChunks,
@@ -597,31 +451,76 @@ public final class RegionTickDagRuntime {
         ModTopologyWaveRuntime.SuperIsland[] islands = prepared.islands();
         int n = islands.length;
         int[] order = prepared.dispatchOrderSnapshot();
-        int[] tierA = new int[n];
-        int[] tierB = new int[n];
-        int[] tierC = new int[n];
         int aCount = 0;
         int bCount = 0;
-        int cCount = 0;
+        int hostOnlyCount = 0;
         LongOpenHashSet vanillaBe = reg.vanillaBeChunks;
-        for (int s = 0; s < n; s++) {
-            int idx = order[s];
-            LongOpenHashSet chunks = islands[idx].footprintChunks();
-            boolean hitsHostOrVanilla = overlapsAny(chunks, hostSerialEntityChunks)
-                || overlapsAny(chunks, vanillaBe);
-            if (hitsHostOrVanilla) {
-                tierC[cCount++] = idx;
-            } else if (overlapsAny(chunks, parallelEntityChunks)) {
-                tierB[bCount++] = idx;
-            } else {
-                tierA[aCount++] = idx;
-            }
-        }
-        if (aCount == 0 && bCount == 0) {
-            return null;
-        }
         ModTopologyWaveRuntime.PreparedWave lanePrepared = reg.laneWave;
         boolean attachLane = lanePrepared != null && lanePrepared.islandCount() >= 1;
+        int ln = attachLane ? lanePrepared.islandCount() : 0;
+
+        byte[] islandGateMask = new byte[n];
+        int flatBoundedCount = 0;
+        for (int s = 0; s < n; s++) {
+            int idx = order[s];
+            int shards = prepared.chunkDagShardCount(idx);
+            if (shards > 0) {
+                flatBoundedCount += shards + (prepared.chunkDagHasTail(idx) ? 1 : 0);
+                long[] keys = prepared.chunkDagKeys(idx);
+                for (int k = 0; k < shards; k++) {
+                    boolean sVanilla = chunkHaloOverlaps(keys[k], vanillaBe);
+                    boolean sHost = chunkHaloOverlaps(keys[k], hostSerialEntityChunks);
+                    boolean sPar = chunkHaloOverlaps(keys[k], parallelEntityChunks);
+                    if (!sVanilla && !sHost && !sPar) {
+                        aCount++;
+                    } else if (!sVanilla && !sHost) {
+                        bCount++;
+                    } else if (!sVanilla) {
+                        hostOnlyCount++;
+                    }
+                }
+                LongOpenHashSet chunks = islands[idx].footprintChunks();
+                byte mask = 0;
+                if (overlapsAny(chunks, parallelEntityChunks)) {
+                    mask |= 1;
+                }
+                if (overlapsAny(chunks, hostSerialEntityChunks)) {
+                    mask |= 2;
+                }
+                if (overlapsAny(chunks, vanillaBe)) {
+                    mask |= 4;
+                }
+                islandGateMask[idx] = mask;
+            } else {
+                flatBoundedCount += 1;
+                LongOpenHashSet chunks = islands[idx].footprintChunks();
+                boolean hitsVanilla = overlapsAny(chunks, vanillaBe);
+                boolean hitsHost = overlapsAny(chunks, hostSerialEntityChunks);
+                boolean hitsPar = overlapsAny(chunks, parallelEntityChunks);
+                byte mask = 0;
+                if (hitsPar) {
+                    mask |= 1;
+                }
+                if (hitsHost) {
+                    mask |= 2;
+                }
+                if (hitsVanilla) {
+                    mask |= 4;
+                }
+                islandGateMask[idx] = mask;
+                if (mask == 0) {
+                    aCount++;
+                } else if (mask == 1) {
+                    bCount++;
+                } else if (!hitsVanilla) {
+                    hostOnlyCount++;
+                }
+            }
+        }
+        if (aCount == 0 && bCount == 0 && hostOnlyCount == 0) {
+            return null;
+        }
+
         long gameTime = level != null ? level.getGameTime() : 0L;
         ModWaveScope.WaveClaimBoard claimBoard = attachLane
             ? new ModWaveScope.WaveClaimBoard(worldId, prepared.declaredOwnerMap(),
@@ -630,82 +529,178 @@ public final class RegionTickDagRuntime {
         ModWaveScope[] scopes = new ModWaveScope[n];
         for (int i = 0; i < n; i++) {
             ModTopologyWaveRuntime.SuperIsland island = islands[i];
-            scopes[i] = new ModWaveScope(level, worldId, i, island.primaryFootprintKey(),
+            scopes[i] = new ModWaveScope(level, worldId, i, island.adaptiveFootprintKey(),
                 island.primaryCircuitGroup(), ModDomain.Kind.BLOCK_ENTITY, island.primaryTier(),
                 gameTime, island.footprintChunks(), claimBoard);
         }
+
+        int gatePar = flatBoundedCount + ln;
+        int gateHost = flatBoundedCount + ln + 1;
+        int gateVanilla = flatBoundedCount + ln + 2;
+        int totalNodes = flatBoundedCount + ln + 3;
+        IntArrayList edgeFrom = new IntArrayList(flatBoundedCount * 3 + ln * 4);
+        IntArrayList edgeTo = new IntArrayList(flatBoundedCount * 3 + ln * 4);
+        int[] nodeIsland = new int[flatBoundedCount];
+        int[] nodeShard = new int[flatBoundedCount];
+        int[] islandNodeBase = new int[n];
+        int[] islandTailNode = new int[n];
+        java.util.Arrays.fill(islandTailNode, -1);
+        ModWaveScope[][] chunkChildScopes = prepared.hasAnyChunkDagPlan() ? new ModWaveScope[n][] : null;
+        AtomicLong[] chunkIslandCostAccum = prepared.hasAnyChunkDagPlan() ? new AtomicLong[n] : null;
+
+        int cursor = 0;
+        for (int s = 0; s < n; s++) {
+            int idx = order[s];
+            int shards = prepared.chunkDagShardCount(idx);
+            byte mask = islandGateMask[idx];
+            islandNodeBase[idx] = cursor;
+            if (shards == 0) {
+                nodeIsland[cursor] = idx;
+                nodeShard[cursor] = -1;
+                if ((mask & 1) != 0) {
+                    edgeFrom.add(gatePar);
+                    edgeTo.add(cursor);
+                }
+                if ((mask & 2) != 0) {
+                    edgeFrom.add(gateHost);
+                    edgeTo.add(cursor);
+                }
+                if ((mask & 4) != 0) {
+                    edgeFrom.add(gateVanilla);
+                    edgeTo.add(cursor);
+                }
+                cursor++;
+                continue;
+            }
+            int base = cursor;
+            long[] keys = prepared.chunkDagKeys(idx);
+            ModWaveScope[] children = new ModWaveScope[shards];
+            for (int k = 0; k < shards; k++) {
+                children[k] = scopes[idx].forkSubShard(keys[k]);
+                nodeIsland[cursor] = idx;
+                nodeShard[cursor] = k;
+                if ((mask & 1) != 0 && chunkHaloOverlaps(keys[k], parallelEntityChunks)) {
+                    edgeFrom.add(gatePar);
+                    edgeTo.add(cursor);
+                }
+                if ((mask & 2) != 0 && chunkHaloOverlaps(keys[k], hostSerialEntityChunks)) {
+                    edgeFrom.add(gateHost);
+                    edgeTo.add(cursor);
+                }
+                if ((mask & 4) != 0 && chunkHaloOverlaps(keys[k], vanillaBe)) {
+                    edgeFrom.add(gateVanilla);
+                    edgeTo.add(cursor);
+                }
+                cursor++;
+            }
+            chunkChildScopes[idx] = children;
+            chunkIslandCostAccum[idx] = new AtomicLong();
+            int tailNode = -1;
+            if (prepared.chunkDagHasTail(idx)) {
+                tailNode = cursor;
+                islandTailNode[idx] = tailNode;
+                nodeIsland[cursor] = idx;
+                nodeShard[cursor] = -2;
+                if ((mask & 1) != 0) {
+                    edgeFrom.add(gatePar);
+                    edgeTo.add(tailNode);
+                }
+                if ((mask & 2) != 0) {
+                    edgeFrom.add(gateHost);
+                    edgeTo.add(tailNode);
+                }
+                if ((mask & 4) != 0) {
+                    edgeFrom.add(gateVanilla);
+                    edgeTo.add(tailNode);
+                }
+                cursor++;
+            }
+            FlatDagScheduler.Graph sub = prepared.chunkDagGraph(idx);
+            for (int u = 0; u < shards; u++) {
+                int eStart = sub.edgeStart(u);
+                int eEnd = sub.edgeEnd(u);
+                if (eStart == eEnd) {
+                    if (tailNode >= 0) {
+                        edgeFrom.add(base + u);
+                        edgeTo.add(tailNode);
+                    }
+                } else {
+                    for (int e = eStart; e < eEnd; e++) {
+                        edgeFrom.add(base + u);
+                        edgeTo.add(base + sub.edgeTarget(e));
+                    }
+                }
+            }
+        }
+
         ModWaveScope[] laneScopes = null;
-        int[][] boundedToLaneDeps = null;
-        boolean[] laneHitsParEntity = null;
-        boolean[] laneHitsHostOrVanilla = null;
-        int[] initialLaneDeps = null;
         if (attachLane) {
             ModTopologyWaveRuntime.SuperIsland[] lIslands = lanePrepared.islands();
-            int ln = lIslands.length;
             laneScopes = new ModWaveScope[ln];
-            laneHitsParEntity = new boolean[ln];
-            laneHitsHostOrVanilla = new boolean[ln];
-            initialLaneDeps = new int[ln];
-            @SuppressWarnings("unchecked")
-            java.util.List<Integer>[] depLists = new java.util.List[n];
             for (int li = 0; li < ln; li++) {
                 ModTopologyWaveRuntime.SuperIsland liObj = lIslands[li];
                 LongOpenHashSet lChunks = liObj.footprintChunks();
-                laneScopes[li] = new ModWaveScope(level, worldId, n + li, liObj.primaryFootprintKey(),
+                int laneNode = flatBoundedCount + li;
+                laneScopes[li] = new ModWaveScope(level, worldId, n + li, liObj.adaptiveFootprintKey(),
                     liObj.primaryCircuitGroup(), ModDomain.Kind.BLOCK_ENTITY, liObj.primaryTier(),
                     gameTime, lChunks, claimBoard);
-                int deps = 0;
-                if (overlapsAny(lChunks, hostSerialEntityChunks) || overlapsAny(lChunks, vanillaBe)) {
-                    laneHitsHostOrVanilla[li] = true;
-                    deps++;
-                }
                 if (overlapsAny(lChunks, parallelEntityChunks)) {
-                    laneHitsParEntity[li] = true;
-                    deps++;
+                    edgeFrom.add(gatePar);
+                    edgeTo.add(laneNode);
                 }
-                it.unimi.dsi.fastutil.ints.IntOpenHashSet touchedBounded = null;
+                if (overlapsAny(lChunks, hostSerialEntityChunks)) {
+                    edgeFrom.add(gateHost);
+                    edgeTo.add(laneNode);
+                }
+                if (overlapsAny(lChunks, vanillaBe)) {
+                    edgeFrom.add(gateVanilla);
+                    edgeTo.add(laneNode);
+                }
+                IntOpenHashSet touchedBounded = null;
                 var lIt = lChunks.iterator();
                 while (lIt.hasNext()) {
                     long lChunk = lIt.nextLong();
-                    int lcx = net.minecraft.world.level.ChunkPos.getX(lChunk);
-                    int lcz = net.minecraft.world.level.ChunkPos.getZ(lChunk);
+                    int lcx = ChunkPos.getX(lChunk);
+                    int lcz = ChunkPos.getZ(lChunk);
                     for (int dx = -1; dx <= 1; dx++) {
                         for (int dz = -1; dz <= 1; dz++) {
-                            int bOwner = prepared.ownerIslandOf(
-                                net.minecraft.world.level.ChunkPos.asLong(lcx + dx, lcz + dz));
+                            int bOwner = prepared.ownerIslandOf(ChunkPos.asLong(lcx + dx, lcz + dz));
                             if (bOwner >= 0) {
                                 if (touchedBounded == null) {
-                                    touchedBounded = new it.unimi.dsi.fastutil.ints.IntOpenHashSet(4);
+                                    touchedBounded = new IntOpenHashSet(4);
                                 }
                                 if (touchedBounded.add(bOwner)) {
-                                    deps++;
-                                    if (depLists[bOwner] == null) {
-                                        depLists[bOwner] = new java.util.ArrayList<>(2);
+                                    int bShards = prepared.chunkDagShardCount(bOwner);
+                                    if (bShards == 0) {
+                                        edgeFrom.add(islandNodeBase[bOwner]);
+                                        edgeTo.add(laneNode);
+                                    } else if (islandTailNode[bOwner] >= 0) {
+                                        edgeFrom.add(islandTailNode[bOwner]);
+                                        edgeTo.add(laneNode);
+                                    } else {
+                                        int bBase = islandNodeBase[bOwner];
+                                        long[] bKeys = prepared.chunkDagKeys(bOwner);
+                                        for (int u = 0; u < bShards; u++) {
+                                            if (chunkWithinRadius(bKeys[u], lChunks, 2)) {
+                                                edgeFrom.add(bBase + u);
+                                                edgeTo.add(laneNode);
+                                            }
+                                        }
                                     }
-                                    depLists[bOwner].add(li);
                                 }
                             }
                         }
                     }
                 }
-                initialLaneDeps[li] = deps;
-            }
-            boundedToLaneDeps = new int[n][];
-            for (int b = 0; b < n; b++) {
-                if (depLists[b] != null) {
-                    int sz = depLists[b].size();
-                    int[] arr = new int[sz];
-                    for (int k = 0; k < sz; k++) {
-                        arr[k] = depLists[b].get(k);
-                    }
-                    boundedToLaneDeps[b] = arr;
-                }
             }
         }
+        FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithGates(
+            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(),
+            new int[]{gatePar, gateHost, gateVanilla});
         PreLaunchedBeDag dag = new PreLaunchedBeDag(worldId, reg.cacheToken, prepared,
-            reg.epochSupplier, reg.compatEpoch, tierA, aCount, tierB, bCount, tierC, cCount,
-            scopes, pool, attachLane ? lanePrepared : null, laneScopes, boundedToLaneDeps,
-            laneHitsParEntity, laneHitsHostOrVanilla, initialLaneDeps);
+            reg.epochSupplier, reg.compatEpoch, scopes, chunkChildScopes, chunkIslandCostAccum,
+            nodeIsland, nodeShard, flatBoundedCount, pool,
+            attachLane ? lanePrepared : null, laneScopes, graph, gatePar, gateHost, gateVanilla);
         PreLaunchedBeDag prev = ACTIVE_DAGS.put(worldId, dag);
         if (prev != null) {
             prev.drainLaunchedOnlyOnHost();
@@ -713,8 +708,19 @@ public final class RegionTickDagRuntime {
         DAG_LAUNCHES.incrementAndGet();
         DAG_TIER_A_ISLANDS.addAndGet(aCount);
         DAG_TIER_B_ISLANDS.addAndGet(bCount);
-        dag.startTierA();
         return dag;
+    }
+
+    /** Releases the host-entity gate on {@code worldId}'s active BE DAG once all host-serial
+     * entities finish, allowing player-adjacent BE shards to overlap BE scanning and vanilla BEs. */
+    public static void releaseHostEntitiesGate(String worldId) {
+        if (worldId == null) {
+            return;
+        }
+        PreLaunchedBeDag active = ACTIVE_DAGS.get(worldId);
+        if (active != null) {
+            active.releaseHostEntitiesGate();
+        }
     }
 
     /** Returns the currently active pre-launched BE DAG for {@code worldId} without consuming it. */
@@ -722,8 +728,7 @@ public final class RegionTickDagRuntime {
         return worldId != null ? ACTIVE_DAGS.get(worldId) : null;
     }
 
-    /** Consumes the active pre-launched BE DAG for {@code worldId} if its token matches {@code cacheToken};
-     * drains any stale DAG otherwise so no pre-launched work ever outlives its tick. */
+    /** Consumes the active pre-launched BE DAG for {@code worldId} if its token matches {@code cacheToken}. */
     public static PreLaunchedBeDag consumeActiveBeDag(String worldId, Object cacheToken) {
         if (worldId == null) {
             return null;
@@ -754,11 +759,30 @@ public final class RegionTickDagRuntime {
         }
         java.util.Set<Runnable> executed = java.util.Collections.newSetFromMap(
             new java.util.IdentityHashMap<>(64));
-        for (int i = 0; i < dag.boundedExecutedFlags.length; i++) {
-            if (dag.boundedExecutedFlags[i].get()) {
-                var units = dag.islands[i].units();
+        for (int i = 0; i < dag.flatNodeExecutedFlags.length; i++) {
+            if (!dag.flatNodeExecutedFlags[i].get()) {
+                continue;
+            }
+            int islandIdx = dag.nodeIsland[i];
+            int shard = dag.nodeShard[i];
+            if (shard == -1) {
+                var units = dag.islands[islandIdx].units();
                 for (int u = 0, un = units.size(); u < un; u++) {
                     executed.add(units.get(u).action());
+                }
+            } else if (shard >= 0) {
+                var shardUnits = dag.prepared.chunkDagShardUnits(islandIdx, shard);
+                if (shardUnits != null) {
+                    for (int u = 0; u < shardUnits.length; u++) {
+                        executed.add(shardUnits[u].action());
+                    }
+                }
+            } else {
+                var tailUnits = dag.prepared.chunkDagTailUnits(islandIdx);
+                if (tailUnits != null) {
+                    for (int u = 0; u < tailUnits.length; u++) {
+                        executed.add(tailUnits[u].action());
+                    }
                 }
             }
         }
@@ -798,6 +822,26 @@ public final class RegionTickDagRuntime {
         return DAG_TIER_B_ISLANDS.get();
     }
 
+    private static boolean chunkHaloOverlaps(long chunkKey, LongOpenHashSet set) {
+        return chunkWithinRadius(chunkKey, set, 1);
+    }
+
+    private static boolean chunkWithinRadius(long chunkKey, LongOpenHashSet set, int radius) {
+        if (set == null || set.isEmpty()) {
+            return false;
+        }
+        int cx = ChunkPos.getX(chunkKey);
+        int cz = ChunkPos.getZ(chunkKey);
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                if (set.contains(ChunkPos.asLong(cx + dx, cz + dz))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean overlapsAny(LongOpenHashSet a, LongOpenHashSet b) {
         if (a == null || a.isEmpty() || b == null || b.isEmpty()) {
             return false;
@@ -811,39 +855,5 @@ public final class RegionTickDagRuntime {
             }
         }
         return false;
-    }
-
-    private static int claimHead(AtomicLong deque) {
-        while (true) {
-            long cur = deque.get();
-            int head = (int) (cur >>> 32);
-            int tail = (int) cur;
-            if (head >= tail) {
-                return -1;
-            }
-            long next = (((long) (head + 1)) << 32) | (tail & 0xFFFFFFFFL);
-            if (deque.compareAndSet(cur, next)) {
-                return head;
-            }
-        }
-    }
-
-    private static int claimTail(AtomicLong deque) {
-        while (true) {
-            long cur = deque.get();
-            int head = (int) (cur >>> 32);
-            int tail = (int) cur;
-            if (head >= tail) {
-                return -1;
-            }
-            int nextTail = tail - 1;
-            if (nextTail == 0 && head == 0 && tail > 1) {
-                return -1;
-            }
-            long next = (((long) head) << 32) | (nextTail & 0xFFFFFFFFL);
-            if (deque.compareAndSet(cur, next)) {
-                return nextTail;
-            }
-        }
     }
 }

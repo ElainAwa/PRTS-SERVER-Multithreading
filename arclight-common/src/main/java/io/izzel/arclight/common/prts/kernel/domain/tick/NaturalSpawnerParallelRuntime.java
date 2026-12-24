@@ -605,6 +605,12 @@ public final class NaturalSpawnerParallelRuntime {
 
     /** Flushes the collected spawn batch across WorkerPool and commits spawned entities sequentially. */
     public static void finishSpawnBatch(ServerLevel level) {
+        finishSpawnBatch(level, null);
+    }
+
+    /** Flushes the collected spawn batch across WorkerPool while optionally executing read-only
+     * {@code hostOverlapWork} on the server thread before awaiting worker completion. */
+    public static void finishSpawnBatch(ServerLevel level, Runnable hostOverlapWork) {
         SpawnBatch batch = ACTIVE_BATCH.get();
         if (batch == null || batch.level != level) {
             return;
@@ -724,73 +730,32 @@ public final class NaturalSpawnerParallelRuntime {
             } else {
                 net.minecraft.server.MinecraftServer server = level.getServer();
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
-                Thread waiter = Thread.currentThread();
-                waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
-                // Keep natural spawn slices on worker threads so the server thread services demands
-                // instead of burning main-thread CPU; rescue straggler slices only after 2 ms.
-                long yieldNanos = (onHost && submitted >= 2) ? 2_000_000L : 40_000L;
-                long cooldownNanos = (onHost && submitted >= 2) ? 500_000L : 0L;
-                long stealAfter = System.nanoTime() + yieldNanos;
-                OwnerReadDemand.enterWaveDeferral();
-                try {
-                    int spins = 0;
-                    long parkNanos = 10_000L;
-                    while (!waveDone.isDone()) {
-                        boolean serviced = OwnerReadDemand.service();
-                        if (onHost) {
-                            OwnerHostEventDispatch.service();
-                            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                                .drainWorkerSupportQueue(server);
-                        }
-                        if (!waveDone.isDone()) {
-                            if (serviced) {
-                                spins = 0;
-                                parkNanos = 10_000L;
-                                Thread.onSpinWait();
-                                continue;
-                            }
-                            if (System.nanoTime() >= stealAfter) {
-                                int s = cursor.getAndIncrement();
-                                if (s < totalSlices) {
-                                    int from = s * grain;
-                                    try {
-                                        sliceRunner.run(from, Math.min(count, from + grain));
-                                    } catch (Throwable thrown) {
-                                        failedSlices[s] = true;
-                                        firstFailure.compareAndSet(null, thrown);
-                                    } finally {
-                                        if (remaining.decrementAndGet() == 0) {
-                                            waveDone.complete(null);
-                                        }
-                                    }
-                                    if (cooldownNanos > 0L) {
-                                        stealAfter = System.nanoTime() + cooldownNanos;
-                                    }
-                                    spins = 0;
-                                    parkNanos = 10_000L;
-                                    continue;
-                                }
-                            }
-                            if (++spins < 32) {
-                                Thread.onSpinWait();
-                            } else {
-                                java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
-                                if (parkNanos < 250_000L) {
-                                    parkNanos = Math.min(250_000L, parkNanos << 1);
-                                }
-                            }
-                        }
-                    }
-                    waveDone.join();
-                    OwnerReadDemand.service();
-                    if (onHost) {
-                        OwnerHostEventDispatch.service();
-                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                            .drainWorkerSupportQueue(server);
-                    }
-                } finally {
-                    OwnerReadDemand.exitWaveDeferral();
+                long yieldNanos = (onHost && submitted >= 2) ? 150_000L : 40_000L;
+                long cooldownNanos = (onHost && submitted >= 2) ? 50_000L : 0L;
+                long launchNanos = System.nanoTime();
+                if (onHost && hostOverlapWork != null && !waveDone.isDone()) {
+                    hostOverlapWork.run();
                 }
+                long remainingYield = Math.max(0L, yieldNanos - (System.nanoTime() - launchNanos));
+                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                    waveDone, true, true, () -> {
+                        int s = cursor.getAndIncrement();
+                        if (s >= totalSlices) {
+                            return false;
+                        }
+                        int from = s * grain;
+                        try {
+                            sliceRunner.run(from, Math.min(count, from + grain));
+                        } catch (Throwable thrown) {
+                            failedSlices[s] = true;
+                            firstFailure.compareAndSet(null, thrown);
+                        } finally {
+                            if (remaining.decrementAndGet() == 0) {
+                                waveDone.complete(null);
+                            }
+                        }
+                        return true;
+                    }, remainingYield, cooldownNanos);
             }
         }
         PARALLEL_WAVES.incrementAndGet();

@@ -4,15 +4,23 @@ package io.izzel.arclight.common.prts.fixes.waitpoints;
 
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.support.PrtsWaitSites;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.StructureManager;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.StructureAccess;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -27,11 +35,28 @@ import java.util.function.Predicate;
 @Mixin(StructureManager.class)
 public abstract class PrtsStructureManagerWaitSitesMixin {
 
+    @Shadow @Final private LevelAccessor level;
+
+    @Shadow
+    public abstract StructureStart getStartForStructure(SectionPos sectionPos, Structure structure,
+                                                        StructureAccess chunk);
+
+    private boolean prts$isParallelTickWorker() {
+        return this.level instanceof ServerLevel
+            && Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt
+            && wt.chunkDemandActive;
+    }
+
     @Inject(method = "startsForStructure(Lnet/minecraft/world/level/ChunkPos;"
-        + "Ljava/util/function/Predicate;)Ljava/util/List;", at = @At("HEAD"))
+        + "Ljava/util/function/Predicate;)Ljava/util/List;", at = @At("HEAD"), cancellable = true)
     private void prts$openStartsForChunkPos(ChunkPos pos, Predicate<Structure> filter,
                                             CallbackInfoReturnable<List<StructureStart>> cir) {
         PrtsWaitSites.begin(PrtsWaitSites.STRUCTURE_MANAGER_STARTS_FOR_CHUNK_POS);
+        if (prts$isParallelTickWorker()
+            && this.level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_REFERENCES, false) == null) {
+            PrtsWaitSites.end(PrtsWaitSites.STRUCTURE_MANAGER_STARTS_FOR_CHUNK_POS);
+            cir.setReturnValue(List.of());
+        }
     }
 
     @Inject(method = "startsForStructure(Lnet/minecraft/world/level/ChunkPos;"
@@ -43,10 +68,15 @@ public abstract class PrtsStructureManagerWaitSitesMixin {
 
     @Inject(method = "startsForStructure(Lnet/minecraft/core/SectionPos;"
         + "Lnet/minecraft/world/level/levelgen/structure/Structure;)Ljava/util/List;",
-        at = @At("HEAD"))
+        at = @At("HEAD"), cancellable = true)
     private void prts$openStartsForSection(SectionPos pos, Structure structure,
                                            CallbackInfoReturnable<List<StructureStart>> cir) {
         PrtsWaitSites.begin(PrtsWaitSites.STRUCTURE_MANAGER_STARTS_FOR_SECTION);
+        if (prts$isParallelTickWorker()
+            && this.level.getChunk(pos.x(), pos.z(), ChunkStatus.STRUCTURE_REFERENCES, false) == null) {
+            PrtsWaitSites.end(PrtsWaitSites.STRUCTURE_MANAGER_STARTS_FOR_SECTION);
+            cir.setReturnValue(List.of());
+        }
     }
 
     @Inject(method = "startsForStructure(Lnet/minecraft/core/SectionPos;"
@@ -57,10 +87,29 @@ public abstract class PrtsStructureManagerWaitSitesMixin {
         PrtsWaitSites.end(PrtsWaitSites.STRUCTURE_MANAGER_STARTS_FOR_SECTION);
     }
 
-    @Inject(method = "fillStartsForStructure", at = @At("HEAD"))
+    @Inject(method = "fillStartsForStructure", at = @At("HEAD"), cancellable = true)
     private void prts$openFillStarts(Structure structure, LongSet references,
                                      Consumer<StructureStart> consumer, CallbackInfo ci) {
         PrtsWaitSites.begin(PrtsWaitSites.STRUCTURE_MANAGER_FILL_STARTS);
+        if (prts$isParallelTickWorker()) {
+            // Serve structure starts non-blockingly from resident chunks so worker waves never
+            // stall the primary server thread on synchronous unloaded STRUCTURE_STARTS generation.
+            for (var it = references.iterator(); it.hasNext(); ) {
+                long chunkLong = it.nextLong();
+                SectionPos sectionPos = SectionPos.of(new ChunkPos(chunkLong), this.level.getMinSection());
+                ChunkAccess chunk = this.level.getChunk(sectionPos.x(), sectionPos.z(),
+                    ChunkStatus.STRUCTURE_STARTS, false);
+                if (chunk == null) {
+                    continue;
+                }
+                StructureStart start = this.getStartForStructure(sectionPos, structure, chunk);
+                if (start != null && start.isValid()) {
+                    consumer.accept(start);
+                }
+            }
+            PrtsWaitSites.end(PrtsWaitSites.STRUCTURE_MANAGER_FILL_STARTS);
+            ci.cancel();
+        }
     }
 
     @Inject(method = "fillStartsForStructure", at = @At("RETURN"))
@@ -79,10 +128,16 @@ public abstract class PrtsStructureManagerWaitSitesMixin {
         PrtsWaitSites.end(PrtsWaitSites.STRUCTURE_MANAGER_HAS_ANY_STRUCTURE_AT);
     }
 
-    @Inject(method = "getAllStructuresAt", at = @At("HEAD"))
+    @Inject(method = "getAllStructuresAt", at = @At("HEAD"), cancellable = true)
     private void prts$openGetAllStructuresAt(BlockPos pos,
                                              CallbackInfoReturnable<Map<Structure, LongSet>> cir) {
         PrtsWaitSites.begin(PrtsWaitSites.STRUCTURE_MANAGER_GET_ALL_STRUCTURES_AT);
+        if (prts$isParallelTickWorker()
+            && this.level.getChunk(pos.getX() >> 4, pos.getZ() >> 4,
+                ChunkStatus.STRUCTURE_REFERENCES, false) == null) {
+            PrtsWaitSites.end(PrtsWaitSites.STRUCTURE_MANAGER_GET_ALL_STRUCTURES_AT);
+            cir.setReturnValue(Map.of());
+        }
     }
 
     @Inject(method = "getAllStructuresAt", at = @At("RETURN"))

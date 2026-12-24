@@ -172,13 +172,27 @@ public final class RuntimeClassSafetyAnalyzer {
     }
 
     private static final class EntryEntityFilterVisitor extends MethodVisitor {
-        private static final String LIVING_INTERNAL = "net/minecraft/world/entity/LivingEntity";
         private static final String PLAYER_INTERNAL = "net/minecraft/world/entity/player/Player";
         private static final String SERVER_PLAYER_INTERNAL = "net/minecraft/server/level/ServerPlayer";
+        private static final Set<String> LIVING_INTERNALS = Set.of(
+            "net/minecraft/world/entity/LivingEntity",
+            "net/minecraft/world/entity/Mob",
+            "net/minecraft/world/entity/PathfinderMob",
+            "net/minecraft/world/entity/AgeableMob",
+            "net/minecraft/world/entity/animal/Animal",
+            "net/minecraft/world/entity/TamableAnimal",
+            "net/minecraft/world/entity/npc/AbstractVillager",
+            "net/minecraft/world/entity/npc/Villager",
+            "net/minecraft/world/entity/monster/Monster",
+            "net/minecraft/world/entity/decoration/ArmorStand");
+        private static final Set<String> PURE_GUARD_METHODS = Set.of(
+            "level", "getCommandSenderWorld", "isClientSide", "isRemoved", "isAlive",
+            "isSpectator", "isCanceled", "isEffectiveAi", "getType");
 
         private final java.util.function.Consumer<EntityTargetFilter> sink;
         private boolean frozen;
         private boolean sawGetEntity;
+        private int preGuards;
         private EntityTargetFilter pendingType;
         private Label returnTargetLabel;
         private boolean awaitingImmediateReturn;
@@ -252,6 +266,9 @@ public final class RuntimeClassSafetyAnalyzer {
                 sawGetEntity = true;
                 return;
             }
+            if (PURE_GUARD_METHODS.contains(name) && desc != null && desc.startsWith("()")) {
+                return;
+            }
             frozen = true;
         }
 
@@ -282,7 +299,7 @@ public final class RuntimeClassSafetyAnalyzer {
             if (opcode == Opcodes.INSTANCEOF) {
                 if (PLAYER_INTERNAL.equals(type) || SERVER_PLAYER_INTERNAL.equals(type)) {
                     pendingType = EntityTargetFilter.PLAYER_ONLY;
-                } else if (LIVING_INTERNAL.equals(type)) {
+                } else if (LIVING_INTERNALS.contains(type)) {
                     pendingType = EntityTargetFilter.LIVING_ONLY;
                 }
             }
@@ -311,6 +328,11 @@ public final class RuntimeClassSafetyAnalyzer {
                     return;
                 }
             }
+            if ((opcode == Opcodes.IFEQ || opcode == Opcodes.IFNE || opcode == Opcodes.IFNULL || opcode == Opcodes.IFNONNULL)
+                && preGuards < 4) {
+                preGuards++;
+                return;
+            }
             frozen = true;
         }
 
@@ -318,6 +340,118 @@ public final class RuntimeClassSafetyAnalyzer {
         public void visitEnd() {
             sink.accept(detected);
         }
+    }
+
+    /** Analyzes only the subclass hierarchy above {@code stopSuperClassName} (plus depth-2 external
+     * helper callees) to verify whether a third-party addon subclass preserves the safety guarantees
+     * of a matched superclass topology rule. */
+    public static Profile analyzeUntil(Class<?> type, String stopSuperClassName) {
+        if (type == null) {
+            return new Profile(SafetyTier.MOD_STATEFUL, false, false, false, true);
+        }
+        return computeSubclassProfile(type, stopSuperClassName);
+    }
+
+    private static Profile computeSubclassProfile(Class<?> type, String stopSuperClassName) {
+        boolean writesStatic = false;
+        boolean mutatesCol = false;
+        boolean hazardous = false;
+        boolean missing = false;
+        Set<MethodRef> callees = new HashSet<>(8);
+        ClassLoader loader = type.getClassLoader();
+        Class<?> cur = type;
+        int depth = 0;
+        while (cur != null && cur != Object.class && depth < MAX_SUPER_DEPTH) {
+            String name = cur.getName();
+            if (isTrustedCoreClassName(name)
+                || (stopSuperClassName != null && stopSuperClassName.equals(name))) {
+                break;
+            }
+            String internal = name.replace('.', '/');
+            java.util.Map<String, MethodEffect> methods = loadClassMethods(loader, internal);
+            if (methods == null) {
+                missing = true;
+            } else {
+                for (MethodEffect eff : methods.values()) {
+                    writesStatic |= eff.writesStatic;
+                    mutatesCol |= eff.mutatesStaticCol;
+                    hazardous |= eff.hazardous;
+                    for (MethodRef sub : eff.callees) {
+                        if (callees.size() < MAX_STATIC_CALLEES_PER_CLASS * 2) {
+                            callees.add(sub);
+                        }
+                    }
+                }
+            }
+            cur = cur.getSuperclass();
+            depth++;
+        }
+        if (!hazardous && !writesStatic && !mutatesCol && !missing && !callees.isEmpty()) {
+            Set<MethodRef> visited = new HashSet<>(callees);
+            int inspected = 0;
+            for (MethodRef ref : callees) {
+                if (++inspected > 48) {
+                    writesStatic = true;
+                    break;
+                }
+                MethodEffect eff = inspectCalleeMethod(loader, ref, false);
+                if (eff == null) {
+                    continue;
+                }
+                writesStatic |= eff.writesStatic;
+                mutatesCol |= eff.mutatesStaticCol;
+                hazardous |= eff.hazardous;
+                if (hazardous || writesStatic || mutatesCol) {
+                    break;
+                }
+                for (MethodRef depth2 : eff.callees) {
+                    if (!visited.add(depth2)) {
+                        continue;
+                    }
+                    if (++inspected > 48) {
+                        writesStatic = true;
+                        break;
+                    }
+                    MethodEffect eff2 = inspectCalleeMethod(loader, depth2, false);
+                    if (eff2 == null) {
+                        continue;
+                    }
+                    writesStatic |= eff2.writesStatic;
+                    mutatesCol |= eff2.mutatesStaticCol;
+                    hazardous |= eff2.hazardous;
+                    if (hazardous || writesStatic || mutatesCol) {
+                        break;
+                    }
+                }
+                if (hazardous || writesStatic || mutatesCol) {
+                    break;
+                }
+            }
+        }
+        SafetyTier tier;
+        if (hazardous) {
+            tier = SafetyTier.UNSAFE_HOST;
+        } else if (writesStatic || mutatesCol || missing) {
+            tier = SafetyTier.MOD_STATEFUL;
+        } else {
+            tier = SafetyTier.LOCAL_STATELESS;
+        }
+        return new Profile(tier, writesStatic, mutatesCol, hazardous, missing);
+    }
+
+    private static java.util.Map<String, MethodEffect> loadClassMethods(ClassLoader loader, String internalName) {
+        java.util.Map<String, MethodEffect> methods = CALLEE_METHOD_CACHE.get(internalName);
+        if (methods != null) {
+            return methods.isEmpty() ? null : methods;
+        }
+        byte[] bytes = readClassBytes(loader, internalName);
+        if (bytes == null) {
+            CALLEE_METHOD_CACHE.put(internalName, java.util.Map.of());
+            return null;
+        }
+        methods = scanClassMethods(bytes);
+        CALLEE_METHOD_CACHE.put(internalName, methods == null ? java.util.Map.of() : methods);
+        return methods;
     }
 
     /** Returns true iff the named event listener method accepting {@code eventInternalName}
@@ -436,7 +570,7 @@ public final class RuntimeClassSafetyAnalyzer {
                             if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner())
                                     && bsmArgs != null && bsmArgs.length >= 2 && bsmArgs[1] instanceof Handle impl) {
                                 String implOwner = impl.getOwner();
-                                if (implOwner != null && !isTrustedCoreInternalName(implOwner)) {
+                                if (implOwner != null && !isEventTrustedCoreInternalName(implOwner)) {
                                     if (callees.size() < 24) {
                                         callees.add(new MethodRef(implOwner, impl.getName(), impl.getDesc()));
                                     } else {
@@ -458,7 +592,8 @@ public final class RuntimeClassSafetyAnalyzer {
                         @Override
                         public void visitMethodInsn(int opcode, String owner, String mName,
                                                     String mDesc, boolean isInterface) {
-                            if (isEventUnsafeCall(owner, mName)) {
+                            if (isEventUnsafeCall(owner, mName)
+                                    || isOpaqueCallbackDispatch(opcode, owner, mName, isInterface)) {
                                 unsafe[0] = true;
                                 return;
                             }
@@ -468,7 +603,7 @@ public final class RuntimeClassSafetyAnalyzer {
                                 unsafe[0] = true;
                                 return;
                             }
-                            if (owner != null && !isTrustedCoreInternalName(owner)) {
+                            if (owner != null && !isEventTrustedCoreInternalName(owner)) {
                                 if (selfInternal.equals(owner) && name.equals(mName) && descriptor.equals(mDesc)) {
                                     return;
                                 }
@@ -491,7 +626,7 @@ public final class RuntimeClassSafetyAnalyzer {
                 if (++inspected > 48) {
                     return false;
                 }
-                MethodEffect eff = inspectCalleeMethod(loader, ref);
+                MethodEffect eff = inspectCalleeMethod(loader, ref, true);
                 if (eff == null || eff.writesStatic || eff.mutatesStaticCol || eff.hazardous || eff.eventUnsafe) {
                     return false;
                 }
@@ -502,7 +637,7 @@ public final class RuntimeClassSafetyAnalyzer {
                     if (++inspected > 48) {
                         return false;
                     }
-                    MethodEffect eff2 = inspectCalleeMethod(loader, depth2);
+                    MethodEffect eff2 = inspectCalleeMethod(loader, depth2, true);
                     if (eff2 == null || eff2.writesStatic || eff2.mutatesStaticCol
                             || eff2.hazardous || eff2.eventUnsafe) {
                         return false;
@@ -514,7 +649,7 @@ public final class RuntimeClassSafetyAnalyzer {
                         if (++inspected > 48) {
                             return false;
                         }
-                        MethodEffect eff3 = inspectCalleeMethod(loader, depth3);
+                        MethodEffect eff3 = inspectCalleeMethod(loader, depth3, true);
                         if (eff3 == null || eff3.writesStatic || eff3.mutatesStaticCol
                                 || eff3.hazardous || eff3.eventUnsafe) {
                             return false;
@@ -526,6 +661,19 @@ public final class RuntimeClassSafetyAnalyzer {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean isOpaqueCallbackDispatch(int opcode, String owner, String name, boolean isInterface) {
+        if (owner == null) {
+            return false;
+        }
+        if (owner.startsWith("java/util/function/")
+                || ("java/lang/Runnable".equals(owner) && "run".equals(name))
+                || ("java/util/concurrent/Callable".equals(owner) && "call".equals(name))
+                || "java/lang/invoke/MethodHandle".equals(owner)) {
+            return true;
+        }
+        return (opcode == Opcodes.INVOKEINTERFACE || isInterface) && !isEventTrustedCoreInternalName(owner);
     }
 
     private static boolean isEventUnsafeCall(String owner, String name) {
@@ -590,7 +738,7 @@ public final class RuntimeClassSafetyAnalyzer {
                     break;
                 }
                 checked++;
-                MethodEffect eff = inspectCalleeMethod(loader, callee);
+                MethodEffect eff = inspectCalleeMethod(loader, callee, false);
                 if (eff == null) {
                     missing = true;
                 } else {
@@ -646,11 +794,11 @@ public final class RuntimeClassSafetyAnalyzer {
         return scanned;
     }
 
-    private static MethodEffect inspectCalleeMethod(ClassLoader loader, MethodRef ref) {
+    private static MethodEffect inspectCalleeMethod(ClassLoader loader, MethodRef ref, boolean strictEvent) {
         if (ref == null || ref.owner() == null || ref.owner().isEmpty()) {
             return null;
         }
-        if (isTrustedCoreInternalName(ref.owner())) {
+        if (strictEvent ? isEventTrustedCoreInternalName(ref.owner()) : isTrustedCoreInternalName(ref.owner())) {
             return MethodEffect.CLEAN;
         }
         java.util.Map<String, MethodEffect> methods = CALLEE_METHOD_CACHE.get(ref.owner());
@@ -669,6 +817,9 @@ public final class RuntimeClassSafetyAnalyzer {
         MethodEffect eff = methods.get(ref.name() + ref.desc());
         if (eff != null) {
             return eff;
+        }
+        if (strictEvent) {
+            return null;
         }
         // Inherited static method or interface default: conservatively aggregate class scan.
         SingleClassScan fallback = scanByInternalName(loader, ref.owner());
@@ -692,6 +843,10 @@ public final class RuntimeClassSafetyAnalyzer {
                         return null;
                     }
                     String key = name + descriptor;
+                    if ((access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                        map.put(key, new MethodEffect(false, false, false, true, Set.of()));
+                        return null;
+                    }
                     return new MethodVisitor(ASM_API) {
                         private boolean wStatic;
                         private boolean mCol;
@@ -755,7 +910,11 @@ public final class RuntimeClassSafetyAnalyzer {
                             if (isHazardousCall(owner, mName)) {
                                 haz = true;
                             }
-                            if (isEventUnsafeCall(owner, mName)) {
+                            if (isCrossEntityLookupCall(owner, mName, mDesc)) {
+                                mCol = true;
+                            }
+                            if (isEventUnsafeCall(owner, mName)
+                                    || isOpaqueCallbackDispatch(opcode, owner, mName, isInterface)) {
                                 evtUnsafe = true;
                             }
                             if (loadedCol
@@ -763,7 +922,7 @@ public final class RuntimeClassSafetyAnalyzer {
                                     && COLLECTION_MUTATORS.contains(mName)) {
                                 mCol = true;
                             }
-                            if (owner != null && !isTrustedCoreInternalName(owner)) {
+                            if (owner != null && !isEventTrustedCoreInternalName(owner)) {
                                 if (selfInternal != null && selfInternal.equals(owner)
                                         && name.equals(mName) && descriptor.equals(mDesc)) {
                                     return;
@@ -834,7 +993,7 @@ public final class RuntimeClassSafetyAnalyzer {
             || dotName.startsWith("net.neoforged.");
     }
 
-    private static boolean isTrustedCoreInternalName(String internal) {
+    private static boolean isEventTrustedCoreInternalName(String internal) {
         return internal.startsWith("net/minecraft/")
             || internal.startsWith("io/izzel/arclight/")
             || internal.startsWith("java/")
@@ -845,7 +1004,11 @@ public final class RuntimeClassSafetyAnalyzer {
             || internal.startsWith("com/google/")
             || internal.startsWith("org/apache/")
             || internal.startsWith("org/slf4j/")
-            || internal.startsWith("net/neoforged/")
+            || internal.startsWith("net/neoforged/");
+    }
+
+    private static boolean isTrustedCoreInternalName(String internal) {
+        return isEventTrustedCoreInternalName(internal)
             || ModIdentityResolver.isWhitelistedSharedLibrary(null, internal.replace('/', '.'));
     }
 
@@ -874,6 +1037,14 @@ public final class RuntimeClassSafetyAnalyzer {
             return true;
         }
         return owner.equals("org/bukkit/Bukkit") && "dispatchCommand".equals(name);
+    }
+
+    /** Detects cross-chunk remote entity resolution by UUID (for example multi-part entity
+     * head/body pairs) so those classes serialize inside their mod lane instead of running
+     * concurrently across spatial checkerboard colors. */
+    private static boolean isCrossEntityLookupCall(String owner, String name, String desc) {
+        return "net/minecraft/server/level/ServerLevel".equals(owner)
+            && "(Ljava/util/UUID;)Lnet/minecraft/world/entity/Entity;".equals(desc);
     }
 
     private static boolean isNonConcurrentCollectionDescriptor(String desc) {
@@ -949,6 +1120,9 @@ public final class RuntimeClassSafetyAnalyzer {
                                             String mDesc, boolean isInterface) {
                     if (isHazardousCall(owner, mName)) {
                         hazardous = true;
+                    }
+                    if (isCrossEntityLookupCall(owner, mName, mDesc)) {
+                        mutatesStaticCol = true;
                     }
                     if (loadedStaticCollection
                             && NON_CONCURRENT_COLLECTION_OWNERS.contains(owner)

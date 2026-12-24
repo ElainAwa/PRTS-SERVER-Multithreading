@@ -40,8 +40,34 @@ public final class OwnerReadDemand {
     private static final ConcurrentLinkedQueue<Runnable> DEFERRED_LIFECYCLE_EVENTS =
         new ConcurrentLinkedQueue<>();
     private static volatile boolean MULTI_WORLD_BARRIER_ACTIVE;
+    private static volatile boolean COOPERATIVE_WAIT_INSTALLED;
+
+    static {
+        installCooperativeWaitHooks();
+    }
 
     private OwnerReadDemand() {
+    }
+
+    /** Installs the single process-wide cooperative pump and deferral hooks into CooperativeWait. */
+    public static void installCooperativeWaitHooks() {
+        if (COOPERATIVE_WAIT_INSTALLED) {
+            return;
+        }
+        COOPERATIVE_WAIT_INSTALLED = true;
+        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.installPrimaryThreadProbe(
+            OwnerReadDemand::isPrimaryHostThread);
+        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.installHostPump(() -> {
+            boolean served = service();
+            OwnerHostEventDispatch.service();
+            ServerThreadOwnerPhase.drainWorkerSupportQueueIfHost();
+            return served;
+        });
+        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.installWorkerPump(
+            OwnerReadDemand::serviceOwnedByCurrentThread);
+        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.installWaveDeferralHooks(
+            OwnerReadDemand::enterWaveDeferral,
+            OwnerReadDemand::exitWaveDeferral);
     }
 
     /** Records that a non-primary world worker now owns a ServerChunkCache mainThread binding. */
