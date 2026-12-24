@@ -726,41 +726,11 @@ public final class NaturalSpawnerParallelRuntime {
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
                 Thread waiter = Thread.currentThread();
                 waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
-                // Give warm workers a brief head start before the host thread steals slices so the
-                // host does not consume most of a short wave while workers wake up.
-                long stealAfter = System.nanoTime() + 20_000L;
-                while (!waveDone.isDone() && System.nanoTime() < stealAfter) {
-                    OwnerReadDemand.service();
-                    if (onHost) {
-                        OwnerHostEventDispatch.service();
-                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                            .drainWorkerSupportQueue(server);
-                    }
-                    Thread.onSpinWait();
-                }
-                while (!waveDone.isDone()) {
-                    OwnerReadDemand.service();
-                    if (onHost) {
-                        OwnerHostEventDispatch.service();
-                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                            .drainWorkerSupportQueue(server);
-                    }
-                    int s = cursor.getAndIncrement();
-                    if (s >= totalSlices) {
-                        break;
-                    }
-                    int from = s * grain;
-                    try {
-                        sliceRunner.run(from, Math.min(count, from + grain));
-                    } catch (Throwable thrown) {
-                        failedSlices[s] = true;
-                        firstFailure.compareAndSet(null, thrown);
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) {
-                            waveDone.complete(null);
-                        }
-                    }
-                }
+                // Keep natural spawn slices on worker threads so the server thread services demands
+                // instead of burning main-thread CPU; rescue straggler slices only after 2 ms.
+                long yieldNanos = (onHost && submitted >= 2) ? 2_000_000L : 40_000L;
+                long cooldownNanos = (onHost && submitted >= 2) ? 500_000L : 0L;
+                long stealAfter = System.nanoTime() + yieldNanos;
                 OwnerReadDemand.enterWaveDeferral();
                 try {
                     int spins = 0;
@@ -777,7 +747,31 @@ public final class NaturalSpawnerParallelRuntime {
                                 spins = 0;
                                 parkNanos = 10_000L;
                                 Thread.onSpinWait();
-                            } else if (++spins < 32) {
+                                continue;
+                            }
+                            if (System.nanoTime() >= stealAfter) {
+                                int s = cursor.getAndIncrement();
+                                if (s < totalSlices) {
+                                    int from = s * grain;
+                                    try {
+                                        sliceRunner.run(from, Math.min(count, from + grain));
+                                    } catch (Throwable thrown) {
+                                        failedSlices[s] = true;
+                                        firstFailure.compareAndSet(null, thrown);
+                                    } finally {
+                                        if (remaining.decrementAndGet() == 0) {
+                                            waveDone.complete(null);
+                                        }
+                                    }
+                                    if (cooldownNanos > 0L) {
+                                        stealAfter = System.nanoTime() + cooldownNanos;
+                                    }
+                                    spins = 0;
+                                    parkNanos = 10_000L;
+                                    continue;
+                                }
+                            }
+                            if (++spins < 32) {
                                 Thread.onSpinWait();
                             } else {
                                 java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);

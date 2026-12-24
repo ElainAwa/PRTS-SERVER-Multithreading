@@ -56,18 +56,23 @@ public final class ModTopologyWaveRuntime {
 
     private static final int CHECKERBOARD_COLORS = 9;
     private static final int CHECKERBOARD_MIN_CHUNKS = 7;
-    private static final int CHECKERBOARD_MIN_UNITS = 64;
+    private static final int CHECKERBOARD_MIN_UNITS = 32;
 
     /** Precomputed 3x3 (9-color) checkerboard shard plan for oversized radius-0 percolation islands.
      * Any two chunks of the same color satisfy |dx| >= 3 or |dz| >= 3, so even their 3x3 neighbor
      * halos (and underlying PalettedContainer sections) are strictly disjoint. */
     static final class CheckerboardPlan {
         final WorkUnit[][][] colorShards;
+        final long[][] colorChunkKeys;
+        final WorkUnit[] tailUnits;
         final int nonEmptyColors;
         final int maxColorShards;
 
-        CheckerboardPlan(WorkUnit[][][] colorShards, int nonEmptyColors, int maxColorShards) {
+        CheckerboardPlan(WorkUnit[][][] colorShards, long[][] colorChunkKeys,
+                         WorkUnit[] tailUnits, int nonEmptyColors, int maxColorShards) {
             this.colorShards = colorShards;
+            this.colorChunkKeys = colorChunkKeys;
+            this.tailUnits = tailUnits;
             this.nonEmptyColors = nonEmptyColors;
             this.maxColorShards = maxColorShards;
         }
@@ -1291,8 +1296,15 @@ public final class ModTopologyWaveRuntime {
         heaviestEntityIsland = null;
     }
 
+    private static boolean isCheckerboardBoundedTopoKey(String topoKey) {
+        return topoKey == null || topoKey.isEmpty()
+            || topoKey.startsWith("create:belt:")
+            || topoKey.startsWith("create:fluid_tank:")
+            || topoKey.startsWith("create:item_vault:");
+    }
+
     /** Builds a 3x3 (9-color) checkerboard shard plan when {@code island} is an oversized,
-     * mutex-free, topology-key-free, radius-0 percolation island with no adaptive chunk expansion. */
+     * mutex-free spatial island whose units stay within 1-chunk halos or bounded Create multiblocks. */
     static CheckerboardPlan buildCheckerboardPlan(String worldId, SuperIsland island) {
         if (island == null || island.processMutexKeys().length > 0
             || island.footprintChunks().size() < CHECKERBOARD_MIN_CHUNKS
@@ -1303,14 +1315,26 @@ public final class ModTopologyWaveRuntime {
         boolean checkAdaptive = worldId != null && AdaptiveFootprintRegistry.hasWorld(worldId);
         Set<String> checkedGroups = checkAdaptive ? new HashSet<>(8) : null;
         LongOpenHashSet adaptiveScratch = checkAdaptive ? new LongOpenHashSet(4) : null;
-        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<WorkUnit>> byChunk =
-            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(island.footprintChunks().size());
+        HashMap<String, int[]> localTopoBounds = null;
+        List<WorkUnit> tailUnits = null;
         for (int i = 0, n = units.size(); i < n; i++) {
             WorkUnit u = units.get(i);
-            if (u.haloRadius() != 0
-                || (u.topologyKey() != null && !u.topologyKey().isEmpty())
-                || (u.tier() != ModDomain.Tier.L1_5_TOPOLOGY && u.tier() != ModDomain.Tier.L2_REGION)
-                || u.initialChunks() == null || u.initialChunks().length == 0) {
+            String topoKey = u.topologyKey();
+            boolean hasTopoKey = topoKey != null && !topoKey.isEmpty();
+            if ((u.tier() != ModDomain.Tier.L1_5_TOPOLOGY && u.tier() != ModDomain.Tier.L2_REGION)
+                || u.initialChunks() == null || u.initialChunks().length == 0
+                || !isCheckerboardBoundedTopoKey(topoKey)) {
+                return null;
+            }
+            int halo = u.haloRadius();
+            if (halo > 1) {
+                if (halo == 2 && !hasTopoKey) {
+                    if (tailUnits == null) {
+                        tailUnits = new ArrayList<>(4);
+                    }
+                    tailUnits.add(u);
+                    continue;
+                }
                 return null;
             }
             if (checkAdaptive) {
@@ -1323,11 +1347,52 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
             }
-            long ownChunk = u.initialChunks()[0];
-            List<WorkUnit> bucket = byChunk.get(ownChunk);
+            if (hasTopoKey) {
+                if (localTopoBounds == null) {
+                    localTopoBounds = new HashMap<>(64);
+                }
+                long ownChunk = u.initialChunks()[0];
+                int cx = ChunkPos.getX(ownChunk);
+                int cz = ChunkPos.getZ(ownChunk);
+                int[] b = localTopoBounds.get(topoKey);
+                if (b == null) {
+                    localTopoBounds.put(topoKey, new int[]{cx, cx, cz, cz});
+                } else {
+                    if (cx < b[0]) b[0] = cx;
+                    if (cx > b[1]) b[1] = cx;
+                    if (cz < b[2]) b[2] = cz;
+                    if (cz > b[3]) b[3] = cz;
+                    if (b[1] - b[0] > 2 || b[3] - b[2] > 2) {
+                        return null;
+                    }
+                }
+            }
+        }
+        HashMap<String, Long> localTopoAnchor = null;
+        if (localTopoBounds != null) {
+            localTopoAnchor = new HashMap<>(localTopoBounds.size() * 2);
+            for (var e : localTopoBounds.entrySet()) {
+                int[] b = e.getValue();
+                int anchorCx = Math.floorDiv(b[0] + b[1], 2);
+                int anchorCz = Math.floorDiv(b[2] + b[3], 2);
+                localTopoAnchor.put(e.getKey(), ChunkPos.asLong(anchorCx, anchorCz));
+            }
+        }
+        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<WorkUnit>> byChunk =
+            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(island.footprintChunks().size());
+        for (int i = 0, n = units.size(); i < n; i++) {
+            WorkUnit u = units.get(i);
+            if (u.haloRadius() > 1) {
+                continue;
+            }
+            String topoKey = u.topologyKey();
+            long assignChunk = (localTopoAnchor != null && topoKey != null && !topoKey.isEmpty())
+                ? localTopoAnchor.get(topoKey)
+                : u.initialChunks()[0];
+            List<WorkUnit> bucket = byChunk.get(assignChunk);
             if (bucket == null) {
                 bucket = new ArrayList<>(8);
-                byChunk.put(ownChunk, bucket);
+                byChunk.put(assignChunk, bucket);
             }
             bucket.add(u);
         }
@@ -1336,6 +1401,8 @@ public final class ModTopologyWaveRuntime {
         }
         @SuppressWarnings("unchecked")
         List<WorkUnit[]>[] byColor = new List[CHECKERBOARD_COLORS];
+        it.unimi.dsi.fastutil.longs.LongArrayList[] byColorKeys =
+            new it.unimi.dsi.fastutil.longs.LongArrayList[CHECKERBOARD_COLORS];
         var it = byChunk.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
             var entry = it.next();
@@ -1343,24 +1410,29 @@ public final class ModTopologyWaveRuntime {
             int color = Math.floorMod(ChunkPos.getX(ck), 3) * 3 + Math.floorMod(ChunkPos.getZ(ck), 3);
             if (byColor[color] == null) {
                 byColor[color] = new ArrayList<>(8);
+                byColorKeys[color] = new it.unimi.dsi.fastutil.longs.LongArrayList(8);
             }
             List<WorkUnit> chunkUnits = entry.getValue();
             byColor[color].add(chunkUnits.toArray(new WorkUnit[0]));
+            byColorKeys[color].add(ck);
         }
         WorkUnit[][][] colorShards = new WorkUnit[CHECKERBOARD_COLORS][][];
+        long[][] colorChunkKeys = new long[CHECKERBOARD_COLORS][];
         int nonEmpty = 0;
         int maxShards = 0;
         for (int c = 0; c < CHECKERBOARD_COLORS; c++) {
             List<WorkUnit[]> list = byColor[c];
             if (list != null && !list.isEmpty()) {
                 colorShards[c] = list.toArray(new WorkUnit[0][]);
+                colorChunkKeys[c] = byColorKeys[c].toLongArray();
                 nonEmpty++;
                 if (list.size() > maxShards) {
                     maxShards = list.size();
                 }
             }
         }
-        return maxShards >= 2 ? new CheckerboardPlan(colorShards, nonEmpty, maxShards) : null;
+        WorkUnit[] tailArr = tailUnits != null && !tailUnits.isEmpty() ? tailUnits.toArray(new WorkUnit[0]) : null;
+        return maxShards >= 2 ? new CheckerboardPlan(colorShards, colorChunkKeys, tailArr, nonEmpty, maxShards) : null;
     }
 
     private static void executeIslandOnWorker(String worldId, SuperIsland island, ModWaveScope scope) {
@@ -1419,6 +1491,7 @@ public final class ModTopologyWaveRuntime {
                                                   ModWaveScope parentScope, CheckerboardPlan plan) {
         String leaseDomain = "mod-topo:" + island.primaryFootprintKey();
         WorkUnit[][][] colorShards = plan.colorShards;
+        long[][] colorChunkKeys = plan.colorChunkKeys;
         for (int c = 0; c < CHECKERBOARD_COLORS; c++) {
             WorkUnit[][] shards = colorShards[c];
             if (shards == null || shards.length == 0) {
@@ -1429,9 +1502,12 @@ public final class ModTopologyWaveRuntime {
                 runUnitArrayWithScope(worldId, leaseDomain, shards[0], parentScope);
                 continue;
             }
+            long[] shardKeys = colorChunkKeys != null ? colorChunkKeys[c] : null;
             ModWaveScope[] childScopes = new ModWaveScope[shardCount];
             for (int i = 0; i < shardCount; i++) {
-                childScopes[i] = parentScope.forkSubShard();
+                childScopes[i] = shardKeys != null
+                    ? parentScope.forkSubShard(shardKeys[i])
+                    : parentScope.forkSubShard();
             }
             AtomicInteger cursor = new AtomicInteger(0);
             AtomicInteger remaining = new AtomicInteger(shardCount);
@@ -1476,6 +1552,9 @@ public final class ModTopologyWaveRuntime {
             for (int i = 0; i < shardCount; i++) {
                 parentScope.mergeSubShard(childScopes[i]);
             }
+        }
+        if (plan.tailUnits != null && plan.tailUnits.length > 0) {
+            runUnitArrayWithScope(worldId, leaseDomain, plan.tailUnits, parentScope);
         }
     }
 

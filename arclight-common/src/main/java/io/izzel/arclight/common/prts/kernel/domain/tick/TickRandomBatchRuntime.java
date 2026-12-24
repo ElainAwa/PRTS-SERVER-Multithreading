@@ -42,8 +42,9 @@ final class TickRandomBatchRuntime {
 
     private static final int MIN_PARALLEL_RANDOM_CHUNKS = 32;
     private static final int RANDOM_TICK_COLORS = 9;
-    private static final int MIN_COLOR_PARALLEL_CHUNKS = 6;
-    private static final long HOST_STEAL_YIELD_NANOS = 15_000L;
+    private static final int MIN_COLOR_PARALLEL_CHUNKS = 3;
+    private static final long HOST_STEAL_YIELD_NANOS = 1_500_000L;
+    private static final long HOST_STEAL_COOLDOWN_NANOS = 500_000L;
     private static final ThreadLocal<TickParallelRuntime.RandomTickBatch> ACTIVE_RANDOM_BATCH = new ThreadLocal<>();
     private static final AtomicLong RANDOM_BATCHES_PARALLEL = new AtomicLong();
     private static final AtomicLong RANDOM_HITS_PARALLEL = new AtomicLong();
@@ -309,29 +310,51 @@ final class TickRandomBatchRuntime {
                     }
                     continue;
                 }
-                long stealAfter = System.nanoTime() + HOST_STEAL_YIELD_NANOS;
-                while (!waveDone.isDone() && System.nanoTime() < stealAfter) {
-                    OwnerReadDemand.service();
-                    OwnerHostEventDispatch.service();
-                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
-                        .drainWorkerSupportQueueIfHost();
-                    Thread.onSpinWait();
-                }
+                long yieldNanos = submitted >= 2 ? HOST_STEAL_YIELD_NANOS : 40_000L;
+                long cooldownNanos = submitted >= 2 ? HOST_STEAL_COOLDOWN_NANOS : 0L;
+                long stealAfter = System.nanoTime() + yieldNanos;
+                Thread waiter = Thread.currentThread();
+                waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
+                int spins = 0;
+                long parkNanos = 10_000L;
                 while (!waveDone.isDone()) {
-                    OwnerReadDemand.service();
+                    boolean serviced = OwnerReadDemand.service();
                     OwnerHostEventDispatch.service();
                     io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                         .drainWorkerSupportQueueIfHost();
-                    int idx = cursor.getAndAdd(1);
-                    if (idx >= bSize) {
-                        break;
-                    }
-                    try {
-                        runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
-                            failures, idx);
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) {
-                            waveDone.complete(null);
+                    if (!waveDone.isDone()) {
+                        if (serviced) {
+                            spins = 0;
+                            parkNanos = 10_000L;
+                            Thread.onSpinWait();
+                            continue;
+                        }
+                        if (System.nanoTime() >= stealAfter) {
+                            int idx = cursor.getAndAdd(1);
+                            if (idx < bSize) {
+                                try {
+                                    runRandomChunkOnWorker(level, worldId, bucket.get(idx), scopes[idx],
+                                        failures, idx);
+                                } finally {
+                                    if (remaining.decrementAndGet() == 0) {
+                                        waveDone.complete(null);
+                                    }
+                                }
+                                if (cooldownNanos > 0L) {
+                                    stealAfter = System.nanoTime() + cooldownNanos;
+                                }
+                                spins = 0;
+                                parkNanos = 10_000L;
+                                continue;
+                            }
+                        }
+                        if (++spins < 32) {
+                            Thread.onSpinWait();
+                        } else {
+                            java.util.concurrent.locks.LockSupport.parkNanos(parkNanos);
+                            if (parkNanos < 250_000L) {
+                                parkNanos = Math.min(250_000L, parkNanos << 1);
+                            }
                         }
                     }
                 }

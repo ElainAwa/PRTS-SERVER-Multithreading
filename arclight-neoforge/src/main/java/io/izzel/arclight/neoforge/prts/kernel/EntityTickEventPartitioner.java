@@ -6,6 +6,7 @@ import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModDomain;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.RuntimeClassSafetyAnalyzer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.neoforged.bus.ConsumerEventHandler;
 import net.neoforged.bus.ListenerList;
@@ -41,9 +42,16 @@ public final class EntityTickEventPartitioner {
     private static final String PLAYER_PRE_INTERNAL = "net/neoforged/neoforge/event/tick/PlayerTickEvent$Pre";
     private static final String PLAYER_POST_INTERNAL = "net/neoforged/neoforge/event/tick/PlayerTickEvent$Post";
     private static final EventListener[] EMPTY = new EventListener[0];
+    private static final byte[] EMPTY_FILTERS = new byte[0];
+    private static final byte FILTER_ANY = 0;
+    private static final byte FILTER_LIVING = 1;
+    private static final byte FILTER_PLAYER = 2;
 
     private record Partition(EventListener[] rawSnapshot, long demotionVer,
-                             EventListener[] workerListeners, EventListener[] hostListeners) {
+                             EventListener[] workerListeners, byte[] workerFilters,
+                             boolean workerNeedsNonLiving, boolean workerNeedsNonPlayerLiving,
+                             EventListener[] hostListeners, byte[] hostFilters,
+                             boolean hostNeedsNonLiving, boolean hostNeedsNonPlayerLiving) {
     }
 
     /** Diagnostic snapshot for partitioned tick event listeners. */
@@ -175,9 +183,21 @@ public final class EntityTickEventPartitioner {
         if (host.length == 0) {
             return true;
         }
+        boolean isLiving = entity instanceof LivingEntity;
+        boolean isPlayer = isLiving && entity instanceof Player;
+        if (!isLiving && !part.hostNeedsNonLiving) {
+            return true;
+        }
+        if (isLiving && !isPlayer && !part.hostNeedsNonPlayerLiving) {
+            return true;
+        }
         EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
+        byte[] filters = part.hostFilters;
         for (int i = 0; i < host.length; i++) {
-            host[i].invoke(event);
+            byte f = filters[i];
+            if (f == FILTER_ANY || (f == FILTER_LIVING && isLiving) || (f == FILTER_PLAYER && isPlayer)) {
+                host[i].invoke(event);
+            }
         }
         return !event.isCanceled();
     }
@@ -191,9 +211,22 @@ public final class EntityTickEventPartitioner {
         if (part == null || part.workerListeners.length == 0) {
             return true;
         }
+        boolean isLiving = entity instanceof LivingEntity;
+        boolean isPlayer = isLiving && entity instanceof Player;
+        if (!isLiving && !part.workerNeedsNonLiving) {
+            return true;
+        }
+        if (isLiving && !isPlayer && !part.workerNeedsNonPlayerLiving) {
+            return true;
+        }
         EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
         EventListener[] listeners = part.workerListeners;
+        byte[] filters = part.workerFilters;
         for (int i = 0; i < listeners.length; i++) {
+            byte f = filters[i];
+            if (f != FILTER_ANY && !(f == FILTER_LIVING && isLiving) && !(f == FILTER_PLAYER && isPlayer)) {
+                continue;
+            }
             EventListener listener = listeners[i];
             try {
                 listener.invoke(event);
@@ -214,8 +247,17 @@ public final class EntityTickEventPartitioner {
         if (part == null || part.workerListeners.length == 0) {
             return;
         }
+        boolean isLiving = entity instanceof LivingEntity;
+        boolean isPlayer = isLiving && entity instanceof Player;
+        if (!isLiving && !part.workerNeedsNonLiving) {
+            return;
+        }
+        if (isLiving && !isPlayer && !part.workerNeedsNonPlayerLiving) {
+            return;
+        }
         EntityTickEvent.Post event = new EntityTickEvent.Post(entity);
-        invokeWorkerListeners(ENTITY_POST, part.workerListeners, event);
+        invokeFilteredWorkerListeners(ENTITY_POST, part.workerListeners, part.workerFilters,
+            isLiving, isPlayer, event);
     }
 
     /** True when at least one non-PRTS Post listener still requires server-thread replay. */
@@ -249,9 +291,21 @@ public final class EntityTickEventPartitioner {
         if (host.length == 0) {
             return;
         }
+        boolean isLiving = entity instanceof LivingEntity;
+        boolean isPlayer = isLiving && entity instanceof Player;
+        if (!isLiving && !part.hostNeedsNonLiving) {
+            return;
+        }
+        if (isLiving && !isPlayer && !part.hostNeedsNonPlayerLiving) {
+            return;
+        }
         EntityTickEvent.Post event = new EntityTickEvent.Post(entity);
+        byte[] filters = part.hostFilters;
         for (int i = 0; i < host.length; i++) {
-            host[i].invoke(event);
+            byte f = filters[i];
+            if (f == FILTER_ANY || (f == FILTER_LIVING && isLiving) || (f == FILTER_PLAYER && isPlayer)) {
+                host[i].invoke(event);
+            }
         }
     }
 
@@ -363,6 +417,23 @@ public final class EntityTickEventPartitioner {
         return false;
     }
 
+    private static void invokeFilteredWorkerListeners(Channel ch, EventListener[] listeners, byte[] filters,
+                                                      boolean isLiving, boolean isPlayer, Event event) {
+        for (int i = 0; i < listeners.length; i++) {
+            byte f = filters[i];
+            if (f != FILTER_ANY && !(f == FILTER_LIVING && isLiving) && !(f == FILTER_PLAYER && isPlayer)) {
+                continue;
+            }
+            EventListener listener = listeners[i];
+            try {
+                listener.invoke(event);
+            } catch (Throwable fault) {
+                demoteListener(ch, listener, fault);
+            }
+        }
+        WORKER_INVOCATIONS.incrementAndGet();
+    }
+
     private static void invokeWorkerListeners(Channel ch, EventListener[] listeners, Event event) {
         for (int i = 0; i < listeners.length; i++) {
             EventListener listener = listeners[i];
@@ -377,23 +448,148 @@ public final class EntityTickEventPartitioner {
 
     private static Partition buildPartition(EventListener[] live, long ver,
                                             EventListener solo, String eventInternal) {
+        boolean isEntityEvent = ENTITY_PRE_INTERNAL.equals(eventInternal)
+            || ENTITY_POST_INTERNAL.equals(eventInternal);
         List<EventListener> worker = new ArrayList<>(live.length);
+        List<Byte> workerFilterList = new ArrayList<>(live.length);
         List<EventListener> host = new ArrayList<>(live.length);
+        List<Byte> hostFilterList = new ArrayList<>(live.length);
+        boolean workerNeedsNonLiving = false;
+        boolean workerNeedsNonPlayerLiving = false;
+        boolean hostNeedsNonLiving = false;
+        boolean hostNeedsNonPlayerLiving = false;
         for (int i = 0; i < live.length; i++) {
             EventListener listener = live[i];
             if (listener == null || listener == solo) {
                 continue;
             }
+            byte filter = isEntityEvent ? detectListenerEntityFilter(listener, eventInternal) : FILTER_ANY;
             if (isListenerWorkerSafe(listener, eventInternal)) {
                 worker.add(listener);
+                workerFilterList.add(filter);
+                if (filter == FILTER_ANY) {
+                    workerNeedsNonLiving = true;
+                    workerNeedsNonPlayerLiving = true;
+                } else if (filter == FILTER_LIVING) {
+                    workerNeedsNonPlayerLiving = true;
+                }
             } else {
                 host.add(listener);
+                hostFilterList.add(filter);
+                if (filter == FILTER_ANY) {
+                    hostNeedsNonLiving = true;
+                    hostNeedsNonPlayerLiving = true;
+                } else if (filter == FILTER_LIVING) {
+                    hostNeedsNonPlayerLiving = true;
+                }
             }
         }
         return new Partition(
             live, ver,
             worker.isEmpty() ? EMPTY : worker.toArray(new EventListener[0]),
-            host.isEmpty() ? EMPTY : host.toArray(new EventListener[0]));
+            toByteArray(workerFilterList),
+            workerNeedsNonLiving, workerNeedsNonPlayerLiving,
+            host.isEmpty() ? EMPTY : host.toArray(new EventListener[0]),
+            toByteArray(hostFilterList),
+            hostNeedsNonLiving, hostNeedsNonPlayerLiving);
+    }
+
+    private static byte[] toByteArray(List<Byte> list) {
+        if (list.isEmpty()) {
+            return EMPTY_FILTERS;
+        }
+        byte[] out = new byte[list.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = list.get(i);
+        }
+        return out;
+    }
+
+    private static byte toFilterCode(RuntimeClassSafetyAnalyzer.EntityTargetFilter f) {
+        if (f == RuntimeClassSafetyAnalyzer.EntityTargetFilter.PLAYER_ONLY) {
+            return FILTER_PLAYER;
+        }
+        if (f == RuntimeClassSafetyAnalyzer.EntityTargetFilter.LIVING_ONLY) {
+            return FILTER_LIVING;
+        }
+        return FILTER_ANY;
+    }
+
+    private static byte detectListenerEntityFilter(EventListener listener, String eventInternal) {
+        ensureFields();
+        try {
+            if (listener instanceof ConsumerEventHandler) {
+                Field cf = consumerField;
+                if (cf == null) {
+                    return FILTER_ANY;
+                }
+                Object consumer = cf.get(listener);
+                if (consumer == null) {
+                    return FILTER_ANY;
+                }
+                Class<?> consumerClass = consumer.getClass();
+                String name = consumerClass.getName();
+                int lambdaIdx = name.indexOf("$$Lambda");
+                if (lambdaIdx > 0) {
+                    String ownerName = name.substring(0, lambdaIdx);
+                    Class<?> owner = Class.forName(ownerName, false, consumerClass.getClassLoader());
+                    return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
+                        owner, null, null, eventInternal));
+                }
+                return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
+                    consumerClass, "accept", "(Ljava/lang/Object;)V", eventInternal));
+            }
+            String clsName = listener.getClass().getName();
+            if ("net.neoforged.bus.SubscribeEventListener".equals(clsName)) {
+                Field rf = readableField;
+                if (rf == null || !(rf.get(listener) instanceof String readable)) {
+                    return FILTER_ANY;
+                }
+                int descStart = readable.indexOf('(');
+                if (descStart <= 0) {
+                    return FILTER_ANY;
+                }
+                String desc = readable.substring(descStart).trim();
+                String beforeParen = readable.substring(0, descStart).trim();
+                int spaceBeforeMethod = beforeParen.lastIndexOf(' ');
+                String lastToken = spaceBeforeMethod >= 0
+                    ? beforeParen.substring(spaceBeforeMethod + 1).trim() : beforeParen;
+                int dotInToken = lastToken.lastIndexOf('.');
+                String className;
+                String methodName;
+                if (dotInToken > 0) {
+                    className = lastToken.substring(0, dotInToken);
+                    methodName = lastToken.substring(dotInToken + 1);
+                } else if (spaceBeforeMethod > 0) {
+                    methodName = lastToken;
+                    className = extractClassName(beforeParen.substring(0, spaceBeforeMethod).trim());
+                } else {
+                    return FILTER_ANY;
+                }
+                if (className == null || className.isEmpty() || methodName.isEmpty()) {
+                    return FILTER_ANY;
+                }
+                Class<?> owner = Class.forName(className, false, resolveLoader(listener));
+                return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
+                    owner, methodName, desc.startsWith("(") && desc.contains(";)") ? desc : null, eventInternal));
+            }
+            if (clsName.startsWith("net.neoforged.bus.EventListenerFactory$")) {
+                Class<?> hiddenClass = listener.getClass();
+                java.lang.reflect.Method target = FACTORY_CLASS_TO_METHOD.get(hiddenClass);
+                if (target == null) {
+                    refreshFactoryMethodIndex();
+                    target = FACTORY_CLASS_TO_METHOD.get(hiddenClass);
+                }
+                if (target == null) {
+                    return FILTER_ANY;
+                }
+                String desc = org.objectweb.asm.Type.getMethodDescriptor(target);
+                return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
+                    target.getDeclaringClass(), target.getName(), desc, eventInternal));
+            }
+        } catch (Throwable ignored) {
+        }
+        return FILTER_ANY;
     }
 
     private static boolean classifyConsumerHandler(EventListener listener, String eventInternal) {

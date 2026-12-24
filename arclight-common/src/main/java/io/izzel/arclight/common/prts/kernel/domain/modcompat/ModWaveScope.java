@@ -117,6 +117,14 @@ public final class ModWaveScope {
         public String worldId() {
             return worldId;
         }
+
+        boolean isDeclaredOwnedBy(int islandId, long chunkKey) {
+            if (declaredOwner != null && declaredOwner.getOrDefault(chunkKey, -1) == islandId) {
+                return true;
+            }
+            return secondaryDeclaredOwner != null
+                && secondaryDeclaredOwner.getOrDefault(chunkKey, -1) + secondaryIdOffset == islandId;
+        }
     }
 
     private static final AtomicInteger NON_WORKER_SCOPES = new AtomicInteger();
@@ -131,6 +139,7 @@ public final class ModWaveScope {
     private final ModDomain.Tier tier;
     private final long gameTime;
     private final LongOpenHashSet ownedChunks;
+    private final boolean strictShardScope;
     private LongOpenHashSet extraOwnedChunks;
     private final WaveClaimBoard claimBoard;
     private List<Runnable> deferredPostActions;
@@ -142,6 +151,14 @@ public final class ModWaveScope {
     public ModWaveScope(ServerLevel level, String worldId, int islandId, String footprintKey,
                         String circuitGroup, ModDomain.Kind domain, ModDomain.Tier tier,
                         long gameTime, LongOpenHashSet ownedChunks, WaveClaimBoard claimBoard) {
+        this(level, worldId, islandId, footprintKey, circuitGroup, domain, tier, gameTime,
+            ownedChunks, claimBoard, false);
+    }
+
+    private ModWaveScope(ServerLevel level, String worldId, int islandId, String footprintKey,
+                         String circuitGroup, ModDomain.Kind domain, ModDomain.Tier tier,
+                         long gameTime, LongOpenHashSet ownedChunks, WaveClaimBoard claimBoard,
+                         boolean strictShardScope) {
         this.level = level;
         this.worldId = worldId;
         this.islandId = islandId;
@@ -152,6 +169,7 @@ public final class ModWaveScope {
         this.gameTime = gameTime;
         this.ownedChunks = ownedChunks;
         this.claimBoard = claimBoard;
+        this.strictShardScope = strictShardScope;
     }
 
     /** Returns the active mod wave scope on the calling thread, or null outside phase B/C waves. */
@@ -246,6 +264,11 @@ public final class ModWaveScope {
         if ((ownedChunks != null && ownedChunks.contains(chunkKey))
             || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
             return true;
+        }
+        if (strictShardScope && claimBoard != null && claimBoard.isDeclaredOwnedBy(islandId, chunkKey)) {
+            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+            throw new CrossIslandWriteException(worldId, chunkKey, islandId, islandId);
         }
         int winner = claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1;
         if (winner == islandId) {
@@ -352,7 +375,22 @@ public final class ModWaveScope {
      * board for safe intra-island checkerboard parallelism. */
     public ModWaveScope forkSubShard() {
         return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
-            domain, tier, gameTime, ownedChunks, claimBoard);
+            domain, tier, gameTime, ownedChunks, claimBoard, false);
+    }
+
+    /** Creates a strict checkerboard sub-shard scope whose write set is narrowed to the 3x3 chunk
+     * neighborhood of {@code ownChunk} so cross-shard remote writes fail closed and expand footprint. */
+    public ModWaveScope forkSubShard(long ownChunk) {
+        LongOpenHashSet localHalo = new LongOpenHashSet(16);
+        int cx = ChunkPos.getX(ownChunk);
+        int cz = ChunkPos.getZ(ownChunk);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                localHalo.add(ChunkPos.asLong(cx + dx, cz + dz));
+            }
+        }
+        return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
+            domain, tier, gameTime, localHalo, claimBoard, true);
     }
 
     /** Merges deferred host actions and comparator updates collected by a sub-shard scope into

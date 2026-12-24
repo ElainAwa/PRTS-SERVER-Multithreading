@@ -150,7 +150,7 @@ public final class RegionEntityBatchRuntime {
         final AtomicBoolean modAnyPortal;
         final ModTopologyWaveRuntime.PreparedWave preparedModWave;
         final ModTopologyWaveRuntime.PreparedWave preparedLaneWave;
-        final List<Entity> remainingHostSerial;
+        List<Entity> remainingHostSerial;
         ModTopologyWaveRuntime.ActiveWave activeWave;
 
         UnifiedModLaunch(List<Entity> modEntities, OwnerWorkerSideEffects[] modSideEffects,
@@ -258,7 +258,7 @@ public final class RegionEntityBatchRuntime {
         if (!canHandle(level, tickList) || !ServerThreadOwnerPhase.isSoloPreListener()) {
             return false;
         }
-        PreparedWave wave = buildAndRunParallel(level, tickList, shouldDiscard, serverTick, false);
+        PreparedWave wave = buildAndRunParallel(level, tickList, shouldDiscard, serverTick, false, null);
         if (wave == null) {
             return false;
         }
@@ -289,7 +289,7 @@ public final class RegionEntityBatchRuntime {
                                             Predicate<Entity> shouldDiscard,
                                             Consumer<Entity> vanillaTickAction) {
         PreparedWave wave = buildAndRunParallel(level, tickList, shouldDiscard,
-            level.getServer().getTickCount(), true);
+            level.getServer().getTickCount(), true, vanillaTickAction);
         if (wave == null) {
             return false;
         }
@@ -308,7 +308,8 @@ public final class RegionEntityBatchRuntime {
 
     private static PreparedWave buildAndRunParallel(ServerLevel level, EntityTickList tickList,
                                                     Predicate<Entity> shouldDiscard,
-                                                    int serverTick, boolean onHostThread) {
+                                                    int serverTick, boolean onHostThread,
+                                                    Consumer<Entity> vanillaTickAction) {
         if (!(tickList instanceof ServerThreadOwnerPhase.EntityTickListSnapshot snap)) {
             return null;
         }
@@ -568,40 +569,113 @@ public final class RegionEntityBatchRuntime {
                     collectEntityChunks(parallelArr, pOut, unifiedModLaunch.modEntities);
                 it.unimi.dsi.fastutil.longs.LongOpenHashSet hostChunks =
                     collectEntityChunks(null, 0, unifiedModLaunch.remainingHostSerial);
+                Runnable serialOverlapWork = null;
+                if (vanillaTickAction != null && unifiedModLaunch.remainingHostSerial != null
+                        && !unifiedModLaunch.remainingHostSerial.isEmpty()) {
+                    List<Entity> hostList = unifiedModLaunch.remainingHostSerial;
+                    List<Entity> disjointHost = null;
+                    List<Entity> deferredHost = null;
+                    for (int i = 0, hn = hostList.size(); i < hn; i++) {
+                        Entity he = hostList.get(i);
+                        if (he == null || he.isRemoved()) {
+                            continue;
+                        }
+                        if (he instanceof net.minecraft.server.level.ServerPlayer) {
+                            if (deferredHost == null) {
+                                deferredHost = new ArrayList<>(8);
+                            }
+                            deferredHost.add(he);
+                            continue;
+                        }
+                        long ck = ChunkPos.asLong(he.getBlockX() >> 4, he.getBlockZ() >> 4);
+                        if (!chunkSetWithinRadius(parChunks, ck, 2)) {
+                            if (disjointHost == null) {
+                                disjointHost = new ArrayList<>(8);
+                            }
+                            disjointHost.add(he);
+                        } else {
+                            if (deferredHost == null) {
+                                deferredHost = new ArrayList<>(8);
+                            }
+                            deferredHost.add(he);
+                        }
+                    }
+                    if (disjointHost != null && !disjointHost.isEmpty()) {
+                        final List<Entity> overlapList = disjointHost;
+                        final MinecraftServer srv = level.getServer();
+                        BATCH_ENTITIES_SERIAL.addAndGet(overlapList.size());
+                        serialOverlapWork = () -> {
+                            for (int i = 0, on = overlapList.size(); i < on; i++) {
+                                Entity he = overlapList.get(i);
+                                if (!he.isRemoved()) {
+                                    vanillaTickAction.accept(he);
+                                }
+                                if ((i & 1) == 1) {
+                                    OwnerReadDemand.service();
+                                    OwnerHostEventDispatch.service();
+                                    ServerThreadOwnerPhase.drainWorkerSupportQueue(srv);
+                                }
+                            }
+                        };
+                        unifiedModLaunch.remainingHostSerial = deferredHost;
+                    }
+                }
                 String dagWorldId = level.dimension().location().toString();
                 OwnerReadDemand.enterWaveDeferral();
-                RegionTickDagRuntime.PreLaunchedBeDag preBeDag = null;
-                try {
-                    preBeDag = RegionTickDagRuntime.beginEntityToBeDag(
+                final RegionTickDagRuntime.PreLaunchedBeDag[] preBeDagRef =
+                    new RegionTickDagRuntime.PreLaunchedBeDag[1];
+                final ModTopologyWaveRuntime.ActiveWave[] modActiveRef =
+                    new ModTopologyWaveRuntime.ActiveWave[1];
+                final UnifiedModLaunch modLaunch = unifiedModLaunch;
+                final ModTopologyWaveRuntime.PreparedWave preparedModWave = modLaunch.preparedModWave;
+                Runnable launchModAndBe = () -> {
+                    modActiveRef[0] = ModTopologyWaveRuntime.launchPreparedWaveAsync(
+                        pool, level, ModDomain.Kind.ENTITY, preparedModWave, false);
+                    modLaunch.activeWave = modActiveRef[0];
+                    preBeDagRef[0] = RegionTickDagRuntime.beginEntityToBeDag(
                         pool, level, dagWorldId, parChunks, hostChunks);
-                    ModTopologyWaveRuntime.ActiveWave modActive = ModTopologyWaveRuntime.launchPreparedWaveAsync(
-                        pool, level, ModDomain.Kind.ENTITY, unifiedModLaunch.preparedModWave, false);
-                    unifiedModLaunch.activeWave = modActive;
+                };
+                try {
                     if (disjointVanillaCount > 0) {
                         executeParallelWave(level, parallelArr, resetNoAction, inactiveTickFlags,
                             0, disjointVanillaCount, pool, true, hostPreNeeded, workerPreNeeded,
                             soloPost, sideEffects, fxBits, anyPortal, anyFailure, failures,
-                            workerPostRan, workerPreCanceled, null, modActive, preBeDag, false);
+                            workerPostRan, workerPreCanceled, serialOverlapWork, launchModAndBe,
+                            modActiveRef, preBeDagRef, false);
+                        serialOverlapWork = null;
+                    } else {
+                        launchModAndBe.run();
                     }
-                    if (modActive != null) {
-                        modActive.awaitAndFinishOnHost();
-                    } else if (unifiedModLaunch.preparedModWave != null) {
+                    if (serialOverlapWork != null) {
+                        serialOverlapWork.run();
+                    }
+                    if (modActiveRef[0] != null) {
+                        modActiveRef[0].awaitAndFinishOnHost();
+                    } else if (preparedModWave != null) {
                         ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
-                            unifiedModLaunch.preparedModWave);
+                            preparedModWave);
                     }
                     if (unifiedModLaunch.preparedLaneWave != null) {
-                        ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
-                            unifiedModLaunch.preparedLaneWave);
+                        ModTopologyWaveRuntime.ActiveWave laneActive = pool != null && pool.accepting() && pool.count() > 1
+                            ? ModTopologyWaveRuntime.launchPreparedWaveAsync(
+                                pool, level, ModDomain.Kind.ENTITY, unifiedModLaunch.preparedLaneWave, false)
+                            : null;
+                        if (laneActive != null) {
+                            laneActive.awaitAndFinishOnHost();
+                        } else {
+                            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
+                                unifiedModLaunch.preparedLaneWave);
+                        }
                     }
                     if (disjointVanillaCount < pOut) {
                         executeParallelWave(level, parallelArr, resetNoAction, inactiveTickFlags,
                             disjointVanillaCount, pOut - disjointVanillaCount, pool, true,
                             hostPreNeeded, workerPreNeeded, soloPost, sideEffects, fxBits, anyPortal,
                             anyFailure, failures, workerPostRan, workerPreCanceled, null, null,
-                            preBeDag, false);
+                            null, preBeDagRef, false);
                     }
-                    if (preBeDag != null) {
-                        preBeDag.releaseTierBAfterParallelEntities();
+                    if (preBeDagRef[0] != null) {
+                        preBeDagRef[0].releaseTierBAfterParallelEntities();
                     }
                 } finally {
                     OwnerReadDemand.exitWaveDeferral();
@@ -648,7 +722,9 @@ public final class RegionEntityBatchRuntime {
                     selectedPlayer[i] = true;
                 }
             }
-            if (parallelPlayers != null && parallelPlayers.size() >= 2) {
+            if (parallelPlayers != null && parallelPlayers.size() >= 2
+                && io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                    .hasDisjointPlayerClusters(parallelPlayers)) {
                 preparedPlayerWave = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
                     .prepareParallelPlayerEntityTicks(parallelPlayers);
                 if (preparedPlayerWave != null) {
@@ -783,16 +859,14 @@ public final class RegionEntityBatchRuntime {
         } else if (sOut > 0) {
             List<net.minecraft.server.level.ServerPlayer> parallelPlayers = null;
             List<Entity> serialOthers = null;
-            if (sOut >= 8
-                && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
-                    .hasNeoForgePlayerTickPreListeners()
-                && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
-                    .hasNeoForgePlayerTickPostListeners()) {
+            boolean canDispatchPlayerEvents = (wave.soloPre && wave.soloPost)
+                || ServerThreadOwnerPhase.hasPreAndPostDispatchers();
+            if (sOut >= 2 && canDispatchPlayerEvents) {
                 boolean foodListeners = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
                     .hasFoodOrRegainListeners();
                 for (int i = 0; i < sOut; i++) {
                     Entity e = wave.serialArr[i];
-                    if (e.isRemoved()) {
+                    if (e == null || e.isRemoved()) {
                         continue;
                     }
                     if (e instanceof net.minecraft.server.level.ServerPlayer sp
@@ -809,10 +883,10 @@ public final class RegionEntityBatchRuntime {
                     }
                 }
             }
-            if (parallelPlayers != null && parallelPlayers.size() >= 2) {
-                BATCH_ENTITIES_SERIAL.addAndGet(parallelPlayers.size());
-                io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
-                    .runParallelPlayerEntityTicks(parallelPlayers, vanillaTickAction::accept);
+            if (parallelPlayers != null && parallelPlayers.size() >= 2
+                && io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                    .hasDisjointPlayerClusters(parallelPlayers)) {
+                runParallelPlayersWithEvents(wave, parallelPlayers, null, vanillaTickAction);
                 if (serialOthers != null && !serialOthers.isEmpty()) {
                     Entity[] rem = serialOthers.toArray(new Entity[0]);
                     runModAndHostSerialEntities(wave, rem, rem.length, vanillaTickAction);
@@ -1003,7 +1077,17 @@ public final class RegionEntityBatchRuntime {
                 hostOverlapWork.run();
             }
             if (preparedLaneWave != null) {
-                ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY, preparedLaneWave);
+                WorkerPool lanePool = SharedRuntime.shared().pool();
+                ModTopologyWaveRuntime.ActiveWave laneActive =
+                    lanePool != null && lanePool.accepting() && lanePool.count() > 1
+                        ? ModTopologyWaveRuntime.launchPreparedWaveAsync(
+                            lanePool, level, ModDomain.Kind.ENTITY, preparedLaneWave, false)
+                        : null;
+                if (laneActive != null) {
+                    laneActive.awaitAndFinishOnHost();
+                } else {
+                    ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY, preparedLaneWave);
+                }
             }
             hostSerial = postWaveHostSerial;
             BATCH_ENTITIES_PARALLEL.addAndGet(mCount);
@@ -1110,11 +1194,8 @@ public final class RegionEntityBatchRuntime {
             return new ModTopologyRuleRegistry.Resolution(ModDomain.Tier.L1_LANE, "minecraft",
                 "vanilla-mod-ai", classKey, laneKey, laneKey, 1, false);
         }
-        BlockPos pos = entity.blockPosition();
-        long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-        String topoKey = "vanilla-mod-ai:" + worldId + ":chunk:" + ck;
         return new ModTopologyRuleRegistry.Resolution(effective, "minecraft",
-            "vanilla-mod-ai", classKey, topoKey, "", 1, false);
+            "vanilla-mod-ai", classKey, "", "", 1, false);
     }
 
     private static boolean hasPlayerPassenger(Entity vehicle) {
@@ -1503,14 +1584,174 @@ public final class RegionEntityBatchRuntime {
         }
         List<Entity> hostSerial = launch.remainingHostSerial;
         if (hostSerial != null && !hostSerial.isEmpty()) {
-            BATCH_ENTITIES_SERIAL.addAndGet(hostSerial.size());
-            for (int i = 0, hn = hostSerial.size(); i < hn; i++) {
+            runHostSerialWithParallelPlayers(wave, hostSerial, vanillaTickAction);
+        }
+    }
+
+    /** Executes remaining host-serial entities, extracting spatially disjoint ServerPlayers onto
+     * WorkerPool with exact EntityTickEvent.Pre/Post semantics while overlapping disjoint host entities. */
+    private static void runHostSerialWithParallelPlayers(PreparedWave wave, List<Entity> hostSerial,
+                                                         Consumer<Entity> vanillaTickAction) {
+        int hn = hostSerial.size();
+        boolean canDispatchPlayerEvents = (wave.soloPre && wave.soloPost)
+            || ServerThreadOwnerPhase.hasPreAndPostDispatchers();
+        List<net.minecraft.server.level.ServerPlayer> parallelPlayers = null;
+        List<Entity> otherSerial = null;
+        if (hn >= 2 && canDispatchPlayerEvents) {
+            boolean foodListeners = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                .hasFoodOrRegainListeners();
+            for (int i = 0; i < hn; i++) {
                 Entity e = hostSerial.get(i);
-                if (!e.isRemoved()) {
-                    vanillaTickAction.accept(e);
+                if (e == null || e.isRemoved()) {
+                    continue;
+                }
+                if (e instanceof net.minecraft.server.level.ServerPlayer sp
+                        && isParallelPlayerEntityTickEligible(sp, foodListeners)) {
+                    if (parallelPlayers == null) {
+                        parallelPlayers = new ArrayList<>(8);
+                    }
+                    parallelPlayers.add(sp);
+                } else {
+                    if (otherSerial == null) {
+                        otherSerial = new ArrayList<>(hn);
+                    }
+                    otherSerial.add(e);
                 }
             }
         }
+        if (parallelPlayers != null && parallelPlayers.size() >= 2
+                && io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+                    .hasDisjointPlayerClusters(parallelPlayers)) {
+            List<Entity> overlapOthers = null;
+            List<Entity> postOthers = otherSerial;
+            if (otherSerial != null && !otherSerial.isEmpty()) {
+                it.unimi.dsi.fastutil.longs.LongOpenHashSet playerChunks =
+                    collectEntityChunks(null, 0, new ArrayList<>(parallelPlayers));
+                List<Entity> disjoint = null;
+                List<Entity> nearby = null;
+                for (int i = 0, on = otherSerial.size(); i < on; i++) {
+                    Entity oe = otherSerial.get(i);
+                    long ck = ChunkPos.asLong(oe.getBlockX() >> 4, oe.getBlockZ() >> 4);
+                    if (!chunkSetWithinRadius(playerChunks, ck, 2)) {
+                        if (disjoint == null) {
+                            disjoint = new ArrayList<>(8);
+                        }
+                        disjoint.add(oe);
+                    } else {
+                        if (nearby == null) {
+                            nearby = new ArrayList<>(8);
+                        }
+                        nearby.add(oe);
+                    }
+                }
+                if (disjoint != null && !disjoint.isEmpty()) {
+                    overlapOthers = disjoint;
+                    postOthers = nearby;
+                }
+            }
+            Runnable hostOverlap = null;
+            if (overlapOthers != null) {
+                final List<Entity> overlapList = overlapOthers;
+                BATCH_ENTITIES_SERIAL.addAndGet(overlapList.size());
+                hostOverlap = () -> {
+                    for (int i = 0, on = overlapList.size(); i < on; i++) {
+                        Entity e = overlapList.get(i);
+                        if (!e.isRemoved()) {
+                            vanillaTickAction.accept(e);
+                        }
+                        if ((i & 1) == 1) {
+                            OwnerReadDemand.service();
+                            OwnerHostEventDispatch.service();
+                            ServerThreadOwnerPhase.drainWorkerSupportQueueIfHost();
+                        }
+                    }
+                };
+            }
+            runParallelPlayersWithEvents(wave, parallelPlayers, hostOverlap, vanillaTickAction);
+            if (postOthers != null && !postOthers.isEmpty()) {
+                BATCH_ENTITIES_SERIAL.addAndGet(postOthers.size());
+                for (int i = 0, pn = postOthers.size(); i < pn; i++) {
+                    Entity e = postOthers.get(i);
+                    if (!e.isRemoved()) {
+                        vanillaTickAction.accept(e);
+                    }
+                }
+            }
+            return;
+        }
+        BATCH_ENTITIES_SERIAL.addAndGet(hn);
+        for (int i = 0; i < hn; i++) {
+            Entity e = hostSerial.get(i);
+            if (e != null && !e.isRemoved()) {
+                vanillaTickAction.accept(e);
+            }
+        }
+    }
+
+    private static void runParallelPlayersWithEvents(PreparedWave wave,
+                                                     List<net.minecraft.server.level.ServerPlayer> candidates,
+                                                     Runnable hostOverlap,
+                                                     Consumer<Entity> vanillaTickAction) {
+        List<net.minecraft.server.level.ServerPlayer> active = candidates;
+        if (!wave.soloPre) {
+            active = new ArrayList<>(candidates.size());
+            for (int i = 0, n = candidates.size(); i < n; i++) {
+                net.minecraft.server.level.ServerPlayer sp = candidates.get(i);
+                if (!sp.isRemoved() && ServerThreadOwnerPhase.dispatchRegionBatchPreAllowed(sp) && !sp.isRemoved()) {
+                    active.add(sp);
+                }
+            }
+        } else {
+            ServerThreadOwnerPhase.recordRegionBatchPreCount(candidates.size());
+        }
+        if (active.isEmpty()) {
+            if (hostOverlap != null) {
+                hostOverlap.run();
+            }
+            return;
+        }
+        int an = active.size();
+        BATCH_ENTITIES_SERIAL.addAndGet(an);
+        boolean[] workerOk = new boolean[an];
+        io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
+            .runParallelPlayerEntityTicks(active, vanillaTickAction::accept, hostOverlap, workerOk);
+        if (wave.soloPost) {
+            int okCount = 0;
+            for (int i = 0; i < an; i++) {
+                if (workerOk[i]) {
+                    okCount++;
+                }
+            }
+            if (okCount > 0) {
+                ServerThreadOwnerPhase.recordRegionBatchPostCount(okCount);
+            }
+        } else {
+            for (int i = 0; i < an; i++) {
+                if (workerOk[i]) {
+                    net.minecraft.server.level.ServerPlayer sp = active.get(i);
+                    if (!sp.isRemoved()) {
+                        ServerThreadOwnerPhase.dispatchRegionBatchPost(sp);
+                    }
+                }
+            }
+        }
+    }
+
+    static boolean chunkSetWithinRadius(it.unimi.dsi.fastutil.longs.LongOpenHashSet chunks,
+                                        long centerChunk, int radius) {
+        if (chunks == null || chunks.isEmpty()) {
+            return false;
+        }
+        int cx = ChunkPos.getX(centerChunk);
+        int cz = ChunkPos.getZ(centerChunk);
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                if (chunks.contains(ChunkPos.asLong(cx + dx, cz + dz))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static long claimVanillaHead(AtomicLong deque, int conflictRootCount, int midThreshold,
@@ -1559,7 +1800,7 @@ public final class RegionEntityBatchRuntime {
         }
     }
 
-    private static it.unimi.dsi.fastutil.longs.LongOpenHashSet collectEntityChunks(
+    static it.unimi.dsi.fastutil.longs.LongOpenHashSet collectEntityChunks(
             Entity[] arr, int count, List<Entity> extra) {
         int est = Math.min(256, Math.max(16, (count + (extra != null ? extra.size() : 0)) / 2));
         it.unimi.dsi.fastutil.longs.LongOpenHashSet chunks =
@@ -1568,7 +1809,7 @@ public final class RegionEntityBatchRuntime {
             for (int i = 0; i < count; i++) {
                 Entity e = arr[i];
                 if (e != null && !e.isRemoved()) {
-                    chunks.add(ChunkPos.asLong(e.getBlockX() >> 4, e.getBlockZ() >> 4));
+                    addEntityChunksWithMargin(chunks, e);
                 }
             }
         }
@@ -1576,11 +1817,49 @@ public final class RegionEntityBatchRuntime {
             for (int i = 0, n = extra.size(); i < n; i++) {
                 Entity e = extra.get(i);
                 if (e != null && !e.isRemoved()) {
-                    chunks.add(ChunkPos.asLong(e.getBlockX() >> 4, e.getBlockZ() >> 4));
+                    addEntityChunksWithMargin(chunks, e);
                 }
             }
         }
         return chunks;
+    }
+
+    /** Records an entity's current chunk plus any neighbor chunks it can enter during one tick
+     * when near a chunk boundary or moving quickly, preventing Tier-A BE overlaps on crossing. */
+    private static void addEntityChunksWithMargin(it.unimi.dsi.fastutil.longs.LongOpenHashSet chunks, Entity e) {
+        int bx = e.getBlockX();
+        int bz = e.getBlockZ();
+        int cx = bx >> 4;
+        int cz = bz >> 4;
+        chunks.add(ChunkPos.asLong(cx, cz));
+        int lx = bx & 15;
+        int lz = bz & 15;
+        int dx = lx <= 2 ? -1 : (lx >= 13 ? 1 : 0);
+        int dz = lz <= 2 ? -1 : (lz >= 13 ? 1 : 0);
+        net.minecraft.world.phys.Vec3 vel = e.getDeltaMovement();
+        if (vel != null) {
+            if (dx == 0 && Math.abs(vel.x) > 0.25D) {
+                int nextCx = ((int) Math.floor(e.getX() + vel.x * 2.0D)) >> 4;
+                if (nextCx != cx) {
+                    dx = Integer.compare(nextCx, cx);
+                }
+            }
+            if (dz == 0 && Math.abs(vel.z) > 0.25D) {
+                int nextCz = ((int) Math.floor(e.getZ() + vel.z * 2.0D)) >> 4;
+                if (nextCz != cz) {
+                    dz = Integer.compare(nextCz, cz);
+                }
+            }
+        }
+        if (dx != 0) {
+            chunks.add(ChunkPos.asLong(cx + dx, cz));
+        }
+        if (dz != 0) {
+            chunks.add(ChunkPos.asLong(cx, cz + dz));
+        }
+        if (dx != 0 && dz != 0) {
+            chunks.add(ChunkPos.asLong(cx + dx, cz + dz));
+        }
     }
 
     private static void executeParallelWave(ServerLevel level, Entity[] allEntities,
@@ -1598,6 +1877,33 @@ public final class RegionEntityBatchRuntime {
                                             Runnable hostOverlapPrep,
                                             ModTopologyWaveRuntime.ActiveWave overlappedModWave,
                                             RegionTickDagRuntime.PreLaunchedBeDag preBeDag,
+                                            boolean manageDeferral) {
+        ModTopologyWaveRuntime.ActiveWave[] modRef = overlappedModWave != null
+            ? new ModTopologyWaveRuntime.ActiveWave[]{overlappedModWave} : null;
+        RegionTickDagRuntime.PreLaunchedBeDag[] beRef = preBeDag != null
+            ? new RegionTickDagRuntime.PreLaunchedBeDag[]{preBeDag} : null;
+        executeParallelWave(level, allEntities, allResetNoAction, allInactiveTickFlags,
+            offset, count, pool, onHostThread, preAlreadyRan, workerPreNeeded, soloPost,
+            allSideEffects, allFxBits, anyPortal, anyFailure, allFailures, allWorkerPostRan,
+            allWorkerPreCanceled, hostOverlapPrep, null, modRef, beRef, manageDeferral);
+    }
+
+    private static void executeParallelWave(ServerLevel level, Entity[] allEntities,
+                                            boolean[] allResetNoAction,
+                                            boolean[] allInactiveTickFlags,
+                                            int offset, int count, WorkerPool pool,
+                                            boolean onHostThread, boolean preAlreadyRan,
+                                            boolean workerPreNeeded,
+                                            boolean soloPost,
+                                            OwnerWorkerSideEffects[] allSideEffects,
+                                            AtomicLongArray allFxBits, AtomicBoolean anyPortal,
+                                            AtomicBoolean anyFailure, Throwable[] allFailures,
+                                            boolean[] allWorkerPostRan,
+                                            boolean[] allWorkerPreCanceled,
+                                            Runnable hostOverlapPrep,
+                                            Runnable postSubmitLaunch,
+                                            ModTopologyWaveRuntime.ActiveWave[] overlappedModWaveRef,
+                                            RegionTickDagRuntime.PreLaunchedBeDag[] preBeDagRef,
                                             boolean manageDeferral) {
         Entity[] entities = offset == 0 ? allEntities : Arrays.copyOfRange(allEntities, offset, offset + count);
         boolean[] resetNoAction = (offset == 0 || allResetNoAction == null)
@@ -1766,6 +2072,9 @@ public final class RegionEntityBatchRuntime {
         }
         try {
             int submitted = pool.submitGenericFanout(submitCount, ignored -> workerBody.run(), NO_CANCEL);
+            if (postSubmitLaunch != null) {
+                postSubmitLaunch.run();
+            }
             if (!onHostThread) {
                 workerBody.run();
             } else if (submitted == 0) {
@@ -1810,7 +2119,11 @@ public final class RegionEntityBatchRuntime {
             waveDone.whenComplete((ignored, err) -> LockSupport.unpark(waiter));
             int spins = 0;
             long parkNanos = 10_000L;
-            long hostStealAfter = onHostThread ? System.nanoTime() + 15_000L : 0L;
+            long stealYieldNanos = workerCount >= 2
+                ? (readyCount >= workerCount * 2 ? 1_000_000L : 100_000L)
+                : 25_000L;
+            long stealCooldownNanos = workerCount >= 2 ? 400_000L : 0L;
+            long hostStealAfter = onHostThread ? System.nanoTime() + stealYieldNanos : 0L;
             while (!waveDone.isDone()) {
                 if (onHostThread) {
                     boolean serviced = OwnerReadDemand.service();
@@ -1823,52 +2136,64 @@ public final class RegionEntityBatchRuntime {
                             Thread.onSpinWait();
                             continue;
                         }
-                        if (System.nanoTime() < hostStealAfter) {
-                            Thread.onSpinWait();
-                            continue;
-                        }
-                        int stolenSlot = claimVanillaTail(readyDeque, conflictRootCount);
-                        if (stolenSlot >= 0) {
-                            boolean enteredPermit = !OwnerUnitPermit.authorized();
-                            boolean enteredBody = !OwnerBodyMarker.active();
-                            if (enteredPermit) {
-                                OwnerUnitPermit.enter(worldId);
-                                OwnerUnitPermit.bindLease("entity-region-batch-host:" + worldId);
-                            }
-                            if (enteredBody) {
-                                OwnerBodyMarker.enter();
-                            }
-                            try {
-                                int doneLocal = runActorChain(level, worldId, pool, entities,
-                                    resetNoAction, inactiveTickFlags, preAlreadyRan, workerPreNeeded,
-                                    soloPost, readyBuf[stolenSlot], partition, compIds, compFailed,
-                                    succHead, succNext, succTarget, pendingDeps, sideEffects, fxBits,
-                                    anyPortal, anyFailure, failures, workerPostRan, workerPreCanceled,
-                                    remaining, waveDone);
-                                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                                    waveDone.complete(null);
-                                }
-                            } finally {
-                                if (enteredBody) {
-                                    OwnerBodyMarker.exit();
-                                }
+                        long now = System.nanoTime();
+                        if (now >= hostStealAfter) {
+                            int stolenSlot = claimVanillaTail(readyDeque, conflictRootCount);
+                            if (stolenSlot >= 0) {
+                                boolean enteredPermit = !OwnerUnitPermit.authorized();
+                                boolean enteredBody = !OwnerBodyMarker.active();
                                 if (enteredPermit) {
-                                    OwnerUnitPermit.exit();
+                                    OwnerUnitPermit.enter(worldId);
+                                    OwnerUnitPermit.bindLease("entity-region-batch-host:" + worldId);
                                 }
+                                if (enteredBody) {
+                                    OwnerBodyMarker.enter();
+                                }
+                                try {
+                                    int doneLocal = runActorChain(level, worldId, pool, entities,
+                                        resetNoAction, inactiveTickFlags, preAlreadyRan, workerPreNeeded,
+                                        soloPost, readyBuf[stolenSlot], partition, compIds, compFailed,
+                                        succHead, succNext, succTarget, pendingDeps, sideEffects, fxBits,
+                                        anyPortal, anyFailure, failures, workerPostRan, workerPreCanceled,
+                                        remaining, waveDone);
+                                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                                        waveDone.complete(null);
+                                    }
+                                } finally {
+                                    if (enteredBody) {
+                                        OwnerBodyMarker.exit();
+                                    }
+                                    if (enteredPermit) {
+                                        OwnerUnitPermit.exit();
+                                    }
+                                }
+                                if (stealCooldownNanos > 0L) {
+                                    hostStealAfter = System.nanoTime() + stealCooldownNanos;
+                                }
+                                spins = 0;
+                                parkNanos = 10_000L;
+                                continue;
                             }
-                            spins = 0;
-                            parkNanos = 10_000L;
-                            continue;
-                        }
-                        if (overlappedModWave != null && overlappedModWave.tryStealTailOnHost()) {
-                            spins = 0;
-                            parkNanos = 10_000L;
-                            continue;
-                        }
-                        if (preBeDag != null && preBeDag.tryStealTailOnHost()) {
-                            spins = 0;
-                            parkNanos = 10_000L;
-                            continue;
+                            ModTopologyWaveRuntime.ActiveWave overlappedModWave =
+                                overlappedModWaveRef != null ? overlappedModWaveRef[0] : null;
+                            if (overlappedModWave != null && overlappedModWave.tryStealTailOnHost()) {
+                                if (stealCooldownNanos > 0L) {
+                                    hostStealAfter = System.nanoTime() + stealCooldownNanos;
+                                }
+                                spins = 0;
+                                parkNanos = 10_000L;
+                                continue;
+                            }
+                            RegionTickDagRuntime.PreLaunchedBeDag preBeDag =
+                                preBeDagRef != null ? preBeDagRef[0] : null;
+                            if (preBeDag != null && preBeDag.tryStealTailOnHost()) {
+                                if (stealCooldownNanos > 0L) {
+                                    hostStealAfter = System.nanoTime() + stealCooldownNanos;
+                                }
+                                spins = 0;
+                                parkNanos = 10_000L;
+                                continue;
+                            }
                         }
                         if (++spins < 32) {
                             Thread.onSpinWait();

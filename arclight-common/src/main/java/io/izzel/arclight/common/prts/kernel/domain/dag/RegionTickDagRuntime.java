@@ -89,6 +89,8 @@ public final class RegionTickDagRuntime {
         private final CompletableFuture<Void> laneDone;
         private final java.util.concurrent.ConcurrentLinkedQueue<ModTopologyWaveRuntime.SuperIsland> laneRejected;
         private final boolean[] laneLaunchedFlags;
+        private final java.util.concurrent.atomic.AtomicBoolean[] laneExecutedFlags;
+        private final java.util.concurrent.atomic.AtomicBoolean[] boundedExecutedFlags;
         private volatile AtomicLong tierBDeque;
         private volatile AtomicInteger tierBRemaining;
         private volatile CompletableFuture<Void> tierBDone;
@@ -121,6 +123,10 @@ public final class RegionTickDagRuntime {
             this.tierCCount = tierCCount;
             this.scopes = scopes;
             this.islands = prepared.islands();
+            this.boundedExecutedFlags = new java.util.concurrent.atomic.AtomicBoolean[this.islands.length];
+            for (int i = 0; i < this.islands.length; i++) {
+                this.boundedExecutedFlags[i] = new java.util.concurrent.atomic.AtomicBoolean();
+            }
             this.pool = pool;
             this.tierADeque = new AtomicLong(tierACount & 0xFFFFFFFFL);
             this.tierARemaining = new AtomicInteger(tierACount);
@@ -141,6 +147,10 @@ public final class RegionTickDagRuntime {
                 this.laneDone = ln == 0 ? CompletableFuture.completedFuture(null) : new CompletableFuture<>();
                 this.laneRejected = new java.util.concurrent.ConcurrentLinkedQueue<>();
                 this.laneLaunchedFlags = new boolean[ln];
+                this.laneExecutedFlags = new java.util.concurrent.atomic.AtomicBoolean[ln];
+                for (int i = 0; i < ln; i++) {
+                    this.laneExecutedFlags[i] = new java.util.concurrent.atomic.AtomicBoolean();
+                }
                 this.laneWaveActive = ln > 0;
             } else {
                 this.laneIslands = null;
@@ -153,6 +163,7 @@ public final class RegionTickDagRuntime {
                 this.laneDone = CompletableFuture.completedFuture(null);
                 this.laneRejected = null;
                 this.laneLaunchedFlags = null;
+                this.laneExecutedFlags = null;
             }
         }
 
@@ -209,6 +220,7 @@ public final class RegionTickDagRuntime {
                 }
                 laneLaunchedFlags[laneIdx] = true;
             }
+            laneExecutedFlags[laneIdx].set(true);
             ModTopologyWaveRuntime.SuperIsland island = laneIslands[laneIdx];
             ModWaveScope scope = laneScopes[laneIdx];
             final long[] startRef = new long[1];
@@ -262,6 +274,7 @@ public final class RegionTickDagRuntime {
         }
 
         private void runOneIsland(int idx, AtomicInteger remaining, CompletableFuture<Void> done) {
+            boundedExecutedFlags[idx].set(true);
             long t0 = System.nanoTime();
             try {
                 ModTopologyWaveRuntime.executePreparedIslandOnCurrentThread(worldId, prepared, idx, scopes[idx]);
@@ -417,6 +430,23 @@ public final class RegionTickDagRuntime {
                     }
                 }
             }
+        }
+
+        /** Returns true if at least one Tier-A/B or lane island was executed before draining. */
+        boolean hadAnyExecutedWork() {
+            for (int i = 0; i < boundedExecutedFlags.length; i++) {
+                if (boundedExecutedFlags[i].get()) {
+                    return true;
+                }
+            }
+            if (laneExecutedFlags != null) {
+                for (int i = 0; i < laneExecutedFlags.length; i++) {
+                    if (laneExecutedFlags[i].get()) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         /** Drains only already-launched islands when the BE cache token changed mid-tick. */
@@ -636,17 +666,25 @@ public final class RegionTickDagRuntime {
                 it.unimi.dsi.fastutil.ints.IntOpenHashSet touchedBounded = null;
                 var lIt = lChunks.iterator();
                 while (lIt.hasNext()) {
-                    int bOwner = prepared.ownerIslandOf(lIt.nextLong());
-                    if (bOwner >= 0) {
-                        if (touchedBounded == null) {
-                            touchedBounded = new it.unimi.dsi.fastutil.ints.IntOpenHashSet(4);
-                        }
-                        if (touchedBounded.add(bOwner)) {
-                            deps++;
-                            if (depLists[bOwner] == null) {
-                                depLists[bOwner] = new java.util.ArrayList<>(2);
+                    long lChunk = lIt.nextLong();
+                    int lcx = net.minecraft.world.level.ChunkPos.getX(lChunk);
+                    int lcz = net.minecraft.world.level.ChunkPos.getZ(lChunk);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            int bOwner = prepared.ownerIslandOf(
+                                net.minecraft.world.level.ChunkPos.asLong(lcx + dx, lcz + dz));
+                            if (bOwner >= 0) {
+                                if (touchedBounded == null) {
+                                    touchedBounded = new it.unimi.dsi.fastutil.ints.IntOpenHashSet(4);
+                                }
+                                if (touchedBounded.add(bOwner)) {
+                                    deps++;
+                                    if (depLists[bOwner] == null) {
+                                        depLists[bOwner] = new java.util.ArrayList<>(2);
+                                    }
+                                    depLists[bOwner].add(li);
+                                }
                             }
-                            depLists[bOwner].add(li);
                         }
                     }
                 }
@@ -679,6 +717,11 @@ public final class RegionTickDagRuntime {
         return dag;
     }
 
+    /** Returns the currently active pre-launched BE DAG for {@code worldId} without consuming it. */
+    public static PreLaunchedBeDag peekActiveBeDag(String worldId) {
+        return worldId != null ? ACTIVE_DAGS.get(worldId) : null;
+    }
+
     /** Consumes the active pre-launched BE DAG for {@code worldId} if its token matches {@code cacheToken};
      * drains any stale DAG otherwise so no pre-launched work ever outlives its tick. */
     public static PreLaunchedBeDag consumeActiveBeDag(String worldId, Object cacheToken) {
@@ -694,6 +737,42 @@ public final class RegionTickDagRuntime {
         }
         dag.drainLaunchedOnlyOnHost();
         return null;
+    }
+
+    /** Drains any stale pre-launched BE DAG and returns executed unit actions when non-empty. */
+    public static java.util.Set<Runnable> drainAndCollectExecutedActions(String worldId) {
+        if (worldId == null) {
+            return null;
+        }
+        PreLaunchedBeDag dag = ACTIVE_DAGS.remove(worldId);
+        if (dag == null) {
+            return null;
+        }
+        dag.drainLaunchedOnlyOnHost();
+        if (!dag.hadAnyExecutedWork()) {
+            return null;
+        }
+        java.util.Set<Runnable> executed = java.util.Collections.newSetFromMap(
+            new java.util.IdentityHashMap<>(64));
+        for (int i = 0; i < dag.boundedExecutedFlags.length; i++) {
+            if (dag.boundedExecutedFlags[i].get()) {
+                var units = dag.islands[i].units();
+                for (int u = 0, un = units.size(); u < un; u++) {
+                    executed.add(units.get(u).action());
+                }
+            }
+        }
+        if (dag.laneIslands != null && dag.laneExecutedFlags != null) {
+            for (int i = 0; i < dag.laneIslands.length; i++) {
+                if (dag.laneExecutedFlags[i].get()) {
+                    var units = dag.laneIslands[i].units();
+                    for (int u = 0, un = units.size(); u < un; u++) {
+                        executed.add(units.get(u).action());
+                    }
+                }
+            }
+        }
+        return executed;
     }
 
     /** Ensures any pre-launched BE DAG for {@code worldId} is fully drained if BE ticking is skipped. */

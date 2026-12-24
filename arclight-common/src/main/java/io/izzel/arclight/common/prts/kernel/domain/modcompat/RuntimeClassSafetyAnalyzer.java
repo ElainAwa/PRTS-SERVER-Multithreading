@@ -3,6 +3,8 @@ package io.izzel.arclight.common.prts.kernel.domain.modcompat;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
@@ -28,6 +30,13 @@ public final class RuntimeClassSafetyAnalyzer {
         MOD_STATEFUL,
         /** Performs hazardous host-only I/O, threading, reflective field writes, or Bukkit calls. */
         UNSAFE_HOST
+    }
+
+    /** Conservative entity-type entry guard detected in an EntityTickEvent listener method. */
+    public enum EntityTargetFilter {
+        ANY,
+        LIVING_ONLY,
+        PLAYER_ONLY
     }
 
     /** Cached analysis result for one loaded class. */
@@ -104,6 +113,211 @@ public final class RuntimeClassSafetyAnalyzer {
     /** Returns true iff {@code type} is proven free of mutable static state and hazardous calls. */
     public static boolean isStatelessLocal(Class<?> type) {
         return analyze(type).isStatelessLocal();
+    }
+
+    /** Inspects an EntityTickEvent listener method's entry guard to detect whether non-LivingEntity
+     * or non-Player entities unconditionally return before performing any work. */
+    public static EntityTargetFilter detectEntityTargetFilter(Class<?> owner, String methodName,
+                                                              String methodDesc, String eventInternalName) {
+        if (owner == null || eventInternalName == null || eventInternalName.isEmpty()) {
+            return EntityTargetFilter.ANY;
+        }
+        String internal = owner.getName().replace('.', '/');
+        byte[] bytes = readClassBytes(owner.getClassLoader(), internal);
+        if (bytes == null) {
+            return EntityTargetFilter.ANY;
+        }
+        String exactKey = (methodName != null && methodDesc != null) ? (methodName + methodDesc) : null;
+        String paramFragment = "L" + eventInternalName + ";";
+        try {
+            ClassReader reader = new ClassReader(bytes);
+            final int[] matched = new int[1];
+            final EntityTargetFilter[] combined = new EntityTargetFilter[]{null};
+            reader.accept(new ClassVisitor(ASM_API) {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                 String signature, String[] exceptions) {
+                    if ("<clinit>".equals(name) || "<init>".equals(name)) {
+                        return null;
+                    }
+                    boolean hit;
+                    if (exactKey != null) {
+                        hit = exactKey.equals(name + descriptor);
+                    } else if (methodName != null) {
+                        hit = methodName.equals(name) && descriptor != null && descriptor.contains(paramFragment);
+                    } else {
+                        hit = descriptor != null && descriptor.contains(paramFragment);
+                    }
+                    if (!hit) {
+                        return null;
+                    }
+                    matched[0]++;
+                    return new EntryEntityFilterVisitor(filter -> {
+                        if (combined[0] == null) {
+                            combined[0] = filter;
+                        } else if (combined[0] != filter) {
+                            if (combined[0] == EntityTargetFilter.ANY || filter == EntityTargetFilter.ANY) {
+                                combined[0] = EntityTargetFilter.ANY;
+                            } else {
+                                combined[0] = EntityTargetFilter.LIVING_ONLY;
+                            }
+                        }
+                    });
+                }
+            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            return matched[0] > 0 && combined[0] != null ? combined[0] : EntityTargetFilter.ANY;
+        } catch (Throwable ignored) {
+            return EntityTargetFilter.ANY;
+        }
+    }
+
+    private static final class EntryEntityFilterVisitor extends MethodVisitor {
+        private static final String LIVING_INTERNAL = "net/minecraft/world/entity/LivingEntity";
+        private static final String PLAYER_INTERNAL = "net/minecraft/world/entity/player/Player";
+        private static final String SERVER_PLAYER_INTERNAL = "net/minecraft/server/level/ServerPlayer";
+
+        private final java.util.function.Consumer<EntityTargetFilter> sink;
+        private boolean frozen;
+        private boolean sawGetEntity;
+        private EntityTargetFilter pendingType;
+        private Label returnTargetLabel;
+        private boolean awaitingImmediateReturn;
+        private boolean atReturnTarget;
+        private EntityTargetFilter detected = EntityTargetFilter.ANY;
+
+        EntryEntityFilterVisitor(java.util.function.Consumer<EntityTargetFilter> sink) {
+            super(ASM_API);
+            this.sink = sink;
+        }
+
+        private void narrowTo(EntityTargetFilter candidate) {
+            if (candidate == EntityTargetFilter.PLAYER_ONLY) {
+                detected = EntityTargetFilter.PLAYER_ONLY;
+            } else if (candidate == EntityTargetFilter.LIVING_ONLY && detected == EntityTargetFilter.ANY) {
+                detected = EntityTargetFilter.LIVING_ONLY;
+            }
+        }
+
+        @Override
+        public void visitLabel(Label label) {
+            if (returnTargetLabel != null && label == returnTargetLabel) {
+                atReturnTarget = true;
+            } else {
+                atReturnTarget = false;
+            }
+            if (awaitingImmediateReturn) {
+                awaitingImmediateReturn = false;
+                pendingType = null;
+                frozen = true;
+            }
+        }
+
+        @Override
+        public void visitInsn(int opcode) {
+            if (atReturnTarget) {
+                atReturnTarget = false;
+                if (opcode == Opcodes.RETURN && pendingType != null) {
+                    narrowTo(pendingType);
+                }
+                returnTargetLabel = null;
+                pendingType = null;
+                return;
+            }
+            if (awaitingImmediateReturn) {
+                awaitingImmediateReturn = false;
+                if (opcode == Opcodes.RETURN && pendingType != null) {
+                    narrowTo(pendingType);
+                    pendingType = null;
+                } else {
+                    pendingType = null;
+                    frozen = true;
+                }
+            }
+        }
+
+        @Override
+        public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean isInterface) {
+            if (atReturnTarget || awaitingImmediateReturn) {
+                atReturnTarget = false;
+                awaitingImmediateReturn = false;
+                returnTargetLabel = null;
+                pendingType = null;
+                frozen = true;
+                return;
+            }
+            if (frozen) {
+                return;
+            }
+            if ("getEntity".equals(name) && "()Lnet/minecraft/world/entity/Entity;".equals(desc)) {
+                sawGetEntity = true;
+                return;
+            }
+            frozen = true;
+        }
+
+        @Override
+        public void visitFieldInsn(int opcode, String owner, String name, String desc) {
+            if (atReturnTarget || awaitingImmediateReturn) {
+                atReturnTarget = false;
+                awaitingImmediateReturn = false;
+                returnTargetLabel = null;
+                pendingType = null;
+            }
+            if (opcode == Opcodes.PUTFIELD || opcode == Opcodes.PUTSTATIC) {
+                frozen = true;
+            }
+        }
+
+        @Override
+        public void visitTypeInsn(int opcode, String type) {
+            if (atReturnTarget || awaitingImmediateReturn) {
+                atReturnTarget = false;
+                awaitingImmediateReturn = false;
+                returnTargetLabel = null;
+                pendingType = null;
+            }
+            if (frozen || !sawGetEntity) {
+                return;
+            }
+            if (opcode == Opcodes.INSTANCEOF) {
+                if (PLAYER_INTERNAL.equals(type) || SERVER_PLAYER_INTERNAL.equals(type)) {
+                    pendingType = EntityTargetFilter.PLAYER_ONLY;
+                } else if (LIVING_INTERNAL.equals(type)) {
+                    pendingType = EntityTargetFilter.LIVING_ONLY;
+                }
+            }
+        }
+
+        @Override
+        public void visitJumpInsn(int opcode, Label label) {
+            if (atReturnTarget || awaitingImmediateReturn) {
+                atReturnTarget = false;
+                awaitingImmediateReturn = false;
+                returnTargetLabel = null;
+                pendingType = null;
+            }
+            if (frozen) {
+                return;
+            }
+            if (pendingType != null) {
+                if (opcode == Opcodes.IFEQ) {
+                    returnTargetLabel = label;
+                    frozen = true;
+                    return;
+                }
+                if (opcode == Opcodes.IFNE) {
+                    awaitingImmediateReturn = true;
+                    frozen = true;
+                    return;
+                }
+            }
+            frozen = true;
+        }
+
+        @Override
+        public void visitEnd() {
+            sink.accept(detected);
+        }
     }
 
     /** Returns true iff the named event listener method accepting {@code eventInternalName}
@@ -206,7 +420,32 @@ public final class RuntimeClassSafetyAnalyzer {
                                 } else if (fDesc != null && fDesc.startsWith("[")) {
                                     loadedArr = true;
                                 }
+                            } else if (opcode == Opcodes.GETFIELD
+                                    && owner != null && !isTrustedCoreInternalName(owner)
+                                    && isNonConcurrentCollectionDescriptor(fDesc)) {
+                                loadedCol = true;
                             }
+                        }
+
+                        @Override
+                        public void visitInvokeDynamicInsn(String indyName, String indyDesc,
+                                                           Handle bsm, Object... bsmArgs) {
+                            if (bsm != null && "java/lang/invoke/StringConcatFactory".equals(bsm.getOwner())) {
+                                return;
+                            }
+                            if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner())
+                                    && bsmArgs != null && bsmArgs.length >= 2 && bsmArgs[1] instanceof Handle impl) {
+                                String implOwner = impl.getOwner();
+                                if (implOwner != null && !isTrustedCoreInternalName(implOwner)) {
+                                    if (callees.size() < 24) {
+                                        callees.add(new MethodRef(implOwner, impl.getName(), impl.getDesc()));
+                                    } else {
+                                        unsafe[0] = true;
+                                    }
+                                }
+                                return;
+                            }
+                            unsafe[0] = true;
                         }
 
                         @Override
@@ -249,7 +488,7 @@ public final class RuntimeClassSafetyAnalyzer {
             Set<MethodRef> visited = new HashSet<>(callees);
             int inspected = 0;
             for (MethodRef ref : callees) {
-                if (++inspected > 32) {
+                if (++inspected > 48) {
                     return false;
                 }
                 MethodEffect eff = inspectCalleeMethod(loader, ref);
@@ -260,13 +499,26 @@ public final class RuntimeClassSafetyAnalyzer {
                     if (!visited.add(depth2)) {
                         continue;
                     }
-                    if (++inspected > 32) {
+                    if (++inspected > 48) {
                         return false;
                     }
                     MethodEffect eff2 = inspectCalleeMethod(loader, depth2);
                     if (eff2 == null || eff2.writesStatic || eff2.mutatesStaticCol
                             || eff2.hazardous || eff2.eventUnsafe) {
                         return false;
+                    }
+                    for (MethodRef depth3 : eff2.callees) {
+                        if (!visited.add(depth3)) {
+                            continue;
+                        }
+                        if (++inspected > 48) {
+                            return false;
+                        }
+                        MethodEffect eff3 = inspectCalleeMethod(loader, depth3);
+                        if (eff3 == null || eff3.writesStatic || eff3.mutatesStaticCol
+                                || eff3.hazardous || eff3.eventUnsafe) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -459,7 +711,35 @@ public final class RuntimeClassSafetyAnalyzer {
                                 } else if (fDesc != null && fDesc.startsWith("[")) {
                                     loadedArr = true;
                                 }
+                            } else if (opcode == Opcodes.GETFIELD
+                                    && owner != null && !isTrustedCoreInternalName(owner)
+                                    && isNonConcurrentCollectionDescriptor(fDesc)) {
+                                loadedCol = true;
                             }
+                        }
+
+                        @Override
+                        public void visitInvokeDynamicInsn(String indyName, String indyDesc,
+                                                           Handle bsm, Object... bsmArgs) {
+                            if (bsm != null && "java/lang/invoke/StringConcatFactory".equals(bsm.getOwner())) {
+                                return;
+                            }
+                            if (bsm != null && "java/lang/invoke/LambdaMetafactory".equals(bsm.getOwner())
+                                    && bsmArgs != null && bsmArgs.length >= 2 && bsmArgs[1] instanceof Handle impl) {
+                                String implOwner = impl.getOwner();
+                                if (implOwner != null && !isTrustedCoreInternalName(implOwner)) {
+                                    if (subCallees == null) {
+                                        subCallees = new HashSet<>(4);
+                                    }
+                                    if (subCallees.size() < 12) {
+                                        subCallees.add(new MethodRef(implOwner, impl.getName(), impl.getDesc()));
+                                    } else {
+                                        evtUnsafe = true;
+                                    }
+                                }
+                                return;
+                            }
+                            evtUnsafe = true;
                         }
 
                         @Override

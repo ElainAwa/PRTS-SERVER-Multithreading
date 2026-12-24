@@ -214,6 +214,27 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-chain-conveyor", "com.simibubi.create.content.kinetics.chainConveyor.ChainConveyorBlockEntity", "",
             new String[0], "create:chain_conveyor", 0, false, "create:chain_conveyor", ModDomain.Tier.L1_LANE));
+        // Create belts share a controller-owned BeltInventory across up to 20 blocks (often crossing
+        // chunk borders): group every segment under getController() with a 1-chunk halo.
+        RULES.add(new Rule(
+            "create-belt", "com.simibubi.create.content.kinetics.belt.BeltBlockEntity", "",
+            new String[]{"getController()"}, "create:belt", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Mechanical arms reach up to 5 blocks across chunk boundaries; keep a 1-chunk halo.
+        RULES.add(new Rule(
+            "create-arm", "com.simibubi.create.content.kinetics.mechanicalArm.ArmBlockEntity", "",
+            new String[0], "create:arm", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Connected mechanical crafters form multi-block crafting grids that share GroupedItems.
+        RULES.add(new Rule(
+            "create-crafter", "com.simibubi.create.content.kinetics.crafter.MechanicalCrafterBlockEntity", "",
+            new String[0], "create:crafter", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Weighted ejectors launch items up to 32 blocks (2 chunks) onto distant belts/depots.
+        RULES.add(new Rule(
+            "create-ejector", "com.simibubi.create.content.logistics.depot.EjectorBlockEntity", "",
+            new String[0], "create:ejector", 2, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create: Rock & Stone deposit miners mutate world-level deposit claimer tables.
+        RULES.add(new Rule(
+            "create-rns-deposit", "", "com.bmaster.createrns.content.deposit.",
+            new String[0], "create_rns:deposit", 1, false, "create_rns:deposit", ModDomain.Tier.L1_LANE));
         // Create kinetic BEs: with per-KineticNetwork locks active, shard spatially per chunk
         // (border BEs still merge via buildBlockEntitySeedChunks) to eliminate 2,600-BE single islands.
         RULES.add(new Rule(
@@ -232,6 +253,10 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-processing", "", "com.simibubi.create.content.processing.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Multi-block fluid tanks share one controller FluidTank and BoilerData across chunk borders.
+        RULES.add(new Rule(
+            "create-fluid-tank", "com.simibubi.create.content.fluids.tank.FluidTankBlockEntity", "",
+            new String[]{"getController()"}, "create:fluid_tank", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-fluids", "", "com.simibubi.create.content.fluids.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
@@ -252,9 +277,23 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-tunnel", "", "com.simibubi.create.content.logistics.tunnel.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Multi-block item vaults share one controller ItemStackHandler across chunk borders.
+        RULES.add(new Rule(
+            "create-item-vault", "com.simibubi.create.content.logistics.vault.ItemVaultBlockEntity", "",
+            new String[]{"getController()"}, "create:item_vault", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-vault", "", "com.simibubi.create.content.logistics.vault.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create 6.0 logistics network devices share mutable LogisticsNetwork link sets & promise queues.
+        RULES.add(new Rule(
+            "create-packager", "com.simibubi.create.content.logistics.packager.PackagerBlockEntity", "",
+            new String[0], "create:logistics", 0, true, "create:logistics", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "create-package-port", "com.simibubi.create.content.logistics.packagePort.PackagePortBlockEntity", "",
+            new String[0], "create:logistics", 0, true, "create:logistics", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "create-stock-checking", "com.simibubi.create.content.logistics.stockTicker.StockCheckingBlockEntity", "",
+            new String[0], "create:logistics", 0, true, "create:logistics", ModDomain.Tier.L1_LANE));
         // Create schematicannons place blocks across a blueprint region: isolate on a dedicated L1 lane.
         RULES.add(new Rule(
             "create-schematicannon", "", "com.simibubi.create.content.schematics.cannon.",
@@ -272,10 +311,11 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "torchmaster-feral-flare", "net.xalcon.torchmaster.blocks.FeralFlareLanternBlockEntity", "",
             new String[0], "torchmaster:feral_flare", 0, false, "", ModDomain.Tier.L0_MAIN));
-        // Lootr containers mutate shared fastutil data maps during server ticks: keep on one lane.
+        // Lootr containers share DataStorage decay/refresh tables guarded by PrtsLootrDataStorageGuardMixin:
+        // shard spatially per chunk so thousands of loaded dungeon chests run across all workers.
         RULES.add(new Rule(
             "lootr-be", "", "noobanidus.mods.lootr.common.block.entity.",
-            new String[0], "lootr:be", 0, false, "lootr:be", ModDomain.Tier.L1_LANE));
+            new String[0], "lootr:be", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create contraption entities mark disassembled=true before multi-chunk setBlock placement;
         // keep on host thread so no worker write guard fault can abort disassembly and lose blocks.
         RULES.add(new Rule(

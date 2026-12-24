@@ -11,6 +11,7 @@ import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
+import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveManifestVector;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
@@ -92,13 +93,26 @@ public abstract class PrtsChunkDurableSaveMixin {
     private static final int PRTS_UNLOAD_WAVE_SIZE = 32;
 
     @Unique
-    private static final int PRTS_INCREMENTAL_SAVE_CAP = 20;
+    private static final int PRTS_INCREMENTAL_SAVE_CAP = 6;
 
     @Unique
     private static final int PRTS_INCREMENTAL_SCAN_CAP = 32768;
 
     @Unique
-    private static final long PRTS_INC_IDLE_BACKOFF_TICKS = 20L;
+    private static final long PRTS_INC_IDLE_BACKOFF_TICKS = 40L;
+
+    @Unique
+    private static final GenericCancel PRTS_SAVE_NO_CANCEL = new GenericCancel() {
+        @Override
+        public boolean cancelled() {
+            return false;
+        }
+
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+    };
 
     @Unique
     private long prts$nextIncScanGameTime;
@@ -133,6 +147,12 @@ public abstract class PrtsChunkDurableSaveMixin {
 
     @Unique
     private void prts$parallelEncodeBatch(List<ChunkAccess> dirty, Map<Long, CompoundTag> targetCache) {
+        this.prts$parallelEncodeBatch(dirty, targetCache, false);
+    }
+
+    @Unique
+    private void prts$parallelEncodeBatch(List<ChunkAccess> dirty, Map<Long, CompoundTag> targetCache,
+                                          boolean workerOnly) {
         int count = dirty.size();
         if (count < 2) {
             return;
@@ -140,15 +160,50 @@ public abstract class PrtsChunkDurableSaveMixin {
         CompoundTag[] encoded = new CompoundTag[count];
         WorkerPool pool = SharedRuntime.shared().ensurePool();
         if (pool != null && pool.accepting() && pool.count() >= 2) {
-            pool.parallelFor(count, 1, (from, to) -> {
-                for (int i = from; i < to; i++) {
+            if (workerOnly) {
+                AtomicInteger cursor = new AtomicInteger(0);
+                AtomicInteger remaining = new AtomicInteger(count);
+                CompletableFuture<Void> allDone = new CompletableFuture<>();
+                int workers = Math.min(count, pool.count());
+                int submitted = pool.submitGenericFanout(workers, ignored -> {
+                    int doneLocal = 0;
                     try {
-                        encoded[i] = ChunkSerializer.write(this.level, dirty.get(i));
-                    } catch (Throwable ignored) {
-                        // Main-thread save() falls back cleanly for mod block entities.
+                        int idx;
+                        while ((idx = cursor.getAndIncrement()) < count) {
+                            try {
+                                encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
+                            } catch (Throwable ignoredErr) {
+                                // Main-thread save() falls back cleanly for mod block entities.
+                            }
+                            doneLocal++;
+                        }
+                    } finally {
+                        if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                            allDone.complete(null);
+                        }
+                    }
+                }, PRTS_SAVE_NO_CANCEL);
+                if (submitted > 0) {
+                    WorkerPool.awaitFuture(allDone);
+                } else {
+                    for (int i = 0; i < count; i++) {
+                        try {
+                            encoded[i] = ChunkSerializer.write(this.level, dirty.get(i));
+                        } catch (Throwable ignoredErr) {
+                        }
                     }
                 }
-            });
+            } else {
+                pool.parallelFor(count, 1, (from, to) -> {
+                    for (int i = from; i < to; i++) {
+                        try {
+                            encoded[i] = ChunkSerializer.write(this.level, dirty.get(i));
+                        } catch (Throwable ignored) {
+                            // Main-thread save() falls back cleanly for mod block entities.
+                        }
+                    }
+                });
+            }
         } else {
             AtomicInteger cursor = new AtomicInteger();
             int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
@@ -309,7 +364,7 @@ public abstract class PrtsChunkDurableSaveMixin {
             PRTS_PREBUILT_NBT.set(cache);
             ownedCache.set(true);
         }
-        this.prts$parallelEncodeBatch(dirty.subList(0, firstBatch), cache);
+        this.prts$parallelEncodeBatch(dirty.subList(0, firstBatch), cache, forced == 0);
         if (firstBatch < dirty.size()) {
             PRTS_PREBUILT_QUEUE.set(dirty);
             PRTS_PREBUILT_CURSOR.set(new int[]{firstBatch});
@@ -460,7 +515,7 @@ public abstract class PrtsChunkDurableSaveMixin {
             PRTS_PREBUILT_NBT.set(cache);
             ownedCache.set(true);
         }
-        this.prts$parallelEncodeBatch(dirty, cache);
+        this.prts$parallelEncodeBatch(dirty, cache, true);
     }
 
     @Inject(method = "processUnloads", at = @At("RETURN"), require = 1)

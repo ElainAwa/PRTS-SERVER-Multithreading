@@ -142,7 +142,8 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
                 return false;
             }
             if (foodListeners
-                && (sp.getHealth() < sp.getMaxHealth() || food.getExhaustionLevel() >= 3.5F)) {
+                && ((sp.getHealth() < sp.getMaxHealth() && food.getFoodLevel() >= 18)
+                    || food.getExhaustionLevel() >= 3.5F)) {
                 return false;
             }
         }

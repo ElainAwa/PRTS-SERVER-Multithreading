@@ -649,6 +649,10 @@ public final class PlayerRegionParallelRuntime {
                     hostOverlap = () -> {
                         for (int i = 0, on = overlapList.size(); i < on; i++) {
                             tickOneSerial.accept(overlapList.get(i));
+                            OwnerReadDemand.service();
+                            OwnerHostEventDispatch.service();
+                            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                                .drainWorkerSupportQueueIfHost();
                         }
                     };
                 }
@@ -762,6 +766,26 @@ public final class PlayerRegionParallelRuntime {
         }
     }
 
+    /** Returns true when {@code players} form at least two spatially disjoint 32x32 clusters on an
+     * active WorkerPool, allowing callers to pre-dispatch host events without redundant fallback. */
+    public static boolean hasDisjointPlayerClusters(List<ServerPlayer> players) {
+        int n = players != null ? players.size() : 0;
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (n < 2 || pool == null || !pool.accepting() || pool.count() < 2) {
+            return false;
+        }
+        long[] worldIds = new long[n];
+        int[] cellXs = new int[n];
+        int[] cellZs = new int[n];
+        for (int i = 0; i < n; i++) {
+            ServerPlayer sp = players.get(i);
+            worldIds[i] = worldIncarnationOf(sp.serverLevel());
+            cellXs[i] = sp.getBlockX() >> REGION_SHIFT;
+            cellZs[i] = sp.getBlockZ() >> REGION_SHIFT;
+        }
+        return clusterDisjoint(worldIds, cellXs, cellZs).length >= 2;
+    }
+
     /** Executes eligible ServerPlayer entity-list ticks concurrently across spatially disjoint
      * 32x32 player clusters on WorkerPool without flushing side effects yet, allowing multi-world
      * ticks to overlap player entity waves across dimensions before host-thread flush. */
@@ -824,9 +848,23 @@ public final class PlayerRegionParallelRuntime {
      * 32x32 player clusters on WorkerPool, flushing deferred side effects in ascending order. */
     public static void runParallelPlayerEntityTicks(List<ServerPlayer> players,
                                                     Consumer<ServerPlayer> serialTick) {
-        PreparedPlayerWave wave = prepareParallelPlayerEntityTicks(players);
-        if (wave == null) {
-            for (int i = 0, n = players.size(); i < n; i++) {
+        runParallelPlayerEntityTicks(players, serialTick, null, null);
+    }
+
+    /** Executes eligible ServerPlayer entity-list ticks concurrently across spatially disjoint
+     * 32x32 player clusters on WorkerPool while optionally overlapping disjoint host-serial work
+     * and reporting per-player worker success into {@code workerSucceeded} (when non-null). */
+    public static void runParallelPlayerEntityTicks(List<ServerPlayer> players,
+                                                    Consumer<ServerPlayer> serialTick,
+                                                    Runnable hostOverlapWork,
+                                                    boolean[] workerSucceeded) {
+        int n = players.size();
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (n < 2 || pool == null || !pool.accepting() || pool.count() < 2) {
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
+            for (int i = 0; i < n; i++) {
                 ServerPlayer sp = players.get(i);
                 if (!sp.isRemoved()) {
                     serialTick.accept(sp);
@@ -834,7 +872,52 @@ public final class PlayerRegionParallelRuntime {
             }
             return;
         }
-        finishPreparedPlayerEntityTicks(wave, serialTick);
+        long[] worldIds = new long[n];
+        int[] cellXs = new int[n];
+        int[] cellZs = new int[n];
+        for (int i = 0; i < n; i++) {
+            ServerPlayer sp = players.get(i);
+            worldIds[i] = worldIncarnationOf(sp.serverLevel());
+            cellXs[i] = sp.getBlockX() >> REGION_SHIFT;
+            cellZs[i] = sp.getBlockZ() >> REGION_SHIFT;
+        }
+        int[][] clusters = clusterDisjoint(worldIds, cellXs, cellZs);
+        if (clusters.length < 2) {
+            if (hostOverlapWork != null) {
+                hostOverlapWork.run();
+            }
+            for (int i = 0; i < n; i++) {
+                ServerPlayer sp = players.get(i);
+                if (!sp.isRemoved()) {
+                    serialTick.accept(sp);
+                }
+            }
+            return;
+        }
+        OwnerWorkerSideEffects[] sideEffects = new OwnerWorkerSideEffects[n];
+        Throwable[] failures = new Throwable[n];
+        dispatchClustersOnWorkers(pool, clusters, (from, to) -> {
+            for (int c = from; c < to; c++) {
+                int[] members = clusters[c];
+                for (int m = 0; m < members.length; m++) {
+                    int idx = members[m];
+                    sideEffects[idx] = runPlayerEntityTickOnWorker(players.get(idx), failures, idx);
+                }
+            }
+        }, hostOverlapWork);
+        for (int i = 0; i < n; i++) {
+            if (sideEffects[i] != null) {
+                sideEffects[i].flushOnServerThread();
+            }
+            if (failures[i] != null) {
+                ServerPlayer sp = players.get(i);
+                if (!sp.isRemoved()) {
+                    serialTick.accept(sp);
+                }
+            } else if (workerSucceeded != null && i < workerSucceeded.length) {
+                workerSucceeded[i] = true;
+            }
+        }
     }
 
     private static OwnerWorkerSideEffects runPlayerEntityTickOnWorker(ServerPlayer player,

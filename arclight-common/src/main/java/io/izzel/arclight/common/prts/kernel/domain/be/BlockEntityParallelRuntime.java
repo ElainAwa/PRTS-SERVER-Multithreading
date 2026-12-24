@@ -215,7 +215,7 @@ public final class BlockEntityParallelRuntime {
                 || this.adaptiveVersion != adaptiveVer) {
                 return false;
             }
-            long refreshWindow = (gameTime - this.lastMutationTick) < 80L ? 80L : 240L;
+            long refreshWindow = (gameTime - this.lastMutationTick) < 200L ? 200L : 600L;
             if (gameTime - this.builtAtTick >= refreshWindow || gameTime < this.builtAtTick) {
                 return false;
             }
@@ -1034,7 +1034,13 @@ public final class BlockEntityParallelRuntime {
             }
         } else {
             if (!waveDone.isDone()) {
-                pumpHostUntilDone(waveDone);
+                RegionTickDagRuntime.PreLaunchedBeDag activeDag =
+                    RegionTickDagRuntime.peekActiveBeDag(worldId);
+                if (activeDag != null) {
+                    pumpHostUntilDoneWithDagSteal(waveDone, activeDag);
+                } else {
+                    pumpHostUntilDone(waveDone);
+                }
             }
             for (int i = 0; i < compCount; i++) {
                 scopes[i].flushOnServerThread();
@@ -1106,7 +1112,8 @@ public final class BlockEntityParallelRuntime {
             COMPAT_BES_EXECUTED.addAndGet(count);
             return;
         }
-        RegionTickDagRuntime.ensureDrained(worldIdEarly);
+        java.util.Set<Runnable> alreadyExecutedUnits =
+            RegionTickDagRuntime.drainAndCollectExecutedActions(worldIdEarly);
         if (cached == null || cached.compatEpoch != compatEpoch) {
             state.lastMutationTick = gameTime;
         }
@@ -1153,13 +1160,7 @@ public final class BlockEntityParallelRuntime {
                     resolvedUnits[i] = new ModTopologyWaveRuntime.WorkUnit(
                         worldId, res.circuitKey(), ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                         res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
-                        () -> {
-                            if (!ticker.isRemoved() && !be.isRemoved()
-                                && (state.mutationEpoch.get() == expectedEpoch
-                                    || state.currentGeneration(posLong) == expectedGen)) {
-                                ticker.tick();
-                            }
-                        });
+                        new TickerAction(ticker, be, state, posLong, expectedEpoch, expectedGen));
                     kinds[i] = res.tier() == ModDomain.Tier.L1_LANE ? (byte) 3 : (byte) 2;
                 }
             });
@@ -1222,13 +1223,7 @@ public final class BlockEntityParallelRuntime {
                 ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
                     worldId, circuitKey, ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                     res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
-                    () -> {
-                        if (!ticker.isRemoved() && !be.isRemoved()
-                            && (state.mutationEpoch.get() == expectedEpoch
-                                || state.currentGeneration(posLong) == expectedGen)) {
-                            ticker.tick();
-                        }
-                    });
+                    new TickerAction(ticker, be, state, posLong, expectedEpoch, expectedGen));
                 if (res.tier() == ModDomain.Tier.L1_LANE) {
                     if (laneUnits == null) {
                         laneUnits = new ArrayList<>(32);
@@ -1274,8 +1269,10 @@ public final class BlockEntityParallelRuntime {
                     TickingBlockEntity ticker = remainingInline.get(i);
                     BlockPos pos = ticker.getPos();
                     long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                    // Require a +/-2 chunk buffer around every worker island before overlapping on host.
-                    if (!boundedWave.ownsChunkWithinRadius(ck, 2)) {
+                    // Require a +/-2 chunk buffer around every active bounded and lane worker island
+                    // before overlapping L0_MAIN inline BEs on the host thread.
+                    if (!boundedWave.ownsChunkWithinRadius(ck, 2)
+                            && (laneWave == null || !laneWave.ownsChunkWithinRadius(ck, 2))) {
                         if (disjoint == null) {
                             disjoint = new ArrayList<>(8);
                         }
@@ -1319,10 +1316,60 @@ public final class BlockEntityParallelRuntime {
         CachedModWave built = new CachedModWave(snapshot, boundedWave, laneWave, overlapArr, laneOverlapArr,
             inlineArr, compatEpoch, ruleVer, circuitVer, adaptiveVer, gameTime, state.lastMutationTick);
         state.cachedModWave = built;
-        executeCachedModWave(level, built, null);
+        if (alreadyExecutedUnits != null && !alreadyExecutedUnits.isEmpty()) {
+            // Skip any tickers already executed by a drained pre-launched DAG earlier in this tick.
+            executeRemainingCompatAfterDrain(compatTickers, alreadyExecutedUnits);
+        } else {
+            executeCachedModWave(level, built, null);
+        }
         RegionTickDagRuntime.registerCachedBeWave(worldId, built, built.boundedWave, built.laneWave,
             vanillaBeChunks, state.compatStructureEpoch::get, compatEpoch, ruleVer, circuitVer, adaptiveVer);
         COMPAT_BES_EXECUTED.addAndGet(count);
+    }
+
+    private static final class TickerAction implements Runnable {
+        final TickingBlockEntity ticker;
+        private final BlockEntity be;
+        private final WorldGraphState state;
+        private final long posLong;
+        private final long expectedEpoch;
+        private final long expectedGen;
+
+        TickerAction(TickingBlockEntity ticker, BlockEntity be, WorldGraphState state,
+                     long posLong, long expectedEpoch, long expectedGen) {
+            this.ticker = ticker;
+            this.be = be;
+            this.state = state;
+            this.posLong = posLong;
+            this.expectedEpoch = expectedEpoch;
+            this.expectedGen = expectedGen;
+        }
+
+        @Override
+        public void run() {
+            if (!ticker.isRemoved() && !be.isRemoved()
+                && (state.mutationEpoch.get() == expectedEpoch
+                    || state.currentGeneration(posLong) == expectedGen)) {
+                ticker.tick();
+            }
+        }
+    }
+
+    private static void executeRemainingCompatAfterDrain(List<TickingBlockEntity> compatTickers,
+                                                         java.util.Set<Runnable> executedActions) {
+        java.util.Set<TickingBlockEntity> executedTickers =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>(executedActions.size()));
+        for (Runnable action : executedActions) {
+            if (action instanceof TickerAction ta) {
+                executedTickers.add(ta.ticker);
+            }
+        }
+        for (int i = 0, n = compatTickers.size(); i < n; i++) {
+            TickingBlockEntity ticker = compatTickers.get(i);
+            if (ticker != null && !ticker.isRemoved() && !executedTickers.contains(ticker)) {
+                ticker.tick();
+            }
+        }
     }
 
     /** Computes minimal chunk seeds for one block entity: interior radius-0 BEs claim only their
@@ -1496,6 +1543,11 @@ public final class BlockEntityParallelRuntime {
     }
 
     private static void pumpHostUntilDone(CompletableFuture<Void> waveDone) {
+        pumpHostUntilDoneWithDagSteal(waveDone, null);
+    }
+
+    private static void pumpHostUntilDoneWithDagSteal(CompletableFuture<Void> waveDone,
+                                                      RegionTickDagRuntime.PreLaunchedBeDag activeDag) {
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
         Thread waiter = Thread.currentThread();
         waveDone.whenComplete((ignored, err) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
@@ -1510,6 +1562,9 @@ public final class BlockEntityParallelRuntime {
                     OwnerHostEventDispatch.service();
                     io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
                         .drainWorkerSupportQueueIfHost();
+                    if (!served && activeDag != null && !waveDone.isDone() && activeDag.tryStealTailOnHost()) {
+                        served = true;
+                    }
                 } else {
                     served = OwnerReadDemand.serviceOwnedByCurrentThread();
                 }
