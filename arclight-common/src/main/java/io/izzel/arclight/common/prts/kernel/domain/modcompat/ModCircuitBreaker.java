@@ -130,6 +130,9 @@ public final class ModCircuitBreaker {
     /** Records an unhandled worker failure and demotes the group strictly one tier downward. */
     public static ModDomain.Tier recordFailure(String groupId, ModDomain.Kind domain,
                                                ModDomain.Tier currentTier, Throwable cause) {
+        if (ModWaveScope.unwrapCrossIslandWrite(cause) != null) {
+            return recordCrossIslandConflict(groupId, domain, currentTier, 0L);
+        }
         TOTAL_EXCEPTIONS.incrementAndGet();
         if (groupId == null || groupId.isEmpty() || domain == null) {
             return ModDomain.Tier.L0_MAIN;

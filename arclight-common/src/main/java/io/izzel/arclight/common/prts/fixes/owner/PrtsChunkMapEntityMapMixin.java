@@ -75,6 +75,14 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     }
 
     @Shadow
+    protected abstract void tick();
+
+    @Override
+    public void prts$tickTracker() {
+        this.tick();
+    }
+
+    @Shadow
     private int getPlayerViewDistance(ServerPlayer player) {
         throw new AssertionError();
     }
@@ -245,79 +253,7 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
 
     @Override
     public java.util.concurrent.CompletableFuture<Void> prts$startParallelTrackingAsync() {
-        if (this.level.players().isEmpty() && this.playerMap.getAllPlayers().isEmpty()) {
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
-        }
-        if (!KernelSettings.entityParallel() || this.entityMap.size() < 128) {
-            return null;
-        }
-        WorkerPool pool = SharedRuntime.shared().pool();
-        if (pool == null || !pool.accepting() || pool.count() < 2) {
-            return null;
-        }
-        for (ServerPlayer player : this.playerMap.getAllPlayers()) {
-            this.prts$updateChunkTrackingIfMoved(player);
-        }
-        Object[] trackers = this.entityMap instanceof ConcurrentInt2ObjectMap<ChunkMap.TrackedEntity> cm
-            ? cm.snapshotArray()
-            : this.entityMap.values().toArray();
-        List<ServerPlayer> allPlayers = this.level.players();
-        int viewDist = this.serverViewDistance;
-        long gameTime = this.level.getGameTime();
-        List<ServerPlayer> movedList = null;
-        for (int i = 0, n = allPlayers.size(); i < n; i++) {
-            ServerPlayer sp = allPlayers.get(i);
-            ChunkMap.TrackedEntity pTracker = this.entityMap.get(sp.getId());
-            boolean pMoved = false;
-            if ((Object) pTracker instanceof SpatialTrackerGrid.TrackedEntityBridge pb) {
-                SectionPos oldP = pb.prts$lastSectionPos();
-                int px = sp.getBlockX() >> 4;
-                int py = sp.getBlockY() >> 4;
-                int pz = sp.getBlockZ() >> 4;
-                if (oldP == null || oldP.x() != px || oldP.y() != py || oldP.z() != pz) {
-                    pMoved = true;
-                }
-            }
-            if (this.prts$trackerGrid.consumePlayerMoved(sp, gameTime, 16.0D) || pMoved) {
-                this.prts$trackerGrid.syncEntity(sp, viewDist);
-                if (movedList == null) {
-                    movedList = new ArrayList<>(16);
-                }
-                movedList.add(sp);
-            }
-        }
-        final int movedCount = movedList == null ? 0 : movedList.size();
-        final ServerPlayer[] movedArr = movedCount == 0 ? null : movedList.toArray(new ServerPlayer[0]);
-        final int[] movedBx = movedCount == 0 ? null : new int[movedCount];
-        final int[] movedBz = movedCount == 0 ? null : new int[movedCount];
-        for (int m = 0; m < movedCount; m++) {
-            movedBx[m] = movedArr[m].getBlockX();
-            movedBz[m] = movedArr[m].getBlockZ();
-        }
-        this.prts$pendingSerialTrackingFlush = null;
-        WorkerPool.GenericHandle handle = pool.submitGeneric(
-            ignored -> {
-                ConcurrentLinkedQueue<ChunkMap.TrackedEntity> deferred =
-                    this.prts$runParallelTrackingStage(pool, trackers, viewDist,
-                        movedCount, movedArr, movedBx, movedBz);
-                if (!deferred.isEmpty()) {
-                    this.prts$pendingSerialTrackingFlush = () ->
-                        this.prts$flushSerialDeferredTracking(deferred, allPlayers, viewDist,
-                            movedCount, movedArr, movedBx, movedBz);
-                }
-            },
-            new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
-                @Override
-                public boolean cancelled() {
-                    return false;
-                }
-
-                @Override
-                public boolean cancel() {
-                    return false;
-                }
-            });
-        return handle == null ? null : handle.future();
+        return null;
     }
 
     @Override
@@ -330,18 +266,22 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     }
 
     @Unique
-    private ConcurrentLinkedQueue<ChunkMap.TrackedEntity> prts$runParallelTrackingStage(
-            WorkerPool pool, Object[] trackers, int viewDist, int movedCount,
-            ServerPlayer[] movedArr, int[] movedBx, int[] movedBz) {
+    private void prts$runTwoPhaseParallelTracking(
+            WorkerPool pool, Object[] trackers, List<ServerPlayer> allPlayers, int viewDist,
+            int movedCount, ServerPlayer[] movedArr, int[] movedBx, int[] movedBz) {
         int count = trackers.length;
         int viewBlocks = Math.max(2, viewDist) * 16;
         int checkRange = viewBlocks + 32;
         String worldId = this.level.dimension().location().toString();
         net.minecraft.server.level.DistanceManager distanceMgr = this.getDistanceManager();
-        ConcurrentLinkedQueue<ChunkMap.TrackedEntity> serialDeferred = new ConcurrentLinkedQueue<>();
+        ConcurrentLinkedQueue<ChunkMap.TrackedEntity> phase2PairingQueue = new ConcurrentLinkedQueue<>();
+        ConcurrentLinkedQueue<List<SpatialTrackerGrid.OutboundEntry>> workerOutboundBatches =
+            new ConcurrentLinkedQueue<>();
         SpatialTrackerGrid.MovedPlayerGrid movedGrid =
             SpatialTrackerGrid.MovedPlayerGrid.build(movedArr, movedBx, movedBz, movedCount);
 
+        // Phase 1 (Workers): read-only distance culling and steady-state delta packet extraction.
+        // Never invoke updatePlayer, addPairing, removePairing, or direct conn.send off-thread.
         pool.parallelFor(count, 64, (from, to) -> {
             boolean enteredPermit = !OwnerUnitPermit.authorized();
             boolean enteredBody = !OwnerBodyMarker.active();
@@ -352,17 +292,18 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             if (enteredBody) {
                 OwnerBodyMarker.enter();
             }
+            List<SpatialTrackerGrid.OutboundEntry> localOutbound =
+                SpatialTrackerGrid.beginParallelPacketCapture();
             try {
                 long[] rangeKeys = new long[256];
                 byte[] rangeState = new byte[256];
-                ServerPlayer[] outBuf = movedGrid != null ? new ServerPlayer[16] : null;
                 for (int i = from; i < to; i++) {
                     ChunkMap.TrackedEntity tracker = (ChunkMap.TrackedEntity) trackers[i];
                     if (tracker == null) {
                         continue;
                     }
                     if (!((Object) tracker instanceof SpatialTrackerGrid.TrackedEntityBridge bridge)) {
-                        serialDeferred.add(tracker);
+                        phase2PairingQueue.add(tracker);
                         continue;
                     }
                     Entity entity = bridge.prts$entity();
@@ -371,7 +312,7 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                         || entity.isVehicle() || entity.isPassenger()
                         || ((Object) se instanceof SpatialTrackerGrid.ServerEntityPassengerBridge pb
                             && pb.prts$hasLastPassengers())) {
-                        serialDeferred.add(tracker);
+                        phase2PairingQueue.add(tracker);
                         continue;
                     }
                     int bx = entity.getBlockX();
@@ -384,43 +325,58 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                     boolean moved = oldPos == null
                         || oldPos.x() != sx || oldPos.y() != sy || oldPos.z() != sz;
                     if (moved) {
-                        this.prts$trackerGrid.syncEntity(entity, viewDist);
-                        tracker.updatePlayers(this.prts$trackerGrid.collectNearPlayersAt(
-                            bx, bz, viewBlocks));
-                        bridge.prts$setLastSectionPos(SectionPos.of(sx, sy, sz));
-                    } else if (movedCount > 0) {
+                        phase2PairingQueue.add(tracker);
+                        continue;
+                    }
+                    if (movedCount > 0) {
                         java.util.Set<net.minecraft.server.network.ServerPlayerConnection> seen =
                             bridge.prts$seenBy();
+                        int effRange = Math.min(bridge.prts$effectiveRange(), viewBlocks);
+                        boolean pairingChanged = false;
                         if (movedGrid != null) {
-                            movedGrid.updateTracker(tracker, entity, bx, bz, checkRange, seen, outBuf);
+                            pairingChanged = movedGrid.needsPairingUpdate(
+                                entity, bx, bz, effRange, checkRange, seen);
                         } else {
+                            double rangeSq = (double) effRange * (double) effRange;
                             for (int m = 0; m < movedCount; m++) {
                                 ServerPlayer mp = movedArr[m];
-                                if (mp != entity && ((Math.abs(movedBx[m] - bx) <= checkRange
-                                        && Math.abs(movedBz[m] - bz) <= checkRange)
-                                    || seen.contains(mp.connection))) {
-                                    tracker.updatePlayer(mp);
+                                if (mp == entity) {
+                                    continue;
+                                }
+                                double dx = mp.getX() - entity.getX();
+                                double dz = mp.getZ() - entity.getZ();
+                                boolean within = dx * dx + dz * dz <= rangeSq;
+                                boolean currentlySeen = seen != null && seen.contains(mp.connection);
+                                if (within != currentlySeen) {
+                                    pairingChanged = true;
+                                    break;
                                 }
                             }
                         }
-                    }
-                    boolean send = moved;
-                    if (!send) {
-                        long ck = ChunkPos.asLong(sx, sz);
-                        int rSlot = (((int) ck) ^ (((int) (ck >>> 32)) * 31)) & 255;
-                        if (rangeKeys[rSlot] == ck && rangeState[rSlot] != 0) {
-                            send = rangeState[rSlot] == 1;
-                        } else {
-                            send = distanceMgr.inEntityTickingRange(ck);
-                            rangeKeys[rSlot] = ck;
-                            rangeState[rSlot] = (byte) (send ? 1 : 2);
+                        if (pairingChanged) {
+                            phase2PairingQueue.add(tracker);
+                            continue;
                         }
                     }
+                    long ck = ChunkPos.asLong(sx, sz);
+                    int rSlot = (((int) ck) ^ (((int) (ck >>> 32)) * 31)) & 255;
+                    boolean send;
+                    if (rangeKeys[rSlot] == ck && rangeState[rSlot] != 0) {
+                        send = rangeState[rSlot] == 1;
+                    } else {
+                        send = distanceMgr.inEntityTickingRange(ck);
+                        rangeKeys[rSlot] = ck;
+                        rangeState[rSlot] = (byte) (send ? 1 : 2);
+                    }
                     if (send) {
-                        bridge.prts$serverEntity().sendChanges();
+                        se.sendChanges();
                     }
                 }
             } finally {
+                SpatialTrackerGrid.endParallelPacketCapture();
+                if (!localOutbound.isEmpty()) {
+                    workerOutboundBatches.add(localOutbound);
+                }
                 if (enteredBody) {
                     OwnerBodyMarker.exit();
                 }
@@ -429,7 +385,16 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                 }
             }
         });
-        return serialDeferred;
+
+        // Phase 2 (Main Thread): ordered StartTracking/StopTracking pairings and single-writer flush.
+        if (!phase2PairingQueue.isEmpty()) {
+            this.prts$flushSerialDeferredTracking(phase2PairingQueue, allPlayers, viewDist,
+                movedCount, movedArr, movedBx, movedBz);
+        }
+        List<SpatialTrackerGrid.OutboundEntry> batch;
+        while ((batch = workerOutboundBatches.poll()) != null) {
+            SpatialTrackerGrid.flushCapturedPackets(batch);
+        }
     }
 
     @Unique
@@ -531,13 +496,8 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
             movedBx[m] = movedArr[m].getBlockX();
             movedBz[m] = movedArr[m].getBlockZ();
         }
-        ConcurrentLinkedQueue<ChunkMap.TrackedEntity> deferred =
-            this.prts$runParallelTrackingStage(pool, trackers, viewDist,
-                movedCount, movedArr, movedBx, movedBz);
-        if (!deferred.isEmpty()) {
-            this.prts$flushSerialDeferredTracking(deferred, allPlayers, viewDist,
-                movedCount, movedArr, movedBx, movedBz);
-        }
+        this.prts$runTwoPhaseParallelTracking(pool, trackers, allPlayers, viewDist,
+            movedCount, movedArr, movedBx, movedBz);
         ci.cancel();
     }
 

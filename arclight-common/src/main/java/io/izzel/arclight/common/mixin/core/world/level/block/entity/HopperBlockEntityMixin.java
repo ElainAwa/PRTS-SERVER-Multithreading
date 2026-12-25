@@ -76,7 +76,7 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
     @Decorate(method = "ejectItems", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/entity/HopperBlockEntity;addItem(Lnet/minecraft/world/Container;Lnet/minecraft/world/Container;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/item/ItemStack;"))
     private static ItemStack arclight$moveItem(Container source, Container destination, ItemStack stack, Direction direction) throws Throwable {
         var entity = (HopperBlockEntity) ArclightCaptures.getTickingBlockEntity();
-        if (entity != null) {
+        if (entity != null && io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryMoveItemListeners()) {
             CraftItemStack original = CraftItemStack.asCraftMirror(stack);
 
             Inventory destinationInventory;
@@ -114,7 +114,7 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
     @Decorate(method = "tryTakeInItemFromSlot", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/block/entity/HopperBlockEntity;addItem(Lnet/minecraft/world/Container;Lnet/minecraft/world/Container;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/core/Direction;)Lnet/minecraft/world/item/ItemStack;"))
     private static ItemStack arclight$pullItem(Container source, Container destination, ItemStack stack, Direction direction) throws Throwable {
         var entity = (HopperBlockEntity) ArclightCaptures.getTickingBlockEntity();
-        if (entity != null) {
+        if (entity != null && io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryMoveItemListeners()) {
             CraftItemStack original = CraftItemStack.asCraftMirror(stack);
 
             Inventory sourceInventory;
@@ -168,6 +168,9 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
 
     @Inject(method = "addItem(Lnet/minecraft/world/Container;Lnet/minecraft/world/entity/item/ItemEntity;)Z", cancellable = true, at = @At("HEAD"))
     private static void arclight$pickupItem(Container inventory, ItemEntity itemEntity, CallbackInfoReturnable<Boolean> cir) {
+        if (!io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryPickupItemListeners()) {
+            return;
+        }
         InventoryPickupItemEvent event = new InventoryPickupItemEvent(((IInventoryBridge) inventory).getOwnerInventory(), (Item) itemEntity.bridge$getBukkitEntity());
         Bukkit.getPluginManager().callEvent(event);
         if (event.isCancelled()) {
@@ -189,6 +192,9 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
 
     @Inject(method = "getAttachedContainer", cancellable = true, at = @At("RETURN"))
     private static void arclight$searchTo(Level level, BlockPos pos, HopperBlockEntity hopperBlockEntity, CallbackInfoReturnable<Container> cir) {
+        if (!io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasHopperInventorySearchListeners()) {
+            return;
+        }
         var container = cir.getReturnValue();
         var hopper = CraftBlock.at(level, pos);
         var searchBlock = CraftBlock.at(level, pos.relative(hopperBlockEntity.facing));
@@ -197,6 +203,9 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
 
     @Inject(method = "getSourceContainer", cancellable = true, at = @At("RETURN"))
     private static void arclight$searchFrom(Level level, Hopper hopper, BlockPos blockposition, BlockState iblockdata, CallbackInfoReturnable<Container> cir) {
+        if (!io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasHopperInventorySearchListeners()) {
+            return;
+        }
         var container = cir.getReturnValue();
         var blockPos = BlockPos.containing(hopper.getLevelX(), hopper.getLevelY(), hopper.getLevelZ());
         var hopperBlock = CraftBlock.at(level, blockPos);

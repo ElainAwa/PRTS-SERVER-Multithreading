@@ -175,6 +175,9 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
     private LevelChunk[] prts$preRandChunks;
 
     @Unique
+    private ChunkHolder[] prts$lastTopologyHolders;
+
+    @Unique
     private void prts$joinPendingFastLoop() {
         java.util.concurrent.CompletableFuture<Void> f = this.prts$pendingFastLoopFuture;
         if (f != null) {
@@ -229,9 +232,38 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
         }
     }
 
+    @Unique
+    private volatile boolean prts$deferChunkMapTick;
+
+    @Unique
+    private volatile boolean prts$chunkMapTickDeferred;
+
+    @Override
+    public void prts$setDeferChunkMapTick(boolean defer) {
+        this.prts$deferChunkMapTick = defer;
+        if (!defer) {
+            this.prts$chunkMapTickDeferred = false;
+        }
+    }
+
+    @Override
+    public void prts$flushDeferredChunkMapTick() {
+        this.prts$deferChunkMapTick = false;
+        if (this.prts$chunkMapTickDeferred) {
+            this.prts$chunkMapTickDeferred = false;
+            if ((Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
+                bridge.prts$tickTracker();
+            }
+        }
+    }
+
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;Z)V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ChunkMap;tick()V"))
     private void prts$skipAlreadyTickedChunkMap(ChunkMap map, Operation<Void> original) {
+        if (this.prts$deferChunkMapTick && KernelSettings.entityParallel()) {
+            this.prts$chunkMapTickDeferred = true;
+            return;
+        }
         MinecraftServer server = this.level.getServer();
         if (server != null && this.prts$earlyChunkMapTickAt == server.getTickCount()) {
             return;
@@ -290,10 +322,11 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
         MinecraftServer server = this.level.getServer();
         if (server != null && KernelSettings.entityParallel()
             && (Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
-            java.util.concurrent.CompletableFuture<Void> tf = bridge.prts$startParallelTrackingAsync();
-            if (tf != null) {
-                this.prts$pendingTrackerFuture = tf;
-                this.prts$earlyChunkMapTickAt = server.getTickCount();
+            ChunkHolder[] tickingHolders = bridge.prts$tickingHoldersArray();
+            if (tickingHolders != null && tickingHolders != this.prts$lastTopologyHolders) {
+                this.prts$lastTopologyHolders = tickingHolders;
+                io.izzel.arclight.common.prts.kernel.domain.region.RegionTopologyWiring
+                    .observeChunkHolders(this.level.dimension().location().toString(), tickingHolders);
             }
         }
         NaturalSpawnerParallelRuntime.beginSpawnBatch(this.level);
@@ -332,50 +365,48 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
                         LevelChunk[] spawnChunks = trySpawn ? new LevelChunk[total] : null;
                         LevelChunk[] randChunks = randomTickSpeed > 0 ? new LevelChunk[total] : null;
                         it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> forcedTickets = prts$forcedTicketsOf(dm);
-                        io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle h =
-                            pool.submitGeneric(ignored -> pool.parallelFor(total, 256, (from, to) -> {
-                                for (int i = from; i < to; i++) {
-                                    ChunkHolder holder = holders[i];
-                                    if (holder == null) {
-                                        continue;
+                        java.util.concurrent.CompletableFuture<Void> fastLoopDone =
+                            new java.util.concurrent.CompletableFuture<>();
+                        boolean fastLoopSubmitted = pool.submitFast(() -> {
+                            try {
+                                pool.parallelFor(total, 256, (from, to) -> {
+                                    for (int i = from; i < to; i++) {
+                                        ChunkHolder holder = holders[i];
+                                        if (holder == null) {
+                                            continue;
+                                        }
+                                        LevelChunk lc = holder.getTickingChunk();
+                                        if (lc == null) {
+                                            continue;
+                                        }
+                                        ChunkPos cp = lc.getPos();
+                                        long key = cp.toLong();
+                                        boolean playerClose = stBridge.prts$anyPlayerCloseForSpawning(cp)
+                                            && lvl.isNaturalSpawningAllowed(cp);
+                                        boolean forced = !playerClose && forcedTickets != null
+                                            && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
+                                        if (!playerClose && !forced) {
+                                            continue;
+                                        }
+                                        lc.incrementInhabitedTime(inhabitedDelta);
+                                        if (playerClose && spawnChunks != null && border.isWithinBounds(cp)) {
+                                            spawnChunks[i] = lc;
+                                        }
+                                        if (randChunks != null && dm.inBlockTickingRange(key)) {
+                                            randChunks[i] = lc;
+                                        }
                                     }
-                                    LevelChunk lc = holder.getTickingChunk();
-                                    if (lc == null) {
-                                        continue;
-                                    }
-                                    ChunkPos cp = lc.getPos();
-                                    long key = cp.toLong();
-                                    boolean playerClose = stBridge.prts$anyPlayerCloseForSpawning(cp)
-                                        && lvl.isNaturalSpawningAllowed(cp);
-                                    boolean forced = !playerClose && forcedTickets != null
-                                        && forcedTickets.get(key) instanceof java.util.Collection<?> c && !c.isEmpty();
-                                    if (!playerClose && !forced) {
-                                        continue;
-                                    }
-                                    lc.incrementInhabitedTime(inhabitedDelta);
-                                    if (playerClose && spawnChunks != null && border.isWithinBounds(cp)) {
-                                        spawnChunks[i] = lc;
-                                    }
-                                    if (randChunks != null && dm.inBlockTickingRange(key)) {
-                                        randChunks[i] = lc;
-                                    }
-                                }
-                            }), new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
-                                @Override
-                                public boolean cancelled() {
-                                    return false;
-                                }
-
-                                @Override
-                                public boolean cancel() {
-                                    return false;
-                                }
-                            });
-                        if (h != null) {
+                                });
+                                fastLoopDone.complete(null);
+                            } catch (Throwable thrown) {
+                                fastLoopDone.completeExceptionally(thrown);
+                            }
+                        });
+                        if (fastLoopSubmitted) {
                             this.prts$preFastLoopHolders = holders;
                             this.prts$preSpawnChunks = spawnChunks;
                             this.prts$preRandChunks = randChunks;
-                            this.prts$pendingFastLoopFuture = h.future();
+                            this.prts$pendingFastLoopFuture = fastLoopDone;
                         }
                     }
                 }
@@ -601,6 +632,8 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
         }
         ChunkHolder[] holders = this.prts$broadcastHolders;
         this.prts$broadcastHolders = null;
+        java.util.ArrayList<ChunkHolder> dirtyHolders = null;
+        java.util.ArrayList<LevelChunk> dirtyChunks = null;
         if ((Object) this.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
             java.util.concurrent.ConcurrentLinkedQueue<ChunkHolder> dirtyQueue = bridge.prts$dirtyBroadcastHolders();
             if (dirtyQueue != null) {
@@ -612,11 +645,17 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
                         if (db.prts$isDirtyBroadcast()) {
                             LevelChunk lc = db.prts$resolveBroadcastChunk();
                             if (lc != null) {
-                                h.broadcastChanges(lc);
+                                if (dirtyHolders == null) {
+                                    dirtyHolders = new java.util.ArrayList<>(16);
+                                    dirtyChunks = new java.util.ArrayList<>(16);
+                                }
+                                dirtyHolders.add(h);
+                                dirtyChunks.add(lc);
                             }
                         }
                     }
                 }
+                prts$dispatchDirtyBroadcastBatch(dirtyHolders, dirtyChunks);
                 return;
             }
         }
@@ -629,9 +668,56 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
                 && db.prts$isDirtyBroadcast()) {
                 LevelChunk lc = db.prts$resolveBroadcastChunk();
                 if (lc != null) {
-                    h.broadcastChanges(lc);
+                    if (dirtyHolders == null) {
+                        dirtyHolders = new java.util.ArrayList<>(16);
+                        dirtyChunks = new java.util.ArrayList<>(16);
+                    }
+                    dirtyHolders.add(h);
+                    dirtyChunks.add(lc);
                 }
             }
+        }
+        prts$dispatchDirtyBroadcastBatch(dirtyHolders, dirtyChunks);
+    }
+
+    @Unique
+    private void prts$dispatchDirtyBroadcastBatch(java.util.ArrayList<ChunkHolder> dirtyHolders,
+                                                  java.util.ArrayList<LevelChunk> dirtyChunks) {
+        int n = dirtyHolders == null ? 0 : dirtyHolders.size();
+        if (n == 0) {
+            return;
+        }
+        io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
+            io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
+        if (n < 8 || pool == null || !pool.accepting() || pool.count() < 2) {
+            for (int i = 0; i < n; i++) {
+                dirtyHolders.get(i).broadcastChanges(dirtyChunks.get(i));
+            }
+            return;
+        }
+        java.util.ArrayList<TickParallelRuntime.BroadcastSnapshot> snapshots = new java.util.ArrayList<>(n);
+        java.util.ArrayList<TickParallelRuntime.BroadcastSnapshot> blockBuildList = new java.util.ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            ChunkHolder h = dirtyHolders.get(i);
+            if ((Object) h instanceof TickParallelRuntime.DirtyBroadcastBridge db) {
+                TickParallelRuntime.BroadcastSnapshot snap = db.prts$captureBroadcastSnapshot(dirtyChunks.get(i));
+                if (snap != null) {
+                    snapshots.add(snap);
+                    if (snap.lightSnapshot != null
+                        || (snap.sectionsSnap != null && snap.blockPlayers != null)) {
+                        blockBuildList.add(snap);
+                    }
+                }
+            } else {
+                h.broadcastChanges(dirtyChunks.get(i));
+            }
+        }
+        if (!blockBuildList.isEmpty()) {
+            TickParallelRuntime.buildBroadcastPacketsParallel(pool, blockBuildList);
+        }
+        for (int i = 0, sn = snapshots.size(); i < sn; i++) {
+            TickParallelRuntime.BroadcastSnapshot snap = snapshots.get(i);
+            ((TickParallelRuntime.DirtyBroadcastBridge) (Object) snap.holder).prts$sendPreparedBroadcast(snap);
         }
     }
 

@@ -110,62 +110,22 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         if ((Object) this.fluidTicks instanceof io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.LevelTicksOwnerBridge f) {
             f.prts$bindOwner(self, true);
         }
-        io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
-            io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
         boolean runActivation = io.izzel.arclight.i18n.ArclightConfig.spec()
             .getOptimization().useActivationAndTrackingRange();
-        java.util.concurrent.CompletableFuture<Void> activationFuture = null;
-        if (runActivation && pool != null && pool.accepting() && pool.count() >= 4
-            && activeWorldCount * 3 + 2 <= pool.count()) {
-            String actWorldId = self.dimension().location().toString();
-            io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.GenericHandle ah =
-                pool.submitGeneric(ignored -> {
-                    boolean enteredPermit = !io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.authorized();
-                    boolean enteredBody = !io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker.active();
-                    if (enteredPermit) {
-                        io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.enter(actWorldId);
-                        io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.bindLease("world-tick:" + actWorldId);
-                    }
-                    if (enteredBody) {
-                        io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker.enter();
-                    }
-                    try {
-                        org.spigotmc.ActivationRange.activateEntities(self);
-                    } finally {
-                        if (enteredBody) {
-                            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker.exit();
-                        }
-                        if (enteredPermit) {
-                            io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.exit();
-                        }
-                    }
-                }, new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
-                        @Override
-                        public boolean cancelled() {
-                            return false;
-                        }
-
-                        @Override
-                        public boolean cancel() {
-                            return false;
-                        }
-                    });
-            if (ah != null) {
-                activationFuture = ah.future();
-            }
-        }
         if (self.tickRateManager().runsNormally() && !self.isDebug()) {
             long gameTime = self.getGameTime();
             this.blockTicks.tick(gameTime, 65536, this::tickBlock);
             this.fluidTicks.tick(gameTime, 65536, this::tickFluid);
         }
+        if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel()
+            && (Object) this.chunkSource instanceof MultiWorldTickRuntime.ChunkCacheThreadBridge ccb) {
+            ccb.prts$setDeferChunkMapTick(true);
+        }
         this.chunkSource.tick(hasTimeLeft, true);
+        // Run ActivationRange strictly after chunk unloading and natural spawning settle so
+        // EntitySectionStorage is read-stable; ActivationRangeMixin parallelizes across players.
         if (runActivation) {
-            if (activationFuture != null) {
-                io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.awaitFuture(activationFuture);
-            } else {
-                org.spigotmc.ActivationRange.activateEntities(self);
-            }
+            org.spigotmc.ActivationRange.activateEntities(self);
             this.prts$activationDoneAt = serverTick;
         }
         this.prts$worldCoreDoneAt = serverTick;
@@ -185,6 +145,26 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
     @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("HEAD"))
     private void prts$awaitMultiWorldCoreBeforeTick(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
         MultiWorldTickRuntime.awaitWorldIfActive((ServerLevel) (Object) this);
+        if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel()
+            && (Object) this.chunkSource instanceof MultiWorldTickRuntime.ChunkCacheThreadBridge ccb) {
+            ccb.prts$setDeferChunkMapTick(true);
+        }
+    }
+
+    @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;tickBlockEntities()V",
+            shift = At.Shift.AFTER))
+    private void prts$runDeferredChunkMapTickAfterCommit(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        if ((Object) this.chunkSource instanceof MultiWorldTickRuntime.ChunkCacheThreadBridge ccb) {
+            ccb.prts$flushDeferredChunkMapTick();
+        }
+    }
+
+    @Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("RETURN"))
+    private void prts$ensureDeferredChunkMapTickFlushed(BooleanSupplier hasTimeLeft, CallbackInfo ci) {
+        if ((Object) this.chunkSource instanceof MultiWorldTickRuntime.ChunkCacheThreadBridge ccb) {
+            ccb.prts$flushDeferredChunkMapTick();
+        }
     }
 
     @Redirect(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",

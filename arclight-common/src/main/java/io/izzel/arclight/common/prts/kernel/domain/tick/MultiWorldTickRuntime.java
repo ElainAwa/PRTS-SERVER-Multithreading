@@ -36,6 +36,12 @@ public final class MultiWorldTickRuntime {
         Thread prts$swapChunkMainThread(Thread next);
 
         Thread prts$chunkMainThread();
+
+        default void prts$setDeferChunkMapTick(boolean defer) {
+        }
+
+        default void prts$flushDeferredChunkMapTick() {
+        }
     }
 
     /** Bridge on ServerLevel to advance clock once, carry a unique world incarnation, and execute
@@ -126,8 +132,9 @@ public final class MultiWorldTickRuntime {
         OwnerReadDemand.evictCache(level.getChunkSource());
         io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.evictWorld(level);
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime.evictWorld(level);
-        io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.evictWorld(
-            level.dimension().location().toString());
+        String worldId = level.dimension().location().toString();
+        io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkPacketShareCache.clearWorld(worldId);
+        io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.evictWorld(worldId);
     }
 
     /** Runs world-local pre-entity phases concurrently across all eligible active ServerLevels. */
@@ -187,11 +194,16 @@ public final class MultiWorldTickRuntime {
                 }
                 final int idx = i;
                 final ServerLevel level = active.get(i);
-                WorkerPool.GenericHandle handle = pool.submitGeneric(
-                    ignored -> runWorldOnWorker(level, hasTimeLeft, serverTick, worldCount, state.failures, idx),
-                    NO_CANCEL);
-                if (handle != null) {
-                    state.futures[i] = handle.future();
+                CompletableFuture<Void> worldDone = new CompletableFuture<>();
+                boolean accepted = pool.submitFast(() -> {
+                    try {
+                        runWorldOnWorker(level, hasTimeLeft, serverTick, worldCount, state.failures, idx);
+                    } finally {
+                        worldDone.complete(null);
+                    }
+                });
+                if (accepted) {
+                    state.futures[i] = worldDone;
                 } else {
                     runWorldInline(level, hasTimeLeft, serverTick, worldCount, state.failures, idx);
                     state.futures[i] = CompletableFuture.completedFuture(null);

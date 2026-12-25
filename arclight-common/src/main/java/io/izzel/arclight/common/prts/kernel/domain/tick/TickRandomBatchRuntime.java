@@ -22,9 +22,15 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.BambooStalkBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.CactusBlock;
+import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.FungusBlock;
+import net.minecraft.world.level.block.KelpBlock;
 import net.minecraft.world.level.block.MushroomBlock;
+import net.minecraft.world.level.block.NetherWartBlock;
 import net.minecraft.world.level.block.SaplingBlock;
+import net.minecraft.world.level.block.SugarCaneBlock;
+import net.minecraft.world.level.block.SweetBerryBushBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -47,7 +53,8 @@ final class TickRandomBatchRuntime {
     private static final AtomicLong RANDOM_BATCHES_PARALLEL = new AtomicLong();
     private static final AtomicLong RANDOM_HITS_PARALLEL = new AtomicLong();
 
-    record RandomHit(int x, int y, int z, boolean blockTick, boolean fluidTick, boolean mainThreadOnly) {
+    record RandomHit(int x, int y, int z, boolean blockTick, boolean fluidTick,
+                     boolean mainThreadOnly, boolean crossChunk) {
     }
 
     static final class ChunkSample {
@@ -122,7 +129,7 @@ final class TickRandomBatchRuntime {
         AtomicInteger remaining = new AtomicInteger(totalSlices);
         CompletableFuture<Void> samplingDone = new CompletableFuture<>();
         int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
-        int submitted = pool.submitGenericFanout(workers, ignored -> {
+        int submitted = pool.submitFastFanout(workers, () -> {
             int doneLocal = 0;
             int s;
             while ((s = cursor.getAndIncrement()) < totalSlices) {
@@ -140,7 +147,7 @@ final class TickRandomBatchRuntime {
             if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
                 samplingDone.complete(null);
             }
-        }, TickParallelRuntime.NO_CANCEL);
+        });
         if (submitted == 0) {
             for (int i = 0; i < count; i++) {
                 ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
@@ -256,6 +263,7 @@ final class TickRandomBatchRuntime {
             } else {
                 long[] chunkKeys = new long[pCount];
                 int[] weights = new int[pCount];
+                int[] shardRadii = new int[pCount];
                 TickParallelRuntime.Scope[] scopes = new TickParallelRuntime.Scope[pCount];
                 Throwable[] failures = new Throwable[pCount];
                 for (int i = 0; i < pCount; i++) {
@@ -265,18 +273,55 @@ final class TickRandomBatchRuntime {
                     int hits = s.parallelHits.size();
                     weights[i] = hits;
                     parallelHitsTotal += hits;
+                    int r = computeRandomChunkWriteRadius(s.parallelHits);
+                    shardRadii[i] = r;
                     scopes[i] = new TickParallelRuntime.Scope(
-                        level, SharedBlockMutex.Owner.RANDOM_TICK, cp.x, cp.z, 1, null, null);
+                        level, SharedBlockMutex.Owner.RANDOM_TICK, cp.x, cp.z, r, null, null);
                 }
                 FlatDagScheduler.Graph graph =
-                    FlatDagScheduler.Graph.buildChunkNeighborhood(chunkKeys, weights, 2);
-                FlatDagScheduler.execute(
+                    FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(chunkKeys, weights, shardRadii);
+                List<ChunkSample> overlappedHostSamples = null;
+                if (mainThreadSamples != null && !mainThreadSamples.isEmpty() && !KernelSettings.modParallel()) {
+                    it.unimi.dsi.fastutil.longs.LongOpenHashSet parSet =
+                        new it.unimi.dsi.fastutil.longs.LongOpenHashSet(pCount * 2);
+                    for (int i = 0; i < pCount; i++) {
+                        parSet.add(chunkKeys[i]);
+                    }
+                    List<ChunkSample> remainingHost = null;
+                    for (int i = 0, mn = mainThreadSamples.size(); i < mn; i++) {
+                        ChunkSample hs = mainThreadSamples.get(i);
+                        if (!chunkTouchesWithinTwo(hs.chunk.getPos(), parSet)) {
+                            if (overlappedHostSamples == null) {
+                                overlappedHostSamples = new ArrayList<>(8);
+                            }
+                            overlappedHostSamples.add(hs);
+                        } else {
+                            if (remainingHost == null) {
+                                remainingHost = new ArrayList<>(8);
+                            }
+                            remainingHost.add(hs);
+                        }
+                    }
+                    mainThreadSamples = remainingHost;
+                }
+                FlatDagScheduler.Execution exec = FlatDagScheduler.launchAsync(
                     pool,
                     graph,
                     idx -> runRandomChunkOnWorker(level, worldId, parallelSamples.get(idx),
                         scopes[idx], failures, idx),
-                    true,
-                    true);
+                    null,
+                    Math.max(1, pool.count()),
+                    null);
+                if (overlappedHostSamples != null) {
+                    final List<ChunkSample> hostOverlap = overlappedHostSamples;
+                    MultiWorldTickRuntime.runOnHostWithLevel(level, () -> {
+                        for (int i = 0, n = hostOverlap.size(); i < n; i++) {
+                            executeSampleOnServerThread(level, hostOverlap.get(i), false);
+                        }
+                        return null;
+                    });
+                }
+                exec.await(true, true);
                 for (int i = 0; i < pCount; i++) {
                     scopes[i].flushOnServerThread();
                 }
@@ -304,6 +349,44 @@ final class TickRandomBatchRuntime {
 
         RANDOM_BATCHES_PARALLEL.incrementAndGet();
         RANDOM_HITS_PARALLEL.addAndGet(parallelHitsTotal);
+    }
+
+    private static int computeRandomChunkWriteRadius(List<RandomHit> hits) {
+        for (int i = 0, n = hits.size(); i < n; i++) {
+            RandomHit h = hits.get(i);
+            if (h.fluidTick() || h.crossChunk()) {
+                return 1;
+            }
+            int lx = h.x() & 15;
+            int lz = h.z() & 15;
+            if (lx < 2 || lx > 13 || lz < 2 || lz > 13) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    private static boolean isStrictlySingleChunkRandomBlock(Block b) {
+        return b instanceof CropBlock
+            || b instanceof SugarCaneBlock
+            || b instanceof CactusBlock
+            || b instanceof NetherWartBlock
+            || b instanceof SweetBerryBushBlock
+            || b instanceof KelpBlock;
+    }
+
+    private static boolean chunkTouchesWithinTwo(ChunkPos cp,
+                                                 it.unimi.dsi.fastutil.longs.LongOpenHashSet set) {
+        int cx = cp.x;
+        int cz = cp.z;
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                if (set.contains(ChunkPos.asLong(cx + dx, cz + dz))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static ChunkSample sampleChunk(
@@ -379,8 +462,9 @@ final class TickRandomBatchRuntime {
                     continue;
                 }
                 boolean mainOnly = isMainThreadRandomBlock(state);
+                boolean crossChunk = fluidRand || !isStrictlySingleChunkRandomBlock(state.getBlock());
                 RandomHit hit = new RandomHit(minX + lx, minY + ly, minZ + lz, blockRand, fluidRand,
-                    mainOnly);
+                    mainOnly, crossChunk);
                 if (sample == null) {
                     sample = new ChunkSample(chunk);
                 }
@@ -432,6 +516,8 @@ final class TickRandomBatchRuntime {
         OwnerRandomContext.enter(level, "random_tick", sample.chunk.getPos().toLong());
         try {
             executeHits(level, sample.parallelHits);
+        } catch (OwnerReadDemand.ColdChunkPendingSignal ignored) {
+            // Cold structure metadata query deferred to background preheat.
         } catch (Throwable thrown) {
             failures[index] = thrown;
         } finally {

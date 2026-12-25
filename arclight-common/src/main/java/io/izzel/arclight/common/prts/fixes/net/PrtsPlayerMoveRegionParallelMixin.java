@@ -126,6 +126,8 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
             || sp.isSleeping() || sp.isChangingDimension()
             || sp.portalProcess != null
             || sp.containerMenu != sp.inventoryMenu
+            || (sp.gameMode instanceof PlayerRegionParallelRuntime.GameModeBridge gm
+                && gm.prts$isDestroyingOrDelayed())
             || sp.getY() < sp.serverLevel().getMinBuildHeight() - 32) {
             return false;
         }

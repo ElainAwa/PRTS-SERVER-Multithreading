@@ -41,6 +41,9 @@ public abstract class PrtsEntityTickListMixin implements ServerThreadOwnerPhase.
     private Entity[] prts$cachedSnapshot;
 
     @Unique
+    private long prts$mutationEpoch;
+
+    @Unique
     private void prts$ensureDenseReady() {
         if (!this.prts$denseIndexReady) {
             this.prts$denseIndex.defaultReturnValue(-1);
@@ -99,6 +102,11 @@ public abstract class PrtsEntityTickListMixin implements ServerThreadOwnerPhase.
         return snapshot;
     }
 
+    @Override
+    public synchronized long prts$mutationEpoch() {
+        return this.prts$mutationEpoch;
+    }
+
     /** @author PRTS @reason Synchronise concurrent worker additions to the entity tick list. */
     @Overwrite
     public synchronized void add(Entity entity) {
@@ -106,6 +114,7 @@ public abstract class PrtsEntityTickListMixin implements ServerThreadOwnerPhase.
         this.active.put(entity.getId(), entity);
         this.prts$denseAdd(entity);
         this.prts$cachedSnapshot = null;
+        this.prts$mutationEpoch++;
     }
 
     /** @author PRTS @reason Synchronise concurrent worker removals from the entity tick list. */
@@ -116,6 +125,7 @@ public abstract class PrtsEntityTickListMixin implements ServerThreadOwnerPhase.
         if (this.active.remove(id) != null) {
             this.prts$denseRemove(id);
             this.prts$cachedSnapshot = null;
+            this.prts$mutationEpoch++;
         }
     }
 

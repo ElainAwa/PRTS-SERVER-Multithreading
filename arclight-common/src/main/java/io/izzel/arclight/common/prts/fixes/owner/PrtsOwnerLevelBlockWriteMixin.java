@@ -22,10 +22,13 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /** Routes entity-initiated block mutations synchronously to the parked server thread, escalates
@@ -33,6 +36,9 @@ import java.util.function.Supplier;
  * and serves owned-component BlockEntity lookups lock-free for parallel device transfer waves. */
 @Mixin(Level.class)
 public abstract class PrtsOwnerLevelBlockWriteMixin {
+
+    @Unique
+    private static final Set<BlockState> PRTS$EMPTY_BE_STATES = ConcurrentHashMap.newKeySet();
 
     @Shadow
     @Final
@@ -60,11 +66,19 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             Level self = (Level) (Object) this;
+            if (!modScope.tryAuthorizeWrite(self, pos)) {
+                if (modScope.matchesLevel(self)) {
+                    throw modScope.failClosedCrossIslandWrite(pos);
+                }
+                BlockPos immutable = pos.immutable();
+                modScope.deferPostAction(() -> self.setBlock(immutable, state, flags, recursionLeft));
+                return true;
+            }
             boolean capturingSnapshots = self instanceof WorldBridge wb && wb.bridge$forge$captureBlockSnapshots();
             BlockState existing = self.isOutsideBuildHeight(pos) ? null : self.getBlockState(pos);
             boolean blockEntityTransition = (state.hasBlockEntity() || (existing != null && existing.hasBlockEntity()))
                 && (existing == null || existing.getBlock() != state.getBlock());
-            if (!capturingSnapshots && !blockEntityTransition && modScope.tryAuthorizeWrite(self, pos)) {
+            if (!capturingSnapshots && !blockEntityTransition) {
                 return original.call(pos, state, flags, recursionLeft);
             }
             if (!OwnerHostEventDispatch.active()) {
@@ -128,14 +142,12 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
             if (modScope.tryAuthorizeWrite(self, pos)) {
                 return;
             }
-            if (!OwnerHostEventDispatch.active()) {
-                return;
+            if (modScope.matchesLevel(self)) {
+                throw modScope.failClosedCrossIslandWrite(pos);
             }
             BlockPos immutable = pos.immutable();
-            boolean destroyed = Boolean.TRUE.equals(
-                OwnerHostEventDispatch.callOnHost(
-                    () -> self.destroyBlock(immutable, dropBlock, entity, recursionLeft)));
-            cir.setReturnValue(destroyed);
+            modScope.deferPostAction(() -> self.destroyBlock(immutable, dropBlock, entity, recursionLeft));
+            cir.setReturnValue(true);
             return;
         }
         if (!OwnerHostEventDispatch.active()) {
@@ -189,26 +201,42 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
                 cir.setReturnValue(null);
                 return;
             }
-            if (modScope.matchesLevel(self)) {
-                net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
-                    .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
-                if (chunk == null) {
-                    cir.setReturnValue(null);
-                    return;
-                }
-                BlockEntity existing = chunk.getBlockEntities().get(pos);
-                if (existing != null || !chunk.getBlockState(pos).hasBlockEntity()) {
-                    cir.setReturnValue(existing);
-                    return;
-                }
-                if (OwnerHostEventDispatch.active()) {
-                    BlockPos immutable = pos.immutable();
-                    cir.setReturnValue(OwnerHostEventDispatch.callOnHost(() -> self.getBlockEntity(immutable)));
-                } else {
-                    cir.setReturnValue(null);
-                }
+            net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
+                .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null) {
+                cir.setReturnValue(null);
                 return;
             }
+            BlockEntity existing = chunk.getBlockEntities().get(pos);
+            if (existing != null) {
+                cir.setReturnValue(existing);
+                return;
+            }
+            BlockState state = chunk.getBlockState(pos);
+            if (!state.hasBlockEntity()) {
+                cir.setReturnValue(null);
+                return;
+            }
+            boolean hasPendingNbt = chunk.getBlockEntityNbt(pos) != null;
+            if (!hasPendingNbt && PRTS$EMPTY_BE_STATES.contains(state)) {
+                cir.setReturnValue(null);
+                return;
+            }
+            if (OwnerHostEventDispatch.active()) {
+                BlockPos immutable = pos.immutable();
+                BlockEntity resolved = OwnerHostEventDispatch.callOnHost(() -> {
+                    BlockEntity be = self.getBlockEntity(immutable);
+                    if (be == null && !hasPendingNbt && self.getBlockState(immutable) == state
+                            && PRTS$EMPTY_BE_STATES.size() < 512) {
+                        PRTS$EMPTY_BE_STATES.add(state);
+                    }
+                    return be;
+                });
+                cir.setReturnValue(resolved);
+            } else {
+                cir.setReturnValue(null);
+            }
+            return;
         }
         boolean entityWorker = OwnerWorkerSideEffects.active();
         boolean tickWorker = !entityWorker && TickParallelRuntime.active();
@@ -238,19 +266,24 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
                 return;
             }
         }
-        if (entityWorker || tickWorker) {
-            net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
-                .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
-            if (chunk == null) {
-                cir.setReturnValue(null);
-                return;
-            }
-            BlockEntity existing = chunk.getBlockEntities().get(pos);
-            if (existing != null || !chunk.getBlockState(pos).hasBlockEntity()) {
-                cir.setReturnValue(existing);
-                return;
-            }
-        } else if (!self.getBlockState(pos).hasBlockEntity()) {
+        net.minecraft.world.level.chunk.LevelChunk chunk = ((ServerLevel) self).getChunkSource()
+            .getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) {
+            cir.setReturnValue(null);
+            return;
+        }
+        BlockEntity existing = chunk.getBlockEntities().get(pos);
+        if (existing != null) {
+            cir.setReturnValue(existing);
+            return;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        if (!state.hasBlockEntity()) {
+            cir.setReturnValue(null);
+            return;
+        }
+        boolean hasPendingNbt = chunk.getBlockEntityNbt(pos) != null;
+        if (!hasPendingNbt && PRTS$EMPTY_BE_STATES.contains(state)) {
             cir.setReturnValue(null);
             return;
         }
@@ -258,13 +291,23 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
             return;
         }
         BlockPos immutable = pos.immutable();
+        Supplier<BlockEntity> hostLookup = () -> {
+            BlockEntity be = self.getBlockEntity(immutable);
+            if (be == null && !hasPendingNbt && self.getBlockState(immutable) == state
+                    && PRTS$EMPTY_BE_STATES.size() < 512) {
+                PRTS$EMPTY_BE_STATES.add(state);
+            }
+            return be;
+        };
+        BlockEntity resolved;
         if (entityWorker) {
-            cir.setReturnValue(OwnerWorkerSideEffects.runOnHost(() -> self.getBlockEntity(immutable)));
+            resolved = OwnerWorkerSideEffects.runOnHost(hostLookup);
         } else if (tickWorker) {
             TickParallelRuntime.noteHostEscalation();
-            cir.setReturnValue(OwnerHostEventDispatch.callOnHost(() -> self.getBlockEntity(immutable)));
+            resolved = OwnerHostEventDispatch.callOnHost(hostLookup);
         } else {
-            cir.setReturnValue(OwnerHostEventDispatch.callOnHost(() -> self.getBlockEntity(immutable)));
+            resolved = OwnerHostEventDispatch.callOnHost(hostLookup);
         }
+        cir.setReturnValue(resolved);
     }
 }

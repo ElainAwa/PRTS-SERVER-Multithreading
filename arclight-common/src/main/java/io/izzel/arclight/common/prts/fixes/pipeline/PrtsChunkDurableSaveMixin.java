@@ -102,6 +102,9 @@ public abstract class PrtsChunkDurableSaveMixin {
     private static final long PRTS_INC_IDLE_BACKOFF_TICKS = 40L;
 
     @Unique
+    private static final long PRTS_INC_ACTIVE_BACKOFF_TICKS = 4L;
+
+    @Unique
     private static final GenericCancel PRTS_SAVE_NO_CANCEL = new GenericCancel() {
         @Override
         public boolean cancelled() {
@@ -119,6 +122,9 @@ public abstract class PrtsChunkDurableSaveMixin {
 
     @Unique
     private boolean prts$skipVanillaIncLoop;
+
+    @Unique
+    private int prts$incRemainingSaves = -1;
 
     @Unique
     private static final ThreadLocal<ActiveSave> PRTS_ACTIVE_SAVE = new ThreadLocal<>();
@@ -165,7 +171,7 @@ public abstract class PrtsChunkDurableSaveMixin {
                 AtomicInteger remaining = new AtomicInteger(count);
                 CompletableFuture<Void> allDone = new CompletableFuture<>();
                 int workers = Math.min(count, pool.count());
-                int submitted = pool.submitGenericFanout(workers, ignored -> {
+                int submitted = pool.submitFastFanout(workers, () -> {
                     int doneLocal = 0;
                     try {
                         int idx;
@@ -182,7 +188,7 @@ public abstract class PrtsChunkDurableSaveMixin {
                             allDone.complete(null);
                         }
                     }
-                }, PRTS_SAVE_NO_CANCEL);
+                });
                 if (submitted > 0) {
                     WorkerPool.awaitFuture(allDone);
                 } else {
@@ -272,6 +278,7 @@ public abstract class PrtsChunkDurableSaveMixin {
     private void prts$parallelEncodeDirtyChunks(boolean flush, CallbackInfo ci) {
         this.prts$nextIncScanGameTime = 0L;
         this.prts$skipVanillaIncLoop = false;
+        this.prts$incRemainingSaves = -1;
         if (!KernelSettings.chunkParallelFast()) {
             return;
         }
@@ -421,7 +428,7 @@ public abstract class PrtsChunkDurableSaveMixin {
         if (!KernelSettings.chunkParallelFast()) {
             return original.call(hasMoreTime);
         }
-        if (this.prts$skipVanillaIncLoop) {
+        if (this.prts$skipVanillaIncLoop || this.prts$incRemainingSaves == 0) {
             return false;
         }
         int cached = timeCheckBudget.get();
@@ -445,6 +452,7 @@ public abstract class PrtsChunkDurableSaveMixin {
     private void prts$parallelEncodeIncrementalSaves(BooleanSupplier hasMoreTime, CallbackInfo ci,
                                                      @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
         this.prts$skipVanillaIncLoop = false;
+        this.prts$incRemainingSaves = -1;
         if (!KernelSettings.chunkParallelFast()) {
             return;
         }
@@ -495,16 +503,17 @@ public abstract class PrtsChunkDurableSaveMixin {
             }
         }
         if (dirty.isEmpty()) {
+            this.prts$skipVanillaIncLoop = true;
             if (completedFullScan) {
                 this.prts$nextIncScanGameTime = gameTime + PRTS_INC_IDLE_BACKOFF_TICKS;
-                this.prts$skipVanillaIncLoop = true;
             }
             return;
         }
+        this.prts$incRemainingSaves = dirty.size();
         if (completedFullScan) {
             this.prts$nextIncScanGameTime = gameTime + PRTS_INC_IDLE_BACKOFF_TICKS;
         } else {
-            this.prts$nextIncScanGameTime = 0L;
+            this.prts$nextIncScanGameTime = gameTime + PRTS_INC_ACTIVE_BACKOFF_TICKS;
         }
         if (dirty.size() < 2) {
             return;
@@ -515,13 +524,14 @@ public abstract class PrtsChunkDurableSaveMixin {
             PRTS_PREBUILT_NBT.set(cache);
             ownedCache.set(true);
         }
-        this.prts$parallelEncodeBatch(dirty, cache, true);
+        this.prts$parallelEncodeBatch(dirty, cache, false);
     }
 
     @Inject(method = "processUnloads", at = @At("RETURN"), require = 1)
     private void prts$clearUnloadPrebuiltNbt(BooleanSupplier hasMoreTime, CallbackInfo ci,
                                              @Share("prts$ownedUnloadCache") LocalBooleanRef ownedCache) {
         this.prts$skipVanillaIncLoop = false;
+        this.prts$incRemainingSaves = -1;
         if (ownedCache.get()) {
             PRTS_PREBUILT_NBT.remove();
             PRTS_PREBUILT_QUEUE.remove();
@@ -600,6 +610,9 @@ public abstract class PrtsChunkDurableSaveMixin {
         }
         if (tag == null) {
             tag = original.call(serverLevel, chunk);
+        }
+        if (this.prts$incRemainingSaves > 0) {
+            this.prts$incRemainingSaves--;
         }
         ActiveSave active = PRTS_ACTIVE_SAVE.get();
         if (active != null) {

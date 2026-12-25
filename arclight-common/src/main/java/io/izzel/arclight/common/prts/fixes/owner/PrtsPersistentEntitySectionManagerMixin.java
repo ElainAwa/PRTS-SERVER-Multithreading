@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.PersistentEntitySectionManager;
@@ -11,9 +14,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Defers empty-section pruning while parallel owner workers are moving entities across sections,
- * preventing an ABA race where one worker prunes a transiently empty section right as another
- * worker adds a moving entity into it. Pruning runs single-threaded at wave settlement. */
+/** Defers empty-section pruning while parallel workers move entities across sections, preventing
+ * ABA races where a transiently empty section is pruned as another worker adds into it. */
 @Mixin(PersistentEntitySectionManager.class)
 public abstract class PrtsPersistentEntitySectionManagerMixin<T extends EntityAccess> {
 
@@ -24,10 +26,12 @@ public abstract class PrtsPersistentEntitySectionManagerMixin<T extends EntityAc
         at = @At("HEAD"), cancellable = true)
     private void prts$deferSectionPruneDuringWave(long sectionKey, EntitySection<T> section,
                                                   CallbackInfo ci) {
-        if (!OwnerWorkerSideEffects.active()) {
+        boolean waveActive = OwnerWorkerSideEffects.active() || ModWaveScope.active()
+            || TickParallelRuntime.active() || BlockEntityParallelRuntime.active();
+        if (!waveActive) {
             return;
         }
-        if (OwnerWorkerSideEffects.deferBroadcast(
+        if (ModWaveScope.deferOnActiveWorkerScope(
             () -> this.removeSectionIfEmpty(sectionKey, section))) {
             ci.cancel();
         }

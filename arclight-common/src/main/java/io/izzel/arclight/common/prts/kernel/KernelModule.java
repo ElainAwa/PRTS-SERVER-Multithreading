@@ -897,14 +897,24 @@ public final class KernelModule {
         freezeTickPlan(earlyWorlds);
     }
 
+    private boolean isMinimalObservationTick() {
+        return !KernelSettings.selfTimers()
+            && !KernelSettings.commitLog()
+            && !KernelSettings.writePathGuard()
+            && !KernelSettings.writeVersionSlots()
+            && !KernelSettings.writeOwnerGrants()
+            && !KernelSettings.writeControlledSlot()
+            && !KernelSettings.tickPlan()
+            && !KernelSettings.shareTable()
+            && !KernelSettings.safetyNet()
+            && !KernelSettings.dualExits()
+            && !KernelSettings.worldSetReadouts()
+            && !KernelSettings.waitRegistry();
+    }
+
     private long beginTick(List<String> worldIds) {
-        long startedAt = System.nanoTime();
         tickIndex++;
         LiveLevels.refresh(liveServer);
-        if (diagnosticProfilingInstalled) {
-            loadThread.noteTick(tickIndex);
-        }
-        chunkMaterialization.noteTick(tickIndex);
         if (!started) {
             started = true;
             windowStartTick = tickIndex;
@@ -919,6 +929,23 @@ public final class KernelModule {
                 owners.noteWorldEpoch(worldId, guard.worldEpochs().epochOf(worldId));
             }
         }
+        if (isMinimalObservationTick()) {
+            if (PrtsWorldWriteTaps.installed()) {
+                PrtsWorldWriteTaps.install(null);
+            }
+            io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeEntityPhase
+                .syncConfigParallel(KernelSettings.entityParallel());
+            commitSegment.run(tickIndex);
+            return 0L;
+        }
+        long startedAt = System.nanoTime();
+        if (diagnosticProfilingInstalled) {
+            loadThread.noteTick(tickIndex);
+        }
+        chunkMaterialization.noteTick(tickIndex);
+        boolean needWriteTap = KernelSettings.writePathGuard() || KernelSettings.writeVersionSlots()
+            || KernelSettings.writeOwnerGrants() || KernelSettings.writeControlledSlot();
+        PrtsWorldWriteTaps.install(needWriteTap ? guard : null);
         versionSlots.refresh(KernelSettings.writeVersionSlots());
         versionSlots.noteWorlds(worldIds);
         ownerGrants.refresh(KernelSettings.writeOwnerGrants());
@@ -938,9 +965,6 @@ public final class KernelModule {
             .syncConfigParallel(KernelSettings.entityParallel());
         syncLoadProbe(true);
         if (KernelSettings.commitLog()) {
-            // The log of this tick collects what the commit walk and the domain work reach. The
-            // order it judges against comes from the plans of the recent ticks, so a write that was
-            // ordered one tick earlier still resolves.
             commits.beginTick(tickIndex);
         }
         commitSegment.run(tickIndex);
@@ -974,6 +998,10 @@ public final class KernelModule {
     }
 
     private void finishTick(List<String> worldIds, long startedAt) {
+        if (isMinimalObservationTick()) {
+            tickDomains();
+            return;
+        }
         if (KernelSettings.dualExits()) {
             exits.noteTick(exitSample(), List.of());
         }
@@ -982,36 +1010,40 @@ public final class KernelModule {
         }
         ledger.verifyClosure();
         tickDomains();
-        ScaleBudgetReadings.noteTick(tickIndex, EntityQueryReadings.entityCount(),
-            KernelSettings.scaleEntityBudget(), KernelSettings.selfWindowTicks());
-        QuotaEntityWindow.noteTick(tickIndex,
-            QuotaCostReadings.wallNanos(QuotaCostReadings.QuotaClass.ENTITY),
-            KernelSettings.selfWindowTicks(), KernelSettings.selfWarmupTicks(),
-            KernelSettings.quotaEntityMs());
-        QuotaNetWindow.noteTick(tickIndex,
-            QuotaCostReadings.wallNanos(QuotaCostReadings.QuotaClass.NET),
-            KernelSettings.selfWindowTicks(), KernelSettings.selfWarmupTicks(),
-            KernelSettings.eBudgetMs());
-        QuotaMachineWindow.noteTick(tickIndex,
-            QuotaCostReadings.wallNanos(QuotaCostReadings.QuotaClass.MACHINE),
-            KernelSettings.selfWindowTicks(), KernelSettings.selfWarmupTicks(),
-            KernelSettings.quotaMachineMs());
-        HealthReadings.noteTick(tickIndex, EntityQueryReadings.entityCount(),
-            worldLifecycle.transitionCount(), chunkDemand.futuresInFlight(),
-            arena.activeClaims(), KernelSettings.selfWindowTicks(),
-            KernelSettings.selfWarmupTicks());
-        tickDigest.noteTick(tickIndex);
+        if (KernelSettings.selfTimers()) {
+            ScaleBudgetReadings.noteTick(tickIndex, EntityQueryReadings.entityCount(),
+                KernelSettings.scaleEntityBudget(), KernelSettings.selfWindowTicks());
+            QuotaEntityWindow.noteTick(tickIndex,
+                QuotaCostReadings.wallNanos(QuotaCostReadings.QuotaClass.ENTITY),
+                KernelSettings.selfWindowTicks(), KernelSettings.selfWarmupTicks(),
+                KernelSettings.quotaEntityMs());
+            QuotaNetWindow.noteTick(tickIndex,
+                QuotaCostReadings.wallNanos(QuotaCostReadings.QuotaClass.NET),
+                KernelSettings.selfWindowTicks(), KernelSettings.selfWarmupTicks(),
+                KernelSettings.eBudgetMs());
+            QuotaMachineWindow.noteTick(tickIndex,
+                QuotaCostReadings.wallNanos(QuotaCostReadings.QuotaClass.MACHINE),
+                KernelSettings.selfWindowTicks(), KernelSettings.selfWarmupTicks(),
+                KernelSettings.quotaMachineMs());
+            HealthReadings.noteTick(tickIndex, EntityQueryReadings.entityCount(),
+                worldLifecycle.transitionCount(), chunkDemand.futuresInFlight(),
+                arena.activeClaims(), KernelSettings.selfWindowTicks(),
+                KernelSettings.selfWarmupTicks());
+            tickDigest.noteTick(tickIndex);
+        }
         if (KernelSettings.commitLog()) {
             lastCommitReplay = commits.closeTick();
         }
         if (KernelSettings.worldSetReadouts()) {
             noteWorldSetReadout(worldIds);
         }
-        long overrunsBefore = waitPoints.waitOverrunCount();
-        injectWaits();
-        waitPoints.noteTick();
-        noteWaitLadder(waitPoints.waitOverrunCount() > overrunsBefore);
-        if (KernelSettings.selfTimers()) {
+        if (KernelSettings.waitRegistry()) {
+            long overrunsBefore = waitPoints.waitOverrunCount();
+            injectWaits();
+            waitPoints.noteTick();
+            noteWaitLadder(waitPoints.waitOverrunCount() > overrunsBefore);
+        }
+        if (KernelSettings.selfTimers() && startedAt != 0L) {
             SelfTimers.note(SelfClass.OBSERVE, RUNTIME_WORLD, "runtime",
                 System.nanoTime() - startedAt);
         }
@@ -1028,9 +1060,11 @@ public final class KernelModule {
         worldSetReadout.observe(worldIds, planWorlds, commitWorlds);
     }
 
-    /** Installs the write path watcher. Called while the category is on. */
+    /** Installs the write path watcher when write guard or write slots are configured. */
     public void installWritePathTap() {
-        PrtsWorldWriteTaps.install(guard);
+        boolean needed = KernelSettings.writePathGuard() || KernelSettings.writeVersionSlots()
+            || KernelSettings.writeOwnerGrants() || KernelSettings.writeControlledSlot();
+        PrtsWorldWriteTaps.install(needed ? guard : null);
     }
 
     /** Removes the write path watcher. */

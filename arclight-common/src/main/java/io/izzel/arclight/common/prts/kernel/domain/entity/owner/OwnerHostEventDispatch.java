@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
+import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import org.bukkit.Bukkit;
 import org.bukkit.event.Event;
@@ -16,10 +17,12 @@ import java.util.function.Supplier;
  * events that need the host thread take this path; the worker never dispatches a plugin event itself. */
 public final class OwnerHostEventDispatch {
 
-    private record Request(Event event, Thread waiter, CompletableFuture<Void> future) {
+    private record Request(Event event, Thread waiter, CompletableFuture<Void> future,
+                           ArclightCaptures.CaptureFrame captureFrame) {
     }
 
-    private record Call(Supplier<Object> action, Thread waiter, CompletableFuture<Object> future) {
+    private record Call(Supplier<Object> action, Thread waiter, CompletableFuture<Object> future,
+                        ArclightCaptures.CaptureFrame captureFrame) {
     }
 
     private static final ConcurrentLinkedQueue<Request> REQUESTS = new ConcurrentLinkedQueue<>();
@@ -60,7 +63,8 @@ public final class OwnerHostEventDispatch {
             Bukkit.getPluginManager().callEvent(event);
             return;
         }
-        Request request = new Request(event, Thread.currentThread(), new CompletableFuture<>());
+        Request request = new Request(event, Thread.currentThread(), new CompletableFuture<>(),
+            ArclightCaptures.currentWorkerFrameOrNull());
         REQUESTS.add(request);
         wakeHost();
         StageCounters.note("ownerHostEvent");
@@ -93,7 +97,8 @@ public final class OwnerHostEventDispatch {
         Call call = new Call(() -> {
             action.run();
             return null;
-        }, Thread.currentThread(), new CompletableFuture<>());
+        }, Thread.currentThread(), new CompletableFuture<>(),
+            ArclightCaptures.currentWorkerFrameOrNull());
         CALLS.add(call);
         wakeHost();
         try {
@@ -123,7 +128,8 @@ public final class OwnerHostEventDispatch {
         if (!OwnerUnitPermit.eventShape() || ON_HOST.get() || isPrimaryHostThread()) {
             return action.get();
         }
-        Call call = new Call((Supplier<Object>) action, Thread.currentThread(), new CompletableFuture<>());
+        Call call = new Call((Supplier<Object>) action, Thread.currentThread(), new CompletableFuture<>(),
+            ArclightCaptures.currentWorkerFrameOrNull());
         CALLS.add(call);
         wakeHost();
         try {
@@ -153,23 +159,27 @@ public final class OwnerHostEventDispatch {
         Request request;
         while ((request = REQUESTS.poll()) != null) {
             ON_HOST.set(Boolean.TRUE);
+            ArclightCaptures.CaptureFrame prevFrame = ArclightCaptures.borrowFrame(request.captureFrame());
             try {
                 Bukkit.getPluginManager().callEvent(request.event());
                 request.future().complete(null);
             } catch (Throwable failure) {
                 request.future().completeExceptionally(failure);
             } finally {
+                ArclightCaptures.restoreFrame(prevFrame);
                 unparkWaiter(request.waiter());
             }
         }
         Call call;
         while ((call = CALLS.poll()) != null) {
             ON_HOST.set(Boolean.TRUE);
+            ArclightCaptures.CaptureFrame prevFrame = ArclightCaptures.borrowFrame(call.captureFrame());
             try {
                 call.future().complete(call.action().get());
             } catch (Throwable failure) {
                 call.future().completeExceptionally(failure);
             } finally {
+                ArclightCaptures.restoreFrame(prevFrame);
                 unparkWaiter(call.waiter());
             }
         }
@@ -186,7 +196,7 @@ public final class OwnerHostEventDispatch {
         CALLS.add(new Call(() -> {
             action.run();
             return null;
-        }, null, new CompletableFuture<>()));
+        }, null, new CompletableFuture<>(), null));
     }
 
     private static <T> T awaitWorkerFuture(CompletableFuture<T> future) {

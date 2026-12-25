@@ -25,6 +25,8 @@ public abstract class PrtsPoiManagerIdentityMixin implements PoiManagerIdentityB
     @Unique
     private volatile WeakReference<ServerChunkCache> prts$ownerCache;
     @Unique
+    private volatile OwnerStamp prts$stamp;
+    @Unique
     private volatile boolean prts$closed;
 
     @Override
@@ -54,31 +56,41 @@ public abstract class PrtsPoiManagerIdentityMixin implements PoiManagerIdentityB
                 return false;
             }
         }
-        if (prts$ownerLevel == null) {
-            prts$ownerLevel = new WeakReference<>(level);
+        WeakReference<ServerLevel> levelRef = prts$ownerLevel;
+        if (levelRef == null) {
+            levelRef = new WeakReference<>(level);
+            prts$ownerLevel = levelRef;
         }
-        if (cache != null && prts$ownerCache == null) {
-            prts$ownerCache = new WeakReference<>(cache);
+        WeakReference<ServerChunkCache> cacheRef = prts$ownerCache;
+        if (cache != null && cacheRef == null) {
+            cacheRef = new WeakReference<>(cache);
+            prts$ownerCache = cacheRef;
         }
+        prts$stamp = new OwnerStamp(levelRef, cacheRef);
         return true;
     }
 
     @Override
-    public synchronized ServerLevel bridge$ownerLevel() {
+    public ServerLevel bridge$ownerLevel() {
         if (prts$closed) {
             return null;
         }
-        WeakReference<ServerLevel> level = prts$ownerLevel;
-        return level == null ? null : level.get();
+        OwnerStamp stamp = prts$stamp;
+        return stamp == null ? null : stamp.level();
     }
 
     @Override
-    public synchronized ServerChunkCache bridge$ownerCache() {
+    public ServerChunkCache bridge$ownerCache() {
         if (prts$closed) {
             return null;
         }
-        WeakReference<ServerChunkCache> cache = prts$ownerCache;
-        return cache == null ? null : cache.get();
+        OwnerStamp stamp = prts$stamp;
+        return stamp == null ? null : stamp.cache();
+    }
+
+    @Override
+    public OwnerStamp bridge$ownerStamp() {
+        return prts$closed ? null : prts$stamp;
     }
 
     @Override
@@ -89,6 +101,7 @@ public abstract class PrtsPoiManagerIdentityMixin implements PoiManagerIdentityB
     @Override
     public synchronized void bridge$invalidate() {
         prts$closed = true;
+        prts$stamp = null;
         prts$ownerLevel = null;
         prts$ownerCache = null;
     }

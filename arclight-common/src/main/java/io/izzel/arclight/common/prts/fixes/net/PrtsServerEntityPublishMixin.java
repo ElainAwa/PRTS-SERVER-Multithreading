@@ -38,6 +38,9 @@ public abstract class PrtsServerEntityPublishMixin implements SpatialTrackerGrid
     }
 
     @Unique
+    private int prts$viewerCount;
+
+    @Unique
     private boolean prts$publishedOnce;
 
     @Unique
@@ -57,6 +60,9 @@ public abstract class PrtsServerEntityPublishMixin implements SpatialTrackerGrid
 
     @Inject(method = "sendChanges()V", at = @At("RETURN"))
     private void prts$publishCommittedEntityState(CallbackInfo ci) {
+        if (!NetworkPublishRuntime.hasActiveSubscribers() || this.prts$viewerCount <= 0) {
+            return;
+        }
         double x = this.entity.getX();
         double y = this.entity.getY();
         double z = this.entity.getZ();
@@ -78,6 +84,9 @@ public abstract class PrtsServerEntityPublishMixin implements SpatialTrackerGrid
 
     @Inject(method = "removePairing(Lnet/minecraft/server/level/ServerPlayer;)V", at = @At("RETURN"))
     private void prts$notePairingRemoval(ServerPlayer player, CallbackInfo ci) {
+        if (this.prts$viewerCount > 0) {
+            this.prts$viewerCount--;
+        }
         if (this.entity.isRemoved()) {
             NetworkPublishRuntime.invalidateSession(this.level, this.entity);
             NetworkPublishRuntime.evictRemovedEntity(this.level, this.entity);
@@ -86,6 +95,10 @@ public abstract class PrtsServerEntityPublishMixin implements SpatialTrackerGrid
 
     @Inject(method = "addPairing(Lnet/minecraft/server/level/ServerPlayer;)V", at = @At("RETURN"))
     private void prts$offerPairingRevision(ServerPlayer player, CallbackInfo ci) {
+        this.prts$viewerCount++;
+        if (!NetworkPublishRuntime.hasActiveSubscribers()) {
+            return;
+        }
         PublishedSnapshot snap = NetworkPublishRuntime.publishEntity(this.level, this.entity);
         if (snap != null && player != null) {
             NetworkPublishRuntime.offerToConnection(player.getStringUUID(), snap.revision());

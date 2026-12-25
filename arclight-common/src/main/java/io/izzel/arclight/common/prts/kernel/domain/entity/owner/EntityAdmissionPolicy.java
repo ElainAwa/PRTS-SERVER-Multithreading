@@ -374,7 +374,9 @@ public final class EntityAdmissionPolicy {
 
     /** Quarantines a non-vanilla entity class after a worker failure so future ticks run on host. */
     public static boolean quarantineOnWorkerFailure(Entity entity, Throwable failure) {
-        if (entity == null) {
+        if (entity == null
+                || io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.unwrapCrossIslandWrite(failure) != null
+                || OwnerReadDemand.unwrapColdChunkPending(failure) != null) {
             return false;
         }
         Class<?> type = entity.getClass();

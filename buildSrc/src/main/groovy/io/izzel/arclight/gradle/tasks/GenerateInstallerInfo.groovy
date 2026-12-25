@@ -121,24 +121,43 @@ class GenerateInstallerInfo extends DefaultTask {
             }
             return arts.collectEntries { [(it.toString()): ret.get(it.toString())] }
         }
-        def installerUrl = forgeVersion ? "https://files.minecraftforge.net/maven/net/minecraftforge/forge/$minecraftVersion-$forgeVersion/forge-$minecraftVersion-$forgeVersion-installer.jar" : null
-        def tmpInstaller = forgeVersion ? Files.createTempFile("installer", "jar") : null
-        if (forgeVersion) Utils.download(installerUrl, tmpInstaller.toFile())
-        def neoforgeUrl = "https://maven.neoforged.net/releases/net/neoforged/neoforge/$neoforgeVersion/neoforge-$neoforgeVersion-installer.jar"
-        def tmpNeoforge = Files.createTempFile("neoforge", "jar")
-        Utils.download(neoforgeUrl, tmpNeoforge.toFile())
-        def fabricLoaderUrl = "https://maven.fabricmc.net/net/fabricmc/fabric-loader/$fabricLoaderVersion/fabric-loader-${fabricLoaderVersion}.jar"
-        def tmpFabric = Files.createTempFile("fabric", "jar")
-        Utils.download(fabricLoaderUrl, tmpFabric.toFile())
+        def resolveOrDownloadHash = { String notation, String fallbackUrl, String prefix ->
+            try {
+                def dep = project.dependencies.create(notation)
+                def detached = project.configurations.detachedConfiguration(dep)
+                detached.transitive = false
+                def resolved = detached.resolve()
+                if (resolved && !resolved.isEmpty()) {
+                    return Utils.sha1(resolved.iterator().next())
+                }
+            } catch (Throwable ignored) {
+                // Fall back to direct URL download when not present in local Gradle cache.
+            }
+            def tmp = Files.createTempFile(prefix, "jar")
+            Utils.download(fallbackUrl, tmp.toFile())
+            return Utils.sha1(tmp.toFile())
+        }
+        def forgeHashVal = forgeVersion ? resolveOrDownloadHash(
+                "net.minecraftforge:forge:${minecraftVersion}-${forgeVersion}:installer@jar",
+                "https://files.minecraftforge.net/maven/net/minecraftforge/forge/$minecraftVersion-$forgeVersion/forge-$minecraftVersion-$forgeVersion-installer.jar",
+                "installer") : null
+        def neoforgeHashVal = resolveOrDownloadHash(
+                "net.neoforged:neoforge:${neoforgeVersion}:installer@jar",
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/$neoforgeVersion/neoforge-$neoforgeVersion-installer.jar",
+                "neoforge")
+        def fabricHashVal = resolveOrDownloadHash(
+                "net.fabricmc:fabric-loader:${fabricLoaderVersion}@jar",
+                "https://maven.fabricmc.net/net/fabricmc/fabric-loader/$fabricLoaderVersion/fabric-loader-${fabricLoaderVersion}.jar",
+                "fabric")
         def output = [
                 installer  : [
                         minecraft       : minecraftVersion,
                         forge           : forgeVersion,
-                        forgeHash       : forgeVersion ? Utils.sha1(tmpInstaller.toFile()) : null,
+                        forgeHash       : forgeHashVal,
                         neoforge        : neoforgeVersion,
-                        neoforgeHash    : Utils.sha1(tmpNeoforge.toFile()),
+                        neoforgeHash    : neoforgeHashVal,
                         fabricLoader    : fabricLoaderVersion,
-                        fabricLoaderHash: Utils.sha1(tmpFabric.toFile()),
+                        fabricLoaderHash: fabricHashVal,
                 ],
                 libraries  : artifacts(libs),
                 fabricExtra: artifacts(fabricLibs)

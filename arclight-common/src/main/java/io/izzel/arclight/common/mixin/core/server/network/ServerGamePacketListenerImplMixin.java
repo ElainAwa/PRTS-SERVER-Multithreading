@@ -1297,7 +1297,7 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
                 CraftEventFactory.callPlayerInteractEvent(this.player, Action.LEFT_CLICK_AIR, this.player.getInventory().getSelected(), InteractionHand.MAIN_HAND);
             }
         }
-        if (PlayerAnimationEvent.getHandlerList().getRegisteredListeners().length > 0) {
+        if (io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasPlayerAnimationListeners()) {
             PlayerAnimationEvent event = new PlayerAnimationEvent(this.getCraftPlayer(), packet.getHand() == InteractionHand.MAIN_HAND ? PlayerAnimationType.ARM_SWING : PlayerAnimationType.OFF_ARM_SWING);
             this.cserver.getPluginManager().callEvent(event);
             if (event.isCancelled()) {

@@ -86,85 +86,192 @@ public final class FlatDagScheduler {
             return initialReady;
         }
 
+        /** Computes the longest directed path length (number of serial layers) in this acyclic graph. */
+        public int longestPathDepth() {
+            if (nodeCount == 0) {
+                return 0;
+            }
+            int[] inDeg = Arrays.copyOf(initialInDegree, nodeCount);
+            int[] depth = new int[nodeCount];
+            int[] queue = new int[nodeCount];
+            int head = 0;
+            int tail = 0;
+            for (int r : initialReady) {
+                queue[tail++] = r;
+                depth[r] = 1;
+            }
+            int maxDepth = 0;
+            while (head < tail) {
+                int u = queue[head++];
+                int du = depth[u];
+                if (du > maxDepth) {
+                    maxDepth = du;
+                }
+                for (int e = edgeHead[u], end = edgeHead[u + 1]; e < end; e++) {
+                    int v = edgeTo[e];
+                    if (du + 1 > depth[v]) {
+                        depth[v] = du + 1;
+                    }
+                    if (--inDeg[v] == 0) {
+                        queue[tail++] = v;
+                    }
+                }
+            }
+            return maxDepth;
+        }
+
         /** Builds a strictly acyclic chunk-neighborhood mutual-exclusion DAG over {@code chunkKeys}.
          * Every pair of chunks within Chebyshev distance {@code exclusionRadius} receives a directed
-         * edge ordered by descending {@code weights} (ties broken deterministically by chunk key).
-         * With {@code exclusionRadius == 2}, any two chunks running concurrently satisfy
-         * {@code |dx| >= 3 || |dz| >= 3}, guaranteeing strictly disjoint 3x3 halos without global
-         * color barriers. */
+         * edge oriented by descending-weight greedy graph coloring (heaviest nodes get lowest colors
+         * and launch immediately as roots). With {@code exclusionRadius == 2}, any two chunks running
+         * concurrently satisfy {@code |dx| >= 3 || |dz| >= 3}. */
         public static Graph buildChunkNeighborhood(long[] chunkKeys, int[] weights, int exclusionRadius) {
             int n = chunkKeys == null ? 0 : chunkKeys.length;
             if (n == 0) {
                 return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
             }
             int radius = Math.max(1, exclusionRadius);
-            int stride = radius + 1;
-            int colorCount = stride * stride;
-            long[] colorWeight = new long[colorCount];
-            int[] nodeColor = new int[n];
-            for (int i = 0; i < n; i++) {
-                long ck = chunkKeys[i];
-                int cx = (int) ck;
-                int cz = (int) (ck >>> 32);
-                int c = Math.floorMod(cx, stride) * stride + Math.floorMod(cz, stride);
-                nodeColor[i] = c;
-                int w = weights != null ? Math.max(1, weights[i]) : 1;
-                if (w > colorWeight[c]) {
-                    colorWeight[c] = w;
+            int[] uniformWriteRadii = null;
+            return buildChunkNeighborhoodInternal(chunkKeys, weights, uniformWriteRadii, radius);
+        }
+
+        /** Builds a strictly acyclic radius-aware heterogeneous chunk conflict DAG over
+         * {@code chunkKeys}. Two shards {@code u != v} conflict iff their write domains overlap, i.e.
+         * {@code max(|dx|, |dz|) <= writeRadii[u] + writeRadii[v]}. Pure interior shards
+         * ({@code writeRadii == 0}) have zero mutual conflict edges and run fully in parallel.
+         * Edges are oriented by descending-weight Welsh-Powell greedy graph coloring so the heaviest
+         * shards launch at layer 0 and critical-path depth stays minimal. */
+        public static Graph buildHeterogeneousChunkNeighborhood(long[] chunkKeys, int[] weights,
+                                                                int[] writeRadii) {
+            int n = chunkKeys == null ? 0 : chunkKeys.length;
+            if (n == 0) {
+                return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
+            }
+            if (writeRadii == null || writeRadii.length < n) {
+                return buildChunkNeighborhood(chunkKeys, weights, 2);
+            }
+            return buildChunkNeighborhoodInternal(chunkKeys, weights, writeRadii, -1);
+        }
+
+        private static Graph buildChunkNeighborhoodInternal(long[] chunkKeys, int[] weights,
+                                                            int[] writeRadii, int uniformExclusionRadius) {
+            int n = chunkKeys.length;
+            boolean heterogeneous = writeRadii != null;
+            int[] radii = null;
+            int maxShardRadius = 0;
+            if (heterogeneous) {
+                radii = new int[n];
+                for (int i = 0; i < n; i++) {
+                    int r = Math.max(0, Math.min(2, writeRadii[i]));
+                    radii[i] = r;
+                    if (r > maxShardRadius) {
+                        maxShardRadius = r;
+                    }
                 }
             }
-            Integer[] colorOrder = new Integer[colorCount];
-            for (int c = 0; c < colorCount; c++) {
-                colorOrder[c] = c;
-            }
-            Arrays.sort(colorOrder, (a, b) -> {
-                int cmp = Long.compare(colorWeight[b], colorWeight[a]);
-                return cmp != 0 ? cmp : Integer.compare(a, b);
-            });
-            int[] colorRank = new int[colorCount];
-            for (int r = 0; r < colorCount; r++) {
-                colorRank[colorOrder[r]] = r;
-            }
+            // Sort nodes by weight descending (ties by write radius descending, then chunk key)
+            // for Welsh-Powell greedy coloring.
             Integer[] order = new Integer[n];
             for (int i = 0; i < n; i++) {
                 order[i] = i;
             }
+            final int[] radiiRef = radii;
             Arrays.sort(order, (a, b) -> {
-                int cmp = Integer.compare(colorRank[nodeColor[a]], colorRank[nodeColor[b]]);
+                int wa = weights != null ? weights[a] : 1;
+                int wb = weights != null ? weights[b] : 1;
+                int cmp = Integer.compare(wb, wa);
                 if (cmp != 0) {
                     return cmp;
                 }
-                int wa = weights != null ? weights[a] : 1;
-                int wb = weights != null ? weights[b] : 1;
-                cmp = Integer.compare(wb, wa);
-                return cmp != 0 ? cmp : Long.compare(chunkKeys[a], chunkKeys[b]);
+                if (radiiRef != null) {
+                    cmp = Integer.compare(radiiRef[b], radiiRef[a]);
+                    if (cmp != 0) {
+                        return cmp;
+                    }
+                }
+                return Long.compare(chunkKeys[a], chunkKeys[b]);
             });
-            int[] rank = new int[n];
-            for (int r = 0; r < n; r++) {
-                rank[order[r]] = r;
-            }
+
             Long2IntOpenHashMap byKey = new Long2IntOpenHashMap(Math.max(16, n * 2));
             byKey.defaultReturnValue(-1);
             for (int i = 0; i < n; i++) {
                 byKey.put(chunkKeys[i], i);
             }
+
+            // Greedy graph coloring in descending weight order.
+            int[] color = new int[n];
+            Arrays.fill(color, -1);
+            int[] usedMark = new int[32];
+            int markEpoch = 0;
+            for (int oi = 0; oi < n; oi++) {
+                int u = order[oi];
+                int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
+                if (searchR <= 0) {
+                    color[u] = 0;
+                    continue;
+                }
+                long ck = chunkKeys[u];
+                int cx = (int) ck;
+                int cz = (int) (ck >>> 32);
+                int ru = heterogeneous ? radii[u] : 0;
+                markEpoch++;
+                for (int dx = -searchR; dx <= searchR; dx++) {
+                    int adx = Math.abs(dx);
+                    for (int dz = -searchR; dz <= searchR; dz++) {
+                        if (dx == 0 && dz == 0) {
+                            continue;
+                        }
+                        int dist = Math.max(adx, Math.abs(dz));
+                        long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
+                        int v = byKey.get(nk);
+                        if (v < 0) {
+                            continue;
+                        }
+                        int cv = color[v];
+                        if (cv < 0) {
+                            continue;
+                        }
+                        if (heterogeneous && dist > ru + radii[v]) {
+                            continue;
+                        }
+                        if (cv >= usedMark.length) {
+                            usedMark = Arrays.copyOf(usedMark, Math.max(cv + 1, usedMark.length << 1));
+                        }
+                        usedMark[cv] = markEpoch;
+                    }
+                }
+                int chosen = 0;
+                while (chosen < usedMark.length && usedMark[chosen] == markEpoch) {
+                    chosen++;
+                }
+                color[u] = chosen;
+            }
+
+            // Orient every undirected conflict edge {u, v} strictly from lower color to higher color.
             int[] outCount = new int[n];
             int[] inDeg = new int[n];
             int totalEdges = 0;
             for (int u = 0; u < n; u++) {
+                int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
+                if (searchR <= 0) {
+                    continue;
+                }
                 long ck = chunkKeys[u];
                 int cx = (int) ck;
                 int cz = (int) (ck >>> 32);
-                int ru = rank[u];
+                int ru = heterogeneous ? radii[u] : 0;
+                int cu = color[u];
                 int deg = 0;
-                for (int dx = -radius; dx <= radius; dx++) {
-                    for (int dz = -radius; dz <= radius; dz++) {
+                for (int dx = -searchR; dx <= searchR; dx++) {
+                    int adx = Math.abs(dx);
+                    for (int dz = -searchR; dz <= searchR; dz++) {
                         if (dx == 0 && dz == 0) {
                             continue;
                         }
+                        int dist = Math.max(adx, Math.abs(dz));
                         long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
                         int v = byKey.get(nk);
-                        if (v >= 0 && ru < rank[v]) {
+                        if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
                             deg++;
                             inDeg[v]++;
                         }
@@ -180,18 +287,25 @@ public final class FlatDagScheduler {
             int[] edgeTo = new int[totalEdges];
             int[] cursor = Arrays.copyOf(edgeHead, n);
             for (int u = 0; u < n; u++) {
+                int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
+                if (searchR <= 0) {
+                    continue;
+                }
                 long ck = chunkKeys[u];
                 int cx = (int) ck;
                 int cz = (int) (ck >>> 32);
-                int ru = rank[u];
-                for (int dx = -radius; dx <= radius; dx++) {
-                    for (int dz = -radius; dz <= radius; dz++) {
+                int ru = heterogeneous ? radii[u] : 0;
+                int cu = color[u];
+                for (int dx = -searchR; dx <= searchR; dx++) {
+                    int adx = Math.abs(dx);
+                    for (int dz = -searchR; dz <= searchR; dz++) {
                         if (dx == 0 && dz == 0) {
                             continue;
                         }
+                        int dist = Math.max(adx, Math.abs(dz));
                         long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
                         int v = byKey.get(nk);
-                        if (v >= 0 && ru < rank[v]) {
+                        if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
                             edgeTo[cursor[u]++] = v;
                         }
                     }
@@ -205,13 +319,128 @@ public final class FlatDagScheduler {
             }
             int[] initialReady = new int[roots];
             int rp = 0;
-            for (int r = 0; r < n; r++) {
-                int u = order[r];
+            for (int oi = 0; oi < n; oi++) {
+                int u = order[oi];
                 if (inDeg[u] == 0) {
                     initialReady[rp++] = u;
                 }
             }
             return new Graph(n, inDeg, edgeHead, edgeTo, initialReady);
+        }
+
+        /** Builds an exact axis-aligned bounding-box conflict DAG for heterogeneous single-chunk
+         * and multi-chunk components. Two nodes {@code u != v} conflict iff their expanded chunk
+         * rectangles {@code [minX[u]..maxX[u]] x [minZ[u]..maxZ[u]]} intersect. */
+        public static Graph buildBoundingBoxConflictGraph(int[] minX, int[] maxX,
+                                                          int[] minZ, int[] maxZ,
+                                                          int[] weights) {
+            int n = minX == null ? 0 : minX.length;
+            if (n == 0) {
+                return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
+            }
+            Integer[] order = new Integer[n];
+            for (int i = 0; i < n; i++) {
+                order[i] = i;
+            }
+            Arrays.sort(order, (a, b) -> {
+                int wa = weights != null ? weights[a] : 1;
+                int wb = weights != null ? weights[b] : 1;
+                int cmp = Integer.compare(wb, wa);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                int areaA = (maxX[a] - minX[a] + 1) * (maxZ[a] - minZ[a] + 1);
+                int areaB = (maxX[b] - minX[b] + 1) * (maxZ[b] - minZ[b] + 1);
+                cmp = Integer.compare(areaB, areaA);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                return Integer.compare(a, b);
+            });
+
+            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.ints.IntArrayList> cellIndex =
+                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(Math.max(16, n * 4));
+            for (int u = 0; u < n; u++) {
+                for (int cx = minX[u]; cx <= maxX[u]; cx++) {
+                    for (int cz = minZ[u]; cz <= maxZ[u]; cz++) {
+                        long ck = ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
+                        it.unimi.dsi.fastutil.ints.IntArrayList list = cellIndex.get(ck);
+                        if (list == null) {
+                            list = new it.unimi.dsi.fastutil.ints.IntArrayList(4);
+                            cellIndex.put(ck, list);
+                        }
+                        list.add(u);
+                    }
+                }
+            }
+
+            int[] color = new int[n];
+            Arrays.fill(color, -1);
+            int[] usedMark = new int[32];
+            int[] seenNeighbor = new int[n];
+            int markEpoch = 0;
+            int seenEpoch = 0;
+            for (int oi = 0; oi < n; oi++) {
+                int u = order[oi];
+                markEpoch++;
+                seenEpoch++;
+                for (int cx = minX[u]; cx <= maxX[u]; cx++) {
+                    for (int cz = minZ[u]; cz <= maxZ[u]; cz++) {
+                        long ck = ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
+                        it.unimi.dsi.fastutil.ints.IntArrayList list = cellIndex.get(ck);
+                        if (list == null) {
+                            continue;
+                        }
+                        for (int k = 0, m = list.size(); k < m; k++) {
+                            int v = list.getInt(k);
+                            if (v == u || seenNeighbor[v] == seenEpoch) {
+                                continue;
+                            }
+                            seenNeighbor[v] = seenEpoch;
+                            int cv = color[v];
+                            if (cv >= 0) {
+                                if (cv >= usedMark.length) {
+                                    usedMark = Arrays.copyOf(usedMark, Math.max(cv + 1, usedMark.length << 1));
+                                }
+                                usedMark[cv] = markEpoch;
+                            }
+                        }
+                    }
+                }
+                int chosen = 0;
+                while (chosen < usedMark.length && usedMark[chosen] == markEpoch) {
+                    chosen++;
+                }
+                color[u] = chosen;
+            }
+
+            it.unimi.dsi.fastutil.ints.IntArrayList from = new it.unimi.dsi.fastutil.ints.IntArrayList(n * 2);
+            it.unimi.dsi.fastutil.ints.IntArrayList to = new it.unimi.dsi.fastutil.ints.IntArrayList(n * 2);
+            for (int u = 0; u < n; u++) {
+                int cu = color[u];
+                seenEpoch++;
+                for (int cx = minX[u]; cx <= maxX[u]; cx++) {
+                    for (int cz = minZ[u]; cz <= maxZ[u]; cz++) {
+                        long ck = ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
+                        it.unimi.dsi.fastutil.ints.IntArrayList list = cellIndex.get(ck);
+                        if (list == null) {
+                            continue;
+                        }
+                        for (int k = 0, m = list.size(); k < m; k++) {
+                            int v = list.getInt(k);
+                            if (v == u || seenNeighbor[v] == seenEpoch) {
+                                continue;
+                            }
+                            seenNeighbor[v] = seenEpoch;
+                            if (cu < color[v]) {
+                                from.add(u);
+                                to.add(v);
+                            }
+                        }
+                    }
+                }
+            }
+            return buildWithGates(n, from.elements(), to.elements(), from.size(), null);
         }
 
         /** Returns true when a directed dependency edge exists from {@code u} to {@code v}. */
@@ -497,14 +726,20 @@ public final class FlatDagScheduler {
             if (done || pool == null || !pool.accepting()) {
                 return;
             }
-            int pending = readyWrite.get() - readyRead.get();
-            if (pending <= 0) {
-                return;
-            }
-            int current = activeWorkers.get();
-            if (current < maxWorkers && activeWorkers.compareAndSet(current, current + 1)) {
-                if (!pool.submitFast(this::workerLoop)) {
-                    activeWorkers.decrementAndGet();
+            while (!done) {
+                int pending = readyWrite.get() - readyRead.get();
+                if (pending <= 0) {
+                    return;
+                }
+                int current = activeWorkers.get();
+                if (current >= maxWorkers) {
+                    return;
+                }
+                if (activeWorkers.compareAndSet(current, current + 1)) {
+                    if (!pool.submitFast(this::workerLoop)) {
+                        activeWorkers.decrementAndGet();
+                    }
+                    return;
                 }
             }
         }
@@ -538,8 +773,18 @@ public final class FlatDagScheduler {
                     drainReadyLoop();
                     activeWorkers.decrementAndGet();
                     if (!done && readyRead.get() < readyWrite.get()) {
-                        int cur = activeWorkers.get();
-                        if (cur < maxWorkers && activeWorkers.compareAndSet(cur, cur + 1)) {
+                        boolean reacquired = false;
+                        while (!done && readyRead.get() < readyWrite.get()) {
+                            int cur = activeWorkers.get();
+                            if (cur >= maxWorkers) {
+                                break;
+                            }
+                            if (activeWorkers.compareAndSet(cur, cur + 1)) {
+                                reacquired = true;
+                                break;
+                            }
+                        }
+                        if (reacquired) {
                             continue;
                         }
                     }

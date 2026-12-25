@@ -30,18 +30,21 @@ public abstract class SimplePluginManagerMixin {
      * registration decision are untouched; only the existing epoch counter advances. */
     @Inject(method = "registerEvents", at = @At("RETURN"), require = 1, remap = false)
     private void prts$publishRegistrationEpoch(CallbackInfo ci) {
+        io.izzel.arclight.common.mod.util.BukkitEventFastGate.refreshAll();
         KernelModule.instance().registrationEpoch().publish();
         KernelModule.instance().refreshOwnerSyncListeners();
     }
 
     @Inject(method = "registerEvent", at = @At("RETURN"), require = 1, remap = false)
     private void prts$publishEventRegistrationEpoch(CallbackInfo ci) {
+        io.izzel.arclight.common.mod.util.BukkitEventFastGate.refreshAll();
         KernelModule.instance().registrationEpoch().publish();
         KernelModule.instance().refreshOwnerSyncListeners();
     }
 
     @Inject(method = "disablePlugin", at = @At("RETURN"), require = 1, remap = false)
     private void prts$publishDisableEpoch(CallbackInfo ci) {
+        io.izzel.arclight.common.mod.util.BukkitEventFastGate.refreshAll();
         KernelModule.instance().registrationEpoch().publish();
         KernelModule.instance().refreshOwnerSyncListeners();
     }

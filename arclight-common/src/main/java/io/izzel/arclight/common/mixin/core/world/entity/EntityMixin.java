@@ -416,6 +416,11 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
         if (!arclight$addedEventCalled) {
             return;
         }
+        // Zero-listener fast path skips CraftEntity wrapper and EntityRemoveEvent allocation.
+        if (!io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityRemoveListeners()) {
+            arclight$removeCause = null;
+            return;
+        }
         CraftEventFactory.callEntityRemoveEvent((Entity) (Object) this, arclight$removeCause);
         arclight$removeCause = null;
     }
@@ -438,10 +443,11 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
             callbackInfo.cancel();
             return;
         }
-        EntityPoseChangeEvent event = new EntityPoseChangeEvent(this.internal$getBukkitEntity(), BukkitRegistry.toBukkitPose(poseIn));
-        if (this.valid) {
-            Bukkit.getPluginManager().callEvent(event);
+        if (!this.valid || !io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityPoseChangeListeners()) {
+            return;
         }
+        EntityPoseChangeEvent event = new EntityPoseChangeEvent(this.internal$getBukkitEntity(), BukkitRegistry.toBukkitPose(poseIn));
+        Bukkit.getPluginManager().callEvent(event);
     }
 
     @Inject(method = "setRot", cancellable = true, at = @At(value = "HEAD"))
@@ -557,7 +563,8 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
 
     @Decorate(method = "lavaHurt", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;igniteForSeconds(F)V"))
     public void arclight$setOnFireFromLava$bukkitEvent(Entity instance, float f) throws Throwable {
-        if ((Object) this instanceof LivingEntity && remainingFireTicks <= 0) {
+        if ((Object) this instanceof LivingEntity && remainingFireTicks <= 0
+            && io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityCombustListeners()) {
             var damager = (lastLavaContact == null) ? null : CraftBlock.at(level(), lastLavaContact);
             var damagee = this.getBukkitEntity();
             EntityCombustEvent combustEvent = new EntityCombustByBlockEvent(damager, damagee, 15);
@@ -579,7 +586,7 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
     }
 
     public void setSecondsOnFire(float seconds, boolean callEvent) {
-        if (callEvent) {
+        if (callEvent && io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityCombustListeners()) {
             EntityCombustEvent event = new EntityCombustEvent(this.getBukkitEntity(), seconds);
             Bukkit.getPluginManager().callEvent(event);
             if (event.isCancelled()) {
@@ -1021,6 +1028,9 @@ public abstract class EntityMixin implements InternalEntityBridge, EntityBridge,
      */
     @Inject(method = "setAirSupply", cancellable = true, at = @At(value = "HEAD"))
     public void arclight$setAir$EntityAirChangeEvent(int air, CallbackInfo ci) {
+        if (!io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityAirChangeListeners()) {
+            return;
+        }
         AirHostDecision.Result result = AirHostDecision.decide(arclight$airHost, air);
         if (result.cancelled()) {
             ci.cancel();

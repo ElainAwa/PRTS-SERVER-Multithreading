@@ -57,10 +57,27 @@ public final class RegionTopology {
             return generation;
         }
 
-        /** Returns the 0-based macro-region ID of {@code chunkPos}, or -1 if not present. */
+        /** Returns the 0-based macro-region ID of {@code chunkPos} (in {@link RegionTopology#pack} encoding),
+         * or -1 if not present. */
         public int macroRegionOf(long chunkPos) {
             return chunkToMacroRegion.get(chunkPos);
         }
+
+        /** Returns the 0-based macro-region ID of chunk coordinates {@code (cx, cz)}, or -1 if absent. */
+        public int macroRegionOf(int cx, int cz) {
+            return chunkToMacroRegion.get(pack(cx, cz));
+        }
+
+        /** Returns the 0-based macro-region ID of a Minecraft {@code ChunkPos.asLong(cx, cz)} key,
+         * or -1 if not present. */
+        public int macroRegionOfChunkPos(long chunkPosAsLong) {
+            return macroRegionOf((int) chunkPosAsLong, (int) (chunkPosAsLong >>> 32));
+        }
+    }
+
+    /** Packs chunk coordinates {@code (x, z)} into {@link RegionTopology}'s key encoding. */
+    public static long pack(int x, int z) {
+        return (((long) x) << 32) | (z & 0xFFFFFFFFL);
     }
 
     private final String worldId;

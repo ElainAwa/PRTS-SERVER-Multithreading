@@ -384,7 +384,7 @@ public final class WorkerPool {
         CompletableFuture<Void> allDone = new CompletableFuture<>();
         java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
             new java.util.concurrent.atomic.AtomicReference<>();
-        int submitted = submitGenericFanout(workers, ignored -> {
+        int submitted = submitFastFanout(workers, () -> {
             int doneLocal = 0;
             try {
                 int idx;
@@ -403,7 +403,7 @@ public final class WorkerPool {
                     allDone.complete(null);
                 }
             }
-        }, PARALLEL_FOR_CANCEL);
+        });
         int doneLocal = 0;
         try {
             int idx;

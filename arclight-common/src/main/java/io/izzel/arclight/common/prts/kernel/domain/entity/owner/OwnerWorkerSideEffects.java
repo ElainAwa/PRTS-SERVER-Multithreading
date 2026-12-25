@@ -201,6 +201,13 @@ public final class OwnerWorkerSideEffects {
             || (spawns != null && !spawns.isEmpty());
     }
 
+    /** Returns true when this collector holds any host-bound spawns, broadcasts, or remaining pushes. */
+    public boolean hasHostOnlyEffects() {
+        return (spawns != null && !spawns.isEmpty())
+            || (broadcasts != null && !broadcasts.isEmpty())
+            || (pushes != null && !pushes.isEmpty());
+    }
+
     int pushCount() {
         return pushes == null ? 0 : pushes.size();
     }
@@ -213,9 +220,45 @@ public final class OwnerWorkerSideEffects {
         return spawns == null ? 0 : spawns.size();
     }
 
-    /** Flushes all collected side effects on the server thread in deterministic recording order. */
+    /** Applies pure region-local non-player velocity pushes whose targets reside inside
+     * {@code regionId} on a worker thread holding exclusive write rights to that macro-region.
+     * Any cross-region or player-targeted pushes remain queued for deterministic host flush. */
+    public int flushRegionLocalOnWorker(
+            io.izzel.arclight.common.prts.kernel.domain.region.RegionTopology.MacroRegionSnapshot topo,
+            int regionId) {
+        if (pushes == null || pushes.isEmpty() || topo == null || regionId < 0) {
+            return 0;
+        }
+        int applied = 0;
+        List<PushIntent> remaining = null;
+        for (int i = 0, n = pushes.size(); i < n; i++) {
+            PushIntent intent = pushes.get(i);
+            Entity target = intent.target();
+            if (target.isRemoved()) {
+                continue;
+            }
+            boolean localNonPlayer = !(target instanceof net.minecraft.world.entity.player.Player)
+                && topo.macroRegionOf(target.getBlockX() >> 4, target.getBlockZ() >> 4) == regionId;
+            if (localNonPlayer) {
+                target.push(intent.dx(), intent.dy(), intent.dz());
+                applied++;
+            } else {
+                if (remaining == null) {
+                    remaining = new ArrayList<>(2);
+                }
+                remaining.add(intent);
+            }
+        }
+        pushes.clear();
+        if (remaining != null) {
+            pushes.addAll(remaining);
+        }
+        return applied;
+    }
+
+    /** Flushes remaining host-bound side effects on the server thread in deterministic recording order. */
     public void flushOnServerThread() {
-        if (pushes != null) {
+        if (pushes != null && !pushes.isEmpty()) {
             for (int i = 0, n = pushes.size(); i < n; i++) {
                 PushIntent intent = pushes.get(i);
                 if (!intent.target().isRemoved()) {
@@ -224,14 +267,14 @@ public final class OwnerWorkerSideEffects {
             }
             pushes.clear();
         }
-        if (spawns != null) {
+        if (spawns != null && !spawns.isEmpty()) {
             for (int i = 0, n = spawns.size(); i < n; i++) {
                 SpawnIntent intent = spawns.get(i);
                 materializeSpawn(intent);
             }
             spawns.clear();
         }
-        if (broadcasts != null) {
+        if (broadcasts != null && !broadcasts.isEmpty()) {
             for (int i = 0, n = broadcasts.size(); i < n; i++) {
                 broadcasts.get(i).run();
             }

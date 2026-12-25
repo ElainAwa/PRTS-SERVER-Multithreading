@@ -54,6 +54,322 @@ import java.util.function.BiConsumer;
  * server-thread flush of deferred schedules, broadcasts, and navigation invalidations. */
 public final class TickParallelRuntime {
 
+    /** Detached read-only snapshot of cloned 2048-byte {@link net.minecraft.world.level.chunk.DataLayer}
+     * slices so worker threads can construct light and chunk packets without racing with the light engine. */
+    public static final class ClonedLightSnapshot {
+        private final ChunkPos chunkPos;
+        private final net.minecraft.world.level.LevelHeightAccessor heightAccessor;
+        private final int minLightSection;
+        private final int lightSectionCount;
+        private final java.util.BitSet skyMask;
+        private final java.util.BitSet blockMask;
+        private final net.minecraft.world.level.chunk.DataLayer[] skyLayers;
+        private final net.minecraft.world.level.chunk.DataLayer[] blockLayers;
+
+        private ClonedLightSnapshot(ChunkPos chunkPos,
+                                    net.minecraft.world.level.LevelHeightAccessor heightAccessor,
+                                    int minLightSection, int lightSectionCount,
+                                    java.util.BitSet skyMask, java.util.BitSet blockMask,
+                                    net.minecraft.world.level.chunk.DataLayer[] skyLayers,
+                                    net.minecraft.world.level.chunk.DataLayer[] blockLayers) {
+            this.chunkPos = chunkPos;
+            this.heightAccessor = heightAccessor;
+            this.minLightSection = minLightSection;
+            this.lightSectionCount = lightSectionCount;
+            this.skyMask = skyMask;
+            this.blockMask = blockMask;
+            this.skyLayers = skyLayers;
+            this.blockLayers = blockLayers;
+        }
+
+        /** Captures cloned DataLayer copies for the requested light masks (null masks capture all sections). */
+        public static ClonedLightSnapshot capture(ChunkPos chunkPos,
+                                                  net.minecraft.world.level.LevelHeightAccessor heightAccessor,
+                                                  net.minecraft.world.level.lighting.LevelLightEngine lightEngine,
+                                                  java.util.BitSet skyMask,
+                                                  java.util.BitSet blockMask) {
+            int minSec = lightEngine.getMinLightSection();
+            int count = lightEngine.getLightSectionCount();
+            net.minecraft.world.level.chunk.DataLayer[] sky = new net.minecraft.world.level.chunk.DataLayer[count];
+            net.minecraft.world.level.chunk.DataLayer[] blk = new net.minecraft.world.level.chunk.DataLayer[count];
+            var skyListener = lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.SKY);
+            var blkListener = lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.BLOCK);
+            for (int i = 0; i < count; i++) {
+                net.minecraft.core.SectionPos sp = null;
+                if (skyMask == null || skyMask.get(i)) {
+                    sp = net.minecraft.core.SectionPos.of(chunkPos, minSec + i);
+                    net.minecraft.world.level.chunk.DataLayer dl = skyListener.getDataLayerData(sp);
+                    if (dl != null) {
+                        sky[i] = dl.isEmpty() ? new net.minecraft.world.level.chunk.DataLayer()
+                            : new net.minecraft.world.level.chunk.DataLayer(Arrays.copyOf(dl.getData(), dl.getData().length));
+                    }
+                }
+                if (blockMask == null || blockMask.get(i)) {
+                    if (sp == null) {
+                        sp = net.minecraft.core.SectionPos.of(chunkPos, minSec + i);
+                    }
+                    net.minecraft.world.level.chunk.DataLayer dl = blkListener.getDataLayerData(sp);
+                    if (dl != null) {
+                        blk[i] = dl.isEmpty() ? new net.minecraft.world.level.chunk.DataLayer()
+                            : new net.minecraft.world.level.chunk.DataLayer(Arrays.copyOf(dl.getData(), dl.getData().length));
+                    }
+                }
+            }
+            return new ClonedLightSnapshot(chunkPos, heightAccessor, minSec, count,
+                skyMask, blockMask, sky, blk);
+        }
+
+        /** Exposes the cloned light slices as a read-only {@link net.minecraft.world.level.lighting.LevelLightEngine}. */
+        public net.minecraft.world.level.lighting.LevelLightEngine asDetachedEngine() {
+            net.minecraft.world.level.chunk.LightChunkGetter getter =
+                new net.minecraft.world.level.chunk.LightChunkGetter() {
+                    @Override
+                    public net.minecraft.world.level.chunk.LightChunk getChunkForLighting(int x, int z) {
+                        return null;
+                    }
+
+                    @Override
+                    public net.minecraft.world.level.BlockGetter getLevel() {
+                        return heightAccessor instanceof net.minecraft.world.level.BlockGetter bg ? bg : null;
+                    }
+                };
+            return new net.minecraft.world.level.lighting.LevelLightEngine(getter, false, false) {
+                @Override
+                public int getLightSectionCount() {
+                    return lightSectionCount;
+                }
+
+                @Override
+                public int getMinLightSection() {
+                    return minLightSection;
+                }
+
+                @Override
+                public net.minecraft.world.level.lighting.LayerLightEventListener getLayerListener(
+                        net.minecraft.world.level.LightLayer layer) {
+                    net.minecraft.world.level.chunk.DataLayer[] arr =
+                        layer == net.minecraft.world.level.LightLayer.SKY ? skyLayers : blockLayers;
+                    return new net.minecraft.world.level.lighting.LayerLightEventListener() {
+                        @Override
+                        public net.minecraft.world.level.chunk.DataLayer getDataLayerData(
+                                net.minecraft.core.SectionPos pos) {
+                            int idx = pos.y() - minLightSection;
+                            return (idx >= 0 && idx < arr.length) ? arr[idx] : null;
+                        }
+
+                        @Override
+                        public int getLightValue(BlockPos pos) {
+                            return 0;
+                        }
+
+                        @Override
+                        public void checkBlock(BlockPos pos) {
+                        }
+
+                        @Override
+                        public boolean hasLightWork() {
+                            return false;
+                        }
+
+                        @Override
+                        public int runLightUpdates() {
+                            return 0;
+                        }
+
+                        @Override
+                        public void updateSectionStatus(net.minecraft.core.SectionPos pos, boolean isEmpty) {
+                        }
+
+                        @Override
+                        public void setLightEnabled(ChunkPos pos, boolean enabled) {
+                        }
+
+                        @Override
+                        public void propagateLightSources(ChunkPos pos) {
+                        }
+                    };
+                }
+            };
+        }
+
+        /** Constructs a ClientboundLightUpdatePacket purely from cloned byte[2048] slices. */
+        public net.minecraft.network.protocol.game.ClientboundLightUpdatePacket buildLightPacket() {
+            return new net.minecraft.network.protocol.game.ClientboundLightUpdatePacket(
+                this.chunkPos, this.asDetachedEngine(), this.skyMask, this.blockMask);
+        }
+    }
+
+    /** Immutable snapshot of one dirty ChunkHolder's pending block/light broadcast changes so
+     * block-update and light-update packets can be constructed in parallel across WorkerPool. */
+    public static final class BroadcastSnapshot {
+        public final net.minecraft.server.level.ChunkHolder holder;
+        public final LevelChunk chunk;
+        public final ChunkPos chunkPos;
+        public volatile net.minecraft.network.protocol.Packet<?> lightPacket;
+        public final ClonedLightSnapshot lightSnapshot;
+        public final List<net.minecraft.server.level.ServerPlayer> lightPlayers;
+        public final List<net.minecraft.server.level.ServerPlayer> blockPlayers;
+        public final it.unimi.dsi.fastutil.shorts.ShortSet[] sectionsSnap;
+        public final net.minecraft.world.level.LevelHeightAccessor heightAccessor;
+        public List<net.minecraft.network.protocol.Packet<?>> blockPackets;
+        public List<BlockPos> bePositions;
+        public List<BlockState> beStates;
+
+        public BroadcastSnapshot(net.minecraft.server.level.ChunkHolder holder,
+                                 LevelChunk chunk,
+                                 ChunkPos chunkPos,
+                                 net.minecraft.network.protocol.Packet<?> lightPacket,
+                                 List<net.minecraft.server.level.ServerPlayer> lightPlayers,
+                                 List<net.minecraft.server.level.ServerPlayer> blockPlayers,
+                                 it.unimi.dsi.fastutil.shorts.ShortSet[] sectionsSnap,
+                                 net.minecraft.world.level.LevelHeightAccessor heightAccessor) {
+            this(holder, chunk, chunkPos, lightPacket, null, lightPlayers, blockPlayers, sectionsSnap, heightAccessor);
+        }
+
+        public BroadcastSnapshot(net.minecraft.server.level.ChunkHolder holder,
+                                 LevelChunk chunk,
+                                 ChunkPos chunkPos,
+                                 net.minecraft.network.protocol.Packet<?> lightPacket,
+                                 ClonedLightSnapshot lightSnapshot,
+                                 List<net.minecraft.server.level.ServerPlayer> lightPlayers,
+                                 List<net.minecraft.server.level.ServerPlayer> blockPlayers,
+                                 it.unimi.dsi.fastutil.shorts.ShortSet[] sectionsSnap,
+                                 net.minecraft.world.level.LevelHeightAccessor heightAccessor) {
+            this.holder = holder;
+            this.chunk = chunk;
+            this.chunkPos = chunkPos;
+            this.lightPacket = lightPacket;
+            this.lightSnapshot = lightSnapshot;
+            this.lightPlayers = lightPlayers;
+            this.blockPlayers = blockPlayers;
+            this.sectionsSnap = sectionsSnap;
+            this.heightAccessor = heightAccessor;
+        }
+
+        /** Constructs light and block update packets purely from detached snapshots and chunk sections. */
+        public void buildBlockPackets() {
+            if (this.lightPacket == null && this.lightSnapshot != null
+                && this.lightPlayers != null && !this.lightPlayers.isEmpty()) {
+                this.lightPacket = this.lightSnapshot.buildLightPacket();
+            }
+            if (sectionsSnap == null || blockPlayers == null || blockPlayers.isEmpty()) {
+                return;
+            }
+            List<net.minecraft.network.protocol.Packet<?>> packets = null;
+            List<BlockPos> bePos = null;
+            List<BlockState> beSt = null;
+            for (int i = 0; i < sectionsSnap.length; i++) {
+                it.unimi.dsi.fastutil.shorts.ShortSet shortSet = sectionsSnap[i];
+                if (shortSet == null || shortSet.isEmpty()) {
+                    continue;
+                }
+                int sectionY = heightAccessor.getSectionYFromSectionIndex(i);
+                net.minecraft.core.SectionPos sectionPos = net.minecraft.core.SectionPos.of(chunkPos, sectionY);
+                net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(i);
+                if (packets == null) {
+                    packets = new ArrayList<>(4);
+                }
+                if (shortSet.size() == 1) {
+                    short packed = shortSet.iterator().nextShort();
+                    BlockPos bp = sectionPos.relativeToBlockPos(packed);
+                    BlockState bs = section.getBlockState(
+                        net.minecraft.core.SectionPos.sectionRelativeX(packed),
+                        net.minecraft.core.SectionPos.sectionRelativeY(packed),
+                        net.minecraft.core.SectionPos.sectionRelativeZ(packed));
+                    packets.add(new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(bp, bs));
+                    if (bs.hasBlockEntity()) {
+                        if (bePos == null) {
+                            bePos = new ArrayList<>(2);
+                            beSt = new ArrayList<>(2);
+                        }
+                        bePos.add(bp);
+                        beSt.add(bs);
+                    }
+                } else {
+                    net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket packet =
+                        new net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket(
+                            sectionPos, shortSet, section);
+                    packets.add(packet);
+                    it.unimi.dsi.fastutil.shorts.ShortIterator it = shortSet.iterator();
+                    while (it.hasNext()) {
+                        short packed = it.nextShort();
+                        BlockState bs = section.getBlockState(
+                            net.minecraft.core.SectionPos.sectionRelativeX(packed),
+                            net.minecraft.core.SectionPos.sectionRelativeY(packed),
+                            net.minecraft.core.SectionPos.sectionRelativeZ(packed));
+                        if (bs.hasBlockEntity()) {
+                            if (bePos == null) {
+                                bePos = new ArrayList<>(2);
+                                beSt = new ArrayList<>(2);
+                            }
+                            bePos.add(sectionPos.relativeToBlockPos(packed));
+                            beSt.add(bs);
+                        }
+                    }
+                }
+            }
+            this.blockPackets = packets;
+            this.bePositions = bePos;
+            this.beStates = beSt;
+        }
+    }
+
+    /** Constructs block-update packets for a batch of dirty chunk snapshots in parallel via
+     * lock-free {@link WorkerPool#submitFastFanout}. */
+    public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
+        int n = snapshots == null ? 0 : snapshots.size();
+        if (n == 0) {
+            return;
+        }
+        if (n < 4 || pool == null || !pool.accepting() || pool.count() < 2) {
+            for (int i = 0; i < n; i++) {
+                snapshots.get(i).buildBlockPackets();
+            }
+            return;
+        }
+        int grain = Math.max(2, (n + pool.count() * 2 - 1) / (pool.count() * 2));
+        int slices = (n + grain - 1) / grain;
+        AtomicInteger cursor = new AtomicInteger(0);
+        AtomicInteger remaining = new AtomicInteger(slices);
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        Runnable drain = () -> {
+            int s;
+            while ((s = cursor.getAndIncrement()) < slices) {
+                try {
+                    int from = s * grain;
+                    int to = Math.min(n, from + grain);
+                    for (int i = from; i < to; i++) {
+                        snapshots.get(i).buildBlockPackets();
+                    }
+                } catch (Throwable fault) {
+                    firstFailure.compareAndSet(null, fault);
+                } finally {
+                    if (remaining.decrementAndGet() == 0) {
+                        done.complete(null);
+                    }
+                }
+            }
+        };
+        int workers = Math.min(pool.count(), Math.max(1, slices - 1));
+        int submitted = pool.submitFastFanout(workers, drain);
+        drain.run();
+        if (submitted > 0 && !done.isDone()) {
+            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(done, false, false, null);
+        }
+        Throwable failure = firstFailure.get();
+        if (failure != null) {
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(failure);
+        }
+    }
+
     /** Bridge on ChunkHolder exposing dirty-broadcast state, enqueue latch, and live broadcast chunk. */
     public interface DirtyBroadcastBridge {
         boolean prts$isDirtyBroadcast();
@@ -65,6 +381,21 @@ public final class TickParallelRuntime {
         boolean prts$tryRequeueDirtyBroadcast();
 
         LevelChunk prts$resolveBroadcastChunk();
+
+        default BroadcastSnapshot prts$captureBroadcastSnapshot(LevelChunk chunk) {
+            return null;
+        }
+
+        default void prts$sendPreparedBroadcast(BroadcastSnapshot snapshot) {
+        }
+
+        default long prts$lightRevision() {
+            return 0L;
+        }
+
+        default long prts$blockRevision() {
+            return 0L;
+        }
     }
 
     /** Bridge implemented by the ServerLevel tick mixin for rare weather/navigation host actions. */
@@ -676,54 +1007,48 @@ public final class TickParallelRuntime {
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
         int workers = primary ? Math.min(pool.count(), islandCount)
             : Math.min(Math.max(12, pool.count() - 3), islandCount - 1);
-        int submitted = 0;
-        for (int w = 0; w < workers; w++) {
-            WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
-                WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
-                boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
-                boolean enteredPermit = !OwnerUnitPermit.authorized();
-                boolean enteredBody = !OwnerBodyMarker.active();
-                if (enteredPermit) {
-                    OwnerUnitPermit.enter(worldId);
-                    OwnerUnitPermit.bindLease("tick-wave:" + worldId);
+        int submitted = workers <= 0 ? 0 : pool.submitFastFanout(workers, () -> {
+            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
+            boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
+            boolean enteredPermit = !OwnerUnitPermit.authorized();
+            boolean enteredBody = !OwnerBodyMarker.active();
+            if (enteredPermit) {
+                OwnerUnitPermit.enter(worldId);
+                OwnerUnitPermit.bindLease("tick-wave:" + worldId);
+            }
+            if (enteredBody) {
+                OwnerBodyMarker.enter();
+            }
+            if (wt != null) {
+                wt.chunkDemandActive = true;
+            }
+            int doneLocal = 0;
+            try {
+                int idx;
+                while ((idx = cursor.getAndIncrement()) < islandCount) {
+                    try {
+                        runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
+                            ticker, failures, idx);
+                    } finally {
+                        doneLocal++;
+                    }
+                }
+            } finally {
+                if (wt != null) {
+                    wt.chunkDemandActive = priorChunkDemand;
+                    wt.clearChunkCache();
                 }
                 if (enteredBody) {
-                    OwnerBodyMarker.enter();
+                    OwnerBodyMarker.exit();
                 }
-                if (wt != null) {
-                    wt.chunkDemandActive = true;
+                if (enteredPermit) {
+                    OwnerUnitPermit.exit();
                 }
-                int doneLocal = 0;
-                try {
-                    int idx;
-                    while ((idx = cursor.getAndIncrement()) < islandCount) {
-                        try {
-                            runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
-                                ticker, failures, idx);
-                        } finally {
-                            doneLocal++;
-                        }
-                    }
-                } finally {
-                    if (wt != null) {
-                        wt.chunkDemandActive = priorChunkDemand;
-                        wt.clearChunkCache();
-                    }
-                    if (enteredBody) {
-                        OwnerBodyMarker.exit();
-                    }
-                    if (enteredPermit) {
-                        OwnerUnitPermit.exit();
-                    }
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
-                    }
+                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
+                    waveDone.complete(null);
                 }
-            }, NO_CANCEL);
-            if (h != null) {
-                submitted++;
             }
-        }
+        });
         if (!primary) {
             WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
             boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
@@ -1046,7 +1371,11 @@ public final class TickParallelRuntime {
             for (int i = 0, n = list.size(); i < n; i++) {
                 scope.currentTickIndex = i;
                 ScheduledTick<T> tick = list.get(i);
-                ticker.accept(tick.pos(), tick.type());
+                try {
+                    ticker.accept(tick.pos(), tick.type());
+                } catch (OwnerReadDemand.ColdChunkPendingSignal ignored) {
+                    // Urgent background structure preheat scheduled; continue remaining ticks in island.
+                }
             }
         } catch (Throwable thrown) {
             failures[index] = thrown;

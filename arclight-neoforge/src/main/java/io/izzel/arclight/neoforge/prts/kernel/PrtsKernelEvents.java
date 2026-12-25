@@ -214,11 +214,18 @@ public final class PrtsKernelEvents {
         }
         KernelModule module = KernelModule.instance();
         if (wanted) {
-            module.installWritePathTap();
+            if (KernelSettings.writePathGuard() || KernelSettings.writeVersionSlots()
+                || KernelSettings.writeOwnerGrants() || KernelSettings.writeControlledSlot()) {
+                module.installWritePathTap();
+            } else {
+                module.removeWritePathTap();
+            }
             module.installWaitSiteTap();
-            module.installLoadProbe();
+            if (KernelSettings.selfTimers() || KernelSettings.commitLog()) {
+                module.installLoadProbe();
+                BukkitEventOrderObserver.install();
+            }
             module.installUnloadDelivery();
-            BukkitEventOrderObserver.install();
             PrtsEntityOwnershipEvents.syncSubscription(true);
             NeoForge.EVENT_BUS.register(INSTANCE);
             subscribed = true;

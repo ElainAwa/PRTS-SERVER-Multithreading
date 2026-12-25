@@ -93,7 +93,7 @@ public final class PlayerRegionParallelRuntime {
         }
     };
 
-    private static final int REGION_SHIFT = 5; // 32x32 block spatial cells; 8-adjacent cells merge (64-block isolation)
+    private static final int REGION_SHIFT = 4; // 16x16 chunk cells; 8-adjacent cells merge (32-block isolation)
     public static final String PLAYER_TICK_WITH_LISTENERS_MIN_PROPERTY =
         "arclight.prts.playerTickWithListenersMinPlayers";
     private static final int DEFAULT_PLAYER_TICK_WITH_LISTENERS_MIN = 2;
@@ -594,7 +594,8 @@ public final class PlayerRegionParallelRuntime {
         }
 
         int n = parallelConns.size();
-        if (n >= 2 && pool != null && pool.accepting() && pool.count() >= 2) {
+        if (n >= 1 && pool != null && pool.accepting() && pool.count() >= 2
+                && (n >= 2 || !serialConns.isEmpty())) {
             long[] worldIds = new long[n];
             int[] cellXs = new int[n];
             int[] cellZs = new int[n];
@@ -605,43 +606,42 @@ public final class PlayerRegionParallelRuntime {
                 cellZs[i] = sp.getBlockZ() >> REGION_SHIFT;
             }
             int[][] clusters = clusterDisjoint(worldIds, cellXs, cellZs);
-            if (clusters.length < 2) {
+            // Partition serial connections into spatially disjoint (can overlap on host while
+            // workers run parallel clusters) vs. nearby (must wait until after parallel wave).
+            List<Connection> overlapSerial = null;
+            List<Connection> postWaveSerial = serialConns;
+            if (!serialConns.isEmpty()) {
+                List<Connection> disjoint = null;
+                List<Connection> nearby = null;
+                for (int i = 0, sn = serialConns.size(); i < sn; i++) {
+                    Connection sc = serialConns.get(i);
+                    if (sc == null) {
+                        continue;
+                    }
+                    if (isSerialConnDisjointFromParallel(sc, worldIds, cellXs, cellZs, n)) {
+                        if (disjoint == null) {
+                            disjoint = new ArrayList<>(4);
+                        }
+                        disjoint.add(sc);
+                    } else {
+                        if (nearby == null) {
+                            nearby = new ArrayList<>(4);
+                        }
+                        nearby.add(sc);
+                    }
+                }
+                if (disjoint != null && !disjoint.isEmpty()) {
+                    overlapSerial = disjoint;
+                    postWaveSerial = nearby != null ? nearby : List.of();
+                }
+            }
+            if (clusters.length < 2 && overlapSerial == null) {
                 for (int i = 0; i < n; i++) {
                     serialConns.add(parallelConns.get(i));
                 }
             } else {
                 OwnerWorkerSideEffects[] sideEffects = new OwnerWorkerSideEffects[n];
                 Throwable[] failures = new Throwable[n];
-
-                // Partition serial connections into spatially disjoint (can overlap on host while
-                // workers run parallel clusters) vs. nearby (must wait until after parallel wave).
-                List<Connection> overlapSerial = null;
-                List<Connection> postWaveSerial = serialConns;
-                if (!serialConns.isEmpty()) {
-                    List<Connection> disjoint = null;
-                    List<Connection> nearby = null;
-                    for (int i = 0, sn = serialConns.size(); i < sn; i++) {
-                        Connection sc = serialConns.get(i);
-                        if (sc == null) {
-                            continue;
-                        }
-                        if (isSerialConnDisjointFromParallel(sc, worldIds, cellXs, cellZs, n)) {
-                            if (disjoint == null) {
-                                disjoint = new ArrayList<>(4);
-                            }
-                            disjoint.add(sc);
-                        } else {
-                            if (nearby == null) {
-                                nearby = new ArrayList<>(4);
-                            }
-                            nearby.add(sc);
-                        }
-                    }
-                    if (disjoint != null && !disjoint.isEmpty()) {
-                        overlapSerial = disjoint;
-                        postWaveSerial = nearby != null ? nearby : List.of();
-                    }
-                }
                 Runnable hostOverlap = null;
                 if (overlapSerial != null) {
                     final List<Connection> overlapList = overlapSerial;
@@ -1104,11 +1104,12 @@ public final class PlayerRegionParallelRuntime {
         int slices = (count + step - 1) / step;
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
         int cap = primary ? pool.count() : Math.max(12, Math.max(1, pool.count() - 3));
-        int workers = Math.min(slices, Math.max(1, cap));
+        boolean hostCanSteal = primary && hostOverlapWork == null && slices >= 2;
+        int workers = Math.min(hostCanSteal ? (slices - 1) : slices, Math.max(1, cap));
         java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
         java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(slices);
         CompletableFuture<Void> waveDone = new CompletableFuture<>();
-        int submitted = pool.submitGenericFanout(workers, ignored -> {
+        int submitted = pool.submitFastFanout(workers, () -> {
             int doneLocal = 0;
             try {
                 int s;
@@ -1125,7 +1126,7 @@ public final class PlayerRegionParallelRuntime {
                     waveDone.complete(null);
                 }
             }
-        }, NO_CANCEL);
+        });
         if (submitted == 0) {
             task.run(0, count);
             if (hostOverlapWork != null) {
@@ -1154,8 +1155,23 @@ public final class PlayerRegionParallelRuntime {
                 }
             }
         }
+        java.util.function.BooleanSupplier hostStealer = hostCanSteal ? () -> {
+            int s = cursor.getAndIncrement();
+            if (s >= slices) {
+                return false;
+            }
+            int from = s * step;
+            try {
+                task.run(from, Math.min(count, from + step));
+            } finally {
+                if (remaining.decrementAndGet() == 0) {
+                    waveDone.complete(null);
+                }
+            }
+            return true;
+        } : null;
         io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-            waveDone, true, true, null);
+            waveDone, true, true, hostStealer);
     }
 
     private static OwnerWorkerSideEffects runPlayerMoveOnWorker(ServerGamePacketListenerImpl handler,
@@ -1176,12 +1192,15 @@ public final class PlayerRegionParallelRuntime {
             }
             return null;
         }
+        WorkerPool.PrtsWorkerThread wt = (WorkerPool.PrtsWorkerThread) Thread.currentThread();
+        boolean priorChunkDemand = wt.chunkDemandActive;
         ServerPlayer player = handler.player;
         String worldId = player.serverLevel().dimension().location().toString();
         boolean priorWorkerFlag = enterWorkerFlag();
         OwnerUnitPermit.enter(worldId);
         OwnerUnitPermit.bindLease("player-region:" + worldId);
         OwnerBodyMarker.enter();
+        wt.chunkDemandActive = true;
         OwnerWorkerSideEffects priorEffects = OwnerWorkerSideEffects.bind(player, null);
         OwnerWorkerSideEffects finished = null;
         try {
@@ -1195,13 +1214,13 @@ public final class PlayerRegionParallelRuntime {
         } catch (Throwable thrown) {
             failures[index] = thrown;
         } finally {
+            io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
             finished = OwnerWorkerSideEffects.unbind(priorEffects);
+            wt.chunkDemandActive = priorChunkDemand;
+            wt.clearChunkCache();
             OwnerBodyMarker.exit();
             OwnerUnitPermit.exit();
             exitWorkerFlag(priorWorkerFlag);
-            if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
-                wt.clearChunkCache();
-            }
         }
         return finished;
     }
@@ -1217,11 +1236,14 @@ public final class PlayerRegionParallelRuntime {
             }
             return null;
         }
+        WorkerPool.PrtsWorkerThread wt = (WorkerPool.PrtsWorkerThread) Thread.currentThread();
+        boolean priorChunkDemand = wt.chunkDemandActive;
         String worldId = player.serverLevel().dimension().location().toString();
         boolean priorWorkerFlag = enterWorkerFlag();
         OwnerUnitPermit.enter(worldId);
         OwnerUnitPermit.bindLease("player-region:" + worldId);
         OwnerBodyMarker.enter();
+        wt.chunkDemandActive = true;
         OwnerWorkerSideEffects priorEffects = OwnerWorkerSideEffects.bind(player, null);
         OwnerWorkerSideEffects finished = null;
         try {
@@ -1229,13 +1251,13 @@ public final class PlayerRegionParallelRuntime {
         } catch (Throwable thrown) {
             failures[index] = thrown;
         } finally {
+            io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
             finished = OwnerWorkerSideEffects.unbind(priorEffects);
+            wt.chunkDemandActive = priorChunkDemand;
+            wt.clearChunkCache();
             OwnerBodyMarker.exit();
             OwnerUnitPermit.exit();
             exitWorkerFlag(priorWorkerFlag);
-            if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread wt) {
-                wt.clearChunkCache();
-            }
         }
         return finished;
     }

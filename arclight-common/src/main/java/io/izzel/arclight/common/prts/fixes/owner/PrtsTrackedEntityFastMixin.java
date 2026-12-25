@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.network.ServerPlayerConnection;
 import net.minecraft.world.entity.Entity;
@@ -9,11 +10,14 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Set;
 
-/** Exposes TrackedEntity internals and removes indirect-passenger Stream allocation in
- * {@link ChunkMap.TrackedEntity#getEffectiveRange()} without per-call CallbackInfo overhead. */
+/** Exposes TrackedEntity internals, captures worker-phase delta packets for main-thread single-writer
+ * dispatch, and removes indirect-passenger Stream allocation in getEffectiveRange(). */
 @Mixin(ChunkMap.TrackedEntity.class)
 public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.TrackedEntityBridge {
 
@@ -53,6 +57,11 @@ public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.T
         return this.seenBy;
     }
 
+    @Override
+    public int prts$effectiveRange() {
+        return this.getEffectiveRange();
+    }
+
     @Shadow
     @Final
     public Set<ServerPlayerConnection> seenBy;
@@ -63,6 +72,13 @@ public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.T
     @Shadow
     private int scaledRange(int range) {
         throw new AssertionError();
+    }
+
+    @Inject(method = "broadcast(Lnet/minecraft/network/protocol/Packet;)V", at = @At("HEAD"), cancellable = true)
+    private void prts$captureWorkerBroadcastPacket(Packet<?> packet, CallbackInfo ci) {
+        if (SpatialTrackerGrid.tryCaptureParallelPacket(this.seenBy, packet)) {
+            ci.cancel();
+        }
     }
 
     /** @author PRTS @reason Bypass getIndirectPassengers stream allocation when not a vehicle without CallbackInfoReturnable. */

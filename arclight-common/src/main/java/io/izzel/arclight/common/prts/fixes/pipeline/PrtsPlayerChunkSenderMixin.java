@@ -209,6 +209,43 @@ public abstract class PrtsPlayerChunkSenderMixin {
     }
 
     @Unique
+    private static final ClassValue<Boolean> PRTS_VANILLA_BE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return type.getName().startsWith("net.minecraft.");
+        }
+    };
+
+    @Unique
+    private static boolean prts$hasOnlyVanillaBlockEntities(LevelChunk chunk) {
+        var blockEntities = chunk.getBlockEntities();
+        if (blockEntities.isEmpty()) {
+            return true;
+        }
+        for (var be : blockEntities.values()) {
+            if (be != null && !PRTS_VANILLA_BE.get(be.getClass())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Unique
+    private static long prts$chunkBlockRev(LevelChunk chunk, net.minecraft.server.level.ChunkHolder holder) {
+        long dirty = (Object) chunk instanceof io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime.DirtyRevision dr
+            ? dr.prts$dirtyRevision() : 0L;
+        long holderRev = (Object) holder instanceof io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.DirtyBroadcastBridge db
+            ? db.prts$blockRevision() : 0L;
+        return dirty ^ (holderRev * 31L);
+    }
+
+    @Unique
+    private static long prts$chunkLightRev(net.minecraft.server.level.ChunkHolder holder) {
+        return (Object) holder instanceof io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.DirtyBroadcastBridge db
+            ? db.prts$lightRevision() : 0L;
+    }
+
+    @Unique
     private static final ThreadLocal<Map<Long, ClientboundLevelChunkWithLightPacket>> PRTS_PREBUILT =
         new ThreadLocal<>();
 
@@ -226,6 +263,7 @@ public abstract class PrtsPlayerChunkSenderMixin {
             return chunks;
         }
         String worldId = chunkMap.level.dimension().location().toString();
+        long gameTime = chunkMap.level.getGameTime();
         LightParallelRuntime lightRuntime = LightParallelRuntime.instance();
         LevelLightEngine lightEngine = chunkMap.level.getLightEngine();
         List<LevelChunk> readyChunks = null;
@@ -257,73 +295,84 @@ public abstract class PrtsPlayerChunkSenderMixin {
         if (readyChunks != null) {
             chunks = readyChunks;
         }
-        if (chunks.size() < 2) {
+        if (chunks.isEmpty()) {
             return chunks;
         }
-        long startedNs = System.nanoTime();
         int count = chunks.size();
         ClientboundLevelChunkWithLightPacket[] built = new ClientboundLevelChunkWithLightPacket[count];
-        io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
-            io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().ensurePool();
-        if (pool != null && pool.accepting() && pool.count() >= 2) {
-            // Serialize chunk packets on the synchronous WorkerPool so the server thread never
-            // waits behind long-running background worldgen tasks in ChunkColdExecutor.
-            final List<LevelChunk> batch = chunks;
-            pool.parallelFor(count, 1, (from, to) -> {
-                for (int i = from; i < to; i++) {
-                    try {
-                        built[i] = new ClientboundLevelChunkWithLightPacket(batch.get(i), lightEngine, null, null);
-                    } catch (Throwable ignored) {
-                        // Fall back to direct main-thread construction in sendChunk if worker construction fails.
-                    }
-                }
-            });
-        } else {
-            java.util.concurrent.ExecutorService ioPool = net.minecraft.Util.ioPool();
-            if (ioPool == null || ioPool.isShutdown() || ioPool.isTerminated()) {
-                return chunks;
-            }
-            CountDownLatch latch = new CountDownLatch(count - 1);
-            for (int i = 1; i < count; i++) {
-                final int index = i;
-                final LevelChunk chunk = chunks.get(index);
-                try {
-                    ioPool.execute(() -> {
-                        try {
-                            built[index] = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
-                        } catch (Throwable ignored) {
-                            // Fall back to direct main-thread construction in sendChunk if worker construction fails.
-                        } finally {
-                            latch.countDown();
-                        }
-                    });
-                } catch (Throwable rejected) {
-                    built[index] = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
-                    latch.countDown();
-                }
-            }
-            built[0] = new ClientboundLevelChunkWithLightPacket(chunks.get(0), lightEngine, null, null);
-            boolean interrupted = false;
-            while (true) {
-                try {
-                    latch.await();
-                    break;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        Map<Long, ClientboundLevelChunkWithLightPacket> map = new HashMap<>(count * 2);
+        long[] blockRevs = new long[count];
+        long[] lightRevs = new long[count];
+        int[] offloadIdx = new int[count];
+        int offloadCount = 0;
+        PrtsChunkMapAccessor mapAccessor = (Object) chunkMap instanceof PrtsChunkMapAccessor a ? a : null;
         for (int i = 0; i < count; i++) {
-            if (built[i] != null) {
-                map.put(chunks.get(i).getPos().toLong(), built[i]);
+            LevelChunk lc = chunks.get(i);
+            long key = lc.getPos().toLong();
+            net.minecraft.server.level.ChunkHolder holder = mapAccessor == null ? null : mapAccessor.prts$visibleChunk(key);
+            long bRev = prts$chunkBlockRev(lc, holder);
+            long lRev = prts$chunkLightRev(holder);
+            blockRevs[i] = bRev;
+            lightRevs[i] = lRev;
+            ClientboundLevelChunkWithLightPacket cached =
+                io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkPacketShareCache
+                    .get(worldId, key, gameTime, bRev, lRev);
+            if (cached != null) {
+                built[i] = cached;
+            } else if (prts$hasOnlyVanillaBlockEntities(lc)) {
+                offloadIdx[offloadCount++] = i;
             }
         }
-        PRTS_PREBUILT.set(map);
-        ChunkParallelRuntime.instance().recordPacketBatchOffload(System.nanoTime() - startedNs);
+        boolean nestedWorker = io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isWorkerActive()
+            || Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread;
+        long startedNs = System.nanoTime();
+        if (!nestedWorker && offloadCount >= 2) {
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.ClonedLightSnapshot[] lightSnaps =
+                new io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.ClonedLightSnapshot[offloadCount];
+            for (int k = 0; k < offloadCount; k++) {
+                LevelChunk lc = chunks.get(offloadIdx[k]);
+                lightSnaps[k] = io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.ClonedLightSnapshot
+                    .capture(lc.getPos(), lc, lightEngine, null, null);
+            }
+            io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
+                io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().ensurePool();
+            if (pool != null && pool.accepting() && pool.count() >= 2) {
+                final List<LevelChunk> batch = chunks;
+                pool.parallelFor(offloadCount, 1, (from, to) -> {
+                    for (int k = from; k < to; k++) {
+                        int idx = offloadIdx[k];
+                        try {
+                            built[idx] = new ClientboundLevelChunkWithLightPacket(
+                                batch.get(idx), lightSnaps[k].asDetachedEngine(), null, null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+        }
+        Map<Long, ClientboundLevelChunkWithLightPacket> map = null;
+        for (int i = 0; i < count; i++) {
+            LevelChunk lc = chunks.get(i);
+            long key = lc.getPos().toLong();
+            ClientboundLevelChunkWithLightPacket pkt = built[i];
+            if (pkt == null && !nestedWorker) {
+                pkt = new ClientboundLevelChunkWithLightPacket(lc, lightEngine, null, null);
+                built[i] = pkt;
+            }
+            if (pkt != null) {
+                io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkPacketShareCache
+                    .put(worldId, key, gameTime, blockRevs[i], lightRevs[i], pkt);
+                if (map == null) {
+                    map = new HashMap<>(count * 2);
+                }
+                map.put(key, pkt);
+            }
+        }
+        if (map != null) {
+            PRTS_PREBUILT.set(map);
+        }
+        if (!nestedWorker && offloadCount >= 2) {
+            ChunkParallelRuntime.instance().recordPacketBatchOffload(System.nanoTime() - startedNs);
+        }
         return chunks;
     }
 

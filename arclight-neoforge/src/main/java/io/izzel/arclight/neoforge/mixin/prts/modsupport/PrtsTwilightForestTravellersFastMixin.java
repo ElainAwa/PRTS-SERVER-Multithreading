@@ -21,6 +21,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /** Fast-paths Twilight Forest TravellersGearEvents.updateOtherModifiers for unarmored non-player
@@ -53,6 +56,18 @@ public abstract class PrtsTwilightForestTravellersFastMixin {
 
     @Unique
     private static volatile Object prts$wingsIdleState;
+
+    @Unique
+    private static final int PRTS$MAX_TRACKED_BOOTED_IDS = 4096;
+
+    @Unique
+    private static final AtomicBoolean prts$anyNonPlayerWoreBoots = new AtomicBoolean();
+
+    @Unique
+    private static final AtomicBoolean prts$bootedTrackerOverflow = new AtomicBoolean();
+
+    @Unique
+    private static final Set<Integer> prts$bootedNonPlayerIds = ConcurrentHashMap.newKeySet();
 
     @Unique
     private static boolean prts$ensureResolved(ClassLoader loader) {
@@ -111,8 +126,24 @@ public abstract class PrtsTwilightForestTravellersFastMixin {
         if (living instanceof Player) {
             return;
         }
-        if (!living.getItemBySlot(EquipmentSlot.FEET).isEmpty()
-            || !living.getItemBySlot(EquipmentSlot.LEGS).isEmpty()
+        if (!living.isAlive() || living.isRemoved()) {
+            prts$bootedNonPlayerIds.remove(living.getId());
+            ci.cancel();
+            return;
+        }
+        if (!living.getItemBySlot(EquipmentSlot.FEET).isEmpty()) {
+            prts$anyNonPlayerWoreBoots.set(true);
+            if (!prts$bootedTrackerOverflow.get()) {
+                if (prts$bootedNonPlayerIds.size() < PRTS$MAX_TRACKED_BOOTED_IDS) {
+                    prts$bootedNonPlayerIds.add(living.getId());
+                } else {
+                    prts$bootedTrackerOverflow.set(true);
+                    prts$bootedNonPlayerIds.clear();
+                }
+            }
+            return;
+        }
+        if (!living.getItemBySlot(EquipmentSlot.LEGS).isEmpty()
             || !living.getItemBySlot(EquipmentSlot.CHEST).isEmpty()
             || !living.getItemBySlot(EquipmentSlot.HEAD).isEmpty()) {
             return;
@@ -138,10 +169,18 @@ public abstract class PrtsTwilightForestTravellersFastMixin {
                 }
             }
         }
+        // STRAIGHT_AHEAD is applied via addOrUpdateTransientModifier (non-persistent), so a
+        // non-player living entity that never wore boots in this session cannot hold it.
+        if (!prts$anyNonPlayerWoreBoots.get()
+                || (!prts$bootedTrackerOverflow.get() && !prts$bootedNonPlayerIds.contains(living.getId()))) {
+            ci.cancel();
+            return;
+        }
         AttributeInstance speed = living.getAttribute(Attributes.MOVEMENT_SPEED);
         if (speed != null && speed.hasModifier(prts$straightAheadId)) {
             return;
         }
+        prts$bootedNonPlayerIds.remove(living.getId());
         ci.cancel();
     }
 }

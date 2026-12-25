@@ -9,6 +9,8 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
+import org.bukkit.event.entity.EntityPotionEffectEvent;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -48,12 +50,18 @@ public abstract class PrtsOwnerLivingCombatMixin {
             return;
         }
         boolean entityWorker = OwnerWorkerSideEffects.active();
-        if (!entityWorker && !ModWaveScope.active() && !OwnerUnitPermit.hasHostPumpedWorkerLease()) {
+        ModWaveScope modScope = ModWaveScope.current();
+        if (!entityWorker && modScope == null && !OwnerUnitPermit.hasHostPumpedWorkerLease()) {
             return;
         }
-        // Always route off-thread potion effect additions to the host thread because CraftBukkit's
-        // AsyncCatcher and EntityPotionEffectEvent require the primary server thread even on self.
         LivingEntity self = (LivingEntity) (Object) this;
+        if (!(self instanceof Player)
+                && EntityPotionEffectEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            if ((entityWorker && OwnerWorkerSideEffects.inSameComponent(self))
+                    || (modScope != null && modScope.ownsEntityWrite(self))) {
+                return;
+            }
+        }
         boolean result = Boolean.TRUE.equals(entityWorker
             ? OwnerWorkerSideEffects.runOnHost(() -> self.addEffect(effect, source))
             : OwnerHostEventDispatch.callOnHost(() -> self.addEffect(effect, source)));

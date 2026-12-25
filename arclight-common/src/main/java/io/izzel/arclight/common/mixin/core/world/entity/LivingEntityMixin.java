@@ -255,9 +255,11 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
 
     @Decorate(method = "tickEffects", inject = true, at = @At(value = "INVOKE", target = "Ljava/util/Iterator;remove()V"))
     private void arclight$effectExpire(@Local(ordinal = -1) MobEffectInstance mobeffect) throws Throwable {
-        EntityPotionEffectEvent event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, mobeffect, null, EntityPotionEffectEvent.Cause.EXPIRATION);
-        if (event.isCancelled()) {
-            throw DecorationOps.jumpToLoopStart();
+        if (io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityPotionEffectListeners()) {
+            EntityPotionEffectEvent event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, mobeffect, null, EntityPotionEffectEvent.Cause.EXPIRATION);
+            if (event.isCancelled()) {
+                throw DecorationOps.jumpToLoopStart();
+            }
         }
     }
 
@@ -320,10 +322,12 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Decorate(method = "addEffect(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z", inject = true,
         at = @At(value = "INVOKE", target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"))
     private void arclight$effectAdd(MobEffectInstance mobEffectInstance, Entity entity, @Local(allocate = "cause") EntityPotionEffectEvent.Cause cause) throws Throwable {
-        var event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, null, mobEffectInstance, cause, false);
-        if (event.isCancelled()) {
-            DecorationOps.cancel().invoke(false);
-            return;
+        if (EntityPotionEffectEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            var event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, null, mobEffectInstance, cause, false);
+            if (event.isCancelled()) {
+                DecorationOps.cancel().invoke(false);
+                return;
+            }
         }
         DecorationOps.blackhole().invoke();
     }
@@ -332,16 +336,22 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
         at = @At(value = "INVOKE", target = "Lnet/minecraft/world/effect/MobEffectInstance;update(Lnet/minecraft/world/effect/MobEffectInstance;)Z"))
     private boolean arclight$effectReplace(MobEffectInstance oldEffect, MobEffectInstance newEffect,
                                            MobEffectInstance mobEffectInstance, Entity entity, @Local(allocate = "cause") EntityPotionEffectEvent.Cause cause) throws Throwable {
-        var override = new MobEffectInstance(oldEffect).update(newEffect);
-        var event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, oldEffect, newEffect, cause, override);
-        if (event.isCancelled()) {
-            return (boolean) DecorationOps.cancel().invoke(false);
+        boolean hasListeners = io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityPotionEffectListeners();
+        boolean doUpdate = true;
+        if (hasListeners) {
+            var override = new MobEffectInstance(oldEffect).update(newEffect);
+            var event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, oldEffect, newEffect, cause, override);
+            if (event.isCancelled()) {
+                return (boolean) DecorationOps.cancel().invoke(false);
+            }
+            doUpdate = event.isOverride();
         }
-        if (event.isOverride()) {
+        if (doUpdate) {
             var b = (boolean) DecorationOps.callsite().invoke(oldEffect, newEffect);
             DecorationOps.blackhole().invoke(b);
+            return hasListeners ? true : b;
         }
-        return event.isOverride();
+        return false;
     }
 
     public boolean removeEffect(Holder<MobEffect> effect, EntityPotionEffectEvent.Cause cause) {
@@ -374,9 +384,11 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
             return;
         }
 
-        EntityPotionEffectEvent event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, effectInstance, null, cause);
-        if (event.isCancelled()) {
-            cir.setReturnValue(null);
+        if (io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityPotionEffectListeners()) {
+            EntityPotionEffectEvent event = CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, effectInstance, null, cause);
+            if (event.isCancelled()) {
+                cir.setReturnValue(null);
+            }
         }
     }
 
@@ -401,7 +413,9 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Decorate(method = "triggerOnDeathMobEffects", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/effect/MobEffectInstance;onMobRemoved(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/entity/Entity$RemovalReason;)V"))
     private void arclight$fireRemoveEvents(MobEffectInstance instance, LivingEntity arg, Entity.RemovalReason arg2) throws Throwable {
         DecorationOps.callsite().invoke(instance, arg, arg2);
-        CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, instance, null, EntityPotionEffectEvent.Cause.DEATH);
+        if (io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityPotionEffectListeners()) {
+            CraftEventFactory.callEntityPotionEffectChangeEvent((LivingEntity) (Object) this, instance, null, EntityPotionEffectEvent.Cause.DEATH);
+        }
         // We don't care about your result because the entity is removed dead!
     }
 
@@ -699,12 +713,14 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     public void arclight$healEvent(LivingEntity livingEntity, float health) {
         EntityRegainHealthEvent.RegainReason regainReason = arclight$regainReason == null ? EntityRegainHealthEvent.RegainReason.CUSTOM : arclight$regainReason;
         arclight$regainReason = null;
+        if (!this.valid || !io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasEntityRegainHealthListeners()) {
+            this.setHealth(health);
+            return;
+        }
         float f = this.getHealth();
         float amount = health - f;
         EntityRegainHealthEvent event = new EntityRegainHealthEvent(this.getBukkitEntity(), amount, regainReason);
-        if (this.valid) {
-            Bukkit.getPluginManager().callEvent(event);
-        }
+        Bukkit.getPluginManager().callEvent(event);
 
         if (!event.isCancelled()) {
             this.setHealth(this.getHealth() + (float) event.getAmount());

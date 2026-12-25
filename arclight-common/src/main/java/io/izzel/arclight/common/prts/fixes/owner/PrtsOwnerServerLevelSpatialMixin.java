@@ -2,7 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
-import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialNavigationIndex;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -13,6 +13,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -21,15 +22,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import javax.annotation.Nullable;
 import java.util.Iterator;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Consolidates parallel-safe ServerLevel spatial read and navigating-mob registry hooks:
- * non-blocking collision chunk lookups, concurrent navigatingMobs backing set, and
- * 128-block bounded SpatialTrackerGrid scans on block updates.
- */
+/** Consolidates parallel-safe ServerLevel spatial reads, concurrent navigatingMobs backing set,
+ * and O(local) chunk-bucketed SpatialNavigationIndex queries during ServerLevel.sendBlockUpdated. */
 @Mixin(ServerLevel.class)
-public abstract class PrtsOwnerServerLevelSpatialMixin {
+public abstract class PrtsOwnerServerLevelSpatialMixin implements SpatialNavigationIndex.Bridge {
 
     @Shadow
     @Final
@@ -40,9 +37,17 @@ public abstract class PrtsOwnerServerLevelSpatialMixin {
     @Mutable
     Set<Mob> navigatingMobs;
 
+    @Unique
+    private final SpatialNavigationIndex prts$navigationIndex = new SpatialNavigationIndex();
+
+    @Override
+    public SpatialNavigationIndex prts$navigationIndex() {
+        return this.prts$navigationIndex;
+    }
+
     @Inject(method = "<init>", at = @At("RETURN"))
     private void prts$concurrentNavigatingMobs(CallbackInfo ci) {
-        Set<Mob> concurrent = ConcurrentHashMap.newKeySet();
+        Set<Mob> concurrent = new SpatialNavigationIndex.ConcurrentNavigatingMobSet(this.prts$navigationIndex);
         if (this.navigatingMobs != null && !this.navigatingMobs.isEmpty()) {
             concurrent.addAll(this.navigatingMobs);
         }
@@ -61,10 +66,9 @@ public abstract class PrtsOwnerServerLevelSpatialMixin {
         target = "Ljava/util/Set;iterator()Ljava/util/Iterator;"))
     private Iterator<Mob> prts$nearNavigatingMobsOnBlockUpdate(
             Set<Mob> allNavigating, BlockPos pos, BlockState oldState, BlockState newState, int flags) {
-        if (!KernelSettings.entityOrChunkParallelFast() || allNavigating.size() <= 128
-            || !((Object) this.chunkSource.chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge)) {
+        if (!KernelSettings.entityOrChunkParallelFast()) {
             return allNavigating.iterator();
         }
-        return bridge.prts$trackerGrid().collectNearMobsAt(pos.getX(), pos.getZ(), 128).iterator();
+        return this.prts$navigationIndex.candidatesFor(pos).iterator();
     }
 }

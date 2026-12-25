@@ -219,7 +219,7 @@ public abstract class LevelMixin implements WorldBridge, LevelAccessor, LevelWri
                 int i = j & -34;
                 oldBlock.updateIndirectNeighbourShapes(this, pos, i, k - 1);
                 try {
-                    if (this.world != null) {
+                    if (this.world != null && io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasBlockPhysicsListeners()) {
                         BlockPhysicsEvent event = new BlockPhysicsEvent(CraftBlock.at(this, pos), CraftBlockData.fromData(newBlock));
                         Bukkit.getPluginManager().callEvent(event);
                         if (event.isCancelled()) {

@@ -24,6 +24,11 @@ import java.util.Map;
 @Mixin(targets = "com.pedrorok.hypertube.events.ModServerEvents", remap = false)
 public abstract class PrtsHypertubeFastMixin {
 
+    @org.spongepowered.asm.mixin.Shadow(remap = false)
+    public static void onEntityTick(EntityTickEvent.Pre event) {
+        throw new AssertionError();
+    }
+
     @Unique
     private static volatile Map<?, ?> prts$travelDataMap;
 
@@ -68,7 +73,20 @@ public abstract class PrtsHypertubeFastMixin {
         if (map == null) {
             return;
         }
-        if (!map.isEmpty() && map.containsKey(living.getUUID())) {
+        boolean inTravelMap;
+        synchronized (map) {
+            inTravelMap = !map.isEmpty() && map.containsKey(living.getUUID());
+        }
+        if (inTravelMap) {
+            if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.active()) {
+                // Escalate active tube travellers safely to host so non-concurrent travelDataMap
+                // mutations never race with worker reads.
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch.callOnHost(() -> {
+                    onEntityTick(event);
+                    return null;
+                });
+                ci.cancel();
+            }
             return;
         }
         CompoundTag raw = ((PrtsEntityPersistentDataAccessor) living).prts$getRawPersistentData();

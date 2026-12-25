@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
+import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.support.PrtsWaitSites;
 import net.minecraft.server.level.ServerChunkCache;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
@@ -10,17 +13,77 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
-/** Dormant host-served bridge for chunk reads an owner worker cannot serve itself: the worker queues
- * the request and parks on the future while the thread currently owning the target ServerChunkCache
- * runs the read. No read is cancelled or reordered, and a read the owner cannot serve fails the
- * future with the original throwable. */
+/** Host-served and async-preheat bridge for off-thread chunk reads. Structure metadata misses
+ * consult a concurrent read-only cache first and trigger urgent async preheat with a stackless
+ * pending signal instead of dragging the server thread into synchronous cold generation. */
 public final class OwnerReadDemand {
+
+    /** Stackless control-flow signal raised when an off-thread structure query triggers urgent
+     * background preheat instead of blocking the frame on synchronous cold chunk generation. */
+    public static final class ColdChunkPendingSignal extends RuntimeException {
+        public static final ColdChunkPendingSignal INSTANCE = new ColdChunkPendingSignal();
+
+        private ColdChunkPendingSignal() {
+            super("cold chunk structure preheat pending", null, false, false);
+        }
+
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+
+    /** Recursively unwraps a {@link ColdChunkPendingSignal} from {@link net.minecraft.ReportedException},
+     * cause chains, and suppressed exceptions with a bounded depth limit. */
+    public static ColdChunkPendingSignal unwrapColdChunkPending(Throwable thrown) {
+        return unwrapColdChunkPending(thrown, 0);
+    }
+
+    private static ColdChunkPendingSignal unwrapColdChunkPending(Throwable thrown, int depth) {
+        if (thrown == null || depth > 8) {
+            return null;
+        }
+        if (thrown instanceof ColdChunkPendingSignal cold) {
+            return cold;
+        }
+        if (thrown instanceof net.minecraft.ReportedException re && re.getReport() != null) {
+            Throwable reported = re.getReport().getException();
+            if (reported != null && reported != thrown) {
+                ColdChunkPendingSignal found = unwrapColdChunkPending(reported, depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        Throwable cause = thrown.getCause();
+        if (cause != null && cause != thrown) {
+            ColdChunkPendingSignal found = unwrapColdChunkPending(cause, depth + 1);
+            if (found != null) {
+                return found;
+            }
+        }
+        Throwable[] suppressed = thrown.getSuppressed();
+        if (suppressed != null) {
+            for (int i = 0; i < suppressed.length; i++) {
+                Throwable s = suppressed[i];
+                if (s != null && s != thrown) {
+                    ColdChunkPendingSignal found = unwrapColdChunkPending(s, depth + 1);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+        }
+        return null;
+    }
 
     /** One demand with the identity a later continuation checks; no generation rejection here yet. */
     record Request(String worldId, long holderGeneration, String consumerSegment, long logicalTick,
@@ -39,6 +102,19 @@ public final class OwnerReadDemand {
     private static final AtomicInteger ACTIVE_WAVE_DEFERRALS = new AtomicInteger();
     private static final ConcurrentLinkedQueue<Runnable> DEFERRED_LIFECYCLE_EVENTS =
         new ConcurrentLinkedQueue<>();
+    private static final int STRUCTURE_CACHE_LIMIT = 16_384;
+    private static final ConcurrentHashMap<ServerChunkCache, ConcurrentLongObjectMap<ChunkAccess>> STRUCTURE_CACHE =
+        new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ServerChunkCache, Set<Long>> IN_FLIGHT_PREHEAT =
+        new ConcurrentHashMap<>();
+    private static final AtomicLong ASYNC_STRUCTURE_HITS = new AtomicLong();
+    private static final AtomicLong ASYNC_STRUCTURE_PREHEATS = new AtomicLong();
+    private static final AtomicLong ASYNC_STRUCTURE_SIGNALS = new AtomicLong();
+    private static volatile boolean ASYNC_COLD_DEMAND_V2 =
+        !Boolean.getBoolean("arclight.prts.legacyBlockingColdDemand");
+    private static final AtomicInteger PREHEAT_IN_FLIGHT = new AtomicInteger();
+    private static volatile java.util.function.BiConsumer<String, Long> URGENT_CHUNK_MARK;
+    private static volatile java.util.function.BiConsumer<String, Long> URGENT_CHUNK_UNMARK;
     private static volatile boolean MULTI_WORLD_BARRIER_ACTIVE;
     private static volatile boolean COOPERATIVE_WAIT_INSTALLED;
 
@@ -93,10 +169,159 @@ public final class OwnerReadDemand {
             && NON_PRIMARY_CACHE_OWNERS.containsKey(thread);
     }
 
-    /** Removes per-cache request queue state when a dimension unloads. */
+    /** Removes per-cache request queue, structure cache, and preheat tracking on dimension unload. */
     public static void evictCache(ServerChunkCache cache) {
         if (cache != null) {
             BY_CACHE.remove(cache);
+            STRUCTURE_CACHE.remove(cache);
+            IN_FLIGHT_PREHEAT.remove(cache);
+        }
+    }
+
+    /** Records a chunk that has reached at least STRUCTURE_STARTS into the concurrent read cache. */
+    public static void cacheStructureChunk(ServerChunkCache cache, int x, int z, ChunkAccess chunk) {
+        if (cache == null || chunk == null) {
+            return;
+        }
+        ConcurrentLongObjectMap<ChunkAccess> map =
+            STRUCTURE_CACHE.computeIfAbsent(cache, ignored -> new ConcurrentLongObjectMap<>());
+        if (map.size() >= STRUCTURE_CACHE_LIMIT) {
+            STRUCTURE_CACHE.replace(cache, map, new ConcurrentLongObjectMap<>());
+            map = STRUCTURE_CACHE.computeIfAbsent(cache, ignored -> new ConcurrentLongObjectMap<>());
+        }
+        map.put(ChunkPos.asLong(x, z), chunk);
+    }
+
+    /** Looks up a cached structure-stage chunk lock-free without touching the main thread. */
+    public static ChunkAccess lookupStructureChunk(ServerChunkCache cache, int x, int z, ChunkStatus status) {
+        if (cache == null || status == null) {
+            return null;
+        }
+        ConcurrentLongObjectMap<ChunkAccess> map = STRUCTURE_CACHE.get(cache);
+        if (map == null) {
+            return null;
+        }
+        ChunkAccess cached = map.get(ChunkPos.asLong(x, z));
+        if (cached != null && cached.getPersistedStatus().isOrAfter(status)) {
+            ASYNC_STRUCTURE_HITS.incrementAndGet();
+            return cached;
+        }
+        return null;
+    }
+
+    /** Looks up a cached structure-stage chunk lock-free; on a miss under async cold demand,
+     * triggers deduplicated urgent background preheat and returns null without interrupting the tick. */
+    public static ChunkAccess lookupOrPreheatStructureChunk(ServerChunkCache cache, int x, int z,
+                                                            ChunkStatus status) {
+        if (cache == null || status == null) {
+            return null;
+        }
+        ChunkAccess cached = lookupStructureChunk(cache, x, z, status);
+        if (cached != null) {
+            return cached;
+        }
+        if (ASYNC_COLD_DEMAND_V2 && isStructureMetadataStatus(status)) {
+            triggerUrgentStructurePreheat(cache, x, z, status);
+        }
+        return null;
+    }
+
+    public static void setAsyncColdDemandEnabled(boolean enabled) {
+        ASYNC_COLD_DEMAND_V2 = enabled;
+    }
+
+    public static boolean isAsyncColdDemandEnabled() {
+        return ASYNC_COLD_DEMAND_V2;
+    }
+
+    public static long asyncStructureHits() {
+        return ASYNC_STRUCTURE_HITS.get();
+    }
+
+    public static long asyncStructurePreheats() {
+        return ASYNC_STRUCTURE_PREHEATS.get();
+    }
+
+    public static long asyncStructureSignals() {
+        return ASYNC_STRUCTURE_SIGNALS.get();
+    }
+
+    private static boolean isStructureMetadataStatus(ChunkStatus status) {
+        return status == ChunkStatus.STRUCTURE_STARTS || status == ChunkStatus.STRUCTURE_REFERENCES;
+    }
+
+    /** Registers optional chunk-pipeline urgent promotion callbacks without cross-domain cyclic imports. */
+    public static void installUrgentPreheatHooks(java.util.function.BiConsumer<String, Long> markUrgent,
+                                                 java.util.function.BiConsumer<String, Long> unmarkUrgent) {
+        URGENT_CHUNK_MARK = markUrgent;
+        URGENT_CHUNK_UNMARK = unmarkUrgent;
+    }
+
+    private static boolean submitBoundedUrgentPreheat(Runnable task) {
+        var pool = SharedRuntime.shared().pool();
+        if (pool == null || !pool.accepting()) {
+            return false;
+        }
+        int workers = Math.max(1, pool.count());
+        int cap = (workers <= 2 ? 1 : Math.max(1, (workers * 3) / 5)) + 2;
+        while (true) {
+            int cur = PREHEAT_IN_FLIGHT.get();
+            if (cur >= cap) {
+                return false;
+            }
+            if (PREHEAT_IN_FLIGHT.compareAndSet(cur, cur + 1)) {
+                boolean ok = pool.submitFast(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        PREHEAT_IN_FLIGHT.decrementAndGet();
+                    }
+                });
+                if (!ok) {
+                    PREHEAT_IN_FLIGHT.decrementAndGet();
+                }
+                return ok;
+            }
+        }
+    }
+
+    private static void notifyUrgentMark(String worldId, long key, boolean mark) {
+        var hook = mark ? URGENT_CHUNK_MARK : URGENT_CHUNK_UNMARK;
+        if (hook != null) {
+            hook.accept(worldId, key);
+        }
+    }
+
+    private static void triggerUrgentStructurePreheat(ServerChunkCache cache, int x, int z,
+                                                      ChunkStatus status) {
+        long key = ChunkPos.asLong(x, z);
+        Set<Long> inFlight = IN_FLIGHT_PREHEAT.computeIfAbsent(cache, ignored -> ConcurrentHashMap.newKeySet());
+        if (!inFlight.add(key)) {
+            return;
+        }
+        ASYNC_STRUCTURE_PREHEATS.incrementAndGet();
+        String worldId = cache.getLevel().dimension().location().toString();
+        notifyUrgentMark(worldId, key, true);
+        Runnable schedule = () -> {
+            try {
+                cache.getChunkFuture(x, z, status, true).whenComplete((result, err) -> {
+                    inFlight.remove(key);
+                    notifyUrgentMark(worldId, key, false);
+                    if (err == null && result != null && result.isSuccess()) {
+                        ChunkAccess loaded = result.orElse(null);
+                        if (loaded != null) {
+                            cacheStructureChunk(cache, x, z, loaded);
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {
+                inFlight.remove(key);
+                notifyUrgentMark(worldId, key, false);
+            }
+        };
+        if (!submitBoundedUrgentPreheat(schedule)) {
+            inFlight.remove(key);
+            notifyUrgentMark(worldId, key, false);
         }
     }
 
@@ -189,6 +414,22 @@ public final class OwnerReadDemand {
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.fence(
             io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.Refusal
                 .CHUNK_DEMAND);
+        if (!blocking && cache != null) {
+            return null;
+        }
+        if (ASYNC_COLD_DEMAND_V2 && cache != null && isStructureMetadataStatus(status)) {
+            ChunkAccess cached = lookupStructureChunk(cache, x, z, status);
+            if (cached != null) {
+                return cached;
+            }
+            if (!isPrimaryHostThread()
+                && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isWorkerActive()
+                && (OwnerBodyMarker.active() || OwnerWorkerSideEffects.active() || ModWaveScope.active())) {
+                triggerUrgentStructurePreheat(cache, x, z, status);
+                ASYNC_STRUCTURE_SIGNALS.incrementAndGet();
+                throw ColdChunkPendingSignal.INSTANCE;
+            }
+        }
         Request request = enqueue(cache, x, z, status, blocking, worldId, holderGeneration,
             consumerSegment, logicalTick, position);
         CompletableFuture<ChunkAccess> future = request.future();

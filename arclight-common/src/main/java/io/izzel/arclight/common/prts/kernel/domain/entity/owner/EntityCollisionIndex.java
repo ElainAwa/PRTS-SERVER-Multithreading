@@ -57,8 +57,12 @@ public final class EntityCollisionIndex {
     private EntityCollisionIndex() {
     }
 
-    /** Duck bridge on EntitySection exposing its copy-on-write hard-collidable entities and O(1) item count. */
+    /** Duck bridge on EntitySection exposing its copy-on-write entities, collidables, and O(1) item count. */
     public interface SectionBridge {
+        default EntityAccess[] prts$allEntities() {
+            return EMPTY;
+        }
+
         EntityAccess[] prts$collidableEntities();
 
         int prts$itemEntityCount();

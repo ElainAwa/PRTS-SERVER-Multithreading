@@ -320,11 +320,15 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "lootr-be", "", "noobanidus.mods.lootr.common.block.entity.",
             new String[0], "lootr:be", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create contraption entities mark disassembled=true before multi-chunk setBlock placement;
-        // keep on host thread so no worker write guard fault can abort disassembly and lose blocks.
+        // Lootr chest minecarts use the exact same guarded LootrAPI provider tick path as Lootr BEs.
+        RULES.add(new Rule(
+            "lootr-entity", "", "noobanidus.mods.lootr.common.entity.",
+            new String[0], "lootr:entity", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create contraption entities execute in L1_5_TOPOLOGY across their full bounding-box chunk
+        // footprint plus 1-chunk halo; PrtsCreateContraptionGuardMixin defers disassemble() to host.
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
-            new String[0], "create:contraption", 0, false, "", ModDomain.Tier.L0_MAIN));
+            new String[0], "create:contraption", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // MineColonies buildings keep colony-level topology; citizens shard into 2x2-chunk cells
         // when concurrent colony collection guards are enabled, with circuit-breaker fallback.
         RULES.add(new Rule(
@@ -335,7 +339,7 @@ public final class ModTopologyRuleRegistry {
             minecoloniesCitizenShardingEnabled()
                 ? new String[0] : new String[]{"getCitizenColonyHandler()", "getColonyId()"},
             minecoloniesCitizenShardingEnabled() ? "minecolonies:citizen-cell" : "minecolonies:colony",
-            minecoloniesCitizenShardingEnabled() ? 0 : 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // AE2 networked block entities share an IGrid across chunks and quantum-linked dimensions.
         RULES.add(new Rule(
             "ae2-grid-be", "appeng.blockentity.grid.AENetworkedBlockEntity", "",

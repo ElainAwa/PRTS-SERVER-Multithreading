@@ -11,6 +11,8 @@ import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModLaneCoordinator;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopology;
+import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopologyWiring;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongIterator;
@@ -33,6 +35,7 @@ import java.util.function.LongSupplier;
 public final class RegionTickDagRuntime {
 
     public static final String DAG_ENABLED_PROPERTY = "arclight.prts.regionTickDag";
+    private static final int MAX_MACRO_REGIONS = 64;
 
     private record RegisteredBeWave(Object cacheToken,
                                     ModTopologyWaveRuntime.PreparedWave boundedWave,
@@ -73,10 +76,14 @@ public final class RegionTickDagRuntime {
         private final ModWaveScope[] scopes;
         private final ModTopologyWaveRuntime.SuperIsland[] islands;
         private final WorkerPool pool;
+        private record DeferredLaneTask(int laneIdx, ModTopologyWaveRuntime.SuperIsland island,
+                                        ModWaveScope scope, Runnable releaseBody) {
+        }
+
         private final ModTopologyWaveRuntime.PreparedWave lanePrepared;
         private final ModTopologyWaveRuntime.SuperIsland[] laneIslands;
         private final ModWaveScope[] laneScopes;
-        private final ConcurrentLinkedQueue<ModTopologyWaveRuntime.SuperIsland> laneRejected;
+        private final ConcurrentLinkedQueue<DeferredLaneTask> laneRejected;
         private final ModWaveScope[][] chunkChildScopes;
         private final AtomicLong[] chunkIslandCostAccum;
         private final int[] nodeIsland;
@@ -89,6 +96,12 @@ public final class RegionTickDagRuntime {
         private final int gateParEntities;
         private final int gateHostEntities;
         private final int gateVanillaBe;
+        private final RegionTopology.MacroRegionSnapshot macroSnapshot;
+        private final int macroRegionCount;
+        private final int[] gateParByRegion;
+        private final int[] gateHostByRegion;
+        private final int[] gateVanillaByRegion;
+        private final int[] allGateIds;
         private final FlatDagScheduler.Execution execution;
         private volatile boolean tierBLaunched;
         private volatile boolean hostEntitiesReleased;
@@ -105,7 +118,10 @@ public final class RegionTickDagRuntime {
                          ModTopologyWaveRuntime.PreparedWave lanePrepared,
                          ModWaveScope[] laneScopes,
                          FlatDagScheduler.Graph graph,
-                         int gateParEntities, int gateHostEntities, int gateVanillaBe) {
+                         int gateParEntities, int gateHostEntities, int gateVanillaBe,
+                         RegionTopology.MacroRegionSnapshot macroSnapshot,
+                         int[] gateParByRegion, int[] gateHostByRegion, int[] gateVanillaByRegion,
+                         int[] allGateIds) {
             this.worldId = worldId;
             this.cacheToken = cacheToken;
             this.prepared = prepared;
@@ -146,6 +162,12 @@ public final class RegionTickDagRuntime {
             this.gateParEntities = gateParEntities;
             this.gateHostEntities = gateHostEntities;
             this.gateVanillaBe = gateVanillaBe;
+            this.macroSnapshot = macroSnapshot;
+            this.macroRegionCount = gateParByRegion != null ? gateParByRegion.length : 0;
+            this.gateParByRegion = gateParByRegion;
+            this.gateHostByRegion = gateHostByRegion;
+            this.gateVanillaByRegion = gateVanillaByRegion;
+            this.allGateIds = allGateIds;
             FlatDagScheduler.LaneGate laneGate = this.laneCount > 0 ? this::gateLaneNode : null;
             this.execution = FlatDagScheduler.launchAsync(
                 pool,
@@ -153,7 +175,7 @@ public final class RegionTickDagRuntime {
                 this::runDagNode,
                 laneGate,
                 Math.max(1, pool.count()),
-                new int[]{gateParEntities, gateHostEntities, gateVanillaBe});
+                allGateIds);
         }
 
         private boolean gateLaneNode(WorkerPool targetPool, int nodeId, Runnable body) {
@@ -167,10 +189,31 @@ public final class RegionTickDagRuntime {
             }
             boolean accepted = ModLaneCoordinator.submitExclusive(targetPool, mutexes, body, null);
             if (!accepted) {
+                // Hold DAG successors until the host runs this rejected lane island with its scope.
                 laneRejectedFlags[laneIdx] = true;
-                laneRejected.add(laneIslands[laneIdx]);
-                body.run();
+                laneRejected.add(new DeferredLaneTask(laneIdx, laneIslands[laneIdx], laneScopes[laneIdx], body));
             }
+            return true;
+        }
+
+        private boolean tryDrainOneDeferredLane(boolean executeIsland) {
+            if (laneRejected == null) {
+                return false;
+            }
+            DeferredLaneTask task = laneRejected.poll();
+            if (task == null) {
+                return false;
+            }
+            if (executeIsland) {
+                long t0 = System.nanoTime();
+                try {
+                    ModTopologyWaveRuntime.executeIslandOnCurrentThread(worldId, task.island(), task.scope());
+                    task.scope().flushOnHost();
+                } finally {
+                    lanePrepared.recordIslandCostExternal(task.laneIdx(), System.nanoTime() - t0);
+                }
+            }
+            task.releaseBody().run();
             return true;
         }
 
@@ -193,6 +236,9 @@ public final class RegionTickDagRuntime {
                     }
                 } finally {
                     long elapsed = System.nanoTime() - t0;
+                    if (shard >= 0) {
+                        prepared.recordShardCostExternal(islandIdx, shard, elapsed);
+                    }
                     AtomicLong acc = chunkIslandCostAccum != null ? chunkIslandCostAccum[islandIdx] : null;
                     if (acc != null) {
                         acc.addAndGet(elapsed);
@@ -219,6 +265,49 @@ public final class RegionTickDagRuntime {
             return laneWaveActive;
         }
 
+        /** Returns the exact {@link RegionTopology.MacroRegionSnapshot} used to build per-region gates, or null. */
+        public RegionTopology.MacroRegionSnapshot macroRegionSnapshot() {
+            return macroSnapshot;
+        }
+
+        /** Number of active per-macro-region gate slots (0 when global-only fallback is active). */
+        public int macroRegionGateCount() {
+            return macroRegionCount;
+        }
+
+        /** Releases the parallel-entity gate for a single macro-region {@code regionId} (idempotent). */
+        public void releaseMacroRegionParGate(int regionId) {
+            if (gateParByRegion == null || regionId < 0 || regionId >= macroRegionCount) {
+                return;
+            }
+            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+                return;
+            }
+            execution.releaseGate(gateParByRegion[regionId]);
+        }
+
+        /** Releases the host-serial-entity gate for a single macro-region {@code regionId} (idempotent). */
+        public void releaseMacroRegionHostGate(int regionId) {
+            if (gateHostByRegion == null || regionId < 0 || regionId >= macroRegionCount) {
+                return;
+            }
+            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+                return;
+            }
+            execution.releaseGate(gateHostByRegion[regionId]);
+        }
+
+        /** Releases the vanilla-BE gate for a single macro-region {@code regionId} (idempotent). */
+        public void releaseMacroRegionVanillaGate(int regionId) {
+            if (gateVanillaByRegion == null || regionId < 0 || regionId >= macroRegionCount) {
+                return;
+            }
+            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+                return;
+            }
+            execution.releaseGate(gateVanillaByRegion[regionId]);
+        }
+
         /** Releases Tier-B BE islands and parallel-entity-blocked lanes once parallel entities complete. */
         public void releaseTierBAfterParallelEntities() {
             if (tierBLaunched) {
@@ -229,6 +318,11 @@ public final class RegionTickDagRuntime {
                 return;
             }
             execution.releaseGate(gateParEntities);
+            if (gateParByRegion != null) {
+                for (int r = 0; r < macroRegionCount; r++) {
+                    execution.releaseGate(gateParByRegion[r]);
+                }
+            }
         }
 
         /** Releases BE shards/islands blocked only by host-serial entities once entity ticking finishes. */
@@ -242,11 +336,17 @@ public final class RegionTickDagRuntime {
             }
             execution.releaseGate(gateParEntities);
             execution.releaseGate(gateHostEntities);
+            if (gateParByRegion != null) {
+                for (int r = 0; r < macroRegionCount; r++) {
+                    execution.releaseGate(gateParByRegion[r]);
+                    execution.releaseGate(gateHostByRegion[r]);
+                }
+            }
         }
 
         /** Steals one ready BE island or chunk-DAG shard on the host thread. */
         public boolean tryStealTailOnHost() {
-            return execution.tryStealOne();
+            return execution.tryStealOne() || tryDrainOneDeferredLane(true);
         }
 
         public Object cacheToken() {
@@ -264,13 +364,13 @@ public final class RegionTickDagRuntime {
                 return;
             }
             consumed = true;
-            execution.releaseGate(gateParEntities);
-            execution.releaseGate(gateHostEntities);
-            execution.releaseGate(gateVanillaBe);
+            for (int i = 0; i < allGateIds.length; i++) {
+                execution.releaseGate(allGateIds[i]);
+            }
             if (hostOverlapWork != null) {
                 hostOverlapWork.run();
             }
-            execution.await(false, true);
+            execution.await(false, true, () -> tryDrainOneDeferredLane(true));
             if (chunkIslandCostAccum != null) {
                 for (int i = 0; i < chunkIslandCostAccum.length; i++) {
                     AtomicLong acc = chunkIslandCostAccum[i];
@@ -287,15 +387,6 @@ public final class RegionTickDagRuntime {
             }
             prepared.refreshOrderExternal(worldId, ModDomain.Kind.BLOCK_ENTITY);
             flushAllScopes();
-            if (laneRejected != null && !laneRejected.isEmpty()) {
-                ModTopologyWaveRuntime.SuperIsland rej;
-                while ((rej = laneRejected.poll()) != null) {
-                    var units = rej.units();
-                    for (int i = 0, un = units.size(); i < un; i++) {
-                        units.get(i).action().run();
-                    }
-                }
-            }
         }
 
         boolean hadAnyExecutedWork() {
@@ -320,8 +411,8 @@ public final class RegionTickDagRuntime {
                 return;
             }
             consumed = true;
-            execution.cancelUnstartedAndReleaseGates(gateParEntities, gateHostEntities, gateVanillaBe);
-            execution.await(false, false);
+            execution.cancelUnstartedAndReleaseGates(allGateIds);
+            execution.await(false, false, () -> tryDrainOneDeferredLane(false));
             laneWaveActive = false;
             flushAllScopes();
         }
@@ -416,6 +507,7 @@ public final class RegionTickDagRuntime {
             return;
         }
         REGISTERED_BE.remove(worldId);
+        RegionTopologyWiring.evictWorld(worldId);
         PreLaunchedBeDag active = ACTIVE_DAGS.remove(worldId);
         if (active != null) {
             active.drainLaunchedOnlyOnHost();
@@ -467,10 +559,21 @@ public final class RegionTickDagRuntime {
             if (shards > 0) {
                 flatBoundedCount += shards + (prepared.chunkDagHasTail(idx) ? 1 : 0);
                 long[] keys = prepared.chunkDagKeys(idx);
+                byte mask = 0;
                 for (int k = 0; k < shards; k++) {
-                    boolean sVanilla = chunkHaloOverlaps(keys[k], vanillaBe);
-                    boolean sHost = chunkHaloOverlaps(keys[k], hostSerialEntityChunks);
-                    boolean sPar = chunkHaloOverlaps(keys[k], parallelEntityChunks);
+                    int rEff = prepared.chunkDagShardRadius(idx, k) + 1;
+                    boolean sVanilla = chunkWithinRadius(keys[k], vanillaBe, rEff);
+                    boolean sHost = chunkWithinRadius(keys[k], hostSerialEntityChunks, rEff);
+                    boolean sPar = chunkWithinRadius(keys[k], parallelEntityChunks, rEff);
+                    if (sPar) {
+                        mask |= 1;
+                    }
+                    if (sHost) {
+                        mask |= 2;
+                    }
+                    if (sVanilla) {
+                        mask |= 4;
+                    }
                     if (!sVanilla && !sHost && !sPar) {
                         aCount++;
                     } else if (!sVanilla && !sHost) {
@@ -480,7 +583,6 @@ public final class RegionTickDagRuntime {
                     }
                 }
                 LongOpenHashSet chunks = islands[idx].footprintChunks();
-                byte mask = 0;
                 if (overlapsAny(chunks, parallelEntityChunks)) {
                     mask |= 1;
                 }
@@ -517,7 +619,12 @@ public final class RegionTickDagRuntime {
                 }
             }
         }
-        if (aCount == 0 && bCount == 0 && hostOnlyCount == 0) {
+        RegionTopology.MacroRegionSnapshot topoSnap = RegionTopologyWiring.snapshot(worldId);
+        int macroCount = (topoSnap != null && topoSnap.regionCount() >= 2)
+            ? Math.min(topoSnap.regionCount(), MAX_MACRO_REGIONS) : 0;
+        RegionTopology.MacroRegionSnapshot activeTopo = macroCount >= 2 ? topoSnap : null;
+
+        if (aCount == 0 && bCount == 0 && hostOnlyCount == 0 && macroCount < 2) {
             return null;
         }
 
@@ -534,10 +641,30 @@ public final class RegionTickDagRuntime {
                 gameTime, island.footprintChunks(), claimBoard);
         }
 
-        int gatePar = flatBoundedCount + ln;
-        int gateHost = flatBoundedCount + ln + 1;
-        int gateVanilla = flatBoundedCount + ln + 2;
-        int totalNodes = flatBoundedCount + ln + 3;
+        int baseGate = flatBoundedCount + ln;
+        int gatePar = baseGate;
+        int gateHost = baseGate + 1;
+        int gateVanilla = baseGate + 2;
+        int[] gateParByRegion = null;
+        int[] gateHostByRegion = null;
+        int[] gateVanillaByRegion = null;
+        int gateCount = 3;
+        if (macroCount >= 2) {
+            gateParByRegion = new int[macroCount];
+            gateHostByRegion = new int[macroCount];
+            gateVanillaByRegion = new int[macroCount];
+            for (int r = 0; r < macroCount; r++) {
+                gateParByRegion[r] = baseGate + 3 + r;
+                gateHostByRegion[r] = baseGate + 3 + macroCount + r;
+                gateVanillaByRegion[r] = baseGate + 3 + (macroCount << 1) + r;
+            }
+            gateCount = 3 + macroCount * 3;
+        }
+        int totalNodes = baseGate + gateCount;
+        int[] allGateIds = new int[gateCount];
+        for (int i = 0; i < gateCount; i++) {
+            allGateIds[i] = baseGate + i;
+        }
         IntArrayList edgeFrom = new IntArrayList(flatBoundedCount * 3 + ln * 4);
         IntArrayList edgeTo = new IntArrayList(flatBoundedCount * 3 + ln * 4);
         int[] nodeIsland = new int[flatBoundedCount];
@@ -557,17 +684,18 @@ public final class RegionTickDagRuntime {
             if (shards == 0) {
                 nodeIsland[cursor] = idx;
                 nodeShard[cursor] = -1;
+                LongOpenHashSet chunks = islands[idx].footprintChunks();
                 if ((mask & 1) != 0) {
-                    edgeFrom.add(gatePar);
-                    edgeTo.add(cursor);
+                    addSetGateEdges(chunks, parallelEntityChunks, activeTopo, macroCount,
+                        gatePar, gateParByRegion, cursor, edgeFrom, edgeTo);
                 }
                 if ((mask & 2) != 0) {
-                    edgeFrom.add(gateHost);
-                    edgeTo.add(cursor);
+                    addSetGateEdges(chunks, hostSerialEntityChunks, activeTopo, macroCount,
+                        gateHost, gateHostByRegion, cursor, edgeFrom, edgeTo);
                 }
                 if ((mask & 4) != 0) {
-                    edgeFrom.add(gateVanilla);
-                    edgeTo.add(cursor);
+                    addSetGateEdges(chunks, vanillaBe, activeTopo, macroCount,
+                        gateVanilla, gateVanillaByRegion, cursor, edgeFrom, edgeTo);
                 }
                 cursor++;
                 continue;
@@ -576,20 +704,22 @@ public final class RegionTickDagRuntime {
             long[] keys = prepared.chunkDagKeys(idx);
             ModWaveScope[] children = new ModWaveScope[shards];
             for (int k = 0; k < shards; k++) {
-                children[k] = scopes[idx].forkSubShard(keys[k]);
+                int shardRadius = prepared.chunkDagShardRadius(idx, k);
+                int rEff = shardRadius + 1;
+                children[k] = prepared.forkChunkDagSubShard(scopes[idx], idx, k);
                 nodeIsland[cursor] = idx;
                 nodeShard[cursor] = k;
-                if ((mask & 1) != 0 && chunkHaloOverlaps(keys[k], parallelEntityChunks)) {
-                    edgeFrom.add(gatePar);
-                    edgeTo.add(cursor);
+                if ((mask & 1) != 0) {
+                    addChunkHaloGateEdges(keys[k], rEff, parallelEntityChunks, activeTopo, macroCount,
+                        gatePar, gateParByRegion, cursor, edgeFrom, edgeTo);
                 }
-                if ((mask & 2) != 0 && chunkHaloOverlaps(keys[k], hostSerialEntityChunks)) {
-                    edgeFrom.add(gateHost);
-                    edgeTo.add(cursor);
+                if ((mask & 2) != 0) {
+                    addChunkHaloGateEdges(keys[k], rEff, hostSerialEntityChunks, activeTopo, macroCount,
+                        gateHost, gateHostByRegion, cursor, edgeFrom, edgeTo);
                 }
-                if ((mask & 4) != 0 && chunkHaloOverlaps(keys[k], vanillaBe)) {
-                    edgeFrom.add(gateVanilla);
-                    edgeTo.add(cursor);
+                if ((mask & 4) != 0) {
+                    addChunkHaloGateEdges(keys[k], rEff, vanillaBe, activeTopo, macroCount,
+                        gateVanilla, gateVanillaByRegion, cursor, edgeFrom, edgeTo);
                 }
                 cursor++;
             }
@@ -601,17 +731,18 @@ public final class RegionTickDagRuntime {
                 islandTailNode[idx] = tailNode;
                 nodeIsland[cursor] = idx;
                 nodeShard[cursor] = -2;
+                LongOpenHashSet chunks = islands[idx].footprintChunks();
                 if ((mask & 1) != 0) {
-                    edgeFrom.add(gatePar);
-                    edgeTo.add(tailNode);
+                    addSetGateEdges(chunks, parallelEntityChunks, activeTopo, macroCount,
+                        gatePar, gateParByRegion, tailNode, edgeFrom, edgeTo);
                 }
                 if ((mask & 2) != 0) {
-                    edgeFrom.add(gateHost);
-                    edgeTo.add(tailNode);
+                    addSetGateEdges(chunks, hostSerialEntityChunks, activeTopo, macroCount,
+                        gateHost, gateHostByRegion, tailNode, edgeFrom, edgeTo);
                 }
                 if ((mask & 4) != 0) {
-                    edgeFrom.add(gateVanilla);
-                    edgeTo.add(tailNode);
+                    addSetGateEdges(chunks, vanillaBe, activeTopo, macroCount,
+                        gateVanilla, gateVanillaByRegion, tailNode, edgeFrom, edgeTo);
                 }
                 cursor++;
             }
@@ -644,18 +775,12 @@ public final class RegionTickDagRuntime {
                 laneScopes[li] = new ModWaveScope(level, worldId, n + li, liObj.adaptiveFootprintKey(),
                     liObj.primaryCircuitGroup(), ModDomain.Kind.BLOCK_ENTITY, liObj.primaryTier(),
                     gameTime, lChunks, claimBoard);
-                if (overlapsAny(lChunks, parallelEntityChunks)) {
-                    edgeFrom.add(gatePar);
-                    edgeTo.add(laneNode);
-                }
-                if (overlapsAny(lChunks, hostSerialEntityChunks)) {
-                    edgeFrom.add(gateHost);
-                    edgeTo.add(laneNode);
-                }
-                if (overlapsAny(lChunks, vanillaBe)) {
-                    edgeFrom.add(gateVanilla);
-                    edgeTo.add(laneNode);
-                }
+                addSetGateEdges(lChunks, parallelEntityChunks, activeTopo, macroCount,
+                    gatePar, gateParByRegion, laneNode, edgeFrom, edgeTo);
+                addSetGateEdges(lChunks, hostSerialEntityChunks, activeTopo, macroCount,
+                    gateHost, gateHostByRegion, laneNode, edgeFrom, edgeTo);
+                addSetGateEdges(lChunks, vanillaBe, activeTopo, macroCount,
+                    gateVanilla, gateVanillaByRegion, laneNode, edgeFrom, edgeTo);
                 IntOpenHashSet touchedBounded = null;
                 var lIt = lChunks.iterator();
                 while (lIt.hasNext()) {
@@ -674,17 +799,21 @@ public final class RegionTickDagRuntime {
                                     if (bShards == 0) {
                                         edgeFrom.add(islandNodeBase[bOwner]);
                                         edgeTo.add(laneNode);
-                                    } else if (islandTailNode[bOwner] >= 0) {
-                                        edgeFrom.add(islandTailNode[bOwner]);
-                                        edgeTo.add(laneNode);
                                     } else {
                                         int bBase = islandNodeBase[bOwner];
                                         long[] bKeys = prepared.chunkDagKeys(bOwner);
                                         for (int u = 0; u < bShards; u++) {
-                                            if (chunkWithinRadius(bKeys[u], lChunks, 2)) {
+                                            int checkR = prepared.chunkDagShardRadius(bOwner, u) + 1;
+                                            if (ModTopologyWaveRuntime.chunkOverlapsSetWithinRadius(
+                                                    bKeys[u], lChunks, checkR)) {
                                                 edgeFrom.add(bBase + u);
                                                 edgeTo.add(laneNode);
                                             }
+                                        }
+                                        if (islandTailNode[bOwner] >= 0
+                                                && prepared.chunkDagTailOverlaps(bOwner, lChunks)) {
+                                            edgeFrom.add(islandTailNode[bOwner]);
+                                            edgeTo.add(laneNode);
                                         }
                                     }
                                 }
@@ -692,15 +821,24 @@ public final class RegionTickDagRuntime {
                         }
                     }
                 }
+                // Order independent L1_LANE nodes only when their footprints actually overlap within
+                // +/-1 chunk; disjoint L1_LANE groups run concurrently without serialization.
+                for (int prevLi = 0; prevLi < li; prevLi++) {
+                    if (ModTopologyWaveRuntime.footprintsOverlapWithinOne(
+                            lIslands[prevLi].footprintChunks(), lChunks)) {
+                        edgeFrom.add(flatBoundedCount + prevLi);
+                        edgeTo.add(laneNode);
+                    }
+                }
             }
         }
         FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithGates(
-            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(),
-            new int[]{gatePar, gateHost, gateVanilla});
+            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), allGateIds);
         PreLaunchedBeDag dag = new PreLaunchedBeDag(worldId, reg.cacheToken, prepared,
             reg.epochSupplier, reg.compatEpoch, scopes, chunkChildScopes, chunkIslandCostAccum,
             nodeIsland, nodeShard, flatBoundedCount, pool,
-            attachLane ? lanePrepared : null, laneScopes, graph, gatePar, gateHost, gateVanilla);
+            attachLane ? lanePrepared : null, laneScopes, graph, gatePar, gateHost, gateVanilla,
+            activeTopo, gateParByRegion, gateHostByRegion, gateVanillaByRegion, allGateIds);
         PreLaunchedBeDag prev = ACTIVE_DAGS.put(worldId, dag);
         if (prev != null) {
             prev.drainLaunchedOnlyOnHost();
@@ -709,6 +847,17 @@ public final class RegionTickDagRuntime {
         DAG_TIER_A_ISLANDS.addAndGet(aCount);
         DAG_TIER_B_ISLANDS.addAndGet(bCount);
         return dag;
+    }
+
+    /** Releases the host-entity gate for a single macro-region on {@code worldId}'s active BE DAG. */
+    public static void releaseMacroRegionHostGate(String worldId, int regionId) {
+        if (worldId == null || regionId < 0) {
+            return;
+        }
+        PreLaunchedBeDag active = ACTIVE_DAGS.get(worldId);
+        if (active != null) {
+            active.releaseMacroRegionHostGate(regionId);
+        }
     }
 
     /** Releases the host-entity gate on {@code worldId}'s active BE DAG once all host-serial
@@ -820,6 +969,93 @@ public final class RegionTickDagRuntime {
 
     public static long tierBIslandsLaunched() {
         return DAG_TIER_B_ISLANDS.get();
+    }
+
+    private static void addChunkHaloGateEdges(long chunkKey, int radius, LongOpenHashSet targetSet,
+                                              RegionTopology.MacroRegionSnapshot topo, int macroCount,
+                                              int globalGate, int[] regionGates, int targetNode,
+                                              IntArrayList edgeFrom, IntArrayList edgeTo) {
+        if (targetSet == null || targetSet.isEmpty()) {
+            return;
+        }
+        int cx = ChunkPos.getX(chunkKey);
+        int cz = ChunkPos.getZ(chunkKey);
+        int rBound = Math.max(1, radius);
+        long regionMask = 0L;
+        boolean hitGlobal = false;
+        for (int dx = -rBound; dx <= rBound; dx++) {
+            for (int dz = -rBound; dz <= rBound; dz++) {
+                long nk = ChunkPos.asLong(cx + dx, cz + dz);
+                if (!targetSet.contains(nk)) {
+                    continue;
+                }
+                if (topo != null) {
+                    int r = topo.macroRegionOfChunkPos(nk);
+                    if (r >= 0 && r < macroCount) {
+                        regionMask |= (1L << r);
+                    } else {
+                        hitGlobal = true;
+                    }
+                } else {
+                    hitGlobal = true;
+                    break;
+                }
+            }
+            if (topo == null && hitGlobal) {
+                break;
+            }
+        }
+        emitGateMaskEdges(regionMask, hitGlobal, globalGate, regionGates, targetNode, edgeFrom, edgeTo);
+    }
+
+    private static void addSetGateEdges(LongOpenHashSet footprint, LongOpenHashSet targetSet,
+                                        RegionTopology.MacroRegionSnapshot topo, int macroCount,
+                                        int globalGate, int[] regionGates, int targetNode,
+                                        IntArrayList edgeFrom, IntArrayList edgeTo) {
+        if (footprint == null || footprint.isEmpty() || targetSet == null || targetSet.isEmpty()) {
+            return;
+        }
+        LongOpenHashSet smaller = footprint.size() <= targetSet.size() ? footprint : targetSet;
+        LongOpenHashSet larger = smaller == footprint ? targetSet : footprint;
+        long regionMask = 0L;
+        boolean hitGlobal = false;
+        LongIterator it = smaller.iterator();
+        while (it.hasNext()) {
+            long nk = it.nextLong();
+            if (!larger.contains(nk)) {
+                continue;
+            }
+            if (topo != null) {
+                int r = topo.macroRegionOfChunkPos(nk);
+                if (r >= 0 && r < macroCount) {
+                    regionMask |= (1L << r);
+                } else {
+                    hitGlobal = true;
+                }
+            } else {
+                hitGlobal = true;
+                break;
+            }
+        }
+        emitGateMaskEdges(regionMask, hitGlobal, globalGate, regionGates, targetNode, edgeFrom, edgeTo);
+    }
+
+    private static void emitGateMaskEdges(long regionMask, boolean hitGlobal, int globalGate,
+                                          int[] regionGates, int targetNode,
+                                          IntArrayList edgeFrom, IntArrayList edgeTo) {
+        if (regionGates != null) {
+            long bits = regionMask;
+            while (bits != 0L) {
+                int r = Long.numberOfTrailingZeros(bits);
+                bits &= bits - 1L;
+                edgeFrom.add(regionGates[r]);
+                edgeTo.add(targetNode);
+            }
+        }
+        if (hitGlobal) {
+            edgeFrom.add(globalGate);
+            edgeTo.add(targetNode);
+        }
     }
 
     private static boolean chunkHaloOverlaps(long chunkKey, LongOpenHashSet set) {

@@ -704,7 +704,7 @@ public final class NaturalSpawnerParallelRuntime {
             java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(totalSlices);
             CompletableFuture<Void> waveDone = new CompletableFuture<>();
             int workers = Math.min(pool.count(), totalSlices);
-            int submitted = pool.submitGenericFanout(workers, ignored -> {
+            int submitted = pool.submitFastFanout(workers, () -> {
                 int doneLocal = 0;
                 try {
                     int s;
@@ -724,7 +724,7 @@ public final class NaturalSpawnerParallelRuntime {
                         waveDone.complete(null);
                     }
                 }
-            }, NO_CANCEL);
+            });
             if (submitted == 0) {
                 sliceRunner.run(0, count);
             } else {

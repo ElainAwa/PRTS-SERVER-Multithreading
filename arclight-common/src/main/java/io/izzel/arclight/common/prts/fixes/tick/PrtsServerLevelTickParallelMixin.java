@@ -379,11 +379,35 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;
-        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active() && !ModWaveScope.active())
-            || !OwnerHostEventDispatch.active()) {
+        boolean inTick = TickParallelRuntime.active();
+        boolean inBe = BlockEntityParallelRuntime.active();
+        boolean inMod = ModWaveScope.active();
+        if ((!inTick && !inBe && !inMod) || !OwnerHostEventDispatch.active()) {
             return;
         }
-        if (TickParallelRuntime.active()) {
+        if (entity != null && !(entity instanceof Player) && !entity.isVehicle() && !entity.isPassenger()) {
+            boolean isDropOrProjectile = entity instanceof net.minecraft.world.entity.item.ItemEntity
+                || entity instanceof net.minecraft.world.entity.ExperienceOrb
+                || entity instanceof net.minecraft.world.entity.projectile.Projectile;
+            boolean canDefer = isDropOrProjectile
+                || org.bukkit.event.entity.CreatureSpawnEvent.getHandlerList().getRegisteredListeners().length == 0;
+            if (canDefer) {
+                CreatureSpawnEvent.SpawnReason reason = OwnerWorkerSideEffects.takeSpawnReason();
+                boolean queued = ModWaveScope.deferOnActiveWorkerScope(() -> {
+                    if (!entity.isRemoved() && self.getEntity(entity.getUUID()) == null) {
+                        if (reason != null) {
+                            ((WorldBridge) self).bridge$pushAddEntityReason(reason);
+                        }
+                        self.addFreshEntity(entity);
+                    }
+                });
+                if (queued) {
+                    cir.setReturnValue(true);
+                    return;
+                }
+            }
+        }
+        if (inTick) {
             TickParallelRuntime.noteHostEscalation();
         }
         cir.setReturnValue(Boolean.TRUE.equals(
@@ -416,11 +440,10 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
     @Override
     public void prts$recomputeNavigations(BlockPos pos) {
         List<PathNavigation> toRecompute = new ObjectArrayList<>();
-        Iterable<Mob> candidates = this.navigatingMobs;
-        if (this.navigatingMobs.size() > 128
-            && (Object) this.getChunkSource().chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
-            candidates = bridge.prts$trackerGrid().collectNearMobsAt(pos.getX(), pos.getZ(), 128);
-        }
+        Iterable<Mob> candidates = io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityOrChunkParallelFast()
+            ? ((io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialNavigationIndex.Bridge) this)
+                .prts$navigationIndex().candidatesFor(pos)
+            : this.navigatingMobs;
         for (Mob mob : candidates) {
             PathNavigation nav = mob.getNavigation();
             if (nav.shouldRecomputePath(pos)) {

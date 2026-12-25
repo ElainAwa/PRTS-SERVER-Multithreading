@@ -299,6 +299,10 @@ public final class ServerThreadOwnerPhase {
     /** Exposes the cached snapshot array of EntityTickList for parallel due-window capture. */
     public interface EntityTickListSnapshot {
         net.minecraft.world.entity.Entity[] prts$snapshotArray();
+
+        default long prts$mutationEpoch() {
+            return -1L;
+        }
     }
 
     /** Filters and captures due entities directly from a snapshot array in one parallel pass. */

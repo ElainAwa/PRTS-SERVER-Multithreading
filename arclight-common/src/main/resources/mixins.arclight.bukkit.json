@@ -55,6 +55,7 @@
     "event.AsyncStructureSpawnEventMixin",
     "event.CraftEventFactoryMixin",
     "event.EntityDamageEventMixin",
+    "event.HandlerListMixin",
     "inventory.CraftItemStackMixin",
     "plugin.JavaPluginLoaderMixin",
     "plugin.JavaPluginLoaderConstructorMixin",

@@ -108,6 +108,24 @@ public abstract class PrtsChunkHolderFastMixin
     @Unique
     private volatile LevelChunk prts$cachedTickingChunk;
 
+    @Unique
+    private final java.util.concurrent.atomic.AtomicLong prts$blockRevision =
+        new java.util.concurrent.atomic.AtomicLong(1L);
+
+    @Unique
+    private final java.util.concurrent.atomic.AtomicLong prts$lightRevision =
+        new java.util.concurrent.atomic.AtomicLong(1L);
+
+    @Override
+    public long prts$blockRevision() {
+        return this.prts$blockRevision.get();
+    }
+
+    @Override
+    public long prts$lightRevision() {
+        return this.prts$lightRevision.get();
+    }
+
     @Override
     public boolean prts$isDirtyBroadcast() {
         return this.prts$dirtyBroadcast;
@@ -173,6 +191,7 @@ public abstract class PrtsChunkHolderFastMixin
 
     @WrapMethod(method = "blockChanged(Lnet/minecraft/core/BlockPos;)V")
     private void prts$syncBlockChanged(BlockPos pos, Operation<Void> original) {
+        this.prts$blockRevision.incrementAndGet();
         if (!KernelSettings.entityOrChunkParallelFast()) {
             original.call(pos);
             return;
@@ -186,6 +205,7 @@ public abstract class PrtsChunkHolderFastMixin
 
     @WrapMethod(method = "sectionLightChanged(Lnet/minecraft/world/level/LightLayer;I)V")
     private void prts$syncSectionLightChanged(LightLayer layer, int sectionY, Operation<Void> original) {
+        this.prts$lightRevision.incrementAndGet();
         if (!KernelSettings.entityOrChunkParallelFast()) {
             original.call(layer, sectionY);
             return;
@@ -195,6 +215,91 @@ public abstract class PrtsChunkHolderFastMixin
             this.prts$dirtyBroadcast = true;
         }
         this.prts$enqueueIfDirty();
+    }
+
+    @Override
+    public io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.BroadcastSnapshot
+            prts$captureBroadcastSnapshot(LevelChunk chunk) {
+        if (!this.prts$dirtyBroadcast) {
+            return null;
+        }
+        BitSet skySnap = null;
+        BitSet blockSnap = null;
+        ShortSet[] sectionsSnap = null;
+        synchronized (this.prts$broadcastLock) {
+            this.prts$dirtyBroadcast = false;
+            this.prts$enqueuedForBroadcast.set(false);
+            if (!this.skyChangedLightSectionFilter.isEmpty() || !this.blockChangedLightSectionFilter.isEmpty()) {
+                skySnap = (BitSet) this.skyChangedLightSectionFilter.clone();
+                blockSnap = (BitSet) this.blockChangedLightSectionFilter.clone();
+                this.skyChangedLightSectionFilter.clear();
+                this.blockChangedLightSectionFilter.clear();
+            }
+            if (this.hasChangedSections) {
+                ShortSet[] src = this.changedBlocksPerSection;
+                sectionsSnap = new ShortSet[src.length];
+                for (int i = 0; i < src.length; i++) {
+                    ShortSet set = src[i];
+                    if (set != null) {
+                        sectionsSnap[i] = set;
+                        src[i] = null;
+                    }
+                }
+                this.hasChangedSections = false;
+            }
+        }
+        if (skySnap == null && sectionsSnap == null) {
+            return null;
+        }
+        ChunkPos chunkPos = chunk.getPos();
+        io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.ClonedLightSnapshot lightSnap = null;
+        List<ServerPlayer> lightPlayers = null;
+        if (skySnap != null) {
+            lightPlayers = this.playerProvider.getPlayers(chunkPos, true);
+            if (!lightPlayers.isEmpty()) {
+                lightSnap = io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.ClonedLightSnapshot
+                    .capture(chunkPos, this.levelHeightAccessor, this.lightEngine, skySnap, blockSnap);
+            } else {
+                lightPlayers = null;
+            }
+        }
+        List<ServerPlayer> blockPlayers = null;
+        if (sectionsSnap != null) {
+            blockPlayers = this.playerProvider.getPlayers(chunkPos, false);
+            if (blockPlayers.isEmpty()) {
+                blockPlayers = null;
+                sectionsSnap = null;
+            }
+        }
+        if (lightSnap == null && sectionsSnap == null) {
+            return null;
+        }
+        return new io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.BroadcastSnapshot(
+            (ChunkHolder) (Object) this, chunk, chunkPos, null, lightSnap, lightPlayers,
+            blockPlayers, sectionsSnap, this.levelHeightAccessor);
+    }
+
+    @Override
+    public void prts$sendPreparedBroadcast(
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.BroadcastSnapshot snap) {
+        if (snap == null) {
+            return;
+        }
+        if (snap.lightPacket != null && snap.lightPlayers != null) {
+            this.broadcast(snap.lightPlayers, snap.lightPacket);
+        }
+        if (snap.blockPackets != null && snap.blockPlayers != null) {
+            List<ServerPlayer> bp = snap.blockPlayers;
+            for (int i = 0, n = snap.blockPackets.size(); i < n; i++) {
+                this.broadcast(bp, snap.blockPackets.get(i));
+            }
+            if (snap.bePositions != null) {
+                Level level = snap.chunk.getLevel();
+                for (int i = 0, n = snap.bePositions.size(); i < n; i++) {
+                    this.broadcastBlockEntityIfNeeded(bp, level, snap.bePositions.get(i), snap.beStates.get(i));
+                }
+            }
+        }
     }
 
     @WrapMethod(method = "broadcastChanges(Lnet/minecraft/world/level/chunk/LevelChunk;)V")

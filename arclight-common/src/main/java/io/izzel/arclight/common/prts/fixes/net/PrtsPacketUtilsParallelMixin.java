@@ -35,11 +35,13 @@ public abstract class PrtsPacketUtilsParallelMixin {
             }
             return;
         }
-        if (packet instanceof ServerboundSwingPacket
-            || packet instanceof ServerboundKeepAlivePacket
+        if (packet instanceof ServerboundKeepAlivePacket
             || packet instanceof ServerboundPongPacket
-            || packet instanceof ServerboundPlayerInputPacket
-            || packet instanceof ServerboundPlayerAbilitiesPacket) {
+            || packet instanceof ServerboundPlayerInputPacket) {
+            return;
+        }
+        if (packet instanceof ServerboundSwingPacket
+            && org.bukkit.event.player.PlayerAnimationEvent.getHandlerList().getRegisteredListeners().length == 0) {
             return;
         }
         if (listener instanceof ServerGamePacketListenerImpl sgpl && executor.isSameThread()) {

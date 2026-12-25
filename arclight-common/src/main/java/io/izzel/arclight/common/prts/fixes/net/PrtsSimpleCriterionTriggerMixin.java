@@ -39,7 +39,28 @@ public abstract class PrtsSimpleCriterionTriggerMixin<T extends SimpleCriterionT
     private void prts$addConcurrentListener(PlayerAdvancements advancements,
                                             CriterionTrigger.Listener<T> listener,
                                             CallbackInfo ci) {
-        this.players.computeIfAbsent(advancements, ignored -> ConcurrentHashMap.newKeySet()).add(listener);
+        this.players.compute(advancements, (ignored, set) -> {
+            Set<CriterionTrigger.Listener<T>> target = set != null ? set : ConcurrentHashMap.newKeySet();
+            target.add(listener);
+            return target;
+        });
+        ci.cancel();
+    }
+
+    @Inject(method = "removePlayerListener", at = @At("HEAD"), cancellable = true)
+    private void prts$removeConcurrentListener(PlayerAdvancements advancements,
+                                               CriterionTrigger.Listener<T> listener,
+                                               CallbackInfo ci) {
+        this.players.computeIfPresent(advancements, (ignored, set) -> {
+            set.remove(listener);
+            return set.isEmpty() ? null : set;
+        });
+        ci.cancel();
+    }
+
+    @Inject(method = "removePlayerListeners", at = @At("HEAD"), cancellable = true)
+    private void prts$removeAllConcurrentListeners(PlayerAdvancements advancements, CallbackInfo ci) {
+        this.players.remove(advancements);
         ci.cancel();
     }
 

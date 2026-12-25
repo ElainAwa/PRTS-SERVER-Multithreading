@@ -2,6 +2,9 @@
 package io.izzel.arclight.common.prts.kernel.domain.region;
 
 
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.world.level.ChunkPos;
+
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Per-world 8-connected macro-region topology registry shared by readouts and schedulers. */
@@ -20,6 +23,34 @@ public final class RegionTopologyWiring {
         }
         RegionTopology topology = TOPOLOGIES.computeIfAbsent(worldId, RegionTopology::new);
         topology.syncObserved(chunks);
+    }
+
+    /** Updates the world's macro-region snapshot from an array of ticking {@link ChunkHolder}s. */
+    public static void observeChunkHolders(String worldId, ChunkHolder[] holders) {
+        if (worldId == null || holders == null) {
+            return;
+        }
+        int n = holders.length;
+        long[] packed = new long[n];
+        int size = 0;
+        for (int i = 0; i < n; i++) {
+            ChunkHolder h = holders[i];
+            if (h != null) {
+                ChunkPos cp = h.getPos();
+                packed[size++] = RegionTopology.pack(cp.x, cp.z);
+            }
+        }
+        if (size != n) {
+            packed = java.util.Arrays.copyOf(packed, size);
+        }
+        observe(worldId, packed);
+    }
+
+    /** Evicts cached topology state for an unloaded world. */
+    public static void evictWorld(String worldId) {
+        if (worldId != null) {
+            TOPOLOGIES.remove(worldId);
+        }
     }
 
     public static RegionTopology topology(String worldId) {

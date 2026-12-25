@@ -3,17 +3,7 @@ package io.izzel.arclight.common.prts.kernel.domain.entity.interaction;
 
 import java.util.function.BooleanSupplier;
 
-/**
- * The actual manager one point-of-interest section belongs to, bound once from the manager that
- * created or loaded it. The whole binding is one immutable snapshot replaced under the lock. A bind
- * requires a real world, a positive incarnation, a non-null manager reference and validator. A
- * rebind is accepted only for the same manager reference, the same world and incarnation, and only
- * while that manager's live validator still holds; the same world and incarnation under another
- * manager, or a closed/replaced manager, is refused instead of silently returning true. The
- * validator can read the manager's own synchronized state, so it is always called outside this
- * binding's lock: the snapshot is taken, the live check runs, and only then is a coherent install
- * compared under the lock.
- */
+/** Immutable lock-free binding between a PoiSection and the PoiManager that loaded or created it. */
 public final class PoiSectionBinding {
 
     public record Snapshot(String worldId, long incarnation, Object managerRef,
@@ -28,12 +18,22 @@ public final class PoiSectionBinding {
         }
     }
 
-    private Snapshot state = new Snapshot(null, 0L, null, null);
+    private volatile Snapshot state = new Snapshot(null, 0L, null, null);
 
     public Snapshot snapshot() {
-        synchronized (this) {
-            return state;
+        return state;
+    }
+
+    /** Lock-free check for an already-bound live manager without allocating a validator closure. */
+    public boolean isBoundToLive(Object managerRef, Object expectedLevel) {
+        Snapshot current = this.state;
+        if (!current.bound() || current.managerRef() != managerRef) {
+            return false;
         }
+        if (managerRef instanceof PoiManagerIdentityBridge bridge) {
+            return !bridge.bridge$isClosed() && bridge.bridge$ownerLevel() == expectedLevel;
+        }
+        return current.identityValidNow();
     }
 
     public boolean bind(String worldId, long incarnation, Object managerRef,
@@ -42,7 +42,7 @@ public final class PoiSectionBinding {
             || identityValid == null) {
             return false;
         }
-        Snapshot current = snapshot();
+        Snapshot current = this.state;
         if (current.bound()) {
             return sameLiveManager(current, worldId, incarnation, managerRef);
         }
@@ -53,7 +53,6 @@ public final class PoiSectionBinding {
             }
             current = state;
         }
-        // Another caller installed a binding first: validate it outside the lock.
         return sameLiveManager(current, worldId, incarnation, managerRef);
     }
 

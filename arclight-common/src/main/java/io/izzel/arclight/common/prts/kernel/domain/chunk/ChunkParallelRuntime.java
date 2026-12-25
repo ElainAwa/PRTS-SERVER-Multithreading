@@ -26,6 +26,12 @@ public final class ChunkParallelRuntime {
     public static final long GEN_DEADLINE_NS = 3_000_000_000L;
     public static final long SEND_SLO_NS = 100_000_000L;
 
+    static {
+        io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand.installUrgentPreheatHooks(
+            (worldId, key) -> instance().markUrgent(worldId, key),
+            (worldId, key) -> instance().unmarkUrgent(worldId, key));
+    }
+
     /** Monotonic holder-generation bridge implemented by chunk holder mixins. */
     public interface HolderGeneration {
         long prts$holderGen();

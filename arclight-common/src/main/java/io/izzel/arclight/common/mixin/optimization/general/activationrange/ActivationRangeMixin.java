@@ -62,9 +62,10 @@ public class ActivationRangeMixin {
         LevelEntityGetter<Entity> entityGetter = serverLevel.getEntities();
         final int finalMaxRange = maxRange;
 
-        WorkerPool pool = playerCount >= 16 ? SharedRuntime.shared().pool() : null;
+        WorkerPool pool = playerCount >= 2 ? SharedRuntime.shared().pool() : null;
         if (pool != null && pool.accepting() && pool.count() >= 2) {
-            pool.parallelFor(playerCount, 8, (from, to) -> {
+            int grain = playerCount >= 16 ? 4 : 1;
+            pool.parallelFor(playerCount, grain, (from, to) -> {
                 for (int i = from; i < to; i++) {
                     prts$activateAroundPlayer(players.get(i), entityGetter, currentTick, ignoreSpectators,
                         finalMaxRange, miscRange, raiderRange, animalRange, monsterRange);

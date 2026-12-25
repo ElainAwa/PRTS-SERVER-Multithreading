@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.fixes.waitpoints;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
@@ -14,10 +15,12 @@ import io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime;
 import io.izzel.arclight.common.prts.support.PrtsWaitSites;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -28,6 +31,9 @@ public abstract class PrtsEntityWaitSiteMixin {
 
     @Shadow
     private EntityInLevelCallback levelCallback;
+
+    @Unique
+    private boolean prts$deferredMoveCallbackPending;
 
     /**
      * Wraps the real position write: the wait site times it as before, and a write inside an opt-in
@@ -43,18 +49,19 @@ public abstract class PrtsEntityWaitSiteMixin {
             return;
         }
         Entity self = (Entity) (Object) this;
-        if (ModWaveScope.active()
-                || TickParallelRuntime.active()
-                || BlockEntityParallelRuntime.active()) {
+        ModWaveScope modScope = ModWaveScope.current();
+        boolean inTickWave = TickParallelRuntime.active();
+        BlockEntityParallelRuntime.Scope beScope = BlockEntityParallelRuntime.current();
+        if (modScope != null || inTickWave || beScope != null) {
             if (!OwnerHostEventDispatch.active()) {
                 original.call(x, y, z);
                 return;
             }
-            BlockPos cur = self.blockPosition();
-            if (!(self instanceof net.minecraft.server.level.ServerPlayer)
-                && (net.minecraft.util.Mth.floor(x) >> 4) == (cur.getX() >> 4)
-                && (net.minecraft.util.Mth.floor(y) >> 4) == (cur.getY() >> 4)
-                && (net.minecraft.util.Mth.floor(z) >> 4) == (cur.getZ() >> 4)) {
+            boolean owned = !(self instanceof ServerPlayer) && (
+                (modScope != null && modScope.ownsEntityWrite(self))
+                || (inTickWave && TickParallelRuntime.ownsChunkForWrite(self.level(), self.blockPosition()))
+                || (beScope != null && beScope.exclusivelyOwnsChunk(self.level(), self.blockPosition())));
+            if (owned) {
                 original.call(x, y, z);
                 return;
             }
@@ -72,6 +79,41 @@ public abstract class PrtsEntityWaitSiteMixin {
         } finally {
             PrtsWaitSites.end(PrtsWaitSites.ENTITY_SET_POS_RAW, self.level());
         }
+    }
+
+    @WrapOperation(method = "setPosRaw(DDD)V",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/entity/EntityInLevelCallback;onMove()V"))
+    private void prts$deferWorkerSectionMoveCallback(EntityInLevelCallback callback, Operation<Void> original) {
+        // PersistentEntitySectionManager$Callback migrates sections immediately under ordered locks
+        // and defers visibility transitions / pruning; only unknown custom callbacks defer here.
+        if ((ModWaveScope.active() || TickParallelRuntime.active() || BlockEntityParallelRuntime.active())
+                && OwnerHostEventDispatch.active()
+                && !callback.getClass().getName().startsWith("net.minecraft.world.level.entity.PersistentEntitySectionManager")) {
+            Entity self = (Entity) (Object) this;
+            if (!(self instanceof ServerPlayer)) {
+                if (!this.prts$deferredMoveCallbackPending) {
+                    this.prts$deferredMoveCallbackPending = true;
+                    boolean queued = ModWaveScope.deferOnActiveWorkerScope(() -> {
+                        if (this.prts$deferredMoveCallbackPending) {
+                            this.prts$deferredMoveCallbackPending = false;
+                            EntityInLevelCallback live = this.levelCallback;
+                            if (!self.isRemoved() && live != null && live != EntityInLevelCallback.NULL) {
+                                live.onMove();
+                            }
+                        }
+                    });
+                    if (!queued) {
+                        this.prts$deferredMoveCallbackPending = false;
+                        OwnerHostEventDispatch.callOnHost(() -> {
+                            original.call(callback);
+                            return null;
+                        });
+                    }
+                }
+                return;
+            }
+        }
+        original.call(callback);
     }
 
     @Inject(method = "adjustSpawnLocation", at = @At("HEAD"))

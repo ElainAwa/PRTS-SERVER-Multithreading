@@ -61,6 +61,55 @@ public final class ModWaveScope {
         public int ownerIsland() {
             return ownerIsland;
         }
+
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+
+    /** Recursively unwraps a {@link CrossIslandWriteException} from {@link net.minecraft.ReportedException},
+     * cause chains, and suppressed exceptions with a bounded depth limit. */
+    public static CrossIslandWriteException unwrapCrossIslandWrite(Throwable thrown) {
+        return unwrapCrossIslandWrite(thrown, 0);
+    }
+
+    private static CrossIslandWriteException unwrapCrossIslandWrite(Throwable thrown, int depth) {
+        if (thrown == null || depth > 8) {
+            return null;
+        }
+        if (thrown instanceof CrossIslandWriteException cross) {
+            return cross;
+        }
+        if (thrown instanceof net.minecraft.ReportedException re && re.getReport() != null) {
+            Throwable reported = re.getReport().getException();
+            if (reported != null && reported != thrown) {
+                CrossIslandWriteException found = unwrapCrossIslandWrite(reported, depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        Throwable cause = thrown.getCause();
+        if (cause != null && cause != thrown) {
+            CrossIslandWriteException found = unwrapCrossIslandWrite(cause, depth + 1);
+            if (found != null) {
+                return found;
+            }
+        }
+        Throwable[] suppressed = thrown.getSuppressed();
+        if (suppressed != null) {
+            for (int i = 0; i < suppressed.length; i++) {
+                Throwable s = suppressed[i];
+                if (s != null && s != thrown) {
+                    CrossIslandWriteException found = unwrapCrossIslandWrite(s, depth + 1);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /** Wave-wide chunk ownership table shared across every island executing in one wave. */
@@ -220,10 +269,9 @@ public final class ModWaveScope {
         }
     }
 
-    /** Non-throwing variant of {@link #authorizeWrite(Level, BlockPos)} for host-escalatable block
-     * writes: claims unowned chunks lock-free and records cross-island chunks in
-     * {@link AdaptiveFootprintRegistry} before returning {@code false} so the caller can execute
-     * the single write safely on the host thread instead of aborting mod state machines. */
+    /** Non-throwing variant of {@link #authorizeWrite(Level, BlockPos)}: claims unowned chunks
+     * lock-free and records cross-island or cross-shard chunks in {@link AdaptiveFootprintRegistry}
+     * before returning {@code false} without authorizing concurrent writes into sibling shards. */
     public boolean tryAuthorizeWrite(Level target, BlockPos pos) {
         if (target != this.level || pos == null) {
             return false;
@@ -232,6 +280,10 @@ public final class ModWaveScope {
         if ((ownedChunks != null && ownedChunks.contains(chunkKey))
             || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
             return true;
+        }
+        if (strictShardScope && claimBoard != null && claimBoard.isDeclaredOwnedBy(islandId, chunkKey)) {
+            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            return false;
         }
         if (claimBoard == null) {
             return false;
@@ -247,6 +299,32 @@ public final class ModWaveScope {
         }
         AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
         return false;
+    }
+
+    /** Fails closed when a write collides with a chunk held by a sibling island or sub-shard. */
+    public CrossIslandWriteException failClosedCrossIslandWrite(BlockPos pos) {
+        long chunkKey = pos != null ? ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4) : 0L;
+        AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+        ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+        int owner = claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1;
+        clearDeferredActions();
+        return new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
+    }
+
+    /** Discards partial deferred post-actions and comparator updates accumulated before a conflict. */
+    public void clearDeferredActions() {
+        if (deferredPostActions != null) {
+            deferredPostActions.clear();
+        }
+        if (deferredComparatorPositions != null) {
+            deferredComparatorPositions.clear();
+        }
+        if (deferredComparatorBlocks != null) {
+            deferredComparatorBlocks.clear();
+        }
+        if (deferredComparatorKeys != null) {
+            deferredComparatorKeys.clear();
+        }
     }
 
     /** Authorizes a native block/chunk write at {@code pos} inside {@code target}. Admits owned
@@ -287,6 +365,44 @@ public final class ModWaveScope {
     /** Checks whether {@code target} matches this scope's world for lock-free read fast paths. */
     public boolean matchesLevel(Level target) {
         return target == this.level;
+    }
+
+    /** Returns true when non-player {@code entity} resides in a chunk currently owned by this scope. */
+    public boolean ownsEntityWrite(net.minecraft.world.entity.Entity entity) {
+        if (entity == null || entity instanceof net.minecraft.world.entity.player.Player
+                || entity.level() != this.level) {
+            return false;
+        }
+        long chunkKey = ChunkPos.asLong(entity.getBlockX() >> 4, entity.getBlockZ() >> 4);
+        return (ownedChunks != null && ownedChunks.contains(chunkKey))
+            || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey));
+    }
+
+    /** Enqueues {@code action} onto the active worker scope (mod wave, BE wave, tick wave, or
+     * entity side-effects) for deterministic post-wave host execution; returns false if none is bound. */
+    public static boolean deferOnActiveWorkerScope(Runnable action) {
+        if (action == null) {
+            return false;
+        }
+        ModWaveScope modScope = current();
+        if (modScope != null) {
+            modScope.deferPostAction(action);
+            return true;
+        }
+        io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.Scope beScope =
+            io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.current();
+        if (beScope != null) {
+            beScope.deferPostAction(action);
+            return true;
+        }
+        io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.Scope tickScope =
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.current();
+        if (tickScope != null) {
+            tickScope.deferPostAction(action);
+            return true;
+        }
+        return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+            .deferBroadcast(action);
     }
 
     /** Returns an island-local CollectingNeighborUpdater when inside a phase B/C mod wave. */
@@ -381,12 +497,41 @@ public final class ModWaveScope {
     /** Creates a strict checkerboard sub-shard scope whose write set is narrowed to the 3x3 chunk
      * neighborhood of {@code ownChunk} so cross-shard remote writes fail closed and expand footprint. */
     public ModWaveScope forkSubShard(long ownChunk) {
-        LongOpenHashSet localHalo = new LongOpenHashSet(16);
-        int cx = ChunkPos.getX(ownChunk);
-        int cz = ChunkPos.getZ(ownChunk);
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                localHalo.add(ChunkPos.asLong(cx + dx, cz + dz));
+        return forkSubShard(ownChunk, 1);
+    }
+
+    /** Creates a strict sub-shard scope covering the exact chunk rectangle
+     * {@code [minCx..maxCx] x [minCz..maxCz]} for multi-chunk components. */
+    public ModWaveScope forkSubShardBox(int minCx, int maxCx, int minCz, int maxCz) {
+        int spanX = Math.max(1, maxCx - minCx + 1);
+        int spanZ = Math.max(1, maxCz - minCz + 1);
+        LongOpenHashSet localBox = new LongOpenHashSet(spanX * spanZ * 2);
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                localBox.add(ChunkPos.asLong(cx, cz));
+            }
+        }
+        return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
+            domain, tier, gameTime, localBox, claimBoard, true);
+    }
+
+    /** Creates a strict sub-shard scope whose write set matches {@code writeRadius} around
+     * {@code ownChunk} (0 = own chunk only, 1 = 3x3 halo, 2 = 5x5 halo). */
+    public ModWaveScope forkSubShard(long ownChunk, int writeRadius) {
+        int radius = Math.max(0, Math.min(2, writeRadius));
+        LongOpenHashSet localHalo;
+        if (radius == 0) {
+            localHalo = new LongOpenHashSet(2);
+            localHalo.add(ownChunk);
+        } else {
+            int side = radius * 2 + 1;
+            localHalo = new LongOpenHashSet(side * side * 2);
+            int cx = ChunkPos.getX(ownChunk);
+            int cz = ChunkPos.getZ(ownChunk);
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    localHalo.add(ChunkPos.asLong(cx + dx, cz + dz));
+                }
             }
         }
         return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,

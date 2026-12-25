@@ -598,9 +598,37 @@ public final class EntityTickEventPartitioner {
                 || ownerName.startsWith("dev.architectury.event."));
     }
 
-    private static boolean isVerifiedWorkerLocalEventOwner(String ownerName, String eventInternal) {
-        return ENTITY_POST_INTERNAL.equals(eventInternal)
-            && "com.illusivesoulworks.caelus.CaelusNeoForgeMod".equals(ownerName);
+    static boolean isVerifiedWorkerLocalEventMethod(String ownerName, String methodName,
+                                                    String eventInternal) {
+        if (ownerName == null || eventInternal == null) {
+            return false;
+        }
+        if (ENTITY_POST_INTERNAL.equals(eventInternal)) {
+            if ("com.illusivesoulworks.caelus.CaelusNeoForgeMod".equals(ownerName)) {
+                return true;
+            }
+            if ("twilightforest.events.TravellersGearEvents".equals(ownerName)) {
+                return methodName == null || "updateOtherModifiers".equals(methodName);
+            }
+            if ("com.github.alexthe666.alexsmobs.event.ServerEvents".equals(ownerName)) {
+                return methodName == null || "onLivingTick".equals(methodName);
+            }
+            if ("com.zanghero.peplus.gameplay.ModuleEvents".equals(ownerName)) {
+                return methodName == null || "onEntityTick".equals(methodName);
+            }
+            if ("net.p3pp3rf1y.sophisticatedbackpacks.common.EntityBackpackAdditionHandler".equals(ownerName)) {
+                return methodName == null || "onLivingUpdate".equals(methodName);
+            }
+        }
+        if (ENTITY_PRE_INTERNAL.equals(eventInternal)) {
+            if ("com.simibubi.create.content.equipment.armor.DivingBootsItem".equals(ownerName)) {
+                return methodName == null || "accelerateDescentUnderwater".equals(methodName);
+            }
+            if ("com.pedrorok.hypertube.events.ModServerEvents".equals(ownerName)) {
+                return methodName == null || "onEntityTick".equals(methodName);
+            }
+        }
+        return false;
     }
 
     private static boolean classifyConsumerHandler(EventListener listener, String eventInternal) {
@@ -624,7 +652,7 @@ public final class EntityTickEventPartitioner {
                 if (isKnownHostOnlyEventOwner(ownerName)) {
                     return false;
                 }
-                if (isVerifiedWorkerLocalEventOwner(ownerName, eventInternal)) {
+                if (isVerifiedWorkerLocalEventMethod(ownerName, null, eventInternal)) {
                     return true;
                 }
                 Class<?> owner = Class.forName(ownerName, false, consumerClass.getClassLoader());
@@ -646,6 +674,10 @@ public final class EntityTickEventPartitioner {
         }
         if (target == null || isKnownHostOnlyEventOwner(target.getDeclaringClass().getName())) {
             return false;
+        }
+        if (isVerifiedWorkerLocalEventMethod(
+                target.getDeclaringClass().getName(), target.getName(), eventInternal)) {
+            return true;
         }
         try {
             String desc = org.objectweb.asm.Type.getMethodDescriptor(target);
@@ -719,6 +751,9 @@ public final class EntityTickEventPartitioner {
             if (className == null || className.isEmpty() || methodName.isEmpty()
                 || isKnownHostOnlyEventOwner(className)) {
                 return false;
+            }
+            if (isVerifiedWorkerLocalEventMethod(className, methodName, eventInternal)) {
+                return true;
             }
             ClassLoader loader = resolveLoader(listener);
             Class<?> owner = Class.forName(className, false, loader);

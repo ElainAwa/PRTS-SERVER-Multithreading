@@ -230,6 +230,9 @@ public abstract class PrtsChunkDemandMixin {
                 }
             }
             if (workerOwnedMain || primaryOnSwappedMain) {
+                if (!blocking) {
+                    return null;
+                }
                 // MultiWorldTickRuntime bound mainThread to a world worker that pumps
                 // OwnerReadDemand while parked in nested waves or host calls, not mainThreadProcessor.
                 return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
@@ -273,6 +276,10 @@ public abstract class PrtsChunkDemandMixin {
             PrtsChunkDemand.demandStarted(prts$worldId(), x, z, status.getName(), blocking);
         }
         ChunkAccess result = prts$getChunkMainThreadCold(x, z, chunkPos, status, blocking);
+        if (result != null && (status == ChunkStatus.STRUCTURE_STARTS || status == ChunkStatus.STRUCTURE_REFERENCES)) {
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                .cacheStructureChunk((ServerChunkCache) (Object) this, x, z, result);
+        }
         if (blocking && absent && result != null) {
             MaterializedUnloadedReadings.onSynchronousRead(prts$worldId(),
                 chunkPos, true, true, true);
