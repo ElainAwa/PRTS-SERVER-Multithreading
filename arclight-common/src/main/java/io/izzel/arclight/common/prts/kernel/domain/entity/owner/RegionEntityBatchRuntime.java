@@ -1149,8 +1149,15 @@ public final class RegionEntityBatchRuntime {
                     if (wave.failures[i] != null) {
                         Entity e = wave.parallelArr[i];
                         CrashReport report = CrashReport.forThrowable(wave.failures[i], "Ticking entity");
-                        CrashReportCategory category = report.addCategory("Entity being ticked");
-                        e.fillCrashReportCategory(category);
+                        try {
+                            CrashReportCategory category = report.addCategory("Entity being ticked");
+                            e.fillCrashReportCategory(category);
+                        } catch (Throwable secondary) {
+                            Throwable primary = report.getException();
+                            if (primary != null && primary != secondary) {
+                                primary.addSuppressed(secondary);
+                            }
+                        }
                         throw new ReportedException(report);
                     }
                 }

@@ -343,6 +343,11 @@ public final class OwnerReadDemand {
         }
     }
 
+    /** Whether a MultiWorldTickRuntime parallel dimension barrier is currently active. */
+    public static boolean isMultiWorldBarrierActive() {
+        return MULTI_WORLD_BARRIER_ACTIVE;
+    }
+
     /** Marks whether a MultiWorldTickRuntime parallel dimension barrier is active; flushes on exit. */
     public static void setMultiWorldBarrier(boolean active) {
         MULTI_WORLD_BARRIER_ACTIVE = active;

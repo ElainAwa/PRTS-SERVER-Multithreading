@@ -1,4 +1,6 @@
-Please read this [wiki section](https://wiki.izzel.io/s/arclight-docs/doc/contributing-0m2U2kEyC2).
+# Contributing to PRTS Server
+
+PRTS Server targets **Minecraft 1.21.1 / NeoForge 21.1.x** with Paper/Bukkit plugin compatibility and a multithreaded tick kernel. Please build and test locally with JDK 21 before opening a pull request.
 
 ## Code comment policy
 

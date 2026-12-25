@@ -131,13 +131,17 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
         target = "Lnet/minecraft/CrashReport;forThrowable(Ljava/lang/Throwable;Ljava/lang/String;)Lnet/minecraft/CrashReport;"))
     private CrashReport prts$bypassCrashReportForWorkerSignals(Throwable thrown, String title,
                                                                Operation<CrashReport> original) {
-        ModWaveScope.CrossIslandWriteException cross = ModWaveScope.unwrapCrossIslandWrite(thrown);
-        if (cross != null) {
-            throw cross;
-        }
-        OwnerReadDemand.ColdChunkPendingSignal cold = OwnerReadDemand.unwrapColdChunkPending(thrown);
-        if (cold != null) {
-            throw cold;
+        if (ModWaveScope.active()
+            || BlockEntityParallelRuntime.active()
+            || Thread.currentThread() instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread) {
+            ModWaveScope.CrossIslandWriteException cross = ModWaveScope.unwrapCrossIslandWrite(thrown);
+            if (cross != null) {
+                throw cross;
+            }
+            OwnerReadDemand.ColdChunkPendingSignal cold = OwnerReadDemand.unwrapColdChunkPending(thrown);
+            if (cold != null) {
+                throw cold;
+            }
         }
         return original.call(thrown, title);
     }

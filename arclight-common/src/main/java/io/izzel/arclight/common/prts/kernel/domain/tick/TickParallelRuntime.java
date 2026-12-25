@@ -20,14 +20,17 @@ import io.izzel.arclight.common.prts.kernel.random.StreamKey;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BambooStalkBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.DispenserBlock;
 import net.minecraft.world.level.block.FungusBlock;
 import net.minecraft.world.level.block.MushroomBlock;
 import net.minecraft.world.level.block.SaplingBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -613,6 +616,41 @@ public final class TickParallelRuntime {
         return type != null && VANILLA_TYPE.get(type.getClass());
     }
 
+    private static boolean touchesModdedDispenserTarget(ServerLevel level, BlockPos pos) {
+        LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) {
+            return true;
+        }
+        Direction facing = chunk.getBlockState(pos).getOptionalValue(DispenserBlock.FACING).orElse(null);
+        if (facing == null) {
+            return false;
+        }
+        BlockPos target = pos.relative(facing);
+        int tcx = target.getX() >> 4;
+        int tcz = target.getZ() >> 4;
+        LevelChunk targetChunk = (tcx == (pos.getX() >> 4) && tcz == (pos.getZ() >> 4))
+            ? chunk : level.getChunkSource().getChunkNow(tcx, tcz);
+        if (targetChunk == null) {
+            return true;
+        }
+        BlockState state = targetChunk.getBlockState(target);
+        if (!state.isAir() && !state.getBlock().getClass().getName().startsWith("net.minecraft.")) {
+            return true;
+        }
+        BlockEntity be = targetChunk.getBlockEntities().get(target);
+        return be != null && !be.getClass().getName().startsWith("net.minecraft.");
+    }
+
+    private static <T> void runSequentialTicks(List<ScheduledTick<T>> ticks, BiConsumer<BlockPos, T> ticker) {
+        if (ticks == null || ticks.isEmpty()) {
+            return;
+        }
+        for (int i = 0, n = ticks.size(); i < n; i++) {
+            ScheduledTick<T> t = ticks.get(i);
+            ticker.accept(t.pos(), t.type());
+        }
+    }
+
     private static <T> void runModTicksOnHost(ServerLevel level, boolean fluid,
                                               List<ScheduledTick<T>> modTicks,
                                               BiConsumer<BlockPos, T> ticker) {
@@ -918,12 +956,21 @@ public final class TickParallelRuntime {
         }
 
         List<ScheduledTick<T>> drained = new ArrayList<>(total);
+        List<ScheduledTick<T>> modAdjacentVanillaTicks = null;
         List<ScheduledTick<T>> modTicks = null;
         ScheduledTick<T> polled;
         while ((polled = toRunThisTick.poll()) != null) {
             alreadyRunThisTick.add(polled);
             if (isVanillaTickType(polled.type())) {
-                drained.add(polled);
+                if (!fluid && polled.type() instanceof DispenserBlock
+                    && touchesModdedDispenserTarget(level, polled.pos())) {
+                    if (modAdjacentVanillaTicks == null) {
+                        modAdjacentVanillaTicks = new ArrayList<>(4);
+                    }
+                    modAdjacentVanillaTicks.add(polled);
+                } else {
+                    drained.add(polled);
+                }
             } else {
                 if (modTicks == null) {
                     modTicks = new ArrayList<>(4);
@@ -940,6 +987,7 @@ public final class TickParallelRuntime {
                 ScheduledTick<T> t = drained.get(i);
                 ticker.accept(t.pos(), t.type());
             }
+            runSequentialTicks(modAdjacentVanillaTicks, ticker);
             runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
@@ -974,6 +1022,7 @@ public final class TickParallelRuntime {
             if (megaFluidTicks != null) {
                 runColoredFluidTickWave(level, ownerTicks, megaFluidTicks, ticker, pool);
             }
+            runSequentialTicks(modAdjacentVanillaTicks, ticker);
             runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
@@ -982,6 +1031,7 @@ public final class TickParallelRuntime {
                 ScheduledTick<T> t = drained.get(i);
                 ticker.accept(t.pos(), t.type());
             }
+            runSequentialTicks(modAdjacentVanillaTicks, ticker);
             runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
@@ -1096,6 +1146,7 @@ public final class TickParallelRuntime {
                 ScheduledTick<T> t = drained.get(i);
                 ticker.accept(t.pos(), t.type());
             }
+            runSequentialTicks(modAdjacentVanillaTicks, ticker);
             runModTicksOnHost(level, fluid, modTicks, ticker);
             return true;
         }
@@ -1122,6 +1173,7 @@ public final class TickParallelRuntime {
         if (megaFluidTicks != null) {
             runColoredFluidTickWave(level, ownerTicks, megaFluidTicks, ticker, pool);
         }
+        runSequentialTicks(modAdjacentVanillaTicks, ticker);
         runModTicksOnHost(level, fluid, modTicks, ticker);
         return true;
     }

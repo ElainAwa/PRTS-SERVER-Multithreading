@@ -28,11 +28,13 @@ import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.FrontAndTop;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.HopperBlock;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BeaconBlockEntity;
 import net.minecraft.world.level.block.entity.BellBlockEntity;
@@ -50,6 +52,8 @@ import net.minecraft.world.level.block.entity.SculkSensorBlockEntity;
 import net.minecraft.world.level.block.entity.SculkShriekerBlockEntity;
 import net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
 
 import javax.annotation.Nullable;
@@ -682,6 +686,34 @@ public final class BlockEntityParallelRuntime {
         return TIER_CACHE.get(beClass);
     }
 
+    private static boolean touchesModdedTransferNeighbor(ServerLevel level, BlockPos pos, BlockEntity be) {
+        if (be instanceof HopperBlockEntity) {
+            if (isModdedTransferTargetAt(level, pos.above())) {
+                return true;
+            }
+            Direction facing = be.getBlockState().getOptionalValue(HopperBlock.FACING).orElse(Direction.DOWN);
+            return isModdedTransferTargetAt(level, pos.relative(facing));
+        }
+        if (be instanceof CrafterBlockEntity) {
+            FrontAndTop orientation = be.getBlockState().getOptionalValue(BlockStateProperties.ORIENTATION).orElse(null);
+            return orientation != null && isModdedTransferTargetAt(level, pos.relative(orientation.front()));
+        }
+        return false;
+    }
+
+    private static boolean isModdedTransferTargetAt(ServerLevel level, BlockPos targetPos) {
+        LevelChunk chunk = level.getChunkSource().getChunkNow(targetPos.getX() >> 4, targetPos.getZ() >> 4);
+        if (chunk == null) {
+            return true;
+        }
+        BlockState state = chunk.getBlockState(targetPos);
+        if (!state.isAir() && !state.getBlock().getClass().getName().startsWith("net.minecraft.")) {
+            return true;
+        }
+        BlockEntity neighborBe = chunk.getBlockEntities().get(targetPos);
+        return neighborBe != null && !neighborBe.getClass().getName().startsWith("net.minecraft.");
+    }
+
     /** Whether a block entity participates in the 6-neighbor DEVICE_TRANSFER_NETWORK graph. */
     public static boolean isTransferDevice(BlockEntity be) {
         return be instanceof Container
@@ -926,11 +958,15 @@ public final class BlockEntityParallelRuntime {
                                 }
                             }
                             flags[i] = 2;
-                        } else if (tierOf(be.getClass()) == Tier.COMPAT_MAIN) {
-                            flags[i] = 2;
                         } else {
-                            resolvedBes[i] = be;
-                            flags[i] = 3;
+                            Tier tier = tierOf(be.getClass());
+                            if (tier == Tier.COMPAT_MAIN
+                                || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                                flags[i] = 2;
+                            } else {
+                                resolvedBes[i] = be;
+                                flags[i] = 3;
+                            }
                         }
                     }
                 });
@@ -986,7 +1022,8 @@ public final class BlockEntityParallelRuntime {
                     continue;
                 }
                 Tier tier = tierOf(be.getClass());
-                if (tier == Tier.COMPAT_MAIN) {
+                if (tier == Tier.COMPAT_MAIN
+                    || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
                     compatTickers.add(ticker);
                 } else {
                     if (deviceComponents == null) {
@@ -1206,12 +1243,11 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
-    /** Returns true for pure self-contained vanilla block entities that never mutate neighbor
-     * blocks or containers and therefore need not stall adjacent mod BE DAG chunks. */
+    /** Returns true for pure self-contained vanilla block entities that never mutate block states
+     * or neighbor containers and therefore need not stall adjacent mod BE DAG chunks. */
     public static boolean isSelfContainedVanillaBe(BlockEntity be) {
         return be instanceof net.minecraft.world.level.block.entity.BellBlockEntity
             || be instanceof net.minecraft.world.level.block.entity.EnchantingTableBlockEntity
-            || be instanceof net.minecraft.world.level.block.entity.DaylightDetectorBlockEntity
             || be instanceof net.minecraft.world.level.block.entity.BeaconBlockEntity;
     }
 

@@ -4,6 +4,7 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.kinetics;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -98,12 +99,14 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
     @WrapMethod(method = "tick()V", remap = false)
     private void prts$guardedTick(Operation<Void> original) {
         this.prts$pkgLock.lock();
+        LockCallbackDeferral.enter();
         try {
             prts$drainPendingLocked();
             original.call();
             prts$drainPendingLocked();
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -113,11 +116,13 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
     )
     private boolean prts$guardedAddLooping(@Coerce Object box, Operation<Boolean> original) {
         if (this.prts$pkgLock.tryLock()) {
+            LockCallbackDeferral.enter();
             try {
                 prts$drainPendingLocked();
                 return original.call(box);
             } finally {
                 this.prts$pkgLock.unlock();
+                LockCallbackDeferral.exitAndDrain();
             }
         }
         // Contended cross-conveyor transfer: queue lock-free to prevent A<->B ABBA deadlock.
@@ -131,11 +136,13 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
     )
     private boolean prts$guardedAddTravelling(@Coerce Object box, BlockPos connection, Operation<Boolean> original) {
         if (this.prts$pkgLock.tryLock()) {
+            LockCallbackDeferral.enter();
             try {
                 prts$drainPendingLocked();
                 return original.call(box, connection);
             } finally {
                 this.prts$pkgLock.unlock();
+                LockCallbackDeferral.exitAndDrain();
             }
         }
         if (!this.connections.contains(connection)) {
@@ -147,7 +154,9 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
 
     @WrapMethod(method = "canAcceptMorePackages()Z", remap = false)
     private boolean prts$guardedCanAccept(Operation<Boolean> original) {
-        this.prts$pkgLock.lock();
+        if (!this.prts$pkgLock.tryLock()) {
+            return false;
+        }
         try {
             return original.call();
         } finally {
@@ -157,7 +166,9 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
 
     @WrapMethod(method = "canAcceptMorePackagesFromOtherConveyor()Z", remap = false)
     private boolean prts$guardedCanAcceptOther(Operation<Boolean> original) {
-        this.prts$pkgLock.lock();
+        if (!this.prts$pkgLock.tryLock()) {
+            return false;
+        }
         try {
             return original.call();
         } finally {
@@ -168,40 +179,78 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
     @WrapMethod(method = "updateBoxWorldPositions()V", remap = false)
     private void prts$guardedUpdateBoxPositions(Operation<Void> original) {
         this.prts$pkgLock.lock();
+        LockCallbackDeferral.enter();
         try {
             original.call();
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "removeInvalidConnections()V", remap = false)
     private void prts$guardedRemoveInvalid(Operation<Void> original) {
         this.prts$pkgLock.lock();
+        LockCallbackDeferral.enter();
         try {
             original.call();
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "addConnectionTo(Lnet/minecraft/core/BlockPos;)Z", remap = false)
     private boolean prts$guardedAddConnection(BlockPos target, Operation<Boolean> original) {
-        this.prts$pkgLock.lock();
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$pkgLock.isHeldByCurrentThread()) {
+            if (!this.prts$pkgLock.tryLock()) {
+                return LockCallbackDeferral.defer(() -> {
+                    this.prts$pkgLock.lock();
+                    LockCallbackDeferral.enter();
+                    try {
+                        original.call(target);
+                    } finally {
+                        this.prts$pkgLock.unlock();
+                        LockCallbackDeferral.exitAndDrain();
+                    }
+                });
+            }
+        } else {
+            this.prts$pkgLock.lock();
+        }
+        LockCallbackDeferral.enter();
         try {
             return original.call(target);
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "removeConnectionTo(Lnet/minecraft/core/BlockPos;)Z", remap = false)
     private boolean prts$guardedRemoveConnection(BlockPos target, Operation<Boolean> original) {
-        this.prts$pkgLock.lock();
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$pkgLock.isHeldByCurrentThread()) {
+            if (!this.prts$pkgLock.tryLock()) {
+                return LockCallbackDeferral.defer(() -> {
+                    this.prts$pkgLock.lock();
+                    LockCallbackDeferral.enter();
+                    try {
+                        original.call(target);
+                    } finally {
+                        this.prts$pkgLock.unlock();
+                        LockCallbackDeferral.exitAndDrain();
+                    }
+                });
+            }
+        } else {
+            this.prts$pkgLock.lock();
+        }
+        LockCallbackDeferral.enter();
         try {
             return original.call(target);
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -209,11 +258,13 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
     private void prts$guardedWrite(
         CompoundTag compound, HolderLookup.Provider registries, boolean clientPacket, Operation<Void> original) {
         this.prts$pkgLock.lock();
+        LockCallbackDeferral.enter();
         try {
             prts$drainPendingLocked();
             original.call(compound, registries, clientPacket);
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -221,23 +272,27 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
     private void prts$guardedRead(
         CompoundTag compound, HolderLookup.Provider registries, boolean clientPacket, Operation<Void> original) {
         this.prts$pkgLock.lock();
+        LockCallbackDeferral.enter();
         try {
             this.prts$pendingLooping.clear();
             this.prts$pendingTravelling.clear();
             original.call(compound, registries, clientPacket);
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "destroy()V", remap = false)
     private void prts$guardedDestroy(Operation<Void> original) {
         this.prts$pkgLock.lock();
+        LockCallbackDeferral.enter();
         try {
             prts$drainPendingLocked();
             original.call();
         } finally {
             this.prts$pkgLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 }

@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -26,6 +27,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /** Guards PackagerBlockEntity mutable queues and inventory actions with a per-instance lock at
@@ -50,6 +52,12 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     private static volatile MethodHandle prts$getAvailableField;
     @Unique
     private static volatile MethodHandle prts$setAvailableField;
+    @Unique
+    private static volatile MethodHandle prts$getTargetInvField;
+    @Unique
+    private static volatile MethodHandle prts$invManipGetInventory;
+    @Unique
+    private static volatile MethodHandle prts$newInventorySummary;
     @Unique
     private static volatile MethodHandle prts$summaryCopy;
     @Unique
@@ -83,8 +91,15 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     @Shadow(remap = false)
     public abstract void triggerStockCheck();
 
+    @Shadow(remap = false)
+    public abstract void activate();
+
     @Unique
     private final ReentrantLock prts$packagerLock = new ReentrantLock();
+    @Unique
+    private final AtomicBoolean prts$stockCheckQueued = new AtomicBoolean();
+    @Unique
+    private final AtomicBoolean prts$activateQueued = new AtomicBoolean();
     @Unique
     private long prts$pendingOrderTick = Long.MIN_VALUE;
     @Unique
@@ -102,8 +117,14 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     }
 
     @Override
+    public Object prts$targetInventoryMutex() {
+        return prts$getTargetInventoryMutex();
+    }
+
+    @Override
     public void prts$reservePendingOrder(long gameTime, int batchCount, List<ItemStack> items, int[] counts) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             if (this.prts$pendingOrderTick != gameTime) {
                 this.prts$pendingOrderBatches = 0;
@@ -115,12 +136,14 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
             prts$invalidateLinkedNetworkCachesLocked();
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @Override
     public void prts$releasePendingOrder(long gameTime, int batchCount) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             if (this.prts$pendingOrderTick == gameTime) {
                 this.prts$pendingOrderBatches = Math.max(0, this.prts$pendingOrderBatches - Math.max(0, batchCount));
@@ -130,6 +153,7 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
             }
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -137,6 +161,7 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     @SuppressWarnings("unchecked")
     public void prts$executeLockedOrderBatch(List<?> queuedRequests) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             if (this.isRemoved() || this.level == null || this.level.isClientSide) {
                 return;
@@ -155,29 +180,43 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
             prts$invokeNotifyUpdate();
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "tick()V", remap = false)
     private void prts$lockedTick(Operation<Void> original) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             prts$expireStaleReservationLocked();
             original.call();
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "lazyTick()V", remap = false)
     private void prts$lockedLazyTick(Operation<Void> original) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             prts$expireStaleReservationLocked();
             original.call();
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
+    }
+
+    @WrapMethod(method = "triggerStockCheck()V", remap = false)
+    private void prts$deferredTriggerStockCheck(Operation<Void> original) {
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$packagerLock.isHeldByCurrentThread()) {
+            prts$queueDeferredStockCheck();
+            return;
+        }
+        original.call();
     }
 
     @WrapMethod(
@@ -186,12 +225,25 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     )
     @Coerce
     private Object prts$lockedGetAvailableItems(Operation<Object> original) {
-        this.prts$packagerLock.lock();
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$packagerLock.isHeldByCurrentThread()) {
+            if (!this.prts$packagerLock.tryLock()) {
+                prts$queueDeferredStockCheck();
+                Object fallback = prts$snapshotOrEmptySummary();
+                if (fallback != null) {
+                    return fallback;
+                }
+                this.prts$packagerLock.lock();
+            }
+        } else {
+            this.prts$packagerLock.lock();
+        }
+        LockCallbackDeferral.enter();
         try {
             prts$expireStaleReservationLocked();
             return original.call();
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -200,7 +252,14 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
         remap = false
     )
     private boolean prts$lockedIsTooBusyFor(@Coerce Object type, Operation<Boolean> original) {
-        this.prts$packagerLock.lock();
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$packagerLock.isHeldByCurrentThread()) {
+            if (!this.prts$packagerLock.tryLock()) {
+                return true;
+            }
+        } else {
+            this.prts$packagerLock.lock();
+        }
+        LockCallbackDeferral.enter();
         try {
             prts$expireStaleReservationLocked();
             int pending = this.prts$pendingOrderBatches;
@@ -217,36 +276,99 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
             return queue >= limit;
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "attemptToSend(Ljava/util/List;)V", remap = false)
     private void prts$lockedAttemptToSend(List<Object> queuedRequests, Operation<Void> original) {
-        this.prts$packagerLock.lock();
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$packagerLock.isHeldByCurrentThread()) {
+            if (!this.prts$packagerLock.tryLock()) {
+                return;
+            }
+        } else {
+            this.prts$packagerLock.lock();
+        }
+        LockCallbackDeferral.enter();
         try {
-            original.call(queuedRequests);
+            Object vaultMutex = prts$getTargetInventoryMutex();
+            if (vaultMutex != null) {
+                synchronized (vaultMutex) {
+                    original.call(queuedRequests);
+                }
+            } else {
+                original.call(queuedRequests);
+            }
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "unwrapBox(Lnet/minecraft/world/item/ItemStack;Z)Z", remap = false)
     private boolean prts$lockedUnwrapBox(ItemStack box, boolean simulate, Operation<Boolean> original) {
-        this.prts$packagerLock.lock();
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$packagerLock.isHeldByCurrentThread()) {
+            if (!this.prts$packagerLock.tryLock()) {
+                return false;
+            }
+        } else {
+            this.prts$packagerLock.lock();
+        }
+        LockCallbackDeferral.enter();
         try {
+            Object vaultMutex = prts$getTargetInventoryMutex();
+            if (vaultMutex != null) {
+                synchronized (vaultMutex) {
+                    if (!simulate && !original.call(box, true)) {
+                        return false;
+                    }
+                    return original.call(box, simulate);
+                }
+            }
             return original.call(box, simulate);
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "activate()V", remap = false)
     private void prts$lockedActivate(Operation<Void> original) {
+        if (LockCallbackDeferral.hasOuterLock() && !this.prts$packagerLock.isHeldByCurrentThread()) {
+            prts$queueDeferredActivate();
+            return;
+        }
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             original.call();
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
+        }
+    }
+
+    @WrapMethod(method = "clearContent()V", remap = false)
+    private void prts$lockedClearContent(Operation<Void> original) {
+        this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
+        try {
+            original.call();
+        } finally {
+            this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
+        }
+    }
+
+    @WrapMethod(method = "destroy()V", remap = false)
+    private void prts$lockedDestroy(Operation<Void> original) {
+        this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
+        try {
+            original.call();
+        } finally {
+            this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -254,10 +376,12 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     private void prts$lockedWrite(
         CompoundTag compound, HolderLookup.Provider registries, boolean clientPacket, Operation<Void> original) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             original.call(compound, registries, clientPacket);
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -265,13 +389,71 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
     private void prts$lockedRead(
         CompoundTag compound, HolderLookup.Provider registries, boolean clientPacket, Operation<Void> original) {
         this.prts$packagerLock.lock();
+        LockCallbackDeferral.enter();
         try {
             this.prts$pendingOrderBatches = 0;
             this.prts$reservationDirty = false;
             original.call(compound, registries, clientPacket);
         } finally {
             this.prts$packagerLock.unlock();
+            LockCallbackDeferral.exitAndDrain();
         }
+    }
+
+    @Unique
+    private void prts$queueDeferredStockCheck() {
+        LockCallbackDeferral.deferFlagReset(this.prts$stockCheckQueued, () -> {
+            if (!this.isRemoved()) {
+                this.triggerStockCheck();
+            }
+        });
+    }
+
+    @Unique
+    private void prts$queueDeferredActivate() {
+        LockCallbackDeferral.deferFlagReset(this.prts$activateQueued, () -> {
+            if (!this.isRemoved()) {
+                this.activate();
+            }
+        });
+    }
+
+    @Unique
+    private Object prts$snapshotOrEmptySummary() {
+        prts$ensureHandles(this.getClass());
+        try {
+            if (prts$getAvailableField != null) {
+                Object existing = prts$getAvailableField.invokeExact((Object) this);
+                if (existing != null) {
+                    return existing;
+                }
+            }
+            if (prts$newInventorySummary != null) {
+                return prts$newInventorySummary.invokeExact();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    @Unique
+    private Object prts$getTargetInventoryMutex() {
+        prts$ensureHandles(this.getClass());
+        if (prts$getTargetInvField == null || prts$invManipGetInventory == null) {
+            return null;
+        }
+        try {
+            Object targetManip = prts$getTargetInvField.invokeExact((Object) this);
+            if (targetManip == null) {
+                return null;
+            }
+            Object inv = prts$invManipGetInventory.invokeExact(targetManip);
+            if (inv instanceof PrtsModConcurrency.InventoryMutexBridge bridge) {
+                return bridge.prts$inventoryMutex();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     @Unique
@@ -400,12 +582,24 @@ public abstract class PrtsCreatePackagerConcurrentMixin extends BlockEntity
                     "com.simibubi.create.content.logistics.packager.PackagerBlockEntity", false, loader);
                 Class<?> summaryClass = Class.forName(
                     "com.simibubi.create.content.logistics.packager.InventorySummary", false, loader);
+                Class<?> invManipClass = Class.forName(
+                    "com.simibubi.create.foundation.blockEntity.behaviour.inventory.InvManipulationBehaviour",
+                    false, loader);
                 Class<?> linkBeClass = Class.forName(
                     "com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlockEntity", false, loader);
                 Class<?> linkBehClass = Class.forName(
                     "com.simibubi.create.content.logistics.packagerLink.LogisticallyLinkedBehaviour", false, loader);
                 Class<?> logMgrClass = Class.forName(
                     "com.simibubi.create.content.logistics.packagerLink.LogisticsManager", false, loader);
+
+                Field fTarget = packagerClass.getField("targetInventory");
+                prts$getTargetInvField = lookup.unreflectGetter(fTarget)
+                    .asType(MethodType.methodType(Object.class, Object.class));
+                prts$invManipGetInventory = lookup.unreflect(invManipClass.getMethod("getInventory"))
+                    .asType(MethodType.methodType(Object.class, Object.class));
+                prts$newInventorySummary = MethodHandles.publicLookup()
+                    .findConstructor(summaryClass, MethodType.methodType(void.class))
+                    .asType(MethodType.methodType(Object.class));
 
                 Field fAvail = packagerClass.getDeclaredField("availableItems");
                 fAvail.setAccessible(true);

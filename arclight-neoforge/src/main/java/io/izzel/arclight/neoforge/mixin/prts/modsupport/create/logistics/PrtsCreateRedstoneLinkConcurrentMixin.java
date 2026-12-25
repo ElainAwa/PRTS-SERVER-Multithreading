@@ -4,6 +4,7 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.logistics;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
 import net.minecraft.world.level.LevelAccessor;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -64,19 +65,29 @@ public abstract class PrtsCreateRedstoneLinkConcurrentMixin {
 
     @WrapMethod(method = "onLoadWorld(Lnet/minecraft/world/level/LevelAccessor;)V", remap = false)
     private void prts$concurrentLoadWorld(LevelAccessor world, Operation<Void> original) {
-        synchronized (prts$worldLock(world)) {
-            original.call(world);
-            Map<Object, Set<Object>> existing = connections.get(world);
-            if (!(existing instanceof ConcurrentHashMap)) {
-                connections.put(world, existing == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(existing));
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (prts$worldLock(world)) {
+                original.call(world);
+                Map<Object, Set<Object>> existing = connections.get(world);
+                if (!(existing instanceof ConcurrentHashMap)) {
+                    connections.put(world, existing == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(existing));
+                }
             }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
     @WrapMethod(method = "onUnloadWorld(Lnet/minecraft/world/level/LevelAccessor;)V", remap = false)
     private void prts$concurrentUnloadWorld(LevelAccessor world, Operation<Void> original) {
-        synchronized (prts$worldLock(world)) {
-            original.call(world);
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (prts$worldLock(world)) {
+                original.call(world);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
         }
         PRTS_WORLD_LOCKS.remove(world);
     }
@@ -100,8 +111,13 @@ public abstract class PrtsCreateRedstoneLinkConcurrentMixin {
                 }
             }
         }
-        synchronized (prts$worldLock(world)) {
-            return original.call(world, actor);
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (prts$worldLock(world)) {
+                return original.call(world, actor);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -133,8 +149,13 @@ public abstract class PrtsCreateRedstoneLinkConcurrentMixin {
         remap = false
     )
     private void prts$syncAddToNetwork(LevelAccessor world, @Coerce Object actor, Operation<Void> original) {
-        synchronized (prts$worldLock(world)) {
-            original.call(world, actor);
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (prts$worldLock(world)) {
+                original.call(world, actor);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -143,8 +164,13 @@ public abstract class PrtsCreateRedstoneLinkConcurrentMixin {
         remap = false
     )
     private void prts$syncRemoveFromNetwork(LevelAccessor world, @Coerce Object actor, Operation<Void> original) {
-        synchronized (prts$worldLock(world)) {
-            original.call(world, actor);
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (prts$worldLock(world)) {
+                original.call(world, actor);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 
@@ -153,8 +179,13 @@ public abstract class PrtsCreateRedstoneLinkConcurrentMixin {
         remap = false
     )
     private void prts$syncUpdateNetworkOf(LevelAccessor world, @Coerce Object actor, Operation<Void> original) {
-        synchronized (prts$worldLock(world)) {
-            original.call(world, actor);
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (prts$worldLock(world)) {
+                original.call(world, actor);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
         }
     }
 

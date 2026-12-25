@@ -280,7 +280,14 @@ public final class MultiWorldTickRuntime {
             if (state.failures[i] != null) {
                 ServerLevel failed = state.active.get(i);
                 CrashReport report = CrashReport.forThrowable(state.failures[i], "Exception ticking world");
-                failed.fillReportDetails(report);
+                try {
+                    failed.fillReportDetails(report);
+                } catch (Throwable secondary) {
+                    Throwable primary = report.getException();
+                    if (primary != null && primary != secondary) {
+                        primary.addSuppressed(secondary);
+                    }
+                }
                 throw new ReportedException(report);
             }
         }

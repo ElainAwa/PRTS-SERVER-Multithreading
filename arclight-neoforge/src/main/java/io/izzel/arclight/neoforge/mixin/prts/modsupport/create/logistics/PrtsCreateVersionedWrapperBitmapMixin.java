@@ -1,20 +1,27 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.logistics;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
 import io.izzel.arclight.common.prts.support.PrtsInventoryEpoch;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.neoforge.items.IItemHandlerModifiable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
-/** Exposes authoritative epoch tracking (combining wrapper version and inner handler epoch)
- * and non-empty slot bitmap traversal on Create VersionedInventoryWrapper instances. */
+/** Exposes authoritative epoch tracking, non-empty slot bitmap traversal, and per-wrapper
+ * mutation synchronization on Create VersionedInventoryWrapper instances. */
 @LoadIfMod(modid = "create", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "com.simibubi.create.foundation.blockEntity.behaviour.inventory.VersionedInventoryWrapper", remap = false)
 public abstract class PrtsCreateVersionedWrapperBitmapMixin
-    implements PrtsInventoryEpoch.EpochTracked, PrtsInventoryEpoch.NonEmptyBitmapHandler {
+    implements PrtsInventoryEpoch.EpochTracked, PrtsInventoryEpoch.NonEmptyBitmapHandler,
+    PrtsModConcurrency.InventoryMutexBridge {
 
     @Shadow(remap = false)
     private IItemHandlerModifiable inventory;
@@ -27,6 +34,52 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Shadow(remap = false)
     public abstract void incrementVersion();
+
+    @Unique
+    private final Object prts$mutex = new Object();
+
+    @Override
+    public Object prts$inventoryMutex() {
+        return this.prts$mutex;
+    }
+
+    @WrapMethod(method = "insertItem(ILnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/item/ItemStack;", remap = false)
+    private ItemStack prts$syncInsertItem(
+        int slot, ItemStack stack, boolean simulate, Operation<ItemStack> original) {
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (this.prts$mutex) {
+                return original.call(slot, stack, simulate);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
+        }
+    }
+
+    @WrapMethod(method = "extractItem(IIZ)Lnet/minecraft/world/item/ItemStack;", remap = false)
+    private ItemStack prts$syncExtractItem(
+        int slot, int amount, boolean simulate, Operation<ItemStack> original) {
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (this.prts$mutex) {
+                return original.call(slot, amount, simulate);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
+        }
+    }
+
+    @WrapMethod(method = "setStackInSlot(ILnet/minecraft/world/item/ItemStack;)V", remap = false)
+    private void prts$syncSetStackInSlot(int slot, ItemStack stack, Operation<Void> original) {
+        LockCallbackDeferral.enter();
+        try {
+            synchronized (this.prts$mutex) {
+                original.call(slot, stack);
+            }
+        } finally {
+            LockCallbackDeferral.exitAndDrain();
+        }
+    }
 
     @Override
     public long prts$epochId() {

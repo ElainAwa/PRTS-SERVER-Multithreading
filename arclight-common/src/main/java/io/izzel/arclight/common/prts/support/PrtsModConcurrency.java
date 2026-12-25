@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
@@ -436,6 +437,169 @@ public final class PrtsModConcurrency {
         void prts$releasePendingOrder(long gameTime, int batchCount);
 
         void prts$executeLockedOrderBatch(java.util.List<?> queuedRequests);
+
+        default Object prts$targetInventoryMutex() {
+            return null;
+        }
+    }
+
+    /** Bridge exposed by PackagerItemHandler to share its owning PackagerBlockEntity lock. */
+    public interface PackagerHandlerLockBridge {
+
+        PackagerReservationBridge prts$packagerBridge();
+    }
+
+    /** Bridge exposed by shared multi-block inventory wrappers for atomic simulate-and-extract locking. */
+    public interface InventoryMutexBridge {
+
+        Object prts$inventoryMutex();
+    }
+
+    /** Thread-local nested lock tracker that defers cross-instance neighbor callbacks until the
+     * outermost lock on the current thread has been released, eliminating ABBA deadlocks. */
+    public static final class LockCallbackDeferral {
+
+        private static final int MAX_DEFERRED = 256;
+        private static final ThreadLocal<State> STATE = ThreadLocal.withInitial(State::new);
+
+        private LockCallbackDeferral() {
+        }
+
+        private static final class DeferredEntry {
+            final Runnable task;
+            final Runnable onDiscard;
+
+            DeferredEntry(Runnable task, Runnable onDiscard) {
+                this.task = task;
+                this.onDiscard = onDiscard;
+            }
+        }
+
+        private static final class State {
+            int depth;
+            boolean draining;
+            ArrayList<DeferredEntry> postUnlock;
+        }
+
+        /** Records entry into a lock scope that may trigger cross-instance neighbor callbacks. */
+        public static void enter() {
+            STATE.get().depth++;
+        }
+
+        /** Returns true when the current thread already holds at least one tracked lock. */
+        public static boolean hasOuterLock() {
+            return STATE.get().depth > 0;
+        }
+
+        /** Returns the current nesting depth for diagnostic tests. */
+        public static int currentDepth() {
+            return STATE.get().depth;
+        }
+
+        /** Queues a callback to run on this thread once the outermost tracked lock is released. */
+        public static boolean defer(Runnable task) {
+            return defer(task, null);
+        }
+
+        /** Queues a callback with an optional cleanup hook invoked if the queue aborts early. */
+        public static boolean defer(Runnable task, Runnable onDiscard) {
+            if (task == null) {
+                return false;
+            }
+            State state = STATE.get();
+            if (state.postUnlock == null) {
+                state.postUnlock = new ArrayList<>(4);
+            }
+            if (state.postUnlock.size() >= MAX_DEFERRED) {
+                if (onDiscard != null) {
+                    try {
+                        onDiscard.run();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return false;
+            }
+            state.postUnlock.add(new DeferredEntry(task, onDiscard));
+            return true;
+        }
+
+        /** Deduplicates a deferred callback with an AtomicBoolean latch that always resets on run or discard. */
+        public static boolean deferFlagReset(AtomicBoolean latch, Runnable body) {
+            if (latch == null || body == null || !latch.compareAndSet(false, true)) {
+                return false;
+            }
+            return defer(() -> {
+                latch.set(false);
+                body.run();
+            }, () -> latch.set(false));
+        }
+
+        /** Records exit after a lock has been released and drains deferred callbacks at depth zero. */
+        public static void exitAndDrain() {
+            State state = STATE.get();
+            if (state.depth > 0) {
+                state.depth--;
+            }
+            if (state.depth != 0 || state.draining || state.postUnlock == null || state.postUnlock.isEmpty()) {
+                return;
+            }
+            state.draining = true;
+            Throwable signal = null;
+            try {
+                int executed = 0;
+                for (int i = 0; i < state.postUnlock.size() && executed < MAX_DEFERRED; i++) {
+                    DeferredEntry entry = state.postUnlock.get(i);
+                    state.postUnlock.set(i, null);
+                    if (entry == null || entry.task == null) {
+                        continue;
+                    }
+                    executed++;
+                    try {
+                        entry.task.run();
+                    } catch (Throwable thrown) {
+                        if (isKernelControlSignal(thrown)) {
+                            if (signal == null) {
+                                signal = thrown;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                for (int i = 0; i < state.postUnlock.size(); i++) {
+                    DeferredEntry remaining = state.postUnlock.get(i);
+                    if (remaining != null && remaining.onDiscard != null) {
+                        try {
+                            remaining.onDiscard.run();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                state.postUnlock.clear();
+                state.draining = false;
+            }
+            if (signal instanceof Error err) {
+                throw err;
+            }
+            if (signal instanceof RuntimeException re) {
+                throw re;
+            }
+        }
+
+        private static boolean isKernelControlSignal(Throwable thrown) {
+            if (thrown instanceof Error) {
+                return true;
+            }
+            Throwable cur = thrown;
+            for (int i = 0; i < 8 && cur != null; i++) {
+                String name = cur.getClass().getName();
+                if (name.endsWith("CrossIslandWriteException") || name.endsWith("ColdChunkPendingSignal")) {
+                    return true;
+                }
+                cur = cur.getCause();
+            }
+            return false;
+        }
     }
 
     /** Returns a lock-free Random subclass delegating all calls to ThreadLocalRandom.current(). */

@@ -402,6 +402,10 @@ public final class ModTopologyRuleRegistry {
             "functionalstorage-drawer", "com.buuz135.functionalstorage.block.tile.ControllableDrawerTile", "",
             new String[]{"getControllerPos()"},
             "functionalstorage:ctrl", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Keep vanilla block entities routed through compatTickers pinned to the host thread.
+        RULES.add(new Rule(
+            "vanilla-be-host", "", "net.minecraft.world.level.block.entity.",
+            new String[0], "minecraft:be", 0, false, "", ModDomain.Tier.L0_MAIN));
         // Keep vanilla bosses pinned to the host thread even if routed through mod-topology resolution.
         RULES.add(new Rule(
             "vanilla-ender-dragon", "net.minecraft.world.entity.boss.enderdragon.EnderDragon",
@@ -420,6 +424,10 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "vanilla-boat-spatial", "net.minecraft.world.entity.vehicle.Boat",
             "net.minecraft.world.entity.", new String[0], "minecraft:vehicle", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Hopper minecarts pull from multi-block modded inventories via NeoForge extractHook.
+        RULES.add(new Rule(
+            "vanilla-minecart-hopper-host", "net.minecraft.world.entity.vehicle.MinecartHopper",
+            "net.minecraft.world.entity.", new String[0], "minecraft:vehicle", 0, false, "", ModDomain.Tier.L0_MAIN));
         RULES.add(new Rule(
             "vanilla-minecart-spatial", "net.minecraft.world.entity.vehicle.AbstractMinecart",
             "net.minecraft.world.entity.", new String[0], "minecraft:vehicle", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
