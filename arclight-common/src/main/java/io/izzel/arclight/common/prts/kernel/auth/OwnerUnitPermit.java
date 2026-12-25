@@ -130,6 +130,7 @@ public final class OwnerUnitPermit {
             || lease.startsWith("tick-island:")
             || lease.startsWith("tick-wave:")
             || lease.startsWith("fluid-color:")
+            || lease.startsWith("fluid-dag:")
             || lease.startsWith("random-chunk:")
             || lease.startsWith("plugin-lane:");
     }
@@ -154,6 +155,7 @@ public final class OwnerUnitPermit {
             || lease.startsWith("tick-island:")
             || lease.startsWith("tick-wave:")
             || lease.startsWith("fluid-color:")
+            || lease.startsWith("fluid-dag:")
             || lease.startsWith("random-chunk:")
             || lease.startsWith("be-component:")
             || lease.startsWith("mod-lane:")
@@ -201,6 +203,7 @@ public final class OwnerUnitPermit {
                 || unit.leasedDomain().startsWith("random-chunk:")
                 || unit.leasedDomain().startsWith("be-component:")
                 || unit.leasedDomain().startsWith("fluid-color:")
+                || unit.leasedDomain().startsWith("fluid-dag:")
                 || unit.leasedDomain().startsWith("mod-lane:")
                 || unit.leasedDomain().startsWith("mod-topo:")
                 || unit.leasedDomain().startsWith("plugin-lane:"))) {

@@ -157,6 +157,15 @@ public final class PoiSingleWinnerWiring {
         return EntityTickOwnership.poiEnabled();
     }
 
+    /** Whether a candidate POI lies within immediate reach of a stationary passenger mob. */
+    public static boolean isNearPassengerPoi(BlockPos mobPos, BlockPos poiPos, int validRange) {
+        if (mobPos == null || poiPos == null) {
+            return false;
+        }
+        double reach = Math.max(1, validRange) + 1.5d;
+        return poiPos.distSqr(mobPos) <= reach * reach;
+    }
+
     /** Whether the native ticket bridge is on; off keeps the original take and mutators untouched. */
     public static boolean capacityBridgeEnabled() {
         return EntityTickOwnership.poiEnabled();

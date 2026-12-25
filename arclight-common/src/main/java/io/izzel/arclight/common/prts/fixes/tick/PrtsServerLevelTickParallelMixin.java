@@ -135,7 +135,7 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         if (modScope != null) {
             ServerLevel self = (ServerLevel) (Object) this;
             BlockPos immutable = pos.immutable();
-            modScope.deferPostAction(() -> self.sendBlockUpdated(immutable, oldState, newState, flags));
+            modScope.deferWorldSyncAction(() -> self.sendBlockUpdated(immutable, oldState, newState, flags));
             ci.cancel();
             return;
         }
@@ -188,7 +188,7 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         if (modScope != null) {
             ServerLevel self = (ServerLevel) (Object) this;
             BlockPos immutable = pos.immutable();
-            modScope.deferPostAction(() -> self.onBlockStateChange(immutable, oldState, newState));
+            modScope.deferWorldSyncAction(() -> self.onBlockStateChange(immutable, oldState, newState));
             ci.cancel();
         }
     }
@@ -216,7 +216,7 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
         if (modScope != null) {
             ServerLevel self = (ServerLevel) (Object) this;
             BlockPos immutable = pos.immutable();
-            modScope.deferPostAction(() -> self.blockEvent(immutable, block, p1, p2));
+            modScope.deferWorldSyncAction(() -> self.blockEvent(immutable, block, p1, p2));
             ci.cancel();
         }
     }

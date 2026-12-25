@@ -38,7 +38,7 @@ public class ArclightMixinPlugin implements IMixinConfigPlugin {
                 && ArclightCommon.api() != null && !ArclightCommon.api().isModLoaded("create")) {
             return false;
         }
-        return ShouldApplyProcessor.shouldApply(mixinClassName);
+        return ShouldApplyProcessor.shouldApply(targetClassName, mixinClassName);
     }
 
     @Override

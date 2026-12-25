@@ -96,7 +96,7 @@ public abstract class PrtsEntitySectionCallbackMoveMixin<T extends EntityAccess>
         }
         manager.prts$removeSectionIfEmpty(oldKey, oldSection);
         if (oldVis != newVis) {
-            ModWaveScope.deferOnActiveWorkerScope(() -> this.updateStatus(oldVis, newVis));
+            ModWaveScope.deferWorldSyncOnActiveWorkerScope(() -> this.updateStatus(oldVis, newVis));
         }
         ci.cancel();
     }

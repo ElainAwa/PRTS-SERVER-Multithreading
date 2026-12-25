@@ -6,7 +6,10 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntitySection;
 import net.minecraft.world.level.entity.EntitySectionStorage;
@@ -21,24 +24,44 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Tick-scoped read-only per-section living-entity slice built directly from each single
- * EntitySection COW snapshot so dense villager settlements avoid 18x neighbor amplification
- * and O(k^2) redundant scans while preserving exact vanilla predicates and sorting. */
+/** Tick-scoped read-only per-section entity slice built directly from each single
+ * EntitySection COW snapshot so dense villager settlements and Create funnels/chutes avoid
+ * 18x neighbor amplification and O(k^2) redundant scans while preserving exact vanilla bounds. */
 public final class MacroRegionEntitySlice {
 
     private static final LivingEntity[] EMPTY_LIVING = new LivingEntity[0];
-    private static final SectionSlice EMPTY_SLICE = new SectionSlice(EMPTY_LIVING, EMPTY_LIVING, EMPTY_LIVING);
+    private static final ItemEntity[] EMPTY_ITEMS = new ItemEntity[0];
+    private static final ExperienceOrb[] EMPTY_XP_ORBS = new ExperienceOrb[0];
+    private static final Entity[] EMPTY_ENTITIES = new Entity[0];
+    private static final SectionSlice EMPTY_SLICE =
+        new SectionSlice(EMPTY_LIVING, EMPTY_LIVING, EMPTY_LIVING, EMPTY_ITEMS, EMPTY_XP_ORBS, EMPTY_ENTITIES);
 
-    /** Immutable per-section snapshot of alive living entities classified by villager sensor role. */
+    /** Immutable per-section snapshot of alive entities classified by villager and logistics roles. */
     public static final class SectionSlice {
         public final LivingEntity[] allLiving;
         public final LivingEntity[] hostiles;
         public final LivingEntity[] golems;
+        public final ItemEntity[] items;
+        public final ExperienceOrb[] xpOrbs;
+        public final Entity[] allAlive;
 
         public SectionSlice(LivingEntity[] allLiving, LivingEntity[] hostiles, LivingEntity[] golems) {
+            this(allLiving, hostiles, golems, EMPTY_ITEMS, EMPTY_XP_ORBS, allLiving);
+        }
+
+        public SectionSlice(LivingEntity[] allLiving, LivingEntity[] hostiles, LivingEntity[] golems,
+                            ItemEntity[] items, Entity[] allAlive) {
+            this(allLiving, hostiles, golems, items, EMPTY_XP_ORBS, allAlive);
+        }
+
+        public SectionSlice(LivingEntity[] allLiving, LivingEntity[] hostiles, LivingEntity[] golems,
+                            ItemEntity[] items, ExperienceOrb[] xpOrbs, Entity[] allAlive) {
             this.allLiving = allLiving;
             this.hostiles = hostiles;
             this.golems = golems;
+            this.items = items;
+            this.xpOrbs = xpOrbs;
+            this.allAlive = allAlive;
         }
     }
 
@@ -155,39 +178,67 @@ public final class MacroRegionEntitySlice {
         }
         LivingEntity[] all = null;
         int allCount = 0;
+        Entity[] alive = null;
+        int aliveCount = 0;
+        List<ItemEntity> items = null;
+        List<ExperienceOrb> xpOrbs = null;
         List<LivingEntity> hostiles = null;
         List<LivingEntity> golems = null;
         for (int i = 0; i < snap.length; i++) {
             EntityAccess ea = snap[i];
-            if (!(ea instanceof LivingEntity e) || !e.isAlive()) {
+            if (!(ea instanceof Entity ent) || !ent.isAlive()) {
                 continue;
             }
-            if (all == null) {
-                all = new LivingEntity[snap.length];
+            if (alive == null) {
+                alive = new Entity[snap.length];
             }
-            all[allCount++] = e;
-            if (includeTypes) {
-                EntityType<?> type = e.getType();
-                if (HostileTable.DISTANCES.containsKey(type)) {
-                    if (hostiles == null) {
-                        hostiles = new ArrayList<>(4);
+            alive[aliveCount++] = ent;
+            if (ent instanceof ItemEntity item) {
+                if (items == null) {
+                    items = new ArrayList<>(4);
+                }
+                items.add(item);
+                continue;
+            }
+            if (ent instanceof ExperienceOrb orb) {
+                if (xpOrbs == null) {
+                    xpOrbs = new ArrayList<>(4);
+                }
+                xpOrbs.add(orb);
+                continue;
+            }
+            if (ent instanceof LivingEntity e) {
+                if (all == null) {
+                    all = new LivingEntity[snap.length];
+                }
+                all[allCount++] = e;
+                if (includeTypes) {
+                    EntityType<?> type = e.getType();
+                    if (HostileTable.DISTANCES.containsKey(type)) {
+                        if (hostiles == null) {
+                            hostiles = new ArrayList<>(4);
+                        }
+                        hostiles.add(e);
+                    } else if (type == EntityType.IRON_GOLEM) {
+                        if (golems == null) {
+                            golems = new ArrayList<>(2);
+                        }
+                        golems.add(e);
                     }
-                    hostiles.add(e);
-                } else if (type == EntityType.IRON_GOLEM) {
-                    if (golems == null) {
-                        golems = new ArrayList<>(2);
-                    }
-                    golems.add(e);
                 }
             }
         }
-        if (allCount == 0) {
+        if (aliveCount == 0) {
             return EMPTY_SLICE;
         }
-        LivingEntity[] trimmedAll = allCount == all.length ? all : Arrays.copyOf(all, allCount);
+        LivingEntity[] trimmedAll = allCount == 0 ? EMPTY_LIVING
+            : (allCount == all.length ? all : Arrays.copyOf(all, allCount));
+        Entity[] trimmedAlive = aliveCount == alive.length ? alive : Arrays.copyOf(alive, aliveCount);
         LivingEntity[] hArr = hostiles == null ? EMPTY_LIVING : hostiles.toArray(EMPTY_LIVING);
         LivingEntity[] gArr = golems == null ? EMPTY_LIVING : golems.toArray(EMPTY_LIVING);
-        return new SectionSlice(trimmedAll, hArr, gArr);
+        ItemEntity[] iArr = items == null ? EMPTY_ITEMS : items.toArray(EMPTY_ITEMS);
+        ExperienceOrb[] xArr = xpOrbs == null ? EMPTY_XP_ORBS : xpOrbs.toArray(EMPTY_XP_ORBS);
+        return new SectionSlice(trimmedAll, hArr, gArr, iArr, xArr, trimmedAlive);
     }
 
     private static EntitySectionStorage<? extends EntityAccess> sectionStorageOf(ServerLevel level) {
@@ -215,13 +266,9 @@ public final class MacroRegionEntitySlice {
         if ((Object) section instanceof EntityCollisionIndex.SectionBridge sb) {
             built = classifySectionArray(sb.prts$allEntities(), true);
         } else {
-            List<LivingEntity> raw = new ArrayList<>(section.size());
-            section.getEntities().forEach(ea -> {
-                if (ea instanceof LivingEntity le && le.isAlive()) {
-                    raw.add(le);
-                }
-            });
-            built = classify(raw, true);
+            List<EntityAccess> raw = new ArrayList<>(section.size());
+            section.getEntities().forEach(raw::add);
+            built = classifySectionArray(raw.toArray(EntityAccess[]::new), true);
         }
         map.put(key, built);
         return built;
@@ -344,5 +391,152 @@ public final class MacroRegionEntitySlice {
             }
         }
         return false;
+    }
+
+    /** Queries alive ItemEntities intersecting {@code aabb} via cached section slices (zero allocation when empty). */
+    public static List<ItemEntity> queryItemEntities(ServerLevel level, AABB aabb) {
+        EntitySectionStorage<? extends EntityAccess> storage = sectionStorageOf(level);
+        if (storage == null) {
+            return level.getEntitiesOfClass(ItemEntity.class, aabb);
+        }
+        WorldCache cache = worldCache(level);
+        int minSx = SectionPos.posToSectionCoord(aabb.minX - 2.0D);
+        int maxSx = SectionPos.posToSectionCoord(aabb.maxX + 2.0D);
+        int minSy = SectionPos.posToSectionCoord(aabb.minY - 4.0D);
+        int maxSy = SectionPos.posToSectionCoord(aabb.maxY);
+        int minSz = SectionPos.posToSectionCoord(aabb.minZ - 2.0D);
+        int maxSz = SectionPos.posToSectionCoord(aabb.maxZ + 2.0D);
+        List<ItemEntity> out = null;
+        for (int sx = minSx; sx <= maxSx; sx++) {
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                for (int sz = minSz; sz <= maxSz; sz++) {
+                    SectionSlice slice = getOrBuildSection(cache, storage, sx, sy, sz);
+                    ItemEntity[] items = slice.items;
+                    for (int i = 0; i < items.length; i++) {
+                        ItemEntity item = items[i];
+                        if (item.isAlive() && item.getBoundingBox().intersects(aabb)) {
+                            if (out == null) {
+                                out = new ArrayList<>(4);
+                            }
+                            out.add(item);
+                        }
+                    }
+                }
+            }
+        }
+        return out == null ? List.of() : out;
+    }
+
+    /** Queries alive entities intersecting {@code aabb} via cached section slices (zero allocation when empty). */
+    public static List<Entity> queryEntities(ServerLevel level, AABB aabb) {
+        EntitySectionStorage<? extends EntityAccess> storage = sectionStorageOf(level);
+        if (storage == null) {
+            return level.getEntities(null, aabb);
+        }
+        WorldCache cache = worldCache(level);
+        int minSx = SectionPos.posToSectionCoord(aabb.minX - 2.0D);
+        int maxSx = SectionPos.posToSectionCoord(aabb.maxX + 2.0D);
+        int minSy = SectionPos.posToSectionCoord(aabb.minY - 4.0D);
+        int maxSy = SectionPos.posToSectionCoord(aabb.maxY);
+        int minSz = SectionPos.posToSectionCoord(aabb.minZ - 2.0D);
+        int maxSz = SectionPos.posToSectionCoord(aabb.maxZ + 2.0D);
+        List<Entity> out = null;
+        for (int sx = minSx; sx <= maxSx; sx++) {
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                for (int sz = minSz; sz <= maxSz; sz++) {
+                    SectionSlice slice = getOrBuildSection(cache, storage, sx, sy, sz);
+                    Entity[] arr = slice.allAlive;
+                    for (int i = 0; i < arr.length; i++) {
+                        Entity ent = arr[i];
+                        if (ent.isAlive() && ent.getBoundingBox().intersects(aabb)) {
+                            if (out == null) {
+                                out = new ArrayList<>(4);
+                            }
+                            out.add(ent);
+                        }
+                    }
+                }
+            }
+        }
+        return out == null ? List.of() : out;
+    }
+
+    /** Queries alive ExperienceOrbs intersecting {@code aabb} via cached section slices (zero allocation when empty). */
+    public static List<ExperienceOrb> queryExperienceOrbs(ServerLevel level, AABB aabb) {
+        EntitySectionStorage<? extends EntityAccess> storage = sectionStorageOf(level);
+        if (storage == null) {
+            return level.getEntitiesOfClass(ExperienceOrb.class, aabb);
+        }
+        WorldCache cache = worldCache(level);
+        int minSx = SectionPos.posToSectionCoord(aabb.minX - 2.0D);
+        int maxSx = SectionPos.posToSectionCoord(aabb.maxX + 2.0D);
+        int minSy = SectionPos.posToSectionCoord(aabb.minY - 4.0D);
+        int maxSy = SectionPos.posToSectionCoord(aabb.maxY);
+        int minSz = SectionPos.posToSectionCoord(aabb.minZ - 2.0D);
+        int maxSz = SectionPos.posToSectionCoord(aabb.maxZ + 2.0D);
+        List<ExperienceOrb> out = null;
+        for (int sx = minSx; sx <= maxSx; sx++) {
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                for (int sz = minSz; sz <= maxSz; sz++) {
+                    SectionSlice slice = getOrBuildSection(cache, storage, sx, sy, sz);
+                    ExperienceOrb[] orbs = slice.xpOrbs;
+                    for (int i = 0; i < orbs.length; i++) {
+                        ExperienceOrb orb = orbs[i];
+                        if (orb.isAlive() && orb.getBoundingBox().intersects(aabb)) {
+                            if (out == null) {
+                                out = new ArrayList<>(4);
+                            }
+                            out.add(orb);
+                        }
+                    }
+                }
+            }
+        }
+        return out == null ? List.of() : out;
+    }
+
+    /** Finds the first visible entity matching {@code targetClass} inside {@code aabb} using cached
+     * section slices, checking cheap type/alive/AABB predicates before calling hasLineOfSight. */
+    public static Entity findFirstVisibleOfClass(ServerLevel level, Mob viewer, AABB aabb,
+                                                 Class<? extends Entity> targetClass) {
+        EntitySectionStorage<? extends EntityAccess> storage = sectionStorageOf(level);
+        if (storage == null) {
+            List<? extends Entity> raw = level.getEntitiesOfClass(
+                targetClass, aabb, e -> e != viewer && e.isAlive());
+            for (int i = 0, n = raw.size(); i < n; i++) {
+                Entity ent = raw.get(i);
+                if (viewer.getSensing().hasLineOfSight(ent)) {
+                    return ent;
+                }
+            }
+            return null;
+        }
+        WorldCache cache = worldCache(level);
+        boolean livingOnly = LivingEntity.class.isAssignableFrom(targetClass);
+        int minSx = SectionPos.posToSectionCoord(aabb.minX - 2.0D);
+        int maxSx = SectionPos.posToSectionCoord(aabb.maxX + 2.0D);
+        int minSy = SectionPos.posToSectionCoord(aabb.minY - 4.0D);
+        int maxSy = SectionPos.posToSectionCoord(aabb.maxY);
+        int minSz = SectionPos.posToSectionCoord(aabb.minZ - 2.0D);
+        int maxSz = SectionPos.posToSectionCoord(aabb.maxZ + 2.0D);
+        for (int sx = minSx; sx <= maxSx; sx++) {
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                for (int sz = minSz; sz <= maxSz; sz++) {
+                    SectionSlice slice = getOrBuildSection(cache, storage, sx, sy, sz);
+                    Entity[] arr = livingOnly ? slice.allLiving : slice.allAlive;
+                    for (int i = 0; i < arr.length; i++) {
+                        Entity ent = arr[i];
+                        if (ent != viewer
+                            && targetClass.isInstance(ent)
+                            && ent.isAlive()
+                            && ent.getBoundingBox().intersects(aabb)
+                            && viewer.getSensing().hasLineOfSight(ent)) {
+                            return ent;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 }

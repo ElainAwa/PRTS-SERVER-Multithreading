@@ -14,6 +14,9 @@ public class LoadIfModProcessor {
     private static final String TYPE = Type.getDescriptor(LoadIfMod.class);
 
     static boolean shouldApply(ClassNode node) {
+        if (node.invisibleAnnotations == null) {
+            return true;
+        }
         for (var ann : node.invisibleAnnotations) {
             if (ann.desc.equals(TYPE)) {
                 var loadIfModData = parse(ann);
@@ -38,6 +41,18 @@ public class LoadIfModProcessor {
             }
         }
         return true;
+    }
+
+    static boolean hasPresentModCondition(ClassNode node) {
+        if (node.invisibleAnnotations == null) {
+            return false;
+        }
+        for (var ann : node.invisibleAnnotations) {
+            if (ann.desc.equals(TYPE)) {
+                return parse(ann).condition() == LoadIfMod.ModCondition.PRESENT;
+            }
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")

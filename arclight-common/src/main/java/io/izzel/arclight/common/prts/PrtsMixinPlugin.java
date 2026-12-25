@@ -62,7 +62,7 @@ public class PrtsMixinPlugin implements IMixinConfigPlugin {
         String gateCategory = KERNEL_MOD_PARALLEL_MIXINS.contains(mixinClassName)
             ? PrtsSwitches.FIXES : this.category;
         boolean apply = PrtsSwitches.enabled(gateCategory)
-            && ShouldApplyProcessor.shouldApply(mixinClassName);
+            && ShouldApplyProcessor.shouldApply(targetClassName, mixinClassName);
         // The gate for a kernel seam, recorded so a refused seam cannot be published as a green readout.
         PrtsSeams.noteDecision(mixinClassName, apply);
         return apply;

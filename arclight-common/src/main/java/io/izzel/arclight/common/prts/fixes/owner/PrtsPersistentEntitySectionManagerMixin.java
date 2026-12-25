@@ -31,7 +31,7 @@ public abstract class PrtsPersistentEntitySectionManagerMixin<T extends EntityAc
         if (!waveActive) {
             return;
         }
-        if (ModWaveScope.deferOnActiveWorkerScope(
+        if (ModWaveScope.deferWorldSyncOnActiveWorkerScope(
             () -> this.removeSectionIfEmpty(sectionKey, section))) {
             ci.cancel();
         }

@@ -209,11 +209,11 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
             new String[0], "create:trains", 1, true, "create:trains", ModDomain.Tier.L1_LANE));
-        // Create chain conveyors share mutable connection lists across linked conveyors:
-        // serialize on one dedicated L1 lane before the broader create-kinetics rule matches.
+        // Create chain conveyors use per-instance package locks, lock-free inbound queues, and
+        // ordered routing-table locks: schedule in L1_5_TOPOLOGY with a 2-chunk (32-block) halo.
         RULES.add(new Rule(
             "create-chain-conveyor", "com.simibubi.create.content.kinetics.chainConveyor.ChainConveyorBlockEntity", "",
-            new String[0], "create:chain_conveyor", 0, false, "create:chain_conveyor", ModDomain.Tier.L1_LANE));
+            new String[0], "create:chain_conveyor", 2, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create belts share a controller-owned BeltInventory across up to 20 blocks (often crossing
         // chunk borders): group every segment under getController() with a 1-chunk halo.
         RULES.add(new Rule(
@@ -273,11 +273,11 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-funnel", "", "com.simibubi.create.content.logistics.funnel.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Brass tunnels mutate a shared IdentityHashMap across connected tunnels during distribute():
-        // serialize on a dedicated L1 lane before the broader create-tunnel package rule matches.
+        // Brass tunnels use ThreadLocal scratch collections in distribute() via PrtsCreateBrassTunnelConcurrentMixin:
+        // schedule in L1_5_TOPOLOGY with 1-chunk halo so connected tunnel groups stay in one island.
         RULES.add(new Rule(
             "create-brass-tunnel", "com.simibubi.create.content.logistics.tunnel.BrassTunnelBlockEntity", "",
-            new String[0], "create:brass_tunnel", 0, false, "create:brass_tunnel", ModDomain.Tier.L1_LANE));
+            new String[0], "create:brass_tunnel", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-tunnel", "", "com.simibubi.create.content.logistics.tunnel.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
@@ -285,31 +285,36 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-item-vault", "com.simibubi.create.content.logistics.vault.ItemVaultBlockEntity", "",
             new String[]{"getController()"}, "create:item_vault", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create: Connected multi-block item silos share one controller ItemStackHandler across chunk borders.
+        RULES.add(new Rule(
+            "create-connected-item-silo", "com.hlysine.create_connected.content.itemsilo.ItemSiloBlockEntity", "",
+            new String[]{"getController()"}, "create_connected:item_silo", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-vault", "", "com.simibubi.create.content.logistics.vault.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create 6.0 logistics network devices share mutable LogisticsNetwork link sets & promise queues.
+        // Create 6.0 logistics network devices: GlobalLogisticsManager, LogisticsNetwork,
+        // RequestPromiseQueue, and InventorySummary are thread-safe; schedule spatially in L1_5_TOPOLOGY.
         RULES.add(new Rule(
             "create-packager", "com.simibubi.create.content.logistics.packager.PackagerBlockEntity", "",
-            new String[0], "create:logistics", 0, true, "create:logistics", ModDomain.Tier.L1_LANE));
+            new String[0], "create:logistics", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-package-port", "com.simibubi.create.content.logistics.packagePort.PackagePortBlockEntity", "",
-            new String[0], "create:logistics", 0, true, "create:logistics", ModDomain.Tier.L1_LANE));
+            new String[0], "create:logistics", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-stock-checking", "com.simibubi.create.content.logistics.stockTicker.StockCheckingBlockEntity", "",
-            new String[0], "create:logistics", 0, true, "create:logistics", ModDomain.Tier.L1_LANE));
+            new String[0], "create:logistics", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create schematicannons place blocks across a blueprint region: isolate on a dedicated L1 lane.
         RULES.add(new Rule(
             "create-schematicannon", "", "com.simibubi.create.content.schematics.cannon.",
             new String[0], "create:schematicannon", 2, false, "create:schematicannon", ModDomain.Tier.L1_LANE));
-        // Create factory gauges and redstone links share global link caches (including addon caches
-        // such as LinkWildcardNetworkHandler and UnloadedLinkTickCache): serialize on one L1 lane.
+        // Create factory gauges and redstone links: RedstoneLinkNetworkHandler, FactoryPanel
+        // unloaded-link cache, and addon caches (Wildcard / UnloadedLinkTickCache) are thread-safe.
         RULES.add(new Rule(
             "create-factory-panel", "com.simibubi.create.content.logistics.factoryBoard.FactoryPanelBlockEntity", "",
-            new String[0], "create:redstone_link", 0, true, "create:redstone_link", ModDomain.Tier.L1_LANE));
+            new String[0], "create:factory_panel", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-redstone-link", "com.simibubi.create.content.redstone.link.RedstoneLinkBlockEntity", "",
-            new String[0], "create:redstone_link", 0, true, "create:redstone_link", ModDomain.Tier.L1_LANE));
+            new String[0], "create:redstone_link", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Torchmaster feral flare lanterns place invisible light blocks far across chunk boundaries:
         // keep on host thread to avoid cross-island writes regardless of configured flare radius.
         RULES.add(new Rule(
@@ -329,6 +334,34 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
             new String[0], "create:contraption", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create seat entities have zero mutable static state and shard spatially with a 1-chunk halo.
+        RULES.add(new Rule(
+            "create-seat", "com.simibubi.create.content.contraptions.actors.seat.SeatEntity", "",
+            new String[0], "create:seat", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Guard Villagers guards have only immutable static descriptors and shard spatially.
+        RULES.add(new Rule(
+            "guardvillagers-guard", "tallestegg.guardvillagers.common.entities.Guard", "",
+            new String[0], "guardvillagers:guard", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Alex's Mobs entities that lazily mutate static maps or touch cross-dimension/world data stay isolated.
+        RULES.add(new Rule(
+            "alexsmobs-mungus", "com.github.alexthe666.alexsmobs.entity.EntityMungus", "",
+            new String[0], "alexsmobs:stateful", 1, false, "alexsmobs:stateful", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "alexsmobs-toucan", "com.github.alexthe666.alexsmobs.entity.EntityToucan", "",
+            new String[0], "alexsmobs:stateful", 1, false, "alexsmobs:stateful", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "alexsmobs-pupfish", "com.github.alexthe666.alexsmobs.entity.EntityDevilsHolePupfish", "",
+            new String[0], "alexsmobs:stateful", 1, false, "alexsmobs:stateful", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "alexsmobs-void-portal", "com.github.alexthe666.alexsmobs.entity.EntityVoidPortal", "",
+            new String[0], "alexsmobs:stateful", 1, true, "alexsmobs:stateful", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "alexsmobs-void-worm", "com.github.alexthe666.alexsmobs.entity.EntityVoidWorm", "",
+            new String[0], "alexsmobs:stateful", 1, true, "alexsmobs:stateful", ModDomain.Tier.L1_LANE));
+        // Stateless Alex's Mobs wildlife shards spatially with a 1-chunk halo instead of collapsing on one lane.
+        RULES.add(new Rule(
+            "alexsmobs-entity", "", "com.github.alexthe666.alexsmobs.entity.",
+            new String[0], "alexsmobs:entity", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // MineColonies buildings keep colony-level topology; citizens shard into 2x2-chunk cells
         // when concurrent colony collection guards are enabled, with circuit-breaker fallback.
         RULES.add(new Rule(
@@ -369,6 +402,27 @@ public final class ModTopologyRuleRegistry {
             "functionalstorage-drawer", "com.buuz135.functionalstorage.block.tile.ControllableDrawerTile", "",
             new String[]{"getControllerPos()"},
             "functionalstorage:ctrl", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Keep vanilla bosses pinned to the host thread even if routed through mod-topology resolution.
+        RULES.add(new Rule(
+            "vanilla-ender-dragon", "net.minecraft.world.entity.boss.enderdragon.EnderDragon",
+            "net.minecraft.world.entity.", new String[0], "minecraft:boss", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "vanilla-wither-boss", "net.minecraft.world.entity.boss.wither.WitherBoss",
+            "net.minecraft.world.entity.", new String[0], "minecraft:boss", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "vanilla-warden", "net.minecraft.world.entity.monster.warden.Warden",
+            "net.minecraft.world.entity.", new String[0], "minecraft:boss", 0, false, "", ModDomain.Tier.L0_MAIN));
+        // Vanilla mobs and vehicles routed via compat mod-AI or passenger paths shard spatially
+        // instead of collapsing onto a single global lane:minecraft lock.
+        RULES.add(new Rule(
+            "vanilla-mob-spatial", "net.minecraft.world.entity.Mob",
+            "net.minecraft.world.entity.", new String[0], "minecraft:mob", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-boat-spatial", "net.minecraft.world.entity.vehicle.Boat",
+            "net.minecraft.world.entity.", new String[0], "minecraft:vehicle", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-minecart-spatial", "net.minecraft.world.entity.vehicle.AbstractMinecart",
+            "net.minecraft.world.entity.", new String[0], "minecraft:vehicle", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
     }
 
     /** Monotonic version bumped whenever rules or spatial-auto prefixes change. */
@@ -781,10 +835,16 @@ public final class ModTopologyRuleRegistry {
     }
 
     private static boolean matchesRule(Class<?> type, String className, Rule rule) {
-        if (!rule.packagePrefix().isEmpty() && className.startsWith(rule.packagePrefix())) {
+        boolean hasPkg = !rule.packagePrefix().isEmpty();
+        boolean hasBase = !rule.baseClassName().isEmpty();
+        if (hasPkg && hasBase) {
+            return className.startsWith(rule.packagePrefix())
+                && hasTypeInHierarchy(type, rule.baseClassName());
+        }
+        if (hasPkg && className.startsWith(rule.packagePrefix())) {
             return true;
         }
-        if (!rule.baseClassName().isEmpty()) {
+        if (hasBase) {
             return hasTypeInHierarchy(type, rule.baseClassName());
         }
         return false;

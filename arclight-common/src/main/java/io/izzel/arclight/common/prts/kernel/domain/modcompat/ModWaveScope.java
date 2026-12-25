@@ -183,6 +183,7 @@ public final class ModWaveScope {
     private final String worldId;
     private final int islandId;
     private final String footprintKey;
+    private String activeFootprintKey;
     private final String circuitGroup;
     private final ModDomain.Kind domain;
     private final ModDomain.Tier tier;
@@ -191,10 +192,13 @@ public final class ModWaveScope {
     private final boolean strictShardScope;
     private LongOpenHashSet extraOwnedChunks;
     private final WaveClaimBoard claimBoard;
+    private List<Runnable> committedWorldSyncActions;
     private List<Runnable> deferredPostActions;
+    private int committedPostActionCount;
     private LongOpenHashSet deferredComparatorKeys;
     private List<BlockPos> deferredComparatorPositions;
     private List<Block> deferredComparatorBlocks;
+    private int committedComparatorCount;
     private CollectingNeighborUpdater localNeighborUpdater;
 
     public ModWaveScope(ServerLevel level, String worldId, int islandId, String footprintKey,
@@ -269,6 +273,17 @@ public final class ModWaveScope {
         }
     }
 
+    /** Sets the per-unit topology key currently executing inside this scope so adaptive
+     * footprint expansion attributes remote writes to the exact colliding unit. */
+    public void setActiveFootprintKey(String key) {
+        this.activeFootprintKey = key;
+    }
+
+    private String effectiveFootprintKey() {
+        return activeFootprintKey != null && !activeFootprintKey.isEmpty()
+            ? activeFootprintKey : footprintKey;
+    }
+
     /** Non-throwing variant of {@link #authorizeWrite(Level, BlockPos)}: claims unowned chunks
      * lock-free and records cross-island or cross-shard chunks in {@link AdaptiveFootprintRegistry}
      * before returning {@code false} without authorizing concurrent writes into sibling shards. */
@@ -281,8 +296,9 @@ public final class ModWaveScope {
             || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
             return true;
         }
+        String recordKey = effectiveFootprintKey();
         if (strictShardScope && claimBoard != null && claimBoard.isDeclaredOwnedBy(islandId, chunkKey)) {
-            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
             return false;
         }
         if (claimBoard == null) {
@@ -294,28 +310,57 @@ public final class ModWaveScope {
                 extraOwnedChunks = new LongOpenHashSet(4);
             }
             extraOwnedChunks.add(chunkKey);
-            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
             return true;
         }
-        AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+        AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
         return false;
     }
 
     /** Fails closed when a write collides with a chunk held by a sibling island or sub-shard. */
     public CrossIslandWriteException failClosedCrossIslandWrite(BlockPos pos) {
         long chunkKey = pos != null ? ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4) : 0L;
-        AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
-        ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
-        int owner = claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1;
-        clearDeferredActions();
+        AdaptiveFootprintRegistry.recordChunk(worldId, effectiveFootprintKey(), chunkKey);
+        boolean intraIslandSubShard = strictShardScope && claimBoard != null
+            && claimBoard.isDeclaredOwnedBy(islandId, chunkKey);
+        int owner = intraIslandSubShard ? islandId
+            : (claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1);
+        if (!intraIslandSubShard) {
+            ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+        }
+        rollbackUncommittedDeferredActions();
         return new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
     }
 
-    /** Discards partial deferred post-actions and comparator updates accumulated before a conflict. */
+    /** Records the current deferred post-action and comparator watermarks after a unit succeeds. */
+    public void markUnitCommitted() {
+        this.committedPostActionCount = deferredPostActions == null ? 0 : deferredPostActions.size();
+        this.committedComparatorCount = deferredComparatorPositions == null ? 0 : deferredComparatorPositions.size();
+    }
+
+    /** Discards only uncommitted deferred post-actions and comparator updates queued by the
+     * currently failing unit, preserving previously committed units and world-sync actions. */
+    public void rollbackUncommittedDeferredActions() {
+        if (deferredPostActions != null && deferredPostActions.size() > committedPostActionCount) {
+            deferredPostActions.subList(committedPostActionCount, deferredPostActions.size()).clear();
+        }
+        if (deferredComparatorPositions != null && deferredComparatorPositions.size() > committedComparatorCount) {
+            for (int i = deferredComparatorPositions.size() - 1; i >= committedComparatorCount; i--) {
+                BlockPos removed = deferredComparatorPositions.remove(i);
+                deferredComparatorBlocks.remove(i);
+                if (deferredComparatorKeys != null) {
+                    deferredComparatorKeys.remove(removed.asLong());
+                }
+            }
+        }
+    }
+
+    /** Discards deferred post-actions and comparator updates while preserving committed world-sync actions. */
     public void clearDeferredActions() {
         if (deferredPostActions != null) {
             deferredPostActions.clear();
         }
+        committedPostActionCount = 0;
         if (deferredComparatorPositions != null) {
             deferredComparatorPositions.clear();
         }
@@ -325,6 +370,7 @@ public final class ModWaveScope {
         if (deferredComparatorKeys != null) {
             deferredComparatorKeys.clear();
         }
+        committedComparatorCount = 0;
     }
 
     /** Authorizes a native block/chunk write at {@code pos} inside {@code target}. Admits owned
@@ -343,9 +389,9 @@ public final class ModWaveScope {
             || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
             return true;
         }
+        String recordKey = effectiveFootprintKey();
         if (strictShardScope && claimBoard != null && claimBoard.isDeclaredOwnedBy(islandId, chunkKey)) {
-            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
-            ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+            AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
             throw new CrossIslandWriteException(worldId, chunkKey, islandId, islandId);
         }
         int winner = claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1;
@@ -354,10 +400,10 @@ public final class ModWaveScope {
                 extraOwnedChunks = new LongOpenHashSet(4);
             }
             extraOwnedChunks.add(chunkKey);
-            AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+            AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
             return true;
         }
-        AdaptiveFootprintRegistry.recordChunk(worldId, footprintKey, chunkKey);
+        AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
         ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
         throw new CrossIslandWriteException(worldId, chunkKey, islandId, winner);
     }
@@ -405,6 +451,33 @@ public final class ModWaveScope {
             .deferBroadcast(action);
     }
 
+    /** Enqueues a world-consistency sync action onto the active worker scope so mutations that
+     * already landed in chunk or bridge state cannot be dropped by a later cross-island conflict. */
+    public static boolean deferWorldSyncOnActiveWorkerScope(Runnable action) {
+        if (action == null) {
+            return false;
+        }
+        ModWaveScope modScope = current();
+        if (modScope != null) {
+            modScope.deferWorldSyncAction(action);
+            return true;
+        }
+        io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.Scope beScope =
+            io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.current();
+        if (beScope != null) {
+            beScope.deferPostAction(action);
+            return true;
+        }
+        io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.Scope tickScope =
+            io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime.current();
+        if (tickScope != null) {
+            tickScope.deferPostAction(action);
+            return true;
+        }
+        return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects
+            .deferBroadcast(action);
+    }
+
     /** Returns an island-local CollectingNeighborUpdater when inside a phase B/C mod wave. */
     public static CollectingNeighborUpdater workerNeighborUpdater(int maxChained) {
         ModWaveScope scope = current();
@@ -419,6 +492,19 @@ public final class ModWaveScope {
             scope.localNeighborUpdater = updater;
         }
         return scope.localNeighborUpdater;
+    }
+
+    /** Enqueues a world-consistency host sync (scheduled ticks, block updates, POI updates, or
+     * reservation cleanup) that must survive cross-island conflict rollbacks because its underlying
+     * state mutation has already been applied. */
+    public void deferWorldSyncAction(Runnable action) {
+        if (action == null) {
+            return;
+        }
+        if (committedWorldSyncActions == null) {
+            committedWorldSyncActions = new ArrayList<>(4);
+        }
+        committedWorldSyncActions.add(action);
     }
 
     /** Enqueues a return-less side effect for deterministic server-thread flush after the wave. */
@@ -467,12 +553,19 @@ public final class ModWaveScope {
     /** Runs deferred post-wave actions and comparator updates on the host thread, deduplicating
      * comparator positions across islands when {@code waveComparatorDedupe} is supplied. */
     public void flushOnHost(LongOpenHashSet waveComparatorDedupe) {
+        if (committedWorldSyncActions != null) {
+            for (int i = 0, n = committedWorldSyncActions.size(); i < n; i++) {
+                committedWorldSyncActions.get(i).run();
+            }
+            committedWorldSyncActions.clear();
+        }
         if (deferredPostActions != null) {
             for (int i = 0, n = deferredPostActions.size(); i < n; i++) {
                 deferredPostActions.get(i).run();
             }
             deferredPostActions.clear();
         }
+        committedPostActionCount = 0;
         if (deferredComparatorPositions != null && !deferredComparatorPositions.isEmpty()) {
             for (int i = 0, n = deferredComparatorPositions.size(); i < n; i++) {
                 BlockPos pos = deferredComparatorPositions.get(i);
@@ -485,6 +578,7 @@ public final class ModWaveScope {
             deferredComparatorBlocks.clear();
             deferredComparatorKeys.clear();
         }
+        committedComparatorCount = 0;
     }
 
     /** Creates a thread-private sub-shard scope sharing this island's chunk ownership and claim
@@ -544,6 +638,13 @@ public final class ModWaveScope {
         if (child == null || child == this) {
             return;
         }
+        if (child.committedWorldSyncActions != null && !child.committedWorldSyncActions.isEmpty()) {
+            if (this.committedWorldSyncActions == null) {
+                this.committedWorldSyncActions = new ArrayList<>(child.committedWorldSyncActions.size());
+            }
+            this.committedWorldSyncActions.addAll(child.committedWorldSyncActions);
+            child.committedWorldSyncActions.clear();
+        }
         if (child.deferredPostActions != null && !child.deferredPostActions.isEmpty()) {
             if (this.deferredPostActions == null) {
                 this.deferredPostActions = new ArrayList<>(child.deferredPostActions.size());
@@ -551,6 +652,7 @@ public final class ModWaveScope {
             this.deferredPostActions.addAll(child.deferredPostActions);
             child.deferredPostActions.clear();
         }
+        child.committedPostActionCount = 0;
         if (child.deferredComparatorPositions != null && !child.deferredComparatorPositions.isEmpty()) {
             if (this.deferredComparatorKeys == null) {
                 this.deferredComparatorKeys = new LongOpenHashSet(child.deferredComparatorPositions.size());
@@ -568,6 +670,7 @@ public final class ModWaveScope {
             child.deferredComparatorBlocks.clear();
             child.deferredComparatorKeys.clear();
         }
+        child.committedComparatorCount = 0;
     }
 
     public String worldId() {

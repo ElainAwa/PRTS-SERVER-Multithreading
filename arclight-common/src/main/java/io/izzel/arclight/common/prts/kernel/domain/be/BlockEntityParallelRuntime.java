@@ -78,6 +78,13 @@ public final class BlockEntityParallelRuntime {
         BlockEntity prts$blockEntity();
     }
 
+    /** Per-tick chunk ticking-status cache implemented on {@code LevelChunk} for fast BE shells. */
+    public interface ChunkTickingCache {
+        boolean prts$isBlockTickingFast(BlockPos pos);
+
+        void prts$invalidateTickingCache();
+    }
+
     /** Admission tier for block entity classes. */
     public enum Tier {
         PARALLEL_LOCAL,
@@ -1199,13 +1206,29 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
+    /** Returns true for pure self-contained vanilla block entities that never mutate neighbor
+     * blocks or containers and therefore need not stall adjacent mod BE DAG chunks. */
+    public static boolean isSelfContainedVanillaBe(BlockEntity be) {
+        return be instanceof net.minecraft.world.level.block.entity.BellBlockEntity
+            || be instanceof net.minecraft.world.level.block.entity.EnchantingTableBlockEntity
+            || be instanceof net.minecraft.world.level.block.entity.DaylightDetectorBlockEntity
+            || be instanceof net.minecraft.world.level.block.entity.BeaconBlockEntity;
+    }
+
     private static LongOpenHashSet collectVanillaBeChunks(List<Entry> entries) {
         if (entries == null || entries.isEmpty()) {
             return null;
         }
-        LongOpenHashSet set = new LongOpenHashSet(Math.min(entries.size(), 64));
+        LongOpenHashSet set = null;
         for (int i = 0, n = entries.size(); i < n; i++) {
-            BlockPos vp = entries.get(i).pos();
+            Entry e = entries.get(i);
+            if (isSelfContainedVanillaBe(e.blockEntity())) {
+                continue;
+            }
+            if (set == null) {
+                set = new LongOpenHashSet(Math.min(n, 64));
+            }
+            BlockPos vp = e.pos();
             set.add(ChunkPos.asLong(vp.getX() >> 4, vp.getZ() >> 4));
         }
         return set;

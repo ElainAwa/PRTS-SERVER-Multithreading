@@ -2252,6 +2252,12 @@ public final class ModTopologyWaveRuntime {
             || topoKey.startsWith("create:belt:")
             || topoKey.startsWith("create:fluid_tank:")
             || topoKey.startsWith("create:item_vault:")
+            || topoKey.startsWith("create_connected:item_silo:")
+            || topoKey.startsWith("create:seat:")
+            || topoKey.startsWith("guardvillagers:guard:")
+            || topoKey.startsWith("alexsmobs:entity:")
+            || topoKey.startsWith("minecraft:mob:")
+            || topoKey.startsWith("minecraft:vehicle:")
             || topoKey.startsWith("minecolonies:citizen-cell:");
     }
 
@@ -2405,10 +2411,8 @@ public final class ModTopologyWaveRuntime {
             }
             mainCount++;
         }
-        int tailCount = tailUnits != null ? tailUnits.size() : 0;
         if (mainCount < minUnits
-            || byChunk.size() < minChunks
-            || tailCount > units.size() / 4) {
+            || byChunk.size() < minChunks) {
             return null;
         }
         int shardCount = byChunk.size();
@@ -2481,25 +2485,30 @@ public final class ModTopologyWaveRuntime {
             List<WorkUnit> units = island.units();
             for (int i = 0, n = units.size(); i < n; i++) {
                 WorkUnit u = units.get(i);
+                scope.setActiveFootprintKey(adaptiveKeyOf(u));
                 try {
                     u.action().run();
+                    scope.markUnitCommitted();
                     localExecuted++;
                 } catch (Throwable fault) {
                     if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                             .unwrapColdChunkPending(fault) != null) {
+                        scope.rollbackUncommittedDeferredActions();
                         continue;
                     }
                     if (ModWaveScope.unwrapCrossIslandWrite(fault) != null) {
-                        scope.clearDeferredActions();
+                        scope.rollbackUncommittedDeferredActions();
                         CROSS_ISLAND_CONFLICTS.incrementAndGet();
                         ISOLATED_FAILURES.incrementAndGet();
-                        break;
+                        continue;
                     }
+                    scope.rollbackUncommittedDeferredActions();
                     ISOLATED_FAILURES.incrementAndGet();
                     ModCircuitBreaker.recordFailure(u.circuitGroup(), u.domain(), u.tier(), fault);
                 }
             }
         } finally {
+            scope.setActiveFootprintKey(null);
             io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
             if (localExecuted > 0) {
                 UNITS_EXECUTED.addAndGet(localExecuted);
@@ -2544,6 +2553,7 @@ public final class ModTopologyWaveRuntime {
             parentScope.mergeSubShard(childScopes[i]);
         }
         if (plan.tailUnits != null && plan.tailUnits.length > 0) {
+            parentScope.markUnitCommitted();
             runUnitArrayWithScope(worldId, leaseDomain, plan.tailUnits, parentScope);
         }
     }
@@ -2562,25 +2572,30 @@ public final class ModTopologyWaveRuntime {
         try {
             for (int i = 0; i < units.length; i++) {
                 WorkUnit u = units[i];
+                scope.setActiveFootprintKey(adaptiveKeyOf(u));
                 try {
                     u.action().run();
+                    scope.markUnitCommitted();
                     localExecuted++;
                 } catch (Throwable fault) {
                     if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
                             .unwrapColdChunkPending(fault) != null) {
+                        scope.rollbackUncommittedDeferredActions();
                         continue;
                     }
                     if (ModWaveScope.unwrapCrossIslandWrite(fault) != null) {
-                        scope.clearDeferredActions();
+                        scope.rollbackUncommittedDeferredActions();
                         CROSS_ISLAND_CONFLICTS.incrementAndGet();
                         ISOLATED_FAILURES.incrementAndGet();
-                        break;
+                        continue;
                     }
+                    scope.rollbackUncommittedDeferredActions();
                     ISOLATED_FAILURES.incrementAndGet();
                     ModCircuitBreaker.recordFailure(u.circuitGroup(), u.domain(), u.tier(), fault);
                 }
             }
         } finally {
+            scope.setActiveFootprintKey(null);
             io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
             if (localExecuted > 0) {
                 UNITS_EXECUTED.addAndGet(localExecuted);
@@ -2591,6 +2606,14 @@ public final class ModTopologyWaveRuntime {
             ModWaveScope.exit(prevScope);
             OwnerUnitPermit.exit();
         }
+    }
+
+    private static String adaptiveKeyOf(WorkUnit u) {
+        if (u == null) {
+            return null;
+        }
+        String topo = u.topologyKey();
+        return (topo != null && !topo.isEmpty() && !topo.equals(u.circuitGroup())) ? topo : null;
     }
 
     private static void runInlineOrdered(List<WorkUnit> units) {

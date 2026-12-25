@@ -8,24 +8,30 @@
  * losing take writes neither. */
 package io.izzel.arclight.common.prts.fixes.waitpoints;
 
+import com.mojang.datafixers.util.Pair;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.PoiSingleWinnerWiring;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.Holder;
 import net.minecraft.network.protocol.game.DebugPackets;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.behavior.AcquirePoi;
 import net.minecraft.world.entity.ai.behavior.declarative.MemoryAccessor;
 import net.minecraft.world.entity.ai.village.poi.PoiManager;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
+import net.minecraft.world.level.pathfinder.Path;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.PoiSingleWinnerWiring;
-
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 
 // The target is the synthetic lambda that the compiler generates for the ifPresent consumer. The
@@ -33,6 +39,45 @@ import java.util.function.Predicate;
 // renames it fails there instead of silently running the old unconditional write.
 @Mixin(AcquirePoi.class)
 public abstract class PrtsPoiAcquireTakeMixin {
+
+    @Inject(
+        method = "findPathToPois(Lnet/minecraft/world/entity/Mob;Ljava/util/Set;)Lnet/minecraft/world/level/pathfinder/Path;",
+        at = @At("HEAD"),
+        cancellable = true)
+    private static void prts$skipDistantPoiPathingForPassengers(
+        Mob mob, Set<Pair<Holder<PoiType>, BlockPos>> pois, CallbackInfoReturnable<Path> cir) {
+        if (!KernelSettings.entityOrChunkParallelFast()
+            || mob == null || !mob.isPassenger() || pois == null || pois.isEmpty()) {
+            return;
+        }
+        BlockPos origin = mob.blockPosition();
+        Set<BlockPos> nearTargets = null;
+        int maxValidRange = 1;
+        boolean skippedAny = false;
+        for (Pair<Holder<PoiType>, BlockPos> pair : pois) {
+            int range = Math.max(1, pair.getFirst().value().validRange());
+            BlockPos target = pair.getSecond();
+            if (PoiSingleWinnerWiring.isNearPassengerPoi(origin, target, range)) {
+                if (nearTargets == null) {
+                    nearTargets = new HashSet<>(4);
+                }
+                nearTargets.add(target);
+                if (range > maxValidRange) {
+                    maxValidRange = range;
+                }
+            } else {
+                skippedAny = true;
+            }
+        }
+        if (!skippedAny) {
+            return;
+        }
+        if (nearTargets == null) {
+            cir.setReturnValue(null);
+            return;
+        }
+        cir.setReturnValue(mob.getNavigation().createPath(nearTargets, maxValidRange));
+    }
 
     @Inject(method = "lambda$create$4", at = @At("HEAD"), cancellable = true)
     private static void prts$takeResultDrivesTheWrite(PoiManager poiManager,

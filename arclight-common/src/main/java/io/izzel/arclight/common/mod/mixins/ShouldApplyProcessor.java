@@ -15,6 +15,10 @@ public class ShouldApplyProcessor {
     );
 
     public static boolean shouldApply(String mixinClass) {
+        return shouldApply(null, mixinClass);
+    }
+
+    public static boolean shouldApply(String targetClassName, String mixinClass) {
         try (var stream = PlatformMixinProcessor.class.getClassLoader().getResourceAsStream(mixinClass.replace('.', '/') + ".class")) {
             if (stream != null) {
                 var bytes = stream.readAllBytes();
@@ -25,6 +29,9 @@ public class ShouldApplyProcessor {
                     if (!predicate.test(node)) {
                         return false;
                     }
+                }
+                if (targetClassName != null && LoadIfModProcessor.hasPresentModCondition(node)) {
+                    return ModMixinCompatibilityGuard.isCompatible(targetClassName, mixinClass, node);
                 }
                 return true;
             } else {

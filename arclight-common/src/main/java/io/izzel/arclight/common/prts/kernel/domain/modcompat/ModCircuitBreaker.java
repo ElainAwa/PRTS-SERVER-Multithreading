@@ -201,6 +201,7 @@ public final class ModCircuitBreaker {
                 if (next != entry.tier) {
                     entry.tier = next;
                     TOTAL_DEMOTIONS.incrementAndGet();
+                    VERSION.incrementAndGet();
                 }
                 entry.consecutiveConflicts.set(0);
                 LOGGER.warn("[PRTS-modcompat] demoted {}:{} to {} after {} cross-island conflicts",

@@ -145,7 +145,7 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             LevelTicks<T> self = (LevelTicks<T>) (Object) this;
-            modScope.deferPostAction(() -> self.schedule(tick));
+            modScope.deferWorldSyncAction(() -> self.schedule(tick));
             return;
         }
         original.call(tick);

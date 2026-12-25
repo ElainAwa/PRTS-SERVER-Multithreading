@@ -175,6 +175,7 @@ public final class EntityAdmissionPolicy {
         "tallestegg.guardvillagers.common.entities.ai.tasks.RepairGolem",
         "tallestegg.guardvillagers.common.entities.ai.tasks.RepairGuardEquipment",
         "tallestegg.guardvillagers.common.entities.ai.tasks.ShareGossipWithGuard",
+        "tallestegg.guardvillagers.common.entities.ai.tasks.VillagerHelp",
         "net.mehvahdjukaar.supplementaries.common.entities.goals.EatFodderGoal"
     );
 
