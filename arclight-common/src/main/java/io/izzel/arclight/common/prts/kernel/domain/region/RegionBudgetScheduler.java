@@ -27,7 +27,11 @@ public final class RegionBudgetScheduler {
     public static final int DOMAIN_BLOCK_ENTITY = 0;
     public static final int DOMAIN_ENTITY = 1;
     public static final int DOMAIN_HOST_MAIN = 2;
-    private static final int DOMAIN_COUNT = 3;
+    /** Dedicated budget sub-domain isolating BlockEntity L1_LANE waves from bounded waves. */
+    public static final int DOMAIN_BLOCK_ENTITY_LANE = 3;
+    /** Dedicated budget sub-domain isolating Entity L1_LANE waves from bounded waves. */
+    public static final int DOMAIN_ENTITY_LANE = 4;
+    private static final int DOMAIN_COUNT = 5;
 
     public static final String SLICING_ENABLED_PROPERTY = "arclight.prts.regionBudgetSlicing";
     public static final String SLICE_BUDGET_MS_PROPERTY = "arclight.prts.regionSliceBudgetMs";
@@ -104,51 +108,75 @@ public final class RegionBudgetScheduler {
     }
 
     private static long domainTargetWallNanos(int domainId) {
-        if (domainId == DOMAIN_HOST_MAIN) {
+        int base = parentDomainOf(domainId);
+        if (base == DOMAIN_HOST_MAIN) {
             return HOST_MAIN_TARGET_NANOS;
         }
-        long base = sliceBudgetNanos();
-        return domainId == DOMAIN_ENTITY ? Math.max(6_000_000L, (base * 3L) >>> 2) : base;
+        long slice = sliceBudgetNanos();
+        return base == DOMAIN_ENTITY ? Math.max(6_000_000L, (slice * 3L) >>> 2) : slice;
     }
 
     private static long domainWallTriggerNanos(int domainId) {
-        if (domainId == DOMAIN_HOST_MAIN) {
+        int base = parentDomainOf(domainId);
+        if (base == DOMAIN_HOST_MAIN) {
             return HOST_WALL_PRESSURE_TRIGGER_NANOS;
         }
-        return domainId == DOMAIN_ENTITY ? ENTITY_WALL_PRESSURE_TRIGGER_NANOS : WALL_PRESSURE_TRIGGER_NANOS;
+        return base == DOMAIN_ENTITY ? ENTITY_WALL_PRESSURE_TRIGGER_NANOS : WALL_PRESSURE_TRIGGER_NANOS;
     }
 
     private static long domainExitWallNanos(int domainId) {
-        if (domainId == DOMAIN_HOST_MAIN) {
+        int base = parentDomainOf(domainId);
+        if (base == DOMAIN_HOST_MAIN) {
             return HOST_EXIT_WALL_NANOS;
         }
-        return domainId == DOMAIN_ENTITY ? ENTITY_EXIT_WALL_NANOS : BE_EXIT_WALL_NANOS;
+        return base == DOMAIN_ENTITY ? ENTITY_EXIT_WALL_NANOS : BE_EXIT_WALL_NANOS;
     }
 
     private static long healthySectorCpuFloorNanos(int domainId) {
-        if (domainId == DOMAIN_HOST_MAIN) {
+        int base = parentDomainOf(domainId);
+        if (base == DOMAIN_HOST_MAIN) {
             return HOST_HEALTHY_SECTOR_CPU_FLOOR_NANOS;
         }
-        return domainId == DOMAIN_ENTITY ? ENTITY_HEALTHY_SECTOR_CPU_FLOOR_NANOS : BE_HEALTHY_SECTOR_CPU_FLOOR_NANOS;
+        return base == DOMAIN_ENTITY ? ENTITY_HEALTHY_SECTOR_CPU_FLOOR_NANOS : BE_HEALTHY_SECTOR_CPU_FLOOR_NANOS;
     }
 
     private static int normalizeDomain(int domainId) {
-        if (domainId == DOMAIN_ENTITY) {
+        return switch (domainId) {
+            case DOMAIN_ENTITY -> DOMAIN_ENTITY;
+            case DOMAIN_HOST_MAIN -> DOMAIN_HOST_MAIN;
+            case DOMAIN_BLOCK_ENTITY_LANE -> DOMAIN_BLOCK_ENTITY_LANE;
+            case DOMAIN_ENTITY_LANE -> DOMAIN_ENTITY_LANE;
+            default -> DOMAIN_BLOCK_ENTITY;
+        };
+    }
+
+    private static int parentDomainOf(int domainId) {
+        if (domainId == DOMAIN_BLOCK_ENTITY_LANE) {
+            return DOMAIN_BLOCK_ENTITY;
+        }
+        if (domainId == DOMAIN_ENTITY_LANE) {
             return DOMAIN_ENTITY;
         }
-        if (domainId == DOMAIN_HOST_MAIN) {
-            return DOMAIN_HOST_MAIN;
-        }
-        return DOMAIN_BLOCK_ENTITY;
+        return normalizeDomain(domainId);
+    }
+
+    /** Maps a primary domain id to its isolated L1_LANE budgeting sub-domain. */
+    public static int laneDomainOf(int domainId) {
+        int base = parentDomainOf(domainId);
+        return base == DOMAIN_ENTITY ? DOMAIN_ENTITY_LANE : DOMAIN_BLOCK_ENTITY_LANE;
+    }
+
+    private static DomainBudgetState costStateOf(WorldBudgetState world, int dom) {
+        return world.domains[parentDomainOf(dom)];
     }
 
     private static double computePressureScale(long globalWall, int dom,
-                                               DomainBudgetState ds, int effectiveWorkers) {
+                                               long domainWaveWall, int effectiveWorkers) {
         double scale = globalWall > TARGET_TICK_NANOS
             ? Math.max(MIN_PRESSURE_SCALE, Math.min(1.0d, (double) TARGET_TICK_NANOS / (double) globalWall))
             : 1.0d;
         if (effectiveWorkers > 1 && dom != DOMAIN_HOST_MAIN
-                && ds.waveWallEwmaNanos > 0L && ds.waveWallEwmaNanos <= domainExitWallNanos(dom)) {
+                && domainWaveWall > 0L && domainWaveWall <= domainExitWallNanos(dom)) {
             scale = Math.max(scale, IDLE_WORKER_DOMAIN_MIN_SCALE);
         }
         return scale;
@@ -278,7 +306,7 @@ public final class RegionBudgetScheduler {
             ds.lastTickAdmittedIslands++;
             return true;
         }
-        double scale = computePressureScale(globalWall, DOMAIN_HOST_MAIN, ds, 1);
+        double scale = computePressureScale(globalWall, DOMAIN_HOST_MAIN, ds.waveWallEwmaNanos, 1);
         ds.lastPressureScale = scale;
         long hostCap = Math.max(3_000_000L, (long) (HOST_MAIN_TARGET_NANOS * scale));
         long healthyFloor = (long) (HOST_HEALTHY_SECTOR_CPU_FLOOR_NANOS * Math.max(0.50d, scale));
@@ -405,6 +433,7 @@ public final class RegionBudgetScheduler {
         int dom = normalizeDomain(domainId);
         WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
         DomainBudgetState ds = world.domains[dom];
+        DomainBudgetState costState = costStateOf(world, dom);
         int effectiveWorkers = Math.max(1, workerCount);
         long baseOffenderThreshold = offenderThresholdNanos();
         long globalWall = GLOBAL_TICK_WALL_EWMA_NANOS.get();
@@ -417,42 +446,53 @@ public final class RegionBudgetScheduler {
 
         synchronized (ds) {
             boolean freshTick = ds.lastDecisionTick != tickSeq;
+            if (!freshTick && ds.lastDecisionIslandCount == islandCount) {
+                return ds.lastDecisionMask != null ? ds.lastDecisionMask.clone() : null;
+            }
             if (freshTick) {
                 ds.lastDecisionTick = tickSeq;
                 ds.lastTickDueIslands = islandCount;
                 ds.lastTickAdmittedIslands = islandCount;
                 ds.lastTickOverloadedSectors = 0;
                 ds.lastTickSlicingActive = false;
-                long coolStep = ds.slicingLatched ? ds.activeOffenderThresholdNanos : baseOffenderThreshold;
-                var oit = ds.offenders.values().iterator();
-                while (oit.hasNext()) {
-                    OffenderEntry entry = oit.next();
-                    if (entry.debtNanos > 0L) {
-                        entry.cooledTick = tickSeq;
-                        entry.debtNanos = Math.max(0L, entry.debtNanos - coolStep);
-                    }
-                }
             }
 
+            long domainWaveWall;
             boolean anyCooledOffender = false;
             boolean[] cooledMask = null;
-            if (!ds.offenders.isEmpty()) {
-                for (int i = 0; i < islandCount; i++) {
-                    OffenderEntry entry = ds.offenders.get(fingerprints[i]);
-                    if (entry != null) {
-                        entry.lastSeenTick = tickSeq;
-                        if (entry.cooledTick == tickSeq) {
-                            if (cooledMask == null) {
-                                cooledMask = new boolean[islandCount];
+            synchronized (costState) {
+                domainWaveWall = costState.waveWallEwmaNanos;
+                if (costState.lastOffenderCoolTick != tickSeq) {
+                    costState.lastOffenderCoolTick = tickSeq;
+                    long coolStep = costState.slicingLatched
+                        ? costState.activeOffenderThresholdNanos : baseOffenderThreshold;
+                    var oit = costState.offenders.values().iterator();
+                    while (oit.hasNext()) {
+                        OffenderEntry entry = oit.next();
+                        if (entry.debtNanos > 0L) {
+                            entry.cooledTick = tickSeq;
+                            entry.debtNanos = Math.max(0L, entry.debtNanos - coolStep);
+                        }
+                    }
+                }
+                if (!costState.offenders.isEmpty()) {
+                    for (int i = 0; i < islandCount; i++) {
+                        OffenderEntry entry = costState.offenders.get(fingerprints[i]);
+                        if (entry != null) {
+                            entry.lastSeenTick = tickSeq;
+                            if (entry.cooledTick == tickSeq) {
+                                if (cooledMask == null) {
+                                    cooledMask = new boolean[islandCount];
+                                }
+                                cooledMask[i] = true;
+                                anyCooledOffender = true;
                             }
-                            cooledMask[i] = true;
-                            anyCooledOffender = true;
                         }
                     }
                 }
             }
 
-            boolean triggerPressure = globalWall > globalTrigger || ds.waveWallEwmaNanos > domainTrigger;
+            boolean triggerPressure = globalWall > globalTrigger || domainWaveWall > domainTrigger;
             if (triggerPressure) {
                 ds.slicingLatched = true;
                 long holdUntil = tickSeq + LATCH_MIN_HOLD_TICKS;
@@ -471,7 +511,7 @@ public final class RegionBudgetScheduler {
             long totalDueCpu = 0L;
             long maxDueIsland = 0L;
             for (int i = 0; i < islandCount; i++) {
-                long est = estimateIslandNanos(ds, islandEwmaNanos, fingerprints, i, tickSeq);
+                long est = estimateIslandNanos(costState, islandEwmaNanos, fingerprints, i, tickSeq);
                 estNanos[i] = est;
                 totalDueCpu += est;
                 if (est > maxDueIsland) {
@@ -489,13 +529,13 @@ public final class RegionBudgetScheduler {
                 }
             }
 
-            double pressureScale = computePressureScale(globalWall, dom, ds, effectiveWorkers);
+            double pressureScale = computePressureScale(globalWall, dom, domainWaveWall, effectiveWorkers);
             ds.lastPressureScale = pressureScale;
             long effectiveDomainTarget = Math.max(4_000_000L, (long) (baseDomainTarget * pressureScale));
             long effectiveHealthyFloor = (long) (baseHealthyFloor * Math.max(0.50d, pressureScale));
             ds.activeOffenderThresholdNanos = Math.max(4_000_000L, (long) (baseOffenderThreshold * pressureScale));
             boolean idleWorkerDomain = effectiveWorkers > 1 && dom != DOMAIN_HOST_MAIN
-                && ds.waveWallEwmaNanos > 0L && ds.waveWallEwmaNanos <= domainExit;
+                && domainWaveWall > 0L && domainWaveWall <= domainExit;
             int budgetWorkers = idleWorkerDomain
                 ? effectiveWorkers : Math.max(1, Math.min(effectiveWorkers, 4));
 
@@ -683,11 +723,14 @@ public final class RegionBudgetScheduler {
                 }
             }
 
+            boolean[] result = totalSkipped > 0 ? activeMask : null;
             if (freshTick) {
                 ds.lastTickDueIslands = islandCount;
                 ds.lastTickAdmittedIslands = totalAdmitted;
                 ds.lastTickOverloadedSectors = overloadedSectors;
                 ds.lastTickSlicingActive = totalSkipped > 0;
+                ds.lastDecisionIslandCount = islandCount;
+                ds.lastDecisionMask = result != null ? result.clone() : null;
                 if (totalSkipped > 0) {
                     ds.everSliced = true;
                     TOTAL_SKIPPED_ISLANDS.addAndGet(totalSkipped);
@@ -697,7 +740,7 @@ public final class RegionBudgetScheduler {
                 }
                 ds.pruneStaleIfNeeded(tickSeq);
             }
-            return totalSkipped > 0 ? activeMask : null;
+            return result;
         }
     }
 
@@ -706,6 +749,8 @@ public final class RegionBudgetScheduler {
                                              boolean[] cooledMask) {
         if (!anyCooledOffender) {
             if (freshTick) {
+                ds.lastDecisionIslandCount = islandCount;
+                ds.lastDecisionMask = null;
                 ds.pruneStaleIfNeeded(tickSeq);
             }
             return null;
@@ -721,9 +766,12 @@ public final class RegionBudgetScheduler {
                 admitted++;
             }
         }
+        boolean[] result = cooledSkipped > 0 ? activeMask : null;
         if (freshTick) {
             ds.lastTickAdmittedIslands = admitted;
             ds.lastTickSlicingActive = cooledSkipped > 0;
+            ds.lastDecisionIslandCount = islandCount;
+            ds.lastDecisionMask = result != null ? result.clone() : null;
             if (cooledSkipped > 0) {
                 ds.everSliced = true;
                 TOTAL_OFFENDER_COOLDOWNS.addAndGet(cooledSkipped);
@@ -731,7 +779,7 @@ public final class RegionBudgetScheduler {
             }
             ds.pruneStaleIfNeeded(tickSeq);
         }
-        return cooledSkipped > 0 ? activeMask : null;
+        return result;
     }
 
     private static long estimateIslandNanos(DomainBudgetState ds, long[] islandEwmaNanos,
@@ -763,8 +811,8 @@ public final class RegionBudgetScheduler {
         if (worldId == null || wallNanos <= 0L) {
             return;
         }
-        DomainBudgetState ds = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new)
-            .domains[normalizeDomain(domainId)];
+        WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
+        DomainBudgetState ds = costStateOf(world, normalizeDomain(domainId));
         synchronized (ds) {
             long prev = ds.waveWallEwmaNanos;
             ds.waveWallEwmaNanos = prev == 0L ? wallNanos : ((prev * 7L + wallNanos) >>> 3);
@@ -786,8 +834,9 @@ public final class RegionBudgetScheduler {
         if (worldId == null || elapsedNanos <= 0L || isExplicitlyDisabled()) {
             return;
         }
-        int dom = normalizeDomain(domainId);
-        DomainBudgetState ds = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new).domains[dom];
+        int dom = parentDomainOf(domainId);
+        WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
+        DomainBudgetState ds = costStateOf(world, dom);
         long threshold = ds.slicingLatched ? ds.activeOffenderThresholdNanos : offenderThresholdNanos();
         boolean isOffender = elapsedNanos > threshold;
 
@@ -879,7 +928,7 @@ public final class RegionBudgetScheduler {
 
     static int fingerprintCacheSizeForTest(String worldId, int domainId) {
         WorldBudgetState w = WORLDS.get(worldId);
-        return w == null ? 0 : w.domains[normalizeDomain(domainId)].fingerprintEwma.size();
+        return w == null ? 0 : costStateOf(w, normalizeDomain(domainId)).fingerprintEwma.size();
     }
 
     /** Builds honest operator diagnostic lines for {@code /prts kernel modcompat}. */
@@ -910,7 +959,8 @@ public final class RegionBudgetScheduler {
             WorldBudgetState world = e.getValue();
             for (int d = 0; d < DOMAIN_COUNT; d++) {
                 DomainBudgetState ds = world.domains[d];
-                String domTag = d == DOMAIN_ENTITY ? "ENT" : (d == DOMAIN_HOST_MAIN ? "HOST" : "BE");
+                int baseDom = parentDomainOf(d);
+                String domTag = baseDom == DOMAIN_ENTITY ? "ENT" : (baseDom == DOMAIN_HOST_MAIN ? "HOST" : "BE");
                 synchronized (ds) {
                     if (ds.everSliced || ds.lastTickSlicingActive || ds.slicingLatched) {
                         anySliced = true;
@@ -919,11 +969,11 @@ public final class RegionBudgetScheduler {
                         minScale = ds.lastPressureScale;
                     }
                     totalSectors += ds.sectors.size();
-                    if (d == DOMAIN_BLOCK_ENTITY) {
+                    if (baseDom == DOMAIN_BLOCK_ENTITY) {
                         beOverloaded += ds.lastTickOverloadedSectors;
                         beAdmitted += ds.lastTickAdmittedIslands;
                         beDue += ds.lastTickDueIslands;
-                    } else if (d == DOMAIN_ENTITY) {
+                    } else if (baseDom == DOMAIN_ENTITY) {
                         entOverloaded += ds.lastTickOverloadedSectors;
                         entAdmitted += ds.lastTickAdmittedIslands;
                         entDue += ds.lastTickDueIslands;
@@ -1049,6 +1099,9 @@ public final class RegionBudgetScheduler {
         volatile double lastPressureScale = 1.0d;
         long latchHoldUntilTick = Long.MIN_VALUE;
         long lastDecisionTick = Long.MIN_VALUE;
+        long lastOffenderCoolTick = Long.MIN_VALUE;
+        boolean[] lastDecisionMask;
+        int lastDecisionIslandCount = -1;
         int lastTickDueIslands;
         int lastTickAdmittedIslands;
         int lastTickOverloadedSectors;
@@ -1134,7 +1187,8 @@ public final class RegionBudgetScheduler {
     private static final class WorldBudgetState {
         final String worldId;
         final DomainBudgetState[] domains = {
-            new DomainBudgetState(), new DomainBudgetState(), new DomainBudgetState()
+            new DomainBudgetState(), new DomainBudgetState(), new DomainBudgetState(),
+            new DomainBudgetState(), new DomainBudgetState()
         };
 
         WorldBudgetState(String worldId) {

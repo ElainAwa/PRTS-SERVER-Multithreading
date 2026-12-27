@@ -38,7 +38,7 @@ public abstract class PrtsMultiWorldTickChildrenMixin {
     @WrapMethod(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V")
     private void prts$trackWorkerPoolTickActive(BooleanSupplier hasTimeLeft, Operation<Void> original) {
         boolean recordWall = KernelSettings.entityOrChunkParallelFast();
-        if (recordWall) {
+        if (recordWall || KernelSettings.modParallel()) {
             ModCircuitBreaker.onServerTick(((MinecraftServer) (Object) this).getTickCount());
         }
         long tickStart = recordWall ? System.nanoTime() : 0L;

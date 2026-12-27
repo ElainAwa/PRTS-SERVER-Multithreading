@@ -752,7 +752,8 @@ public final class ModTopologyWaveRuntime {
         /** Selects active L1_LANE islands under single-core wall-clock budgeting while unconditionally
          * exempting Create train/signal lanes so railway signaling never skips frames. */
         public boolean[] selectActiveLaneIslands(String resolvedWorld, long tickSeq, int budgetDomain) {
-            boolean[] mask = RegionBudgetScheduler.selectActiveIslands(resolvedWorld, budgetDomain, tickSeq,
+            int laneDomain = RegionBudgetScheduler.laneDomainOf(budgetDomain);
+            boolean[] mask = RegionBudgetScheduler.selectActiveIslands(resolvedWorld, laneDomain, tickSeq,
                 islands.length, anchorChunks, budgetFingerprints, budgetLabels, islandCostNanos, 1);
             if (mask == null) {
                 return null;

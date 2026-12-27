@@ -67,6 +67,7 @@ public final class ModCircuitBreaker {
 
     private static final ConcurrentHashMap<String, Entry[]> ENTRIES = new ConcurrentHashMap<>();
     private static final AtomicLong VERSION = new AtomicLong(1L);
+    private static final AtomicLong SERVER_TICK_CLOCK = new AtomicLong(0L);
     private static final AtomicLong LAST_OBSERVED_TICK = new AtomicLong(0L);
     private static final AtomicBoolean HAS_PENDING_PROBES = new AtomicBoolean(false);
     private static final AtomicLong TOTAL_DEMOTIONS = new AtomicLong();
@@ -85,6 +86,7 @@ public final class ModCircuitBreaker {
     /** Per-tick host hook driving bounded cooldown probe recovery for conflict-demoted L1_LANE groups. */
     public static void onServerTick(long tickSeq) {
         if (tickSeq > 0L) {
+            SERVER_TICK_CLOCK.lazySet(tickSeq);
             LAST_OBSERVED_TICK.lazySet(tickSeq);
         }
         if (!HAS_PENDING_PROBES.get() || ENTRIES.isEmpty()) {
@@ -109,7 +111,10 @@ public final class ModCircuitBreaker {
                         entry.conflictDemotedAtTick = Long.MIN_VALUE;
                         continue;
                     }
-                    if (tickSeq - entry.conflictDemotedAtTick >= CONFLICT_PROBE_COOLDOWN_TICKS) {
+                    if (tickSeq < entry.conflictDemotedAtTick) {
+                        entry.conflictDemotedAtTick = tickSeq;
+                        anyPending = true;
+                    } else if (tickSeq - entry.conflictDemotedAtTick >= CONFLICT_PROBE_COOLDOWN_TICKS) {
                         entry.tier = ModDomain.Tier.L1_5_TOPOLOGY;
                         entry.haloBoost = 1;
                         entry.useFallbackTopology = true;
@@ -240,6 +245,10 @@ public final class ModCircuitBreaker {
     }
 
     private static long resolveTick(long candidateTick) {
+        long serverTick = SERVER_TICK_CLOCK.get();
+        if (serverTick > 0L) {
+            return serverTick;
+        }
         if (candidateTick > 0L) {
             LAST_OBSERVED_TICK.lazySet(candidateTick);
             return candidateTick;
@@ -275,7 +284,9 @@ public final class ModCircuitBreaker {
         boolean demoted = false;
         synchronized (entry) {
             if (!severe) {
-                if (entry.faultWindowStart == Long.MIN_VALUE || nowTick - entry.faultWindowStart > FAULT_WINDOW_TICKS) {
+                if (entry.faultWindowStart == Long.MIN_VALUE
+                        || nowTick < entry.faultWindowStart
+                        || nowTick - entry.faultWindowStart > FAULT_WINDOW_TICKS) {
                     entry.faultWindowStart = nowTick;
                     entry.faultWindowCount = 1;
                 } else {
@@ -351,12 +362,20 @@ public final class ModCircuitBreaker {
                 return entry.tier;
             }
             boolean newWindow = entry.conflictWindowStart == Long.MIN_VALUE
+                || tick < entry.conflictWindowStart
                 || tick - entry.conflictWindowStart >= CONFLICT_WINDOW_TICKS;
             if (newWindow) {
-                boolean contiguous = entry.conflictWindowStart != Long.MIN_VALUE
-                    && tick - entry.conflictWindowStart < (CONFLICT_WINDOW_TICKS * 3L);
-                if (!contiguous) {
-                    entry.sustainedConflictWindows = 0;
+                if (entry.conflictWindowStart != Long.MIN_VALUE) {
+                    int prevRequired = entry.haloBoost == 0
+                        ? L1_HALO_BOOST_THRESHOLD
+                        : (!entry.useFallbackTopology
+                            ? L2_FALLBACK_CONFLICTS_PER_WINDOW
+                            : L3_LANE_CONFLICTS_PER_WINDOW);
+                    if (entry.conflictWindowCount < prevRequired
+                            || tick < entry.conflictWindowStart
+                            || tick - entry.conflictWindowStart >= (CONFLICT_WINDOW_TICKS * 2L)) {
+                        entry.sustainedConflictWindows = 0;
+                    }
                 }
                 entry.conflictWindowStart = tick;
                 entry.conflictWindowCount = 1;
@@ -452,6 +471,7 @@ public final class ModCircuitBreaker {
         TOTAL_EXCEPTIONS.set(0);
         TOTAL_CONFLICTS.set(0);
         TOTAL_DYNAMIC_CLAIMS.set(0);
+        SERVER_TICK_CLOCK.set(0L);
         LAST_OBSERVED_TICK.set(0L);
         HAS_PENDING_PROBES.set(false);
         VERSION.incrementAndGet();

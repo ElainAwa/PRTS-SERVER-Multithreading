@@ -2662,6 +2662,23 @@ public final class BlockEntityParallelRuntime {
             if (!ticker.isRemoved() && (be == null || !be.isRemoved())
                 && (state.mutationEpoch.get() == expectedEpoch
                     || state.currentGeneration(posLong) == expectedGen)) {
+                if (be != null && be.getClass() == HopperBlockEntity.class && ModWaveScope.active()) {
+                    ServerLevel lvl = be.getLevel() instanceof ServerLevel sl ? sl : null;
+                    if (!canRunVanillaCompatBeInTopologyWave(lvl, be.getBlockPos(), be)) {
+                        boolean deferred = ModWaveScope.deferOnActiveWorkerScope(() -> {
+                            if (!ticker.isRemoved() && !be.isRemoved()
+                                    && (bridge == null || seq == 0L || bridge.prts$lastExecutedSeq() != seq)) {
+                                ticker.tick();
+                                if (bridge != null && seq != 0L) {
+                                    bridge.prts$setLastExecutedSeq(seq);
+                                }
+                            }
+                        });
+                        if (deferred) {
+                            return;
+                        }
+                    }
+                }
                 ticker.tick();
                 if (bridge != null && seq != 0L) {
                     bridge.prts$setLastExecutedSeq(seq);
@@ -2745,6 +2762,11 @@ public final class BlockEntityParallelRuntime {
         return remaining.size();
     }
 
+    private static long hostBudgetTickSeq(@Nullable ServerLevel level, long beWaveSeq) {
+        return level != null && level.getServer() != null
+            ? level.getServer().getTickCount() : beWaveSeq;
+    }
+
     private static int runRemainingInlineArray(
             @Nullable ServerLevel level,
             TickingBlockEntity[] tickers, long beWaveSeq,
@@ -2754,13 +2776,14 @@ public final class BlockEntityParallelRuntime {
         }
         String worldId = level != null ? level.dimension().location().toString() : null;
         boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
+        long hostTickSeq = hostBudgetTickSeq(level, beWaveSeq);
         int executed = 0;
         for (int i = 0; i < tickers.length; i++) {
             TickingBlockEntity ticker = tickers[i];
             if (ticker != null && !ticker.isRemoved()
                 && shouldRunInlineTicker(ticker, beWaveSeq)
                 && (fallbackExecutedTickers == null || !fallbackExecutedTickers.contains(ticker))) {
-                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq)) {
+                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
                     executed++;
                 }
             }
@@ -2769,7 +2792,8 @@ public final class BlockEntityParallelRuntime {
     }
 
     private static boolean runHostInlineTickerWithBudget(@Nullable String worldId, boolean hostBudget,
-                                                         TickingBlockEntity ticker, long beWaveSeq) {
+                                                         TickingBlockEntity ticker, long beWaveSeq,
+                                                         long hostTickSeq) {
         if (!hostBudget || worldId == null) {
             ticker.tick();
             if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
@@ -2789,7 +2813,7 @@ public final class BlockEntityParallelRuntime {
         long sectorKey = RegionBudgetScheduler.sectorKeyOfChunk(
             ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
         String label = be.getClass().getSimpleName();
-        if (!RegionBudgetScheduler.tryAdmitHostMainUnit(worldId, beWaveSeq, sectorKey, label)) {
+        if (!RegionBudgetScheduler.tryAdmitHostMainUnit(worldId, hostTickSeq, sectorKey, label)) {
             return false;
         }
         long t0 = System.nanoTime();
@@ -2800,7 +2824,7 @@ public final class BlockEntityParallelRuntime {
             }
         } finally {
             RegionBudgetScheduler.recordHostMainUnitElapsed(
-                worldId, beWaveSeq, sectorKey, label, System.nanoTime() - t0);
+                worldId, hostTickSeq, sectorKey, label, System.nanoTime() - t0);
         }
         return true;
     }
@@ -2920,10 +2944,11 @@ public final class BlockEntityParallelRuntime {
         TickingBlockEntity[] inline = wave.inlineTickers;
         if (inline != null) {
             boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
+            long hostTickSeq = hostBudgetTickSeq(level, beWaveSeq);
             for (int i = 0; i < inline.length; i++) {
                 TickingBlockEntity ticker = inline[i];
                 if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
-                    if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq)) {
+                    if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
                         executedCount++;
                     }
                 }
@@ -3012,11 +3037,12 @@ public final class BlockEntityParallelRuntime {
                                                TickingBlockEntity[] overlap, long beWaveSeq) {
         String worldId = level != null ? level.dimension().location().toString() : null;
         boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
+        long hostTickSeq = hostBudgetTickSeq(level, beWaveSeq);
         int executed = 0;
         for (int i = 0; i < overlap.length; i++) {
             TickingBlockEntity ticker = overlap[i];
             if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
-                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq)) {
+                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
                     executed++;
                 }
             }
