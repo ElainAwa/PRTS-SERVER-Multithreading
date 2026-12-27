@@ -3,6 +3,7 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.logistics;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import net.minecraft.world.item.ItemStack;
@@ -10,6 +11,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 
 import java.lang.invoke.MethodHandle;
@@ -89,6 +91,22 @@ public abstract class PrtsCreateInventorySummaryConcurrentMixin
             original.call(stack, count);
             this.stacksByCount = null;
         }
+    }
+
+    @WrapOperation(
+        method = "add(Lnet/minecraft/world/item/ItemStack;I)V",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/item/ItemStack;getMaxStackSize()I"
+        ),
+        remap = false,
+        require = 0
+    )
+    private int prts$skipMaxStackLookupForSingleItem(ItemStack stack, Operation<Integer> original) {
+        if (stack.getCount() <= 1) {
+            return 1;
+        }
+        return original.call(stack);
     }
 
     @WrapMethod(method = "erase(Lnet/minecraft/world/item/ItemStack;)Z", remap = false)

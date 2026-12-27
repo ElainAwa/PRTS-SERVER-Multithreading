@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public abstract class PrtsCreateTickBasedCacheConcurrentMixin {
 
     @Unique
-    private static final long PRTS_FOLLOWER_TIMEOUT_MS = 10L;
+    private static final long PRTS_FOLLOWER_TIMEOUT_MS = 50L;
 
     @Shadow(remap = false)
     private Map<Object, MutableInt> timestamps;
