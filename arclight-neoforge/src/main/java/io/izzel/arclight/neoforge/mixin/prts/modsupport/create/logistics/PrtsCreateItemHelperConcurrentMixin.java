@@ -4,19 +4,22 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.logistics;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.neoforge.items.IItemHandler;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.Coerce;
 
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 /** Synchronizes Create ItemHelper simulate-and-extract helpers when targeting a shared
- * InventoryMutexBridge wrapper so concurrent funnels, chutes, and packagers cannot duplicate items. */
+ * InventoryMutexBridge wrapper and replaces EXACTLY mode's recursive Predicate.and rescan with
+ * an O(S) first-appearance exact extraction algorithm. */
 @LoadIfMod(modid = "create", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "com.simibubi.create.foundation.item.ItemHelper", remap = false)
@@ -35,12 +38,24 @@ public abstract class PrtsCreateItemHelperConcurrentMixin {
                 LockCallbackDeferral.enter();
                 try {
                     synchronized (mutex) {
-                        return original.call(inv, test, mode, amount, simulate);
+                        return prts$dispatchExtractMode(inv, test, mode, amount, simulate, original);
                     }
                 } finally {
                     LockCallbackDeferral.exitAndDrain();
                 }
             }
+        }
+        return prts$dispatchExtractMode(inv, test, mode, amount, simulate, original);
+    }
+
+    @Unique
+    private static ItemStack prts$dispatchExtractMode(
+        IItemHandler inv, Predicate<ItemStack> test, Object mode, int amount, boolean simulate,
+        Operation<ItemStack> original) {
+        if (KernelSettings.modParallel() && inv != null && test != null
+            && mode instanceof Enum<?> e && "EXACTLY".equals(e.name())) {
+            return PrtsModConcurrency.extractExactly(
+                inv, inv.getSlots(), inv::getStackInSlot, inv::extractItem, test, amount, simulate);
         }
         return original.call(inv, test, mode, amount, simulate);
     }

@@ -4,6 +4,7 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.logistics;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import net.minecraft.world.item.ItemStack;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
@@ -19,13 +20,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.Predicate;
 
-/** Synchronizes InventorySummary accessors and mutators on the summary instance, copies source
- * summaries outside this lock in add(InventorySummary) to prevent ABBA deadlock, and returns
- * snapshot lists from getStacks/getStacksByCount so concurrent callers never CME. */
+/** Synchronizes InventorySummary accessors and mutators on the summary instance, uses monotonic
+ * ordered dual locking in add(InventorySummary) to eliminate deep-copy overhead without ABBA
+ * deadlock, and returns snapshot lists from getStacks/getStacksByCount so callers never CME. */
 @LoadIfMod(modid = "create", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "com.simibubi.create.content.logistics.packager.InventorySummary", remap = false)
-public abstract class PrtsCreateInventorySummaryConcurrentMixin {
+public abstract class PrtsCreateInventorySummaryConcurrentMixin
+    implements PrtsModConcurrency.OrderedLockIdBridge {
 
     @Unique
     private static final Object prts$initLock = new Object();
@@ -35,12 +37,32 @@ public abstract class PrtsCreateInventorySummaryConcurrentMixin {
     @Unique
     private static volatile MethodHandle prts$copyHandle;
 
+    @Unique
+    private final long prts$lockId = PrtsModConcurrency.nextSummaryLockId();
+
     @Shadow(remap = false)
     private List<Object> stacksByCount;
+
+    @Override
+    public long prts$orderedLockId() {
+        return this.prts$lockId;
+    }
 
     @WrapMethod(method = "add(Lcom/simibubi/create/content/logistics/packager/InventorySummary;)V", remap = false)
     private void prts$syncAddSummary(@Coerce Object other, Operation<Void> original) {
         if (other == null) {
+            return;
+        }
+        if (other != this && other instanceof PrtsModConcurrency.OrderedLockIdBridge otherLock) {
+            long otherId = otherLock.prts$orderedLockId();
+            Object first = this.prts$lockId < otherId ? this : other;
+            Object second = first == this ? other : this;
+            synchronized (first) {
+                synchronized (second) {
+                    original.call(other);
+                    this.stacksByCount = null;
+                }
+            }
             return;
         }
         prts$ensureCopyHandle(this.getClass());
@@ -48,7 +70,6 @@ public abstract class PrtsCreateInventorySummaryConcurrentMixin {
         Object snapshot = other;
         if (copy != null) {
             try {
-                // Copy outside this monitor to guarantee zero nested-lock ABBA deadlock.
                 snapshot = copy.invokeExact(other);
             } catch (RuntimeException | Error ex) {
                 throw ex;

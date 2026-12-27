@@ -1,56 +1,93 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.kinetics;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.util.AbortableIterationConsumer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-/** Fast-paths server-side ContraptionCollider.collideEntities when zero alive entities occupy the
- * contraption's collision envelope, avoiding CollisionList and getEntitiesOfClass allocations. */
+import java.util.List;
+import java.util.function.Predicate;
+
+/** Accelerates server-side ContraptionCollider by short-circuiting zero-motion collide() calls and
+ * single-pass filtering entities via swept contraption bounds and direct player anti-fly resets. */
 @LoadIfMod(modid = "create", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "com.simibubi.create.content.contraptions.ContraptionCollider", remap = false)
 public abstract class PrtsCreateContraptionFastMixin {
 
+    @Unique
+    private static final ThreadLocal<Object[]> prts$activeContraption = PrtsModConcurrency.newThreadLocalSlot();
+
     @Inject(
-        method = "collideEntities(Lcom/simibubi/create/content/contraptions/AbstractContraptionEntity;)V",
+        method = "collide(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/Vec3;",
         at = @At("HEAD"),
         cancellable = true,
         remap = false)
-    private static void prts$skipEmptyServerContraptionEnvelope(@Coerce Entity contraptionEntity,
-                                                                CallbackInfo ci) {
-        if (contraptionEntity == null) {
+    private static void prts$skipZeroMotionCollide(
+        Vec3 motion, Entity entity, CallbackInfoReturnable<Vec3> cir) {
+        if (KernelSettings.modParallel() && (motion == null || motion.lengthSqr() == 0.0D)) {
+            cir.setReturnValue(motion);
+        }
+    }
+
+    @WrapMethod(
+        method = "collideEntities(Lcom/simibubi/create/content/contraptions/AbstractContraptionEntity;)V",
+        remap = false)
+    private static void prts$trackActiveContraption(
+        @Coerce Entity contraptionEntity, Operation<Void> original) {
+        if (!KernelSettings.modParallel() || contraptionEntity == null) {
+            original.call(contraptionEntity);
             return;
         }
-        Level level = contraptionEntity.level();
-        if (!(level instanceof ServerLevel serverLevel)) {
-            return;
+        Object[] slot = prts$activeContraption.get();
+        Object prev = slot[0];
+        slot[0] = contraptionEntity;
+        try {
+            original.call(contraptionEntity);
+        } finally {
+            slot[0] = prev;
         }
-        AABB bounds = contraptionEntity.getBoundingBox();
-        if (bounds == null) {
-            return;
+    }
+
+    @WrapOperation(
+        method = "collideEntities(Lcom/simibubi/create/content/contraptions/AbstractContraptionEntity;)V",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;getEntitiesOfClass(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;Ljava/util/function/Predicate;)Ljava/util/List;"),
+        remap = false)
+    private static List<Entity> prts$filterServerContraptionCandidates(
+        Level level,
+        Class<Entity> entityClass,
+        AABB envelope,
+        Predicate<Entity> predicate,
+        Operation<List<Entity>> original) {
+        if (!KernelSettings.modParallel() || !(level instanceof ServerLevel serverLevel) || predicate == null) {
+            return original.call(level, entityClass, envelope, predicate);
         }
-        AABB envelope = bounds.inflate(2.0D).expandTowards(0.0D, 32.0D, 0.0D);
-        boolean[] found = new boolean[1];
-        serverLevel.getEntities().get(EntityTypeTest.forClass(Entity.class), envelope, entity -> {
-            if (entity != contraptionEntity && entity.isAlive()) {
-                found[0] = true;
-                return AbortableIterationConsumer.Continuation.ABORT;
-            }
-            return AbortableIterationConsumer.Continuation.CONTINUE;
-        });
-        if (!found[0]) {
-            ci.cancel();
+        Object active = prts$activeContraption.get()[0];
+        if (!(active instanceof Entity contraptionEntity)) {
+            return original.call(level, entityClass, envelope, predicate);
         }
+        AABB sweptBounds = PrtsModConcurrency.ContraptionSweptHelper.computeSweptWorldBounds(contraptionEntity);
+        Predicate<Entity> filtered = candidate ->
+            candidate != null
+                && !serverLevel.tickRateManager().isEntityFrozen(candidate)
+                && PrtsModConcurrency.ContraptionSweptHelper.filterServerCandidate(candidate, sweptBounds, predicate);
+        return original.call(level, entityClass, envelope, filtered);
     }
 }

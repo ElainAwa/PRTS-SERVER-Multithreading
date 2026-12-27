@@ -56,6 +56,10 @@ public final class PrtsInventoryEpoch {
         void prts$bumpInventoryEpoch();
     }
 
+    /** Marker implemented by verified third-party ItemStackHandler mixins whose mutation hooks are active. */
+    public interface VerifiedExternalEpochHandler {
+    }
+
     /** Implemented by handlers that must run an explicit callback when a menu mutates a stack in place. */
     public interface InPlaceSlotChangeBridge {
 

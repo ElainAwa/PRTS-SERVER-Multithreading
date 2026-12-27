@@ -17,7 +17,9 @@ import it.unimi.dsi.fastutil.objects.ObjectSet;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
@@ -32,9 +34,14 @@ import java.util.SortedMap;
 import java.util.Spliterator;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -45,7 +52,12 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 /** Thread-safe random proxies, leaf-locked store helpers, and concurrent collections for mod adaptation. */
 public final class PrtsModConcurrency {
@@ -2204,6 +2216,605 @@ public final class PrtsModConcurrency {
 
         /** Returns the monotonic lock ordering identifier for this instance. */
         long prts$orderedLockId();
+    }
+
+    private static final AtomicLong SUMMARY_LOCK_SEQ = new AtomicLong(1L);
+
+    /** Allocates a strictly monotonic lock identifier for deadlock-free ordered dual locking. */
+    public static long nextSummaryLockId() {
+        return SUMMARY_LOCK_SEQ.getAndIncrement();
+    }
+
+    /** Tracks an in-flight cache computation for bounded per-key single-flight coalescing. */
+    public static final class CacheInFlightSlot {
+
+        public final Thread owner;
+        public final CompletableFuture<Object> future = new CompletableFuture<>();
+
+        public CacheInFlightSlot(Thread owner) {
+            this.owner = owner;
+        }
+    }
+
+    /** Executes single-flight per-key cache loading for periodic caches when no outer lock is held. */
+    public static Object getOrCoalesceCache(
+        Object key,
+        Callable<?> loader,
+        int ticksUntilTimeout,
+        Function<Object, Object> getIfPresent,
+        BiConsumer<Object, Object> publish,
+        ConcurrentHashMap<Object, CacheInFlightSlot> inFlight,
+        AtomicLong invalidateGen,
+        Predicate<Throwable> isControlledSignal,
+        Callable<Object> fallback,
+        long followerTimeoutMs) throws ExecutionException {
+        if (key == null || loader == null) {
+            return invokeFallback(fallback);
+        }
+        Object hit = getIfPresent.apply(key);
+        if (hit != null) {
+            return hit;
+        }
+        if (ticksUntilTimeout <= 1 || LockCallbackDeferral.hasOuterLock()) {
+            return invokeFallback(fallback);
+        }
+        CacheInFlightSlot mine = new CacheInFlightSlot(Thread.currentThread());
+        CacheInFlightSlot existing = inFlight.putIfAbsent(key, mine);
+        if (existing == null) {
+            long startGen = invalidateGen.get();
+            try {
+                Object val = loader.call();
+                if (val != null && invalidateGen.get() == startGen) {
+                    publish.accept(key, val);
+                }
+                mine.future.complete(val);
+                return val;
+            } catch (Throwable t) {
+                mine.future.completeExceptionally(t);
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                if (PrtsWorldWriteTaps.isControlledSignal(t)
+                    || (isControlledSignal != null && isControlledSignal.test(t))) {
+                    if (t instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new RuntimeException(t);
+                }
+                if (t instanceof ExecutionException ee) {
+                    throw ee;
+                }
+                throw new ExecutionException(t);
+            } finally {
+                inFlight.remove(key, mine);
+            }
+        }
+        if (existing.owner == Thread.currentThread()) {
+            return invokeFallback(fallback);
+        }
+        try {
+            Object coalesced = existing.future.get(followerTimeoutMs, TimeUnit.MILLISECONDS);
+            return coalesced != null ? coalesced : invokeFallback(fallback);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return invokeFallback(fallback);
+        } catch (TimeoutException | ExecutionException ignored) {
+            return invokeFallback(fallback);
+        }
+    }
+
+    private static Object invokeFallback(Callable<Object> fallback) throws ExecutionException {
+        try {
+            return fallback.call();
+        } catch (Error | RuntimeException | ExecutionException ex) {
+            throw ex;
+        } catch (Throwable t) {
+            throw new ExecutionException(t);
+        }
+    }
+
+    /** Slot extraction callback bridging NeoForge IItemHandler into common exact-extract logic. */
+    @FunctionalInterface
+    public interface SlotExtractor {
+
+        ItemStack extract(int slot, int amount, boolean simulate);
+    }
+
+    private static final class ExactCandidate {
+        final int orderIdx;
+        final ItemStack template;
+        final boolean unwinnable;
+        int count;
+        int slotCount;
+        int[] slots;
+        int[] counts;
+
+        ExactCandidate(int orderIdx, ItemStack template, boolean unwinnable) {
+            this.orderIdx = orderIdx;
+            this.template = template;
+            this.unwinnable = unwinnable;
+        }
+
+        void addSlot(int slot, int taken) {
+            if (this.slots == null) {
+                this.slots = new int[4];
+                this.counts = new int[4];
+            } else if (this.slotCount == this.slots.length) {
+                int nextLen = this.slots.length << 1;
+                int[] ns = new int[nextLen];
+                int[] nc = new int[nextLen];
+                System.arraycopy(this.slots, 0, ns, 0, this.slotCount);
+                System.arraycopy(this.counts, 0, nc, 0, this.slotCount);
+                this.slots = ns;
+                this.counts = nc;
+            }
+            this.slots[this.slotCount] = slot;
+            this.counts[this.slotCount] = taken;
+            this.slotCount++;
+            this.count += taken;
+        }
+    }
+
+    /** Single-pass O(S) exact-count extraction preserving vanilla first-appearance selection order,
+     * maxStackSize bounds, single-slot zero-allocation fast path, and shared-pool tail fallback. */
+    public static ItemStack extractExactly(
+        Object inv,
+        int slots,
+        IntFunction<ItemStack> getStackInSlot,
+        SlotExtractor extractItem,
+        Predicate<ItemStack> test,
+        int amount,
+        boolean simulate) {
+        if (amount <= 0 || slots <= 0 || test == null) {
+            return ItemStack.EMPTY;
+        }
+        PrtsInventoryEpoch.NonEmptyBitmapHandler bmp =
+            (inv instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler b && b.prts$bitmapReady()) ? b : null;
+        if (bmp != null && bmp.prts$nonEmptyCount() == 0) {
+            return ItemStack.EMPTY;
+        }
+        ArrayList<ExactCandidate> ordered = null;
+        IdentityHashMap<Item, ArrayList<ExactCandidate>> byItem = null;
+        int bestOrderIdx = Integer.MAX_VALUE;
+
+        int slot = bmp != null ? bmp.prts$nextNonEmptySlot(0) : 0;
+        while (slot >= 0 && slot < slots) {
+            ItemStack inSlot = getStackInSlot.apply(slot);
+            if (inSlot != null && !inSlot.isEmpty()) {
+                ExactCandidate matched = byItem != null ? findExactCandidate(byItem, inSlot) : null;
+                if (matched != null) {
+                    if (!matched.unwinnable && matched.orderIdx < bestOrderIdx && matched.count < amount) {
+                        int req = Math.min(amount - matched.count, inSlot.getMaxStackSize());
+                        if (req > 0) {
+                            ItemStack sim = extractItem.extract(slot, req, true);
+                            if (sim != null && !sim.isEmpty()
+                                && ItemStack.isSameItemSameComponents(sim, matched.template)
+                                && matched.count + sim.getCount() <= matched.template.getMaxStackSize()
+                                && test.test(sim)) {
+                                matched.addSlot(slot, sim.getCount());
+                                if (matched.count >= amount) {
+                                    bestOrderIdx = Math.min(bestOrderIdx, matched.orderIdx);
+                                    if (bestOrderIdx == 0) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (bestOrderIdx == Integer.MAX_VALUE) {
+                    int req = Math.min(amount, inSlot.getMaxStackSize());
+                    if (req > 0) {
+                        ItemStack sim = extractItem.extract(slot, req, true);
+                        if (sim != null && !sim.isEmpty()) {
+                            if (sim.getMaxStackSize() < amount) {
+                                if (ItemStack.isSameItemSameComponents(inSlot, sim)) {
+                                    if (byItem == null) {
+                                        byItem = new IdentityHashMap<>(8);
+                                    }
+                                    registerExactCandidate(byItem, new ExactCandidate(-1, sim.copy(), true));
+                                }
+                            } else if (test.test(sim)) {
+                                if ((ordered == null || ordered.isEmpty()) && sim.getCount() >= amount) {
+                                    if (simulate) {
+                                        return sim.copyWithCount(amount);
+                                    }
+                                    ItemStack got = extractItem.extract(slot, amount, false);
+                                    if (got != null && got.getCount() >= amount) {
+                                        return got;
+                                    }
+                                    return finishSharedPoolTailExtract(
+                                        bmp, slots, slot + 1, getStackInSlot, extractItem, test,
+                                        sim.copy(), got == null ? ItemStack.EMPTY : got.copy(), amount);
+                                }
+                                ExactCandidate existingBySim = byItem != null ? findExactCandidate(byItem, sim) : null;
+                                if (existingBySim != null) {
+                                    if (!existingBySim.unwinnable
+                                        && existingBySim.orderIdx < bestOrderIdx
+                                        && existingBySim.count + sim.getCount()
+                                            <= existingBySim.template.getMaxStackSize()) {
+                                        existingBySim.addSlot(slot, sim.getCount());
+                                        if (existingBySim.count >= amount) {
+                                            bestOrderIdx = Math.min(bestOrderIdx, existingBySim.orderIdx);
+                                            if (bestOrderIdx == 0) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if (ordered == null) {
+                                        ordered = new ArrayList<>(8);
+                                    }
+                                    if (byItem == null) {
+                                        byItem = new IdentityHashMap<>(8);
+                                    }
+                                    ExactCandidate created = new ExactCandidate(ordered.size(), sim.copy(), false);
+                                    created.addSlot(slot, sim.getCount());
+                                    ordered.add(created);
+                                    registerExactCandidate(byItem, created);
+                                    if (created.count >= amount) {
+                                        bestOrderIdx = Math.min(bestOrderIdx, created.orderIdx);
+                                        if (bestOrderIdx == 0) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            slot = bmp != null ? bmp.prts$nextNonEmptySlot(slot + 1) : slot + 1;
+        }
+
+        if (ordered == null || bestOrderIdx == Integer.MAX_VALUE) {
+            return ItemStack.EMPTY;
+        }
+        ExactCandidate winner = ordered.get(bestOrderIdx);
+        if (simulate) {
+            return winner.template.copyWithCount(amount);
+        }
+        ItemStack extracted = ItemStack.EMPTY;
+        int remaining = amount;
+        int lastSlot = -1;
+        int maxStack = winner.template.getMaxStackSize();
+        for (int i = 0; i < winner.slotCount && remaining > 0; i++) {
+            int s = winner.slots[i];
+            int take = Math.min(remaining, Math.min(winner.counts[i], maxStack - extracted.getCount()));
+            if (take <= 0) {
+                break;
+            }
+            ItemStack got = extractItem.extract(s, take, false);
+            lastSlot = s;
+            if (got != null && !got.isEmpty()) {
+                if (extracted.isEmpty()) {
+                    extracted = got.copy();
+                } else {
+                    extracted.grow(got.getCount());
+                }
+                remaining = amount - extracted.getCount();
+            }
+        }
+        if (remaining > 0) {
+            return finishSharedPoolTailExtract(
+                bmp, slots, lastSlot + 1, getStackInSlot, extractItem, test, winner.template, extracted, amount);
+        }
+        return extracted.getCount() < amount ? ItemStack.EMPTY : extracted;
+    }
+
+    private static ItemStack finishSharedPoolTailExtract(
+        PrtsInventoryEpoch.NonEmptyBitmapHandler bmp,
+        int slots,
+        int startSlot,
+        IntFunction<ItemStack> getStackInSlot,
+        SlotExtractor extractItem,
+        Predicate<ItemStack> test,
+        ItemStack template,
+        ItemStack extracted,
+        int amount) {
+        int remaining = amount - extracted.getCount();
+        int maxStack = template.getMaxStackSize();
+        int slot = bmp != null ? bmp.prts$nextNonEmptySlot(startSlot) : startSlot;
+        while (slot >= 0 && slot < slots && remaining > 0) {
+            ItemStack inSlot = getStackInSlot.apply(slot);
+            if (inSlot != null && !inSlot.isEmpty()) {
+                int req = Math.min(remaining, inSlot.getMaxStackSize());
+                if (req > 0) {
+                    ItemStack sim = extractItem.extract(slot, req, true);
+                    if (sim != null && !sim.isEmpty()
+                        && ItemStack.isSameItemSameComponents(sim, template)
+                        && extracted.getCount() + sim.getCount() <= maxStack
+                        && test.test(sim)) {
+                        ItemStack got = extractItem.extract(slot, sim.getCount(), false);
+                        if (got != null && !got.isEmpty()) {
+                            if (extracted.isEmpty()) {
+                                extracted = got.copy();
+                            } else {
+                                extracted.grow(got.getCount());
+                            }
+                            remaining = amount - extracted.getCount();
+                        }
+                    }
+                }
+            }
+            slot = bmp != null ? bmp.prts$nextNonEmptySlot(slot + 1) : slot + 1;
+        }
+        return extracted.getCount() < amount ? ItemStack.EMPTY : extracted;
+    }
+
+    private static ExactCandidate findExactCandidate(
+        IdentityHashMap<Item, ArrayList<ExactCandidate>> byItem, ItemStack stack) {
+        ArrayList<ExactCandidate> bucket = byItem.get(stack.getItem());
+        if (bucket == null) {
+            return null;
+        }
+        for (int i = 0, n = bucket.size(); i < n; i++) {
+            ExactCandidate c = bucket.get(i);
+            if (ItemStack.isSameItemSameComponents(stack, c.template)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static void registerExactCandidate(
+        IdentityHashMap<Item, ArrayList<ExactCandidate>> byItem, ExactCandidate candidate) {
+        ArrayList<ExactCandidate> bucket = byItem.get(candidate.template.getItem());
+        if (bucket == null) {
+            bucket = new ArrayList<>(2);
+            byItem.put(candidate.template.getItem(), bucket);
+        }
+        bucket.add(candidate);
+    }
+
+    /** Server-side swept AABB bounds and passenger anti-kick helper for Create contraption collision. */
+    public static final class ContraptionSweptHelper {
+
+        private static final ClassValue<ContraptionHandles> HANDLES = new ClassValue<>() {
+            @Override
+            protected ContraptionHandles computeValue(Class<?> type) {
+                return resolveHandles(type);
+            }
+        };
+
+        private static final ClassValue<Boolean> STATIC_OR_PREEXPANDED_CONTRAPTION = new ClassValue<>() {
+            @Override
+            protected Boolean computeValue(Class<?> type) {
+                for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    String n = cur.getName();
+                    if ("com.simibubi.create.content.contraptions.TranslatingContraption".equals(n)
+                        || "com.simibubi.create.content.contraptions.bearing.BearingContraption".equals(n)
+                        || "com.simibubi.create.content.contraptions.bearing.ClockworkContraption".equals(n)) {
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            }
+        };
+
+        private static final ClassValue<Boolean> CONTROLLED_ENTITY_CLASS = new ClassValue<>() {
+            @Override
+            protected Boolean computeValue(Class<?> type) {
+                for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    if ("com.simibubi.create.content.contraptions.ControlledContraptionEntity".equals(cur.getName())) {
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            }
+        };
+
+        private static final ClassValue<java.lang.invoke.MethodHandle> CONTRAPTION_BOUNDS_FIELD = new ClassValue<>() {
+            @Override
+            protected java.lang.invoke.MethodHandle computeValue(Class<?> type) {
+                for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                    try {
+                        java.lang.reflect.Field f = cur.getDeclaredField("bounds");
+                        f.setAccessible(true);
+                        return java.lang.invoke.MethodHandles.lookup().unreflectGetter(f);
+                    } catch (NoSuchFieldException ignored) {
+                    } catch (Throwable ignored) {
+                        return null;
+                    }
+                }
+                return null;
+            }
+        };
+
+        private static final class ContraptionHandles {
+            final java.lang.invoke.MethodHandle getPrevPositionVec;
+            final java.lang.invoke.MethodHandle getContraption;
+            final java.lang.invoke.MethodHandle toGlobalVector3;
+
+            ContraptionHandles(java.lang.invoke.MethodHandle prevPos,
+                               java.lang.invoke.MethodHandle contraption,
+                               java.lang.invoke.MethodHandle toGlobal3) {
+                this.getPrevPositionVec = prevPos;
+                this.getContraption = contraption;
+                this.toGlobalVector3 = toGlobal3;
+            }
+        }
+
+        private ContraptionSweptHelper() {
+        }
+
+        private static ContraptionHandles resolveHandles(Class<?> type) {
+            java.lang.invoke.MethodHandles.Lookup lookup = java.lang.invoke.MethodHandles.publicLookup();
+            java.lang.invoke.MethodHandle prevPos = null;
+            java.lang.invoke.MethodHandle contraption = null;
+            java.lang.invoke.MethodHandle toGlobal3 = null;
+            try {
+                prevPos = lookup.unreflect(type.getMethod("getPrevPositionVec"));
+            } catch (Throwable ignored) {
+            }
+            try {
+                contraption = lookup.unreflect(type.getMethod("getContraption"));
+            } catch (Throwable ignored) {
+            }
+            try {
+                toGlobal3 = lookup.unreflect(type.getMethod("toGlobalVector", Vec3.class, float.class, boolean.class));
+            } catch (Throwable ignored) {
+            }
+            return new ContraptionHandles(prevPos, contraption, toGlobal3);
+        }
+
+        /** Computes a conservative world-space swept AABB covering both previous and current poses,
+         * or returns null (fail-open) if handles are unavailable. */
+        public static AABB computeSweptWorldBounds(Entity contraptionEntity) {
+            if (contraptionEntity == null) {
+                return null;
+            }
+            AABB entityBounds = contraptionEntity.getBoundingBox();
+            if (entityBounds == null) {
+                return null;
+            }
+            ContraptionHandles handles = HANDLES.get(contraptionEntity.getClass());
+            if (handles.getPrevPositionVec == null || handles.getContraption == null) {
+                return null;
+            }
+            try {
+                Vec3 prevPos = (Vec3) handles.getPrevPositionVec.invoke(contraptionEntity);
+                Object contraption = handles.getContraption.invoke(contraptionEntity);
+                if (prevPos == null || contraption == null) {
+                    return null;
+                }
+                Vec3 motion = contraptionEntity.position().subtract(prevPos);
+                AABB baseSwept = entityBounds.expandTowards(-motion.x, -motion.y, -motion.z);
+                if (CONTROLLED_ENTITY_CLASS.get(contraptionEntity.getClass())
+                    || STATIC_OR_PREEXPANDED_CONTRAPTION.get(contraption.getClass())) {
+                    return baseSwept.inflate(2.0D);
+                }
+                if (handles.toGlobalVector3 == null) {
+                    return null;
+                }
+                java.lang.invoke.MethodHandle boundsGetter = CONTRAPTION_BOUNDS_FIELD.get(contraption.getClass());
+                if (boundsGetter == null) {
+                    return null;
+                }
+                AABB localBounds = (AABB) boundsGetter.invoke(contraption);
+                if (localBounds == null) {
+                    return null;
+                }
+                return unionTransformedCorners(baseSwept, localBounds, (pt, partial, prev) -> {
+                    try {
+                        return (Vec3) handles.toGlobalVector3.invoke(contraptionEntity, pt, partial, prev);
+                    } catch (Throwable t) {
+                        return null;
+                    }
+                }, 2.5D);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        /** Functional transform bridging local contraption corner to world space for both poses. */
+        @FunctionalInterface
+        public interface LocalToWorldTransform {
+            Vec3 toWorld(Vec3 localPoint, float partialTicks, boolean prev);
+        }
+
+        /** Transforms all 8 local AABB corners at current and previous poses and unions them with baseSwept. */
+        public static AABB unionTransformedCorners(
+            AABB baseSwept, AABB localBounds, LocalToWorldTransform transform, double inflateMargin) {
+            double minX = baseSwept.minX;
+            double minY = baseSwept.minY;
+            double minZ = baseSwept.minZ;
+            double maxX = baseSwept.maxX;
+            double maxY = baseSwept.maxY;
+            double maxZ = baseSwept.maxZ;
+            double[] xs = {localBounds.minX, localBounds.maxX};
+            double[] ys = {localBounds.minY, localBounds.maxY};
+            double[] zs = {localBounds.minZ, localBounds.maxZ};
+            for (int ix = 0; ix < 2; ix++) {
+                for (int iy = 0; iy < 2; iy++) {
+                    for (int iz = 0; iz < 2; iz++) {
+                        Vec3 corner = new Vec3(xs[ix], ys[iy], zs[iz]);
+                        Vec3 cur = transform.toWorld(corner, 1.0F, false);
+                        Vec3 prev = transform.toWorld(corner, 0.0F, true);
+                        if (cur == null || prev == null) {
+                            return null;
+                        }
+                        if (cur.x < minX) minX = cur.x;
+                        if (cur.y < minY) minY = cur.y;
+                        if (cur.z < minZ) minZ = cur.z;
+                        if (cur.x > maxX) maxX = cur.x;
+                        if (cur.y > maxY) maxY = cur.y;
+                        if (cur.z > maxZ) maxZ = cur.z;
+                        if (prev.x < minX) minX = prev.x;
+                        if (prev.y < minY) minY = prev.y;
+                        if (prev.z < minZ) minZ = prev.z;
+                        if (prev.x > maxX) maxX = prev.x;
+                        if (prev.y > maxY) maxY = prev.y;
+                        if (prev.z > maxZ) maxZ = prev.z;
+                    }
+                }
+            }
+            return new AABB(minX, minY, minZ, maxX, maxY, maxZ).inflate(inflateMargin);
+        }
+
+        private static final java.lang.invoke.MethodHandle ABOVE_GROUND_TICK_SETTER = resolveAboveGroundSetter();
+
+        private static java.lang.invoke.MethodHandle resolveAboveGroundSetter() {
+            try {
+                java.lang.reflect.Field f = net.minecraft.server.network.ServerGamePacketListenerImpl.class
+                    .getDeclaredField("aboveGroundTickCount");
+                f.setAccessible(true);
+                return java.lang.invoke.MethodHandles.lookup().unreflectSetter(f);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        private static void resetAboveGroundTickCount(ServerPlayer player) {
+            if (player.connection == null) {
+                return;
+            }
+            java.lang.invoke.MethodHandle setter = ABOVE_GROUND_TICK_SETTER;
+            if (setter != null) {
+                try {
+                    setter.invoke(player.connection, 0);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        /** Zero-stream recursive passenger scan clearing ServerPlayer anti-fly timers in place. */
+        public static void clearServerPlayerAboveGroundTicks(Entity entity) {
+            if (entity instanceof ServerPlayer sp) {
+                resetAboveGroundTickCount(sp);
+            }
+            if (!entity.isVehicle()) {
+                return;
+            }
+            List<Entity> passengers = entity.getPassengers();
+            for (int i = 0, n = passengers.size(); i < n; i++) {
+                clearServerPlayerAboveGroundTicks(passengers.get(i));
+            }
+        }
+
+        /** Server-side single-pass filter combining original predicate, anti-fly clearing, and swept AABB cull. */
+        public static boolean filterServerCandidate(
+            Entity candidate, AABB contraptionSweptBounds, Predicate<Entity> originalPredicate) {
+            if (candidate == null || !candidate.isAlive() || !originalPredicate.test(candidate)) {
+                return false;
+            }
+            if (candidate instanceof ServerPlayer sp) {
+                resetAboveGroundTickCount(sp);
+                return false;
+            }
+            if (candidate.isVehicle()) {
+                clearServerPlayerAboveGroundTicks(candidate);
+            }
+            if (contraptionSweptBounds == null) {
+                return true;
+            }
+            AABB entityBox = candidate.getBoundingBox();
+            if (entityBox == null) {
+                return true;
+            }
+            Vec3 dm = candidate.getDeltaMovement();
+            AABB entitySwept = entityBox.expandTowards(dm.x, dm.y, dm.z).inflate(0.5D);
+            return contraptionSweptBounds.intersects(entitySwept);
+        }
     }
 
     /** Per-level tick-scoped concurrent cache mapping network UUIDs to integer counts. */

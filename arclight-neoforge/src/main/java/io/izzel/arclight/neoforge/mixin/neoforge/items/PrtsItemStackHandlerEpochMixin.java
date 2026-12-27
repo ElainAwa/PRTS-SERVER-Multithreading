@@ -44,7 +44,7 @@ public abstract class PrtsItemStackHandlerEpochMixin
 
     @Override
     public boolean prts$isEpochAuthoritative() {
-        return this.prts$authoritative;
+        return this.prts$authoritative || (this instanceof PrtsInventoryEpoch.VerifiedExternalEpochHandler);
     }
 
     @Override
