@@ -45,17 +45,94 @@ public final class RegionTickDagRuntime {
         return currentEpoch >= baseEpoch && (currentEpoch - baseEpoch) <= MAX_COMPAT_ADDED_EPOCH_DELTA;
     }
 
-    private record RegisteredBeWave(Object cacheToken,
-                                    ModTopologyWaveRuntime.PreparedWave boundedWave,
-                                    ModTopologyWaveRuntime.PreparedWave laneWave,
-                                    LongOpenHashSet vanillaBeChunks,
-                                    LongSupplier epochSupplier,
-                                    long compatEpoch,
-                                    int ruleVer,
-                                    long circuitVer,
-                                    long adaptiveVer,
-                                    Runnable onBeforeLaunch,
-                                    LongSupplier onBeforeLaunchSeq) {
+    private static final class StaticDagSkeleton {
+        final ModTopologyWaveRuntime.PreparedWave boundedWave;
+        final int boundedOrderEpoch;
+        final ModTopologyWaveRuntime.PreparedWave laneWave;
+        final int laneOrderEpoch;
+        final int flatBoundedCount;
+        final int[] nodeIsland;
+        final int[] nodeShard;
+        final int[] islandNodeBase;
+        final int[] islandTailNode;
+        final int[] islandNodeCounts;
+        final String[] boundedFootprintKeys;
+        final String[] laneFootprintKeys;
+        final int[] staticEdgeFrom;
+        final int[] staticEdgeTo;
+        final int staticEdgeCount;
+
+        StaticDagSkeleton(ModTopologyWaveRuntime.PreparedWave boundedWave, int boundedOrderEpoch,
+                          ModTopologyWaveRuntime.PreparedWave laneWave, int laneOrderEpoch,
+                          int flatBoundedCount, int[] nodeIsland, int[] nodeShard,
+                          int[] islandNodeBase, int[] islandTailNode, int[] islandNodeCounts,
+                          String[] boundedFootprintKeys, String[] laneFootprintKeys,
+                          int[] staticEdgeFrom, int[] staticEdgeTo, int staticEdgeCount) {
+            this.boundedWave = boundedWave;
+            this.boundedOrderEpoch = boundedOrderEpoch;
+            this.laneWave = laneWave;
+            this.laneOrderEpoch = laneOrderEpoch;
+            this.flatBoundedCount = flatBoundedCount;
+            this.nodeIsland = nodeIsland;
+            this.nodeShard = nodeShard;
+            this.islandNodeBase = islandNodeBase;
+            this.islandTailNode = islandTailNode;
+            this.islandNodeCounts = islandNodeCounts;
+            this.boundedFootprintKeys = boundedFootprintKeys;
+            this.laneFootprintKeys = laneFootprintKeys;
+            this.staticEdgeFrom = staticEdgeFrom;
+            this.staticEdgeTo = staticEdgeTo;
+            this.staticEdgeCount = staticEdgeCount;
+        }
+
+        boolean matches(ModTopologyWaveRuntime.PreparedWave b, ModTopologyWaveRuntime.PreparedWave l) {
+            return this.boundedWave == b
+                && this.boundedOrderEpoch == b.orderEpoch()
+                && this.laneWave == l
+                && this.laneOrderEpoch == (l != null ? l.orderEpoch() : 0);
+        }
+    }
+
+    private static final class RegisteredBeWave {
+        final Object cacheToken;
+        final ModTopologyWaveRuntime.PreparedWave boundedWave;
+        final ModTopologyWaveRuntime.PreparedWave laneWave;
+        final LongOpenHashSet vanillaBeChunks;
+        final LongSupplier epochSupplier;
+        final long compatEpoch;
+        final int ruleVer;
+        final long circuitVer;
+        final long adaptiveVer;
+        final Runnable onBeforeLaunch;
+        final LongSupplier onBeforeLaunchSeq;
+        volatile StaticDagSkeleton cachedSkeleton;
+
+        RegisteredBeWave(Object cacheToken,
+                         ModTopologyWaveRuntime.PreparedWave boundedWave,
+                         ModTopologyWaveRuntime.PreparedWave laneWave,
+                         LongOpenHashSet vanillaBeChunks,
+                         LongSupplier epochSupplier,
+                         long compatEpoch,
+                         int ruleVer,
+                         long circuitVer,
+                         long adaptiveVer,
+                         Runnable onBeforeLaunch,
+                         LongSupplier onBeforeLaunchSeq,
+                         StaticDagSkeleton cachedSkeleton) {
+            this.cacheToken = cacheToken;
+            this.boundedWave = boundedWave;
+            this.laneWave = laneWave;
+            this.vanillaBeChunks = vanillaBeChunks;
+            this.epochSupplier = epochSupplier;
+            this.compatEpoch = compatEpoch;
+            this.ruleVer = ruleVer;
+            this.circuitVer = circuitVer;
+            this.adaptiveVer = adaptiveVer;
+            this.onBeforeLaunch = onBeforeLaunch;
+            this.onBeforeLaunchSeq = onBeforeLaunchSeq;
+            this.cachedSkeleton = cachedSkeleton;
+        }
+
         boolean stillValid() {
             return isDagEligibleWave(boundedWave, laneWave)
                 && withinAllowedEpochDelta(epochSupplier.getAsLong(), compatEpoch)
@@ -320,7 +397,8 @@ public final class RegionTickDagRuntime {
                         if (islandTotal > 0L) {
                             updateMaxLong(maxExecutedIslandNanos, islandTotal);
                             ModTopologyWaveRuntime.SuperIsland isl = islands[islandIdx];
-                            RegionBudgetScheduler.recordIslandActual(worldId, budgetTickSeq,
+                            RegionBudgetScheduler.recordIslandActual(worldId,
+                                RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY, budgetTickSeq,
                                 isl.anchorChunk(), isl.budgetFingerprint(), isl.budgetLabel(), islandTotal);
                         }
                         reclaimIslandOnWorker(islandIdx);
@@ -489,7 +567,7 @@ public final class RegionTickDagRuntime {
             }
             execution.await(false, true, () -> tryDrainOneDeferredLane(true));
             long activeWall = Math.max(System.nanoTime() - finishStart, maxExecutedIslandNanos.get());
-            RegionBudgetScheduler.recordWaveWallClock(worldId, activeWall);
+            RegionBudgetScheduler.recordWaveWallClock(worldId, RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY, activeWall);
             reclaimUnclaimedIslandsOnHost(true);
             if (laneWaveActive && !workerLaneRefreshed.get()) {
                 lanePrepared.refreshOrderExternal(worldId, ModDomain.Kind.BLOCK_ENTITY);
@@ -618,6 +696,8 @@ public final class RegionTickDagRuntime {
     private static final AtomicLong DAG_LAUNCHES = new AtomicLong();
     private static final AtomicLong DAG_TIER_A_ISLANDS = new AtomicLong();
     private static final AtomicLong DAG_TIER_B_ISLANDS = new AtomicLong();
+    private static final AtomicLong STATIC_DAG_SKELETON_HITS = new AtomicLong();
+    private static final AtomicLong STATIC_DAG_SKELETON_BUILDS = new AtomicLong();
 
     private RegionTickDagRuntime() {
     }
@@ -680,8 +760,15 @@ public final class RegionTickDagRuntime {
             }
             return;
         }
+        RegisteredBeWave prev = REGISTERED_BE.get(worldId);
+        ModTopologyWaveRuntime.PreparedWave effectiveLane =
+            (laneWave != null && laneWave.islandCount() >= 1) ? laneWave : null;
+        StaticDagSkeleton inherited = (prev != null && prev.cachedSkeleton != null
+            && prev.cachedSkeleton.matches(boundedWave, effectiveLane))
+            ? prev.cachedSkeleton : null;
         REGISTERED_BE.put(worldId, new RegisteredBeWave(cacheToken, boundedWave, laneWave, vanillaBeChunks,
-            epochSupplier, compatEpoch, ruleVer, circuitVer, adaptiveVer, onBeforeLaunch, onBeforeLaunchSeq));
+            epochSupplier, compatEpoch, ruleVer, circuitVer, adaptiveVer,
+            onBeforeLaunch, onBeforeLaunchSeq, inherited));
     }
 
     /** Clears cached/active DAG state for an unloaded world. */
@@ -812,6 +899,23 @@ public final class RegionTickDagRuntime {
             return null;
         }
 
+        ModTopologyWaveRuntime.PreparedWave effectiveLane = attachLane ? lanePrepared : null;
+        StaticDagSkeleton skeleton = reg.cachedSkeleton;
+        if (skeleton != null && skeleton.matches(prepared, effectiveLane)) {
+            STATIC_DAG_SKELETON_HITS.incrementAndGet();
+        } else {
+            skeleton = buildStaticDagSkeleton(prepared, effectiveLane);
+            reg.cachedSkeleton = skeleton;
+            STATIC_DAG_SKELETON_BUILDS.incrementAndGet();
+        }
+
+        flatBoundedCount = skeleton.flatBoundedCount;
+        int[] nodeIsland = skeleton.nodeIsland;
+        int[] nodeShard = skeleton.nodeShard;
+        int[] islandNodeBase = skeleton.islandNodeBase;
+        int[] islandTailNode = skeleton.islandTailNode;
+        int[] islandNodeCounts = skeleton.islandNodeCounts;
+
         long gameTime = level != null ? level.getGameTime() : 0L;
         ModWaveScope.WaveClaimBoard claimBoard = attachLane
             ? new ModWaveScope.WaveClaimBoard(worldId, prepared.declaredOwnerMap(),
@@ -820,7 +924,7 @@ public final class RegionTickDagRuntime {
         ModWaveScope[] scopes = new ModWaveScope[n];
         for (int i = 0; i < n; i++) {
             ModTopologyWaveRuntime.SuperIsland island = islands[i];
-            scopes[i] = new ModWaveScope(level, worldId, i, island.adaptiveFootprintKey(),
+            scopes[i] = new ModWaveScope(level, worldId, i, skeleton.boundedFootprintKeys[i],
                 island.primaryCircuitGroup(), ModDomain.Kind.BLOCK_ENTITY, island.primaryTier(),
                 gameTime, island.footprintChunks(), claimBoard);
         }
@@ -849,75 +953,66 @@ public final class RegionTickDagRuntime {
         for (int i = 0; i < gateCount; i++) {
             allGateIds[i] = baseGate + i;
         }
-        IntArrayList edgeFrom = new IntArrayList(flatBoundedCount * 3 + ln * 4);
-        IntArrayList edgeTo = new IntArrayList(flatBoundedCount * 3 + ln * 4);
-        int[] nodeIsland = new int[flatBoundedCount];
-        int[] nodeShard = new int[flatBoundedCount];
-        int[] islandNodeBase = new int[n];
-        int[] islandTailNode = new int[n];
-        int[] islandNodeCounts = new int[n];
-        java.util.Arrays.fill(islandTailNode, -1);
+        int staticEdges = skeleton.staticEdgeCount;
+        int initEdgeCap = Math.max(16, staticEdges + flatBoundedCount * 2 + ln * 3);
+        int[] edgeFromBuf = new int[initEdgeCap];
+        int[] edgeToBuf = new int[initEdgeCap];
+        if (staticEdges > 0) {
+            System.arraycopy(skeleton.staticEdgeFrom, 0, edgeFromBuf, 0, staticEdges);
+            System.arraycopy(skeleton.staticEdgeTo, 0, edgeToBuf, 0, staticEdges);
+        }
+        IntArrayList edgeFrom = IntArrayList.wrap(edgeFromBuf, staticEdges);
+        IntArrayList edgeTo = IntArrayList.wrap(edgeToBuf, staticEdges);
         ModWaveScope[][] chunkChildScopes = prepared.hasAnyChunkDagPlan() ? new ModWaveScope[n][] : null;
         AtomicLong[] chunkIslandCostAccum = prepared.hasAnyChunkDagPlan() ? new AtomicLong[n] : null;
 
-        int cursor = 0;
-        for (int s = 0; s < n; s++) {
-            int idx = order[s];
+        for (int idx = 0; idx < n; idx++) {
             int shards = prepared.chunkDagShardCount(idx);
             byte mask = islandGateMask[idx];
-            islandNodeBase[idx] = cursor;
+            int base = islandNodeBase[idx];
             if (shards == 0) {
-                islandNodeCounts[idx] = 1;
-                nodeIsland[cursor] = idx;
-                nodeShard[cursor] = -1;
-                LongOpenHashSet chunks = islands[idx].footprintChunks();
-                if ((mask & 1) != 0) {
-                    addSetGateEdges(chunks, parallelEntityChunks, activeTopo, macroCount,
-                        gatePar, gateParByRegion, cursor, edgeFrom, edgeTo);
+                if (mask != 0) {
+                    LongOpenHashSet chunks = islands[idx].footprintChunks();
+                    if ((mask & 1) != 0) {
+                        addSetGateEdges(chunks, parallelEntityChunks, activeTopo, macroCount,
+                            gatePar, gateParByRegion, base, edgeFrom, edgeTo);
+                    }
+                    if ((mask & 2) != 0) {
+                        addSetGateEdges(chunks, hostSerialEntityChunks, activeTopo, macroCount,
+                            gateHost, gateHostByRegion, base, edgeFrom, edgeTo);
+                    }
+                    if ((mask & 4) != 0) {
+                        addSetGateEdges(chunks, vanillaBe, activeTopo, macroCount,
+                            gateVanilla, gateVanillaByRegion, base, edgeFrom, edgeTo);
+                    }
                 }
-                if ((mask & 2) != 0) {
-                    addSetGateEdges(chunks, hostSerialEntityChunks, activeTopo, macroCount,
-                        gateHost, gateHostByRegion, cursor, edgeFrom, edgeTo);
-                }
-                if ((mask & 4) != 0) {
-                    addSetGateEdges(chunks, vanillaBe, activeTopo, macroCount,
-                        gateVanilla, gateVanillaByRegion, cursor, edgeFrom, edgeTo);
-                }
-                cursor++;
                 continue;
             }
-            int base = cursor;
-            islandNodeCounts[idx] = shards + (prepared.chunkDagHasTail(idx) ? 1 : 0);
             long[] keys = prepared.chunkDagKeys(idx);
             ModWaveScope[] children = new ModWaveScope[shards];
             for (int k = 0; k < shards; k++) {
-                int shardRadius = prepared.chunkDagShardRadius(idx, k);
-                int rEff = shardRadius + 1;
+                int rEff = prepared.chunkDagShardRadius(idx, k) + 1;
                 children[k] = prepared.forkChunkDagSubShard(scopes[idx], idx, k);
-                nodeIsland[cursor] = idx;
-                nodeShard[cursor] = k;
-                if ((mask & 1) != 0) {
-                    addChunkHaloGateEdges(keys[k], rEff, parallelEntityChunks, activeTopo, macroCount,
-                        gatePar, gateParByRegion, cursor, edgeFrom, edgeTo);
+                if (mask != 0) {
+                    int nodeId = base + k;
+                    if ((mask & 1) != 0) {
+                        addChunkHaloGateEdges(keys[k], rEff, parallelEntityChunks, activeTopo, macroCount,
+                            gatePar, gateParByRegion, nodeId, edgeFrom, edgeTo);
+                    }
+                    if ((mask & 2) != 0) {
+                        addChunkHaloGateEdges(keys[k], rEff, hostSerialEntityChunks, activeTopo, macroCount,
+                            gateHost, gateHostByRegion, nodeId, edgeFrom, edgeTo);
+                    }
+                    if ((mask & 4) != 0) {
+                        addChunkHaloGateEdges(keys[k], rEff, vanillaBe, activeTopo, macroCount,
+                            gateVanilla, gateVanillaByRegion, nodeId, edgeFrom, edgeTo);
+                    }
                 }
-                if ((mask & 2) != 0) {
-                    addChunkHaloGateEdges(keys[k], rEff, hostSerialEntityChunks, activeTopo, macroCount,
-                        gateHost, gateHostByRegion, cursor, edgeFrom, edgeTo);
-                }
-                if ((mask & 4) != 0) {
-                    addChunkHaloGateEdges(keys[k], rEff, vanillaBe, activeTopo, macroCount,
-                        gateVanilla, gateVanillaByRegion, cursor, edgeFrom, edgeTo);
-                }
-                cursor++;
             }
             chunkChildScopes[idx] = children;
             chunkIslandCostAccum[idx] = new AtomicLong();
-            int tailNode = -1;
-            if (prepared.chunkDagHasTail(idx)) {
-                tailNode = cursor;
-                islandTailNode[idx] = tailNode;
-                nodeIsland[cursor] = idx;
-                nodeShard[cursor] = -2;
+            int tailNode = islandTailNode[idx];
+            if (tailNode >= 0 && mask != 0) {
                 LongOpenHashSet chunks = islands[idx].footprintChunks();
                 if ((mask & 1) != 0) {
                     addSetGateEdges(chunks, parallelEntityChunks, activeTopo, macroCount,
@@ -931,28 +1026,8 @@ public final class RegionTickDagRuntime {
                     addSetGateEdges(chunks, vanillaBe, activeTopo, macroCount,
                         gateVanilla, gateVanillaByRegion, tailNode, edgeFrom, edgeTo);
                 }
-                cursor++;
-            }
-            FlatDagScheduler.Graph sub = prepared.chunkDagGraph(idx);
-            for (int u = 0; u < shards; u++) {
-                int eStart = sub.edgeStart(u);
-                int eEnd = sub.edgeEnd(u);
-                if (eStart == eEnd) {
-                    if (tailNode >= 0) {
-                        edgeFrom.add(base + u);
-                        edgeTo.add(tailNode);
-                    }
-                } else {
-                    for (int e = eStart; e < eEnd; e++) {
-                        edgeFrom.add(base + u);
-                        edgeTo.add(base + sub.edgeTarget(e));
-                    }
-                }
             }
         }
-
-        ModTopologyWaveRuntime.appendIslandConflictEdges(
-            prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
 
         ModWaveScope[] laneScopes = null;
         if (attachLane) {
@@ -962,7 +1037,7 @@ public final class RegionTickDagRuntime {
                 ModTopologyWaveRuntime.SuperIsland liObj = lIslands[li];
                 LongOpenHashSet lChunks = liObj.footprintChunks();
                 int laneNode = flatBoundedCount + li;
-                laneScopes[li] = new ModWaveScope(level, worldId, n + li, liObj.adaptiveFootprintKey(),
+                laneScopes[li] = new ModWaveScope(level, worldId, n + li, skeleton.laneFootprintKeys[li],
                     liObj.primaryCircuitGroup(), ModDomain.Kind.BLOCK_ENTITY, liObj.primaryTier(),
                     gameTime, lChunks, claimBoard);
                 addSetGateEdges(lChunks, parallelEntityChunks, activeTopo, macroCount,
@@ -971,51 +1046,6 @@ public final class RegionTickDagRuntime {
                     gateHost, gateHostByRegion, laneNode, edgeFrom, edgeTo);
                 addSetGateEdges(lChunks, vanillaBe, activeTopo, macroCount,
                     gateVanilla, gateVanillaByRegion, laneNode, edgeFrom, edgeTo);
-                IntOpenHashSet touchedBounded = new IntOpenHashSet(4);
-                var lIt = lChunks.iterator();
-                while (lIt.hasNext()) {
-                    long lChunk = lIt.nextLong();
-                    int lcx = ChunkPos.getX(lChunk);
-                    int lcz = ChunkPos.getZ(lChunk);
-                    for (int dx = -1; dx <= 1; dx++) {
-                        for (int dz = -1; dz <= 1; dz++) {
-                            prepared.forEachOwnerIsland(ChunkPos.asLong(lcx + dx, lcz + dz), bOwner -> {
-                                if (touchedBounded.add(bOwner)) {
-                                    int bShards = prepared.chunkDagShardCount(bOwner);
-                                    if (bShards == 0) {
-                                        edgeFrom.add(islandNodeBase[bOwner]);
-                                        edgeTo.add(laneNode);
-                                    } else {
-                                        int bBase = islandNodeBase[bOwner];
-                                        long[] bKeys = prepared.chunkDagKeys(bOwner);
-                                        for (int u = 0; u < bShards; u++) {
-                                            int checkR = prepared.chunkDagShardRadius(bOwner, u) + 1;
-                                            if (ModTopologyWaveRuntime.chunkOverlapsSetWithinRadius(
-                                                    bKeys[u], lChunks, checkR)) {
-                                                edgeFrom.add(bBase + u);
-                                                edgeTo.add(laneNode);
-                                            }
-                                        }
-                                        if (islandTailNode[bOwner] >= 0
-                                                && prepared.chunkDagTailOverlaps(bOwner, lChunks)) {
-                                            edgeFrom.add(islandTailNode[bOwner]);
-                                            edgeTo.add(laneNode);
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-                // Order independent L1_LANE nodes only when their footprints actually overlap within
-                // +/-1 chunk; disjoint L1_LANE groups run concurrently without serialization.
-                for (int prevLi = 0; prevLi < li; prevLi++) {
-                    if (ModTopologyWaveRuntime.footprintsOverlapWithinOne(
-                            lIslands[prevLi].footprintChunks(), lChunks)) {
-                        edgeFrom.add(flatBoundedCount + prevLi);
-                        edgeTo.add(laneNode);
-                    }
-                }
             }
         }
         FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithGates(
@@ -1256,6 +1286,146 @@ public final class RegionTickDagRuntime {
         }
     }
 
+    private static StaticDagSkeleton buildStaticDagSkeleton(
+            ModTopologyWaveRuntime.PreparedWave prepared,
+            ModTopologyWaveRuntime.PreparedWave lanePrepared) {
+        int boundedOrderEpoch = prepared.orderEpoch();
+        int laneOrderEpoch = lanePrepared != null ? lanePrepared.orderEpoch() : 0;
+        ModTopologyWaveRuntime.SuperIsland[] islands = prepared.islands();
+        int n = islands.length;
+        int[] order = prepared.dispatchOrderSnapshot();
+        int ln = lanePrepared != null ? lanePrepared.islandCount() : 0;
+
+        int flatBoundedCount = 0;
+        for (int s = 0; s < n; s++) {
+            int idx = order[s];
+            int shards = prepared.chunkDagShardCount(idx);
+            flatBoundedCount += shards > 0 ? (shards + (prepared.chunkDagHasTail(idx) ? 1 : 0)) : 1;
+        }
+        int[] nodeIsland = new int[flatBoundedCount];
+        int[] nodeShard = new int[flatBoundedCount];
+        int[] islandNodeBase = new int[n];
+        int[] islandTailNode = new int[n];
+        int[] islandNodeCounts = new int[n];
+        String[] boundedFootprintKeys = new String[n];
+        java.util.Arrays.fill(islandTailNode, -1);
+        for (int i = 0; i < n; i++) {
+            boundedFootprintKeys[i] = islands[i].adaptiveFootprintKey();
+        }
+
+        IntArrayList edgeFrom = new IntArrayList(Math.max(16, flatBoundedCount * 2 + ln * 4));
+        IntArrayList edgeTo = new IntArrayList(Math.max(16, flatBoundedCount * 2 + ln * 4));
+        int cursor = 0;
+        for (int s = 0; s < n; s++) {
+            int idx = order[s];
+            int shards = prepared.chunkDagShardCount(idx);
+            islandNodeBase[idx] = cursor;
+            if (shards == 0) {
+                islandNodeCounts[idx] = 1;
+                nodeIsland[cursor] = idx;
+                nodeShard[cursor] = -1;
+                cursor++;
+                continue;
+            }
+            int base = cursor;
+            boolean hasTail = prepared.chunkDagHasTail(idx);
+            islandNodeCounts[idx] = shards + (hasTail ? 1 : 0);
+            for (int k = 0; k < shards; k++) {
+                nodeIsland[cursor] = idx;
+                nodeShard[cursor] = k;
+                cursor++;
+            }
+            int tailNode = -1;
+            if (hasTail) {
+                tailNode = cursor;
+                islandTailNode[idx] = tailNode;
+                nodeIsland[cursor] = idx;
+                nodeShard[cursor] = -2;
+                cursor++;
+            }
+            FlatDagScheduler.Graph sub = prepared.chunkDagGraph(idx);
+            for (int u = 0; u < shards; u++) {
+                int eStart = sub.edgeStart(u);
+                int eEnd = sub.edgeEnd(u);
+                if (eStart == eEnd) {
+                    if (tailNode >= 0) {
+                        edgeFrom.add(base + u);
+                        edgeTo.add(tailNode);
+                    }
+                } else {
+                    for (int e = eStart; e < eEnd; e++) {
+                        edgeFrom.add(base + u);
+                        edgeTo.add(base + sub.edgeTarget(e));
+                    }
+                }
+            }
+        }
+
+        ModTopologyWaveRuntime.appendIslandConflictEdges(
+            prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
+
+        String[] laneFootprintKeys = null;
+        if (ln > 0) {
+            ModTopologyWaveRuntime.SuperIsland[] lIslands = lanePrepared.islands();
+            laneFootprintKeys = new String[ln];
+            for (int li = 0; li < ln; li++) {
+                ModTopologyWaveRuntime.SuperIsland liObj = lIslands[li];
+                laneFootprintKeys[li] = liObj.adaptiveFootprintKey();
+                LongOpenHashSet lChunks = liObj.footprintChunks();
+                int laneNode = flatBoundedCount + li;
+                IntOpenHashSet touchedBounded = new IntOpenHashSet(4);
+                var lIt = lChunks.iterator();
+                while (lIt.hasNext()) {
+                    long lChunk = lIt.nextLong();
+                    int lcx = ChunkPos.getX(lChunk);
+                    int lcz = ChunkPos.getZ(lChunk);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            prepared.forEachOwnerIsland(ChunkPos.asLong(lcx + dx, lcz + dz), bOwner -> {
+                                if (touchedBounded.add(bOwner)) {
+                                    int bShards = prepared.chunkDagShardCount(bOwner);
+                                    if (bShards == 0) {
+                                        edgeFrom.add(islandNodeBase[bOwner]);
+                                        edgeTo.add(laneNode);
+                                    } else {
+                                        int bBase = islandNodeBase[bOwner];
+                                        long[] bKeys = prepared.chunkDagKeys(bOwner);
+                                        for (int u = 0; u < bShards; u++) {
+                                            int checkR = prepared.chunkDagShardRadius(bOwner, u) + 1;
+                                            if (ModTopologyWaveRuntime.chunkOverlapsSetWithinRadius(
+                                                    bKeys[u], lChunks, checkR)) {
+                                                edgeFrom.add(bBase + u);
+                                                edgeTo.add(laneNode);
+                                            }
+                                        }
+                                        if (islandTailNode[bOwner] >= 0
+                                                && prepared.chunkDagTailOverlaps(bOwner, lChunks)) {
+                                            edgeFrom.add(islandTailNode[bOwner]);
+                                            edgeTo.add(laneNode);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                for (int prevLi = 0; prevLi < li; prevLi++) {
+                    if (ModTopologyWaveRuntime.footprintsOverlapWithinOne(
+                            lIslands[prevLi].footprintChunks(), lChunks)) {
+                        edgeFrom.add(flatBoundedCount + prevLi);
+                        edgeTo.add(laneNode);
+                    }
+                }
+            }
+        }
+        int staticCount = edgeFrom.size();
+        int[] staticFrom = staticCount > 0 ? java.util.Arrays.copyOf(edgeFrom.elements(), staticCount) : new int[0];
+        int[] staticTo = staticCount > 0 ? java.util.Arrays.copyOf(edgeTo.elements(), staticCount) : new int[0];
+        return new StaticDagSkeleton(prepared, boundedOrderEpoch, lanePrepared, laneOrderEpoch,
+            flatBoundedCount, nodeIsland, nodeShard, islandNodeBase, islandTailNode, islandNodeCounts,
+            boundedFootprintKeys, laneFootprintKeys, staticFrom, staticTo, staticCount);
+    }
+
     public static long dagLaunches() {
         return DAG_LAUNCHES.get();
     }
@@ -1266,6 +1436,14 @@ public final class RegionTickDagRuntime {
 
     public static long tierBIslandsLaunched() {
         return DAG_TIER_B_ISLANDS.get();
+    }
+
+    public static long staticDagSkeletonHits() {
+        return STATIC_DAG_SKELETON_HITS.get();
+    }
+
+    public static long staticDagSkeletonBuilds() {
+        return STATIC_DAG_SKELETON_BUILDS.get();
     }
 
     private static void addChunkHaloGateEdges(long chunkKey, int radius, LongOpenHashSet targetSet,

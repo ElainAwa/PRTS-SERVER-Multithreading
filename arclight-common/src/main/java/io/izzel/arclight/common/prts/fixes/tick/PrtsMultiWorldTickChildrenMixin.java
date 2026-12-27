@@ -5,9 +5,11 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler;
 import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
 import net.minecraft.CrashReport;
 import net.minecraft.CrashReportCategory;
@@ -34,6 +36,8 @@ public abstract class PrtsMultiWorldTickChildrenMixin {
 
     @WrapMethod(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V")
     private void prts$trackWorkerPoolTickActive(BooleanSupplier hasTimeLeft, Operation<Void> original) {
+        boolean recordWall = KernelSettings.entityOrChunkParallelFast();
+        long tickStart = recordWall ? System.nanoTime() : 0L;
         WorkerPool pool = SharedRuntime.shared().pool();
         if (pool != null) {
             pool.setTickActive(true);
@@ -41,6 +45,9 @@ public abstract class PrtsMultiWorldTickChildrenMixin {
         try {
             original.call(hasTimeLeft);
         } finally {
+            if (recordWall && tickStart != 0L) {
+                RegionBudgetScheduler.recordGlobalTickWallClock(System.nanoTime() - tickStart);
+            }
             WorkerPool current = SharedRuntime.shared().pool();
             if (current != null) {
                 current.setTickActive(false);
