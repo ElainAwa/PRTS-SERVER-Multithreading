@@ -7,6 +7,7 @@ import io.izzel.arclight.common.prts.config.PrtsConfigManager;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.config.OwnerScale;
 import io.izzel.arclight.common.prts.kernel.dispatch.DispatchPass;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModMixinRiskStartupScanner;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.tick.GameEventFastTrack;
 import io.izzel.arclight.common.prts.kernel.observe.BukkitEventOrderObserver;
@@ -55,6 +56,34 @@ public final class PrtsKernelEvents {
                 summary.builtInRules(), summary.customRules(), summary.customYamlLoaded(),
                 summary.pinnedL0Mods(), PrtsStartupLog.matchedKernelGuards(),
                 PrtsStartupLog.matchedModPatches()));
+            if (KernelSettings.entityOrChunkParallelFast()) {
+                ModMixinRiskStartupScanner.scanAndLogOnce(collectLoadedModJars());
+            }
+        }
+
+        private static List<ModMixinRiskStartupScanner.ModJarSource> collectLoadedModJars() {
+            List<ModMixinRiskStartupScanner.ModJarSource> out = new ArrayList<>();
+            try {
+                net.neoforged.fml.ModList modList = net.neoforged.fml.ModList.get();
+                if (modList == null) {
+                    return out;
+                }
+                for (net.neoforged.neoforgespi.language.IModFileInfo fileInfo : modList.getModFiles()) {
+                    if (fileInfo == null || fileInfo.getFile() == null) {
+                        continue;
+                    }
+                    java.nio.file.Path jarPath = fileInfo.getFile().getFilePath();
+                    if (jarPath == null || !java.nio.file.Files.isRegularFile(jarPath)) {
+                        continue;
+                    }
+                    String modId = fileInfo.getMods().isEmpty() ? "" : fileInfo.getMods().get(0).getModId();
+                    if (modId != null && !modId.isEmpty()) {
+                        out.add(new ModMixinRiskStartupScanner.ModJarSource(modId, jarPath));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return out;
         }
 
         @SubscribeEvent

@@ -28,6 +28,8 @@ public abstract class PrtsItemStackHandlerEpochMixin
     @Unique
     private final boolean prts$authoritative = PrtsInventoryEpoch.isAuthoritativeItemStackHandler(this.getClass());
     @Unique
+    private final boolean prts$bitmapCapable = PrtsInventoryEpoch.isBitmapCapableItemStackHandler(this.getClass());
+    @Unique
     private volatile long prts$epoch;
     @Unique
     private final PrtsInventoryEpoch.SlotBitmap prts$bitmap = new PrtsInventoryEpoch.SlotBitmap();
@@ -54,7 +56,7 @@ public abstract class PrtsItemStackHandlerEpochMixin
 
     @Override
     public boolean prts$bitmapReady() {
-        if (!this.prts$authoritative) {
+        if (!this.prts$bitmapCapable) {
             return false;
         }
         prts$ensureBitmap();

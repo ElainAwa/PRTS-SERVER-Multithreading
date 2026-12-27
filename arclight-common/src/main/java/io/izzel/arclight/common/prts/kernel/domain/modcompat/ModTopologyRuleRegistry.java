@@ -6,6 +6,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -75,8 +77,10 @@ public final class ModTopologyRuleRegistry {
         }
     }
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(ModTopologyRuleRegistry.class);
     private static final CopyOnWriteArrayList<Rule> RULES = new CopyOnWriteArrayList<>();
     private static final Set<String> SPATIAL_AUTO_PREFIXES = ConcurrentHashMap.newKeySet();
+    private static final Set<String> CUSTOM_L0_PINNED_PACKAGES = ConcurrentHashMap.newKeySet();
     private static final AtomicLong IDENTITY_SEQ = new AtomicLong(1L);
     private static final java.util.WeakHashMap<Object, Long> OBJECT_IDS = new java.util.WeakHashMap<>();
     private static final AtomicInteger VERSION = new AtomicInteger(1);
@@ -121,18 +125,24 @@ public final class ModTopologyRuleRegistry {
     }
 
     /** Loads optional operator-supplied topology rules, safe shared libraries, spatial-auto prefixes,
-     * and hard L0 pins from {@code yamlPath} when present; never creates or modifies files. */
+     * and hard L0 mod/package pins from {@code yamlPath} when present; never creates or modifies files. */
     public static void reloadFromYaml(Path yamlPath) {
         if (yamlPath == null || !Files.isRegularFile(yamlPath)) {
             if (DEFAULT_TOPOLOGY_YAML.equals(yamlPath)) {
+                boolean hadPinnedPkgs = !CUSTOM_L0_PINNED_PACKAGES.isEmpty();
+                CUSTOM_L0_PINNED_PACKAGES.clear();
                 customYamlLoaded = false;
                 customRuleCount = 0;
                 customPinnedL0Count = 0;
+                if (hadPinnedPkgs) {
+                    VERSION.incrementAndGet();
+                }
             }
             return;
         }
         try {
-            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(yamlPath.toFile());
+            YamlConfiguration yaml = new YamlConfiguration();
+            yaml.load(yamlPath.toFile());
             int loadedRules = 0;
             int loadedPins = 0;
             for (String lib : yaml.getStringList("safe-shared-libraries")) {
@@ -142,9 +152,26 @@ public final class ModTopologyRuleRegistry {
                 registerSpatialAutoPrefix(prefix);
             }
             for (String pinned : yaml.getStringList("l0-pinned-mods")) {
+                if (pinned == null || pinned.isBlank()) {
+                    LOGGER.warn("[PRTS-modcompat] Ignoring blank entry in l0-pinned-mods ({})", yamlPath);
+                    continue;
+                }
                 ModCircuitBreaker.pinToMainThread(pinned);
                 loadedPins++;
             }
+            Set<String> reloadedPackages = new java.util.LinkedHashSet<>();
+            for (String pkg : yaml.getStringList("l0-pinned-packages")) {
+                String normalized = normalizePackagePrefix(pkg);
+                if (normalized == null) {
+                    LOGGER.warn("[PRTS-modcompat] Ignoring blank entry in l0-pinned-packages ({})", yamlPath);
+                    continue;
+                }
+                reloadedPackages.add(normalized);
+                loadedPins++;
+            }
+            CUSTOM_L0_PINNED_PACKAGES.clear();
+            CUSTOM_L0_PINNED_PACKAGES.addAll(reloadedPackages);
+            VERSION.incrementAndGet();
             for (String plugin : yaml.getStringList("admitted-plugins")) {
                 ModEventAndPluginRouter.admitPlugin(plugin);
             }
@@ -153,16 +180,23 @@ public final class ModTopologyRuleRegistry {
                 for (String ruleId : rulesSec.getKeys(false)) {
                     ConfigurationSection rs = rulesSec.getConfigurationSection(ruleId);
                     if (rs == null) {
+                        LOGGER.warn("[PRTS-modcompat] Skipping malformed rule '{}' in {}: expected YAML mapping",
+                            ruleId, yamlPath);
                         continue;
                     }
-                    String baseClass = rs.getString("base-class", "");
-                    String pkgPrefix = rs.getString("package-prefix", "");
+                    String baseClass = rs.getString("base-class", "").trim();
+                    String pkgPrefix = rs.getString("package-prefix", "").trim();
+                    if (baseClass.isEmpty() && pkgPrefix.isEmpty()) {
+                        LOGGER.warn("[PRTS-modcompat] Skipping rule '{}' in {}: both base-class and package-prefix are empty",
+                            ruleId, yamlPath);
+                        continue;
+                    }
                     List<String> chainList = rs.getStringList("accessor-chain");
                     String keyPrefix = rs.getString("key-prefix", ruleId);
                     int radius = Math.max(0, Math.min(2, rs.getInt("footprint-radius", 1)));
                     boolean crossDim = rs.getBoolean("cross-dimension", false);
                     String fixedKey = rs.getString("fixed-key", "");
-                    ModDomain.Tier tier = parseTier(rs.getString("tier", "L1_5_TOPOLOGY"));
+                    ModDomain.Tier tier = parseTier(rs.getString("tier", "L1_5_TOPOLOGY"), ruleId, yamlPath);
                     registerRule(new Rule(ruleId, baseClass, pkgPrefix,
                         chainList.toArray(new String[0]), keyPrefix, radius, crossDim, fixedKey, tier));
                     loadedRules++;
@@ -173,19 +207,48 @@ public final class ModTopologyRuleRegistry {
                 customRuleCount = loadedRules;
                 customPinnedL0Count = loadedPins;
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            LOGGER.warn("[PRTS-modcompat] Failed to load topology YAML {}: {}", yamlPath, t.getMessage());
         }
     }
 
-    private static ModDomain.Tier parseTier(String raw) {
-        if (raw == null) {
+    private static ModDomain.Tier parseTier(String raw, String ruleId, Path yamlPath) {
+        if (raw == null || raw.isBlank()) {
             return ModDomain.Tier.L1_5_TOPOLOGY;
         }
         try {
             return ModDomain.Tier.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
         } catch (IllegalArgumentException ignored) {
+            LOGGER.warn("[PRTS-modcompat] Invalid tier '{}' for rule '{}' in {}; falling back to L1_5_TOPOLOGY",
+                raw, ruleId, yamlPath);
             return ModDomain.Tier.L1_5_TOPOLOGY;
         }
+    }
+
+    private static String normalizePackagePrefix(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        while (trimmed.endsWith(".")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+        }
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /** Returns true when {@code className} falls under any operator-configured L0 package pin. */
+    public static boolean isPinnedL0Package(String className) {
+        if (className == null || className.isEmpty() || CUSTOM_L0_PINNED_PACKAGES.isEmpty()) {
+            return false;
+        }
+        for (String prefix : CUSTOM_L0_PINNED_PACKAGES) {
+            if (className.equals(prefix)
+                    || (className.startsWith(prefix) && className.length() > prefix.length()
+                        && className.charAt(prefix.length()) == '.')) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ModTopologyRuleRegistry() {
@@ -709,6 +772,7 @@ public final class ModTopologyRuleRegistry {
     public static void resetForTests() {
         RULES.clear();
         SPATIAL_AUTO_PREFIXES.clear();
+        CUSTOM_L0_PINNED_PACKAGES.clear();
         registerBuiltInRules();
         synchronized (OBJECT_IDS) {
             OBJECT_IDS.clear();
@@ -764,6 +828,9 @@ public final class ModTopologyRuleRegistry {
         String modId = ModIdentityResolver.modIdOf(type);
         String name = type.getName();
         String classCircuitKey = "cls:" + name;
+        if (isPinnedL0Package(name)) {
+            return new CompiledBinding(null, modId, classCircuitKey, false, true, new CompiledAccessor[0]);
+        }
         if (hasTypeInHierarchy(type, "com.simibubi.create.content.kinetics.fan.EncasedFanBlockEntity")
                 && isClassPresent(type.getClassLoader(),
                     "org.stellarvan.stellarcreateoptimization.kinetics.fan.FanAirCurrentTracker")) {
