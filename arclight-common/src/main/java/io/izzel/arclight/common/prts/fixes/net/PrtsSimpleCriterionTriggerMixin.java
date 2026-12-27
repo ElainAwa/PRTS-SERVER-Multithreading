@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.net;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
 import net.minecraft.advancements.CriterionTrigger;
@@ -12,7 +14,6 @@ import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Map;
@@ -64,14 +65,15 @@ public abstract class PrtsSimpleCriterionTriggerMixin<T extends SimpleCriterionT
         ci.cancel();
     }
 
-    @Redirect(method = "trigger", at = @At(value = "INVOKE",
+    @WrapOperation(method = "trigger", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/advancements/CriterionTrigger$Listener;run(Lnet/minecraft/server/PlayerAdvancements;)V"))
     private void prts$deferWorkerAdvancementGrant(CriterionTrigger.Listener<T> listener,
-                                                  PlayerAdvancements advancements) {
+                                                  PlayerAdvancements advancements,
+                                                  Operation<Void> original) {
         if (PlayerRegionParallelRuntime.isWorkerActive()
-            && OwnerWorkerSideEffects.deferBroadcast(() -> listener.run(advancements))) {
+            && OwnerWorkerSideEffects.deferBroadcast(() -> original.call(listener, advancements))) {
             return;
         }
-        listener.run(advancements);
+        original.call(listener, advancements);
     }
 }

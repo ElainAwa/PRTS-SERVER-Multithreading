@@ -185,6 +185,7 @@
     "tick.PrtsPostProcessFluidMixin",
     "tick.PrtsRedstoneWireParallelGuardMixin",
     "tick.PrtsServerChunkCacheTickChunksMixin",
+    "tick.PrtsServerLevelNotificationBusMixin",
     "tick.PrtsServerLevelTickParallelMixin",
     "tick.PrtsSpawnStateSyncMixin",
     "waitpoints.PrtsBlockCollisionsWaitSiteMixin",

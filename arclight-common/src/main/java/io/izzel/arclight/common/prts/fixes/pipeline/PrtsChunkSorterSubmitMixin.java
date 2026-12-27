@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.pipeline;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
@@ -20,7 +22,6 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -98,18 +99,19 @@ public abstract class PrtsChunkSorterSubmitMixin implements ChunkParallelRuntime
             level));
     }
 
-    @Redirect(method = "lambda$getProcessor$3", require = 1, at = @At(value = "INVOKE",
+    @WrapOperation(method = "lambda$getProcessor$3", require = 1, at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ChunkTaskPriorityQueueSorter;submit"
             + "(Lnet/minecraft/util/thread/ProcessorHandle;Ljava/util/function/Function;J"
             + "Ljava/util/function/IntSupplier;Z)V"))
     private <T> void prts$submitWithIdentity(ChunkTaskPriorityQueueSorter sorter,
                                              ProcessorHandle<T> processor,
                                              Function<ProcessorHandle<Unit>, T> task,
-                                             long chunkPos, IntSupplier level, boolean flush) {
+                                             long chunkPos, IntSupplier level, boolean flush,
+                                             Operation<Void> original) {
         if (!ChunkPipelineWriteTap.INSTANCE.allows(PRTS$SORTER_CTX, null)) {
             return;
         }
-        this.submit(processor, PrtsChunkSorterSubmit.wrap(sorter, processor, task, chunkPos),
+        original.call(sorter, processor, PrtsChunkSorterSubmit.wrap(sorter, processor, task, chunkPos),
             chunkPos, level, flush);
     }
 

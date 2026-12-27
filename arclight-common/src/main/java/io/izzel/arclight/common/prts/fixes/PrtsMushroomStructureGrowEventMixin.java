@@ -6,6 +6,8 @@
  */
 package io.izzel.arclight.common.prts.fixes;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.support.PrtsStructureGrowCapture;
@@ -18,20 +20,20 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.bukkit.TreeType;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(MushroomBlock.class)
 public abstract class PrtsMushroomStructureGrowEventMixin {
 
-    @Redirect(method = "performBonemeal", at = @At(value = "INVOKE",
+    @WrapOperation(method = "performBonemeal", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/block/MushroomBlock;growMushroom"
             + "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;"
             + "Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/util/RandomSource;)Z"))
     private boolean prts$growWithEvent(MushroomBlock block, ServerLevel level, BlockPos pos,
-                                       BlockState state, RandomSource random) {
+                                       BlockState state, RandomSource random,
+                                       Operation<Boolean> original) {
         return PrtsStructureGrowCapture.growWithEvent(level, pos, prts$species(),
-            () -> block.growMushroom(level, pos, state, random));
+            () -> original.call(block, level, pos, state, random));
     }
 
     // A modded mushroom block is not one of the two and grows without an event, as it does today.

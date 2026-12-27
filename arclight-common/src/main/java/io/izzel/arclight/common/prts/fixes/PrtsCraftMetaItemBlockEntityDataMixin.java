@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import org.bukkit.craftbukkit.v.inventory.CraftMetaBlockState;
 import org.bukkit.craftbukkit.v.inventory.CraftMetaItem;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 import java.util.Set;
 
@@ -17,13 +18,14 @@ import java.util.Set;
 @Mixin(value = CraftMetaItem.class, remap = false)
 public abstract class PrtsCraftMetaItemBlockEntityDataMixin {
 
-    @Redirect(method = "<init>(Lnet/minecraft/core/component/DataComponentPatch;)V",
+    @WrapOperation(method = "<init>(Lnet/minecraft/core/component/DataComponentPatch;)V",
         at = @At(value = "INVOKE", target = "Ljava/util/Set;contains(Ljava/lang/Object;)Z"))
-    private boolean prts$keepBlockEntityData(Set<DataComponentType<?>> handled, Object componentType) {
+    private boolean prts$keepBlockEntityData(Set<DataComponentType<?>> handled, Object componentType,
+                                             Operation<Boolean> original) {
         if (componentType == DataComponents.BLOCK_ENTITY_DATA
             && !(((Object) this) instanceof CraftMetaBlockState)) {
             return false;
         }
-        return handled.contains(componentType);
+        return original.call(handled, componentType);
     }
 }

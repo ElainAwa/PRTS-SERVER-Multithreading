@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.fixes.pipeline;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentLongObjectMap;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.light.LightStorageBridge;
@@ -16,7 +17,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 import javax.annotation.Nullable;
 
@@ -59,11 +59,11 @@ public abstract class PrtsLightSectionStorageMixin<M extends DataLayerStorageMap
         return original.call(sectionPos, cached);
     }
 
-    @Redirect(method = "swapSectionMap()V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "swapSectionMap()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/lighting/DataLayerStorageMap;copy()Lnet/minecraft/world/level/lighting/DataLayerStorageMap;"))
-    private M prts$applyDeltaInsteadOfClone(M updating) {
+    private M prts$applyDeltaInsteadOfClone(M updating, Operation<M> original) {
         if (!KernelSettings.chunkParallelFast()) {
-            return updating.copy();
+            return original.call(updating);
         }
         LongIterator it = this.changedSections.iterator();
         while (it.hasNext()) {

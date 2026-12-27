@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialNavigationIndex;
 import net.minecraft.core.BlockPos;
@@ -8,7 +11,6 @@ import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.BlockGetter;
-import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -16,7 +18,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import javax.annotation.Nullable;
@@ -62,12 +63,13 @@ public abstract class PrtsOwnerServerLevelSpatialMixin implements SpatialNavigat
         return this.chunkSource.getChunkForLighting(chunkX, chunkZ);
     }
 
-    @Redirect(method = "sendBlockUpdated", at = @At(value = "INVOKE",
+    @WrapOperation(method = "sendBlockUpdated", at = @At(value = "INVOKE",
         target = "Ljava/util/Set;iterator()Ljava/util/Iterator;"))
     private Iterator<Mob> prts$nearNavigatingMobsOnBlockUpdate(
-            Set<Mob> allNavigating, BlockPos pos, BlockState oldState, BlockState newState, int flags) {
+            Set<Mob> allNavigating, Operation<Iterator<Mob>> original,
+            @Local(argsOnly = true) BlockPos pos) {
         if (!KernelSettings.entityOrChunkParallelFast()) {
-            return allNavigating.iterator();
+            return original.call(allNavigating);
         }
         return this.prts$navigationIndex.candidatesFor(pos).iterator();
     }

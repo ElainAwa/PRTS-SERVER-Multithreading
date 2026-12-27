@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.net;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
@@ -14,7 +17,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
@@ -42,16 +44,16 @@ public abstract class PrtsDestroyBlockProgressMixin {
         }
     }
 
-    @Redirect(method = "destroyBlockProgress(ILnet/minecraft/core/BlockPos;I)V",
+    @WrapOperation(method = "destroyBlockProgress(ILnet/minecraft/core/BlockPos;I)V",
         at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/players/PlayerList;getPlayers()Ljava/util/List;"))
     private List<ServerPlayer> prts$nearPlayersForBlockProgress(PlayerList playerList,
-                                                                int breakerId, BlockPos pos,
-                                                                int progress) {
+                                                                Operation<List<ServerPlayer>> original,
+                                                                @Local(argsOnly = true) BlockPos pos) {
         if (KernelSettings.entityOrChunkParallelFast()
             && (Object) this.getChunkSource().chunkMap instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge) {
             return bridge.prts$trackerGrid().collectNearPlayersAt(pos.getX(), pos.getZ());
         }
-        return playerList.getPlayers();
+        return original.call(playerList);
     }
 }

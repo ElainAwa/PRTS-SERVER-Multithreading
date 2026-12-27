@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
@@ -29,7 +32,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -544,12 +546,14 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     // Visit only local view-bounded 64-block cells on section crossings/teleports (syncing spatial
     // grid immediately for same-tick broadcasts/nearest-player/plugin packets), while deferring
     // intra-section small moves to parallel ChunkMap.tick().
-    @Redirect(method = "move", at = @At(value = "INVOKE", remap = false,
+    @WrapOperation(method = "move", at = @At(value = "INVOKE", remap = false,
         target = "Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;values()Lit/unimi/dsi/fastutil/objects/ObjectCollection;"))
     private ObjectCollection<ChunkMap.TrackedEntity> prts$nearTrackedOnMove(
-            Int2ObjectMap<ChunkMap.TrackedEntity> map, ServerPlayer player) {
+            Int2ObjectMap<ChunkMap.TrackedEntity> map,
+            Operation<ObjectCollection<ChunkMap.TrackedEntity>> original,
+            @Local(argsOnly = true) ServerPlayer player) {
         if (!KernelSettings.entityOrChunkParallelFast()) {
-            return map.values();
+            return original.call(map);
         }
         SectionPos last = player.getLastSectionPos();
         boolean sectionChanged = last == null
@@ -573,9 +577,10 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
     }
 
     // Skip out-of-range unseen non-vehicle trackers in ChunkMap.move without CallbackInfo allocation.
-    @Redirect(method = "move", at = @At(value = "INVOKE",
+    @WrapOperation(method = "move", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ChunkMap$TrackedEntity;updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V"))
-    private void prts$skipFarUnseenOnMove(ChunkMap.TrackedEntity tracker, ServerPlayer player) {
+    private void prts$skipFarUnseenOnMove(ChunkMap.TrackedEntity tracker, ServerPlayer player,
+                                          Operation<Void> original) {
         if (KernelSettings.entityOrChunkParallelFast()
             && (Object) tracker instanceof SpatialTrackerGrid.TrackedEntityBridge bridge) {
             Entity entity = bridge.prts$entity();
@@ -595,24 +600,27 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                 }
             }
         }
-        tracker.updatePlayer(player);
+        original.call(tracker, player);
     }
 
     // Restrict self-tracker player updates on move to nearby/prior-cell/global players.
-    @Redirect(method = "move", at = @At(value = "INVOKE",
+    @WrapOperation(method = "move", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ServerLevel;players()Ljava/util/List;"))
-    private List<ServerPlayer> prts$nearPlayersOnMove(ServerLevel level, ServerPlayer player) {
+    private List<ServerPlayer> prts$nearPlayersOnMove(ServerLevel level,
+                                                      Operation<List<ServerPlayer>> original,
+                                                      @Local(argsOnly = true) ServerPlayer player) {
         if (!KernelSettings.entityOrChunkParallelFast()) {
-            return level.players();
+            return original.call(level);
         }
         return this.prts$trackerGrid.collectNearPlayers(player, player.getLastSectionPos(),
             this.serverViewDistance);
     }
 
     // Sync cell membership lazily on section crossings and restrict updates to nearby players.
-    @Redirect(method = "tick()V", at = @At(value = "INVOKE", ordinal = 0,
+    @WrapOperation(method = "tick()V", at = @At(value = "INVOKE", ordinal = 0,
         target = "Lnet/minecraft/server/level/ChunkMap$TrackedEntity;updatePlayers(Ljava/util/List;)V"))
-    private void prts$nearPlayersOnTickUpdate(ChunkMap.TrackedEntity tracker, List<ServerPlayer> allPlayers) {
+    private void prts$nearPlayersOnTickUpdate(ChunkMap.TrackedEntity tracker, List<ServerPlayer> allPlayers,
+                                              Operation<Void> original) {
         if (KernelSettings.entityOrChunkParallelFast()
             && (Object) tracker instanceof SpatialTrackerGrid.TrackedEntityBridge bridge) {
             Entity entity = bridge.prts$entity();
@@ -620,20 +628,21 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
                 this.prts$trackerGrid.syncEntity(entity, this.serverViewDistance);
                 if (!entity.isVehicle()) {
                     int viewBlocks = Math.max(2, this.serverViewDistance) * 16;
-                    tracker.updatePlayers(this.prts$trackerGrid.collectNearPlayersAt(
+                    original.call(tracker, this.prts$trackerGrid.collectNearPlayersAt(
                         entity.getBlockX(), entity.getBlockZ(), viewBlocks));
                     return;
                 }
             }
         }
-        tracker.updatePlayers(allPlayers);
+        original.call(tracker, allPlayers);
     }
 
     // Replace the O(entities * movedPlayers) second loop in ChunkMap.tick() with O(local) spatial lookups.
-    @Redirect(method = "tick()V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tick()V", at = @At(value = "INVOKE",
         target = "Ljava/util/List;isEmpty()Z"))
-    private boolean prts$spatialUpdateMovedPlayers(List<ServerPlayer> movedPlayers) {
-        if (movedPlayers.isEmpty()) {
+    private boolean prts$spatialUpdateMovedPlayers(List<ServerPlayer> movedPlayers,
+                                                   Operation<Boolean> original) {
+        if (original.call(movedPlayers)) {
             return true;
         }
         if (!KernelSettings.entityOrChunkParallelFast()) {

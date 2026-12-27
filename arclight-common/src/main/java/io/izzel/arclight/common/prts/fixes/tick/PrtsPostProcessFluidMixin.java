@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import net.minecraft.core.BlockPos;
@@ -12,7 +14,6 @@ import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Defers chunk generation post-processing past active parallel waves (preventing host/worker
@@ -30,23 +31,25 @@ public abstract class PrtsPostProcessFluidMixin {
         }
     }
 
-    @Redirect(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/material/FluidState;tick(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V"))
-    private void prts$schedulePostProcessFluid(FluidState fluidState, Level level, BlockPos pos) {
+    private void prts$schedulePostProcessFluid(FluidState fluidState, Level level, BlockPos pos,
+                                               Operation<Void> original) {
         if (KernelSettings.entityOrChunkParallelFast() && level instanceof ServerLevel) {
             level.scheduleTick(pos, fluidState.getType(), 0);
             return;
         }
-        fluidState.tick(level, pos);
+        original.call(fluidState, level, pos);
     }
 
-    @Redirect(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "postProcessGeneration()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/Level;setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"))
-    private boolean prts$skipNoOpPostProcessSetBlock(Level level, BlockPos pos, BlockState updated, int flags) {
+    private boolean prts$skipNoOpPostProcessSetBlock(Level level, BlockPos pos, BlockState updated, int flags,
+                                                     Operation<Boolean> original) {
         if (KernelSettings.entityOrChunkParallelFast()
             && ((LevelChunk) (Object) this).getBlockState(pos) == updated) {
             return false;
         }
-        return level.setBlock(pos, updated, flags);
+        return original.call(level, pos, updated, flags);
     }
 }

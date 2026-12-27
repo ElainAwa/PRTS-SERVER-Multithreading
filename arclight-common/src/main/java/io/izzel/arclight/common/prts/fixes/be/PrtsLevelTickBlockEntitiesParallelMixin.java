@@ -17,7 +17,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Collections;
@@ -33,16 +32,17 @@ public abstract class PrtsLevelTickBlockEntitiesParallelMixin {
     @Final
     protected List<TickingBlockEntity> blockEntityTickers;
 
-    @Redirect(method = "tickBlockEntities()V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tickBlockEntities()V", at = @At(value = "INVOKE",
         target = "Ljava/util/List;iterator()Ljava/util/Iterator;"))
-    private Iterator<TickingBlockEntity> prts$runBlockEntitiesParallel(List<TickingBlockEntity> list) {
+    private Iterator<TickingBlockEntity> prts$runBlockEntitiesParallel(
+            List<TickingBlockEntity> list, Operation<Iterator<TickingBlockEntity>> original) {
         if ((Object) this instanceof ServerLevel serverLevel
             && list == this.blockEntityTickers
             && BlockEntityParallelRuntime.runTickBlockEntities(serverLevel, this.blockEntityTickers,
                 serverLevel.tickRateManager().runsNormally())) {
             return Collections.emptyIterator();
         }
-        return list.iterator();
+        return original.call(list);
     }
 
     @Inject(method = "updateNeighbourForOutputSignal(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V",

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.core.BlockPos;
@@ -18,7 +20,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.function.BiConsumer;
@@ -167,35 +168,37 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         }
     }
 
-    @Redirect(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ServerLevel;tickTime()V"))
-    private void prts$skipAlreadyAdvancedClock(ServerLevel instance) {
+    private void prts$skipAlreadyAdvancedClock(ServerLevel instance, Operation<Void> original) {
         ServerLevel self = (ServerLevel) (Object) this;
         if (this.prts$clockTickedAt == self.getServer().getTickCount()) {
             return;
         }
-        this.tickTime();
+        original.call(instance);
     }
 
-    @Redirect(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/ticks/LevelTicks;tick(JILjava/util/function/BiConsumer;)V"))
     private <T> void prts$skipAlreadyTickedLevelTicks(LevelTicks<T> queue, long gameTime,
-                                                      int maxTicks, BiConsumer<BlockPos, T> ticker) {
+                                                      int maxTicks, BiConsumer<BlockPos, T> ticker,
+                                                      Operation<Void> original) {
         ServerLevel self = (ServerLevel) (Object) this;
         if (this.prts$worldCoreDoneAt == self.getServer().getTickCount()) {
             return;
         }
-        queue.tick(gameTime, maxTicks, ticker);
+        original.call(queue, gameTime, maxTicks, ticker);
     }
 
-    @Redirect(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ServerChunkCache;tick(Ljava/util/function/BooleanSupplier;Z)V"))
     private void prts$skipAlreadyTickedChunkSource(ServerChunkCache source,
-                                                   BooleanSupplier hasTimeLeft, boolean tickChunks) {
+                                                   BooleanSupplier hasTimeLeft, boolean tickChunks,
+                                                   Operation<Void> original) {
         ServerLevel self = (ServerLevel) (Object) this;
         if (this.prts$worldCoreDoneAt == self.getServer().getTickCount()) {
             return;
         }
-        source.tick(hasTimeLeft, tickChunks);
+        original.call(source, hasTimeLeft, tickChunks);
     }
 }

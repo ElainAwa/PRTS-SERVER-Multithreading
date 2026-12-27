@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.net;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerWorkerSideEffects;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
 import net.minecraft.core.BlockPos;
@@ -12,7 +14,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /** Defers non-trivial Block.entityInside and Block.stepOn callbacks during player-region worker
@@ -36,9 +37,10 @@ public abstract class PrtsPlayerBlockCallbackDeferMixin {
         cir.setReturnValue(state);
     }
 
-    @Redirect(method = "checkInsideBlocks", at = @At(value = "INVOKE",
+    @WrapOperation(method = "checkInsideBlocks", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/block/state/BlockState;entityInside(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/Entity;)V"))
-    private void prts$deferSideEffectEntityInside(BlockState state, Level level, BlockPos pos, Entity entity) {
+    private void prts$deferSideEffectEntityInside(BlockState state, Level level, BlockPos pos, Entity entity,
+                                                  Operation<Void> original) {
         if (PlayerRegionParallelRuntime.isWorkerActive()) {
             if (PlayerRegionParallelRuntime.isPureEntityInsideBlock(state.getBlock())) {
                 return;
@@ -46,18 +48,19 @@ public abstract class PrtsPlayerBlockCallbackDeferMixin {
             BlockPos immutable = pos.immutable();
             if (OwnerWorkerSideEffects.deferBroadcast(() -> {
                 if (!entity.isRemoved() && entity.isAlive()) {
-                    state.entityInside(level, immutable, entity);
+                    original.call(state, level, immutable, entity);
                 }
             })) {
                 return;
             }
         }
-        state.entityInside(level, pos, entity);
+        original.call(state, level, pos, entity);
     }
 
-    @Redirect(method = "move", at = @At(value = "INVOKE",
+    @WrapOperation(method = "move", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/block/Block;stepOn(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/Entity;)V"))
-    private void prts$deferSideEffectStepOn(Block block, Level level, BlockPos pos, BlockState state, Entity entity) {
+    private void prts$deferSideEffectStepOn(Block block, Level level, BlockPos pos, BlockState state, Entity entity,
+                                            Operation<Void> original) {
         if (PlayerRegionParallelRuntime.isWorkerActive()) {
             if (PlayerRegionParallelRuntime.isPureStepOnBlock(block)) {
                 return;
@@ -65,12 +68,12 @@ public abstract class PrtsPlayerBlockCallbackDeferMixin {
             BlockPos immutable = pos.immutable();
             if (OwnerWorkerSideEffects.deferBroadcast(() -> {
                 if (!entity.isRemoved() && entity.isAlive()) {
-                    block.stepOn(level, immutable, state, entity);
+                    original.call(block, level, immutable, state, entity);
                 }
             })) {
                 return;
             }
         }
-        block.stepOn(level, pos, state, entity);
+        original.call(block, level, pos, state, entity);
     }
 }

@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.fixes.owner;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import net.minecraft.core.BlockPos;
@@ -24,7 +25,6 @@ import net.minecraft.world.phys.shapes.Shapes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 /** Guards Entity border-chunk queries (isInWall, touchingUnloadedChunk, checkInsideBlocks,
  * spawnSprintParticle) so entities near generating chunks never stall workers or the server thread. */
@@ -54,12 +54,13 @@ public abstract class PrtsUnloadedChunkEntityGuardMixin {
         original.call();
     }
 
-    @Redirect(method = "move(Lnet/minecraft/world/entity/MoverType;Lnet/minecraft/world/phys/Vec3;)V",
+    @WrapOperation(method = "move(Lnet/minecraft/world/entity/MoverType;Lnet/minecraft/world/phys/Vec3;)V",
         at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/Level;getBlockStatesIfLoaded(Lnet/minecraft/world/phys/AABB;)Ljava/util/stream/Stream;"))
-    private java.util.stream.Stream<BlockState> prts$requireFullChunksForMoveBlockStates(Level level, AABB box) {
+    private java.util.stream.Stream<BlockState> prts$requireFullChunksForMoveBlockStates(
+            Level level, AABB box, Operation<java.util.stream.Stream<BlockState>> original) {
         if (!KernelSettings.entityParallelFast() || !(level instanceof ServerLevel serverLevel)) {
-            return level.getBlockStatesIfLoaded(box);
+            return original.call(level, box);
         }
         int minCx = Mth.floor(box.minX) >> 4;
         int maxCx = Mth.floor(box.maxX) >> 4;
@@ -77,12 +78,13 @@ public abstract class PrtsUnloadedChunkEntityGuardMixin {
         return level.getBlockStates(box);
     }
 
-    @Redirect(method = "updateFluidOnEyes()V",
+    @WrapOperation(method = "updateFluidOnEyes()V",
         at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/Level;getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"))
-    private net.minecraft.world.level.material.FluidState prts$requireFullChunkForFluidOnEyes(Level level, BlockPos pos) {
+    private net.minecraft.world.level.material.FluidState prts$requireFullChunkForFluidOnEyes(
+            Level level, BlockPos pos, Operation<net.minecraft.world.level.material.FluidState> original) {
         if (!KernelSettings.entityParallelFast() || !(level instanceof ServerLevel serverLevel)) {
-            return level.getFluidState(pos);
+            return original.call(level, pos);
         }
         PrtsChunkMapAccessor map = (PrtsChunkMapAccessor) serverLevel.getChunkSource().chunkMap;
         ChunkHolder holder = map.prts$visibleChunk(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
@@ -96,11 +98,12 @@ public abstract class PrtsUnloadedChunkEntityGuardMixin {
         return net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
     }
 
-    @Redirect(method = "checkInsideBlocks()V", at = @At(value = "INVOKE",
+    @WrapOperation(method = "checkInsideBlocks()V", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/level/Level;hasChunksAt(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)Z"))
-    private boolean prts$requireFullChunksForInsideBlocks(Level level, BlockPos from, BlockPos to) {
+    private boolean prts$requireFullChunksForInsideBlocks(Level level, BlockPos from, BlockPos to,
+                                                         Operation<Boolean> original) {
         if (!KernelSettings.entityParallelFast() || !(level instanceof ServerLevel serverLevel)) {
-            return level.hasChunksAt(from, to);
+            return original.call(level, from, to);
         }
         int minCx = from.getX() >> 4;
         int maxCx = to.getX() >> 4;

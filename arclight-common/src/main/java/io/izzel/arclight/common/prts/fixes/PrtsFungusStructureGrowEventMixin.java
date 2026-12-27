@@ -6,21 +6,21 @@
  */
 package io.izzel.arclight.common.prts.fixes;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.support.PrtsStructureGrowCapture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.FungusBlock;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
 import org.bukkit.TreeType;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -29,13 +29,15 @@ import java.util.function.Consumer;
 @Mixin(FungusBlock.class)
 public abstract class PrtsFungusStructureGrowEventMixin {
 
-    @Redirect(method = "performBonemeal", at = @At(value = "INVOKE",
+    @WrapOperation(method = "performBonemeal", at = @At(value = "INVOKE",
         target = "Ljava/util/Optional;ifPresent(Ljava/util/function/Consumer;)V"))
     private void prts$growWithEvent(Optional<Holder<ConfiguredFeature<?, ?>>> optional,
                                     Consumer<Holder<ConfiguredFeature<?, ?>>> consumer,
-                                    ServerLevel level, RandomSource random, BlockPos pos, BlockState state) {
+                                    Operation<Void> original,
+                                    @Local(argsOnly = true) ServerLevel level,
+                                    @Local(argsOnly = true) BlockPos pos) {
         PrtsStructureGrowCapture.growWithEvent(level, pos, prts$species(), () -> {
-            optional.ifPresent(consumer);
+            original.call(optional, consumer);
             return true;
         });
     }
