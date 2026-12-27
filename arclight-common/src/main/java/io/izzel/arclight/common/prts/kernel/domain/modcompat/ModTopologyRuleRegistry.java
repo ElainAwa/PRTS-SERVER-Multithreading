@@ -334,6 +334,12 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "torchmaster-feral-flare", "net.xalcon.torchmaster.blocks.FeralFlareLanternBlockEntity", "",
             new String[0], "torchmaster:feral_flare", 0, false, "", ModDomain.Tier.L0_MAIN));
+        // Hundred Years War units, ships, siege engines, and workstations rely on main-thread-only
+        // CrowdNeighbors/LocalSectionIndex/Settlement/Army managers; pin them to L0_MAIN while
+        // keeping all vanilla and other modded domains running in parallel.
+        RULES.add(new Rule(
+            "hundred-years-war-host", "", "ydmsama.hundred_years_war.",
+            new String[0], "hundred_years_war:host", 0, false, "", ModDomain.Tier.L0_MAIN));
         // Lootr containers share DataStorage decay/refresh tables guarded by PrtsLootrDataStorageGuardMixin:
         // shard spatially per chunk so thousands of loaded dungeon chests run across all workers.
         RULES.add(new Rule(

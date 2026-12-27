@@ -29,6 +29,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -122,17 +123,33 @@ public abstract class PrtsPlayerChunkSenderMixin {
         }
     }
 
-    /**
-     * @author PRTS
-     * @reason Replace boxed Java Streams and Guava Comparators.least in collectChunksToSend with a
-     *     primitive chessboard-distance scan when parallel execution is enabled.
-     */
-    @org.spongepowered.asm.mixin.Overwrite
-    private List<LevelChunk> collectChunksToSend(ChunkMap chunkMap, ChunkPos center) {
+    @Unique
+    private static final boolean PRTS_DEFER_COLLECT_TO_VANILLA = prts$hasThirdPartyChunkSenderHook();
+
+    @Unique
+    private static boolean prts$hasThirdPartyChunkSenderHook() {
+        try {
+            Class.forName("ydmsama.hundred_years_war.main.settlement.ChunkDisplaySession",
+                false, PrtsPlayerChunkSenderMixin.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Replaces boxed Java Streams and Guava Comparators.least with a primitive scan while keeping
+     * vanilla bytecode intact for mods that inject into collectChunksToSend. */
+    @Inject(method = "collectChunksToSend", at = @At("HEAD"), cancellable = true)
+    private void prts$fastCollectChunksToSend(
+        ChunkMap chunkMap, ChunkPos center, CallbackInfoReturnable<List<LevelChunk>> cir) {
+        if (PRTS_DEFER_COLLECT_TO_VANILLA) {
+            return;
+        }
         int limit = net.minecraft.util.Mth.floor(this.batchQuota);
         int size = this.pendingChunks.size();
         if (size == 0 || limit <= 0) {
-            return List.of();
+            cir.setReturnValue(List.of());
+            return;
         }
         List<LevelChunk> result;
         if (this.memoryConnection || size <= limit) {
@@ -179,7 +196,8 @@ public abstract class PrtsPlayerChunkSenderMixin {
                 }
             }
             if (n == 0) {
-                return List.of();
+                cir.setReturnValue(List.of());
+                return;
             }
             int take = Math.min(limit, n);
             result = new ArrayList<>(take);
@@ -205,7 +223,7 @@ public abstract class PrtsPlayerChunkSenderMixin {
         for (int i = 0, rn = result.size(); i < rn; i++) {
             this.pendingChunks.remove(result.get(i).getPos().toLong());
         }
-        return result;
+        cir.setReturnValue(result);
     }
 
     @Unique

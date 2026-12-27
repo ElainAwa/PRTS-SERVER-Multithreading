@@ -2817,6 +2817,79 @@ public final class PrtsModConcurrency {
         }
     }
 
+    /** Creates an idempotent ConcurrentHashMap whose inner Map values are always ConcurrentHashMap. */
+    @SuppressWarnings("unchecked")
+    public static <K, K2, V2> ConcurrentNestedMap<K, K2, V2> newConcurrentNestedMap(
+        Map<? extends K, ? extends Map<K2, V2>> initial) {
+        if (initial instanceof ConcurrentNestedMap<?, ?, ?> existing) {
+            return (ConcurrentNestedMap<K, K2, V2>) existing;
+        }
+        return new ConcurrentNestedMap<>(initial);
+    }
+
+    /** ConcurrentHashMap that upgrades any inserted or computed inner Map value to ConcurrentHashMap. */
+    public static final class ConcurrentNestedMap<K, K2, V2> extends ConcurrentHashMap<K, Map<K2, V2>> {
+
+        public ConcurrentNestedMap(Map<? extends K, ? extends Map<K2, V2>> initial) {
+            if (initial != null && !initial.isEmpty()) {
+                for (Map.Entry<? extends K, ? extends Map<K2, V2>> e : initial.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        super.put(e.getKey(), wrapInner(e.getValue()));
+                    }
+                }
+            }
+        }
+
+        private static <K2, V2> Map<K2, V2> wrapInner(Map<K2, V2> value) {
+            if (value == null || value instanceof ConcurrentHashMap<?, ?>) {
+                return value;
+            }
+            ConcurrentHashMap<K2, V2> copy = new ConcurrentHashMap<>();
+            for (Map.Entry<K2, V2> e : value.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    copy.put(e.getKey(), e.getValue());
+                }
+            }
+            return copy;
+        }
+
+        @Override
+        public Map<K2, V2> put(K key, Map<K2, V2> value) {
+            if (key == null || value == null) {
+                return null;
+            }
+            return super.put(key, wrapInner(value));
+        }
+
+        @Override
+        public Map<K2, V2> putIfAbsent(K key, Map<K2, V2> value) {
+            if (key == null || value == null) {
+                return null;
+            }
+            return super.putIfAbsent(key, wrapInner(value));
+        }
+
+        @Override
+        public Map<K2, V2> computeIfAbsent(K key, Function<? super K, ? extends Map<K2, V2>> mappingFunction) {
+            if (key == null || mappingFunction == null) {
+                return null;
+            }
+            return super.computeIfAbsent(key, k -> wrapInner(mappingFunction.apply(k)));
+        }
+
+        @Override
+        public void putAll(Map<? extends K, ? extends Map<K2, V2>> m) {
+            if (m == null) {
+                return;
+            }
+            for (Map.Entry<? extends K, ? extends Map<K2, V2>> e : m.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    super.put(e.getKey(), wrapInner(e.getValue()));
+                }
+            }
+        }
+    }
+
     /** Per-level tick-scoped concurrent cache mapping network UUIDs to integer counts. */
     public static final class TickScopedUuidIntCache {
 
