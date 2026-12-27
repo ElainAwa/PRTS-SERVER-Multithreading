@@ -40,9 +40,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /** High-priority unified off-thread deferral gate for ServerLevel notification buses.
- * Priority 1600 weaves at method HEAD ahead of default-priority mod injections so off-thread
+ * Priority 100 weaves at method HEAD ahead of default-priority mod injections so off-thread
  * worker notifications replay on the host thread before any third-party callback executes. */
-@Mixin(value = ServerLevel.class, priority = 1600)
+@Mixin(value = ServerLevel.class, priority = 100)
 public abstract class PrtsServerLevelNotificationBusMixin {
 
     @Shadow
