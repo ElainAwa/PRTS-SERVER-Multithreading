@@ -20,7 +20,6 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -44,15 +43,9 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
     @Final
     private Thread thread;
 
-    @Shadow
-    @Final
-    private Supplier<ProfilerFiller> profiler;
-
-    /** @author PRTS
-     * @reason Return InactiveProfiler on active owner workers; keep host supplier otherwise. */
-    @Overwrite
-    public ProfilerFiller getProfiler() {
-        return OwnerBodyMarker.active() ? InactiveProfiler.INSTANCE : this.profiler.get();
+    @WrapMethod(method = "getProfiler()Lnet/minecraft/util/profiling/ProfilerFiller;")
+    private ProfilerFiller prts$workerInactiveProfiler(Operation<ProfilerFiller> original) {
+        return OwnerBodyMarker.active() ? InactiveProfiler.INSTANCE : original.call();
     }
 
     // Wrap outside PrtsLevelStructureGrowCaptureMixin so entity-worker and cross-island writes

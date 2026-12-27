@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.PrtsBrainConflictAccess;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.PrtsMemoryModuleIndex;
 import net.minecraft.world.entity.LivingEntity;
@@ -11,7 +13,6 @@ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemoryStatus;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -74,9 +75,8 @@ public abstract class PrtsBehaviorFastCheckMixin<E extends LivingEntity> {
         this.prts$reqCodes = codes;
     }
 
-    /** @author PRTS @reason Direct dense memory-array check avoiding CallbackInfoReturnable allocation. */
-    @Overwrite
-    protected boolean hasRequiredMemories(E entity) {
+    @WrapMethod(method = "hasRequiredMemories(Lnet/minecraft/world/entity/LivingEntity;)Z")
+    private boolean prts$fastHasRequiredMemories(E entity, Operation<Boolean> original) {
         int[] slots = this.prts$reqSlots;
         Brain<?> brain = entity.getBrain();
         if (slots != null && brain instanceof PrtsBrainConflictAccess fastBrain) {
@@ -107,11 +107,6 @@ public abstract class PrtsBehaviorFastCheckMixin<E extends LivingEntity> {
             }
             return true;
         }
-        for (Map.Entry<MemoryModuleType<?>, MemoryStatus> entry : this.entryCondition.entrySet()) {
-            if (!brain.checkMemory(entry.getKey(), entry.getValue())) {
-                return false;
-            }
-        }
-        return true;
+        return original.call(entity);
     }
 }

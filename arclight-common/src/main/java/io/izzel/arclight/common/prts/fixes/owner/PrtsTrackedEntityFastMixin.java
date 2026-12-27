@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.level.ChunkMap;
@@ -8,7 +10,6 @@ import net.minecraft.server.network.ServerPlayerConnection;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -74,6 +75,11 @@ public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.T
         throw new AssertionError();
     }
 
+    @Shadow
+    private int getEffectiveRange() {
+        throw new AssertionError();
+    }
+
     @Inject(method = "broadcast(Lnet/minecraft/network/protocol/Packet;)V", at = @At("HEAD"), cancellable = true)
     private void prts$captureWorkerBroadcastPacket(Packet<?> packet, CallbackInfo ci) {
         if (SpatialTrackerGrid.tryCaptureParallelPacket(this.seenBy, packet)) {
@@ -81,18 +87,11 @@ public abstract class PrtsTrackedEntityFastMixin implements SpatialTrackerGrid.T
         }
     }
 
-    /** @author PRTS @reason Bypass getIndirectPassengers stream allocation when not a vehicle without CallbackInfoReturnable. */
-    @Overwrite
-    private int getEffectiveRange() {
-        int effective = this.range;
-        if (this.entity.isVehicle()) {
-            for (Entity passenger : this.entity.getIndirectPassengers()) {
-                int passengerRange = passenger.getType().clientTrackingRange() * 16;
-                if (passengerRange > effective) {
-                    effective = passengerRange;
-                }
-            }
+    @WrapMethod(method = "getEffectiveRange()I")
+    private int prts$fastGetEffectiveRange(Operation<Integer> original) {
+        if (!this.entity.isVehicle()) {
+            return this.scaledRange(this.range);
         }
-        return this.scaledRange(effective);
+        return original.call();
     }
 }

@@ -25,7 +25,6 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -375,20 +374,18 @@ public abstract class PrtsChunkHolderFastMixin
         }
     }
 
-    /**
-     * @author prts
-     * @reason Return cached ticking LevelChunk with zero CallbackInfoReturnable allocation while
-     *     keeping exact vanilla CompletableFuture.getNow fallback.
-     */
-    @Overwrite
-    public LevelChunk getTickingChunk() {
+    @Shadow
+    public abstract LevelChunk getTickingChunk();
+
+    @WrapMethod(method = "getTickingChunk()Lnet/minecraft/world/level/chunk/LevelChunk;")
+    private LevelChunk prts$fastGetTickingChunk(Operation<LevelChunk> original) {
         if (KernelSettings.entityOrChunkParallelFast()) {
             LevelChunk cached = this.prts$cachedTickingChunk;
             if (cached != null) {
                 return cached;
             }
         }
-        LevelChunk result = this.getTickingChunkFuture().getNow(UNLOADED_LEVEL_CHUNK).orElse(null);
+        LevelChunk result = original.call();
         if (result != null) {
             this.prts$cachedTickingChunk = result;
         }

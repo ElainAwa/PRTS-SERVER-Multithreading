@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
@@ -8,13 +10,11 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.PositionalRandomFactory;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -78,13 +78,8 @@ public abstract class PrtsLevelThreadBindingMixin implements MultiWorldTickRunti
         @Override public double nextGaussian() { return delegate().nextGaussian(); }
     }
 
-    /**
-     * @author prts
-     * @reason Serve worker Level.getChunk(int, int) from PrtsWorkerThread's wave-scoped cache with
-     *     zero CallbackInfoReturnable allocation while keeping vanilla fallback untouched.
-     */
-    @Overwrite
-    public LevelChunk getChunk(int chunkX, int chunkZ) {
+    @WrapMethod(method = "getChunk(II)Lnet/minecraft/world/level/chunk/LevelChunk;")
+    private LevelChunk prts$fastWorkerGetChunk(int chunkX, int chunkZ, Operation<LevelChunk> original) {
         Thread current = Thread.currentThread();
         if (current instanceof WorkerPool.PrtsWorkerThread wt && wt.chunkDemandActive) {
             long key = ChunkPos.asLong(chunkX, chunkZ);
@@ -99,7 +94,7 @@ public abstract class PrtsLevelThreadBindingMixin implements MultiWorldTickRunti
                 wt.lastLevelChunk = lc;
                 return lc;
             }
-            LevelChunk loaded = (LevelChunk) ((Level) (Object) this).getChunk(chunkX, chunkZ, ChunkStatus.FULL);
+            LevelChunk loaded = original.call(chunkX, chunkZ);
             if (loaded != null) {
                 wt.lastLevel = this;
                 wt.lastLevelChunkPos = key;
@@ -108,7 +103,7 @@ public abstract class PrtsLevelThreadBindingMixin implements MultiWorldTickRunti
             }
             return loaded;
         }
-        return (LevelChunk) ((Level) (Object) this).getChunk(chunkX, chunkZ, ChunkStatus.FULL);
+        return original.call(chunkX, chunkZ);
     }
 
     @Override

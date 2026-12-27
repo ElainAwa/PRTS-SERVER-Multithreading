@@ -6,6 +6,8 @@
  */
 package io.izzel.arclight.common.prts.fixes;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
@@ -27,7 +29,6 @@ import org.bukkit.craftbukkit.v.CraftEquipmentSlot;
 import org.bukkit.event.entity.EntityPotionEffectEvent;
 import org.bukkit.event.entity.EntityResurrectEvent;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
@@ -37,9 +38,12 @@ public abstract class PrtsLivingEntityTotemMixin {
     @Shadow(remap = false)
     public abstract boolean removeEffectsCuredBy(net.neoforged.neoforge.common.EffectCure cure);
 
-    /** @author IzzelAliz @reason the cured-by-category call has to stay an instruction of this method */
-    @Overwrite
-    private boolean checkTotemDeathProtection(DamageSource damageSourceIn) {
+    @WrapMethod(method = "checkTotemDeathProtection(Lnet/minecraft/world/damagesource/DamageSource;)Z")
+    private boolean prts$checkTotemWithBukkitEvents(DamageSource damageSourceIn, Operation<Boolean> original) {
+        if (EntityResurrectEvent.getHandlerList().getRegisteredListeners().length == 0
+            && EntityPotionEffectEvent.getHandlerList().getRegisteredListeners().length == 0) {
+            return original.call(damageSourceIn);
+        }
         LivingEntity self = (LivingEntity) (Object) this;
         LivingEntityBridge bridge = (LivingEntityBridge) (Object) this;
         if (damageSourceIn.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) {

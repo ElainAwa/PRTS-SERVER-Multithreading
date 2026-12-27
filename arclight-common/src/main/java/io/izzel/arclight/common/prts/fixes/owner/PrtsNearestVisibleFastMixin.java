@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.owner;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
@@ -32,9 +33,8 @@ public abstract class PrtsNearestVisibleFastMixin {
     @Unique
     private int prts$containsCalls;
 
-    /** @author PRTS @reason Index large nearbyEntities lists lazily for O(1) contains(LivingEntity). */
-    @Overwrite
-    public boolean contains(LivingEntity entity) {
+    @WrapMethod(method = "contains(Lnet/minecraft/world/entity/LivingEntity;)Z")
+    private boolean prts$fastContains(LivingEntity entity, Operation<Boolean> original) {
         if (entity == null) {
             return false;
         }
@@ -52,6 +52,6 @@ public abstract class PrtsNearestVisibleFastMixin {
             this.prts$idSet = ids;
             return ids.contains(entity.getId()) && this.lineOfSightTest.test(entity);
         }
-        return list.contains(entity) && this.lineOfSightTest.test(entity);
+        return original.call(entity);
     }
 }

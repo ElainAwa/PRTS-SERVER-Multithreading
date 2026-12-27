@@ -2,6 +2,8 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import com.google.common.collect.ImmutableList;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.datafixers.util.Pair;
 import io.izzel.arclight.common.prts.kernel.domain.entity.interaction.VillagerGossipProgram;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityAdmissionPolicy;
@@ -22,7 +24,6 @@ import net.minecraft.world.entity.schedule.Activity;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -275,9 +276,8 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         }
     }
 
-    /** @author PRTS @reason Direct dense memory-array lookup avoiding CallbackInfoReturnable allocation. */
-    @Overwrite
-    public boolean checkMemory(MemoryModuleType<?> type, MemoryStatus status) {
+    @WrapMethod(method = "checkMemory(Lnet/minecraft/world/entity/ai/memory/MemoryModuleType;Lnet/minecraft/world/entity/ai/memory/MemoryStatus;)Z")
+    private boolean prts$fastCheckMemory(MemoryModuleType<?> type, MemoryStatus status, Operation<Boolean> original) {
         Optional<? extends ExpirableValue<?>> opt = this.prts$fastMemorySlot(type);
         if (opt == null) {
             return false;
@@ -287,17 +287,15 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
             || (status == MemoryStatus.VALUE_ABSENT && opt.isEmpty());
     }
 
-    /** @author PRTS @reason Direct dense memory-array lookup avoiding CallbackInfoReturnable allocation. */
-    @Overwrite
-    public boolean hasMemoryValue(MemoryModuleType<?> type) {
+    @WrapMethod(method = "hasMemoryValue(Lnet/minecraft/world/entity/ai/memory/MemoryModuleType;)Z")
+    private boolean prts$fastHasMemoryValue(MemoryModuleType<?> type, Operation<Boolean> original) {
         Optional<? extends ExpirableValue<?>> opt = this.prts$fastMemorySlot(type);
         return opt != null && opt.isPresent();
     }
 
-    /** @author PRTS @reason Direct dense memory-array lookup avoiding CallbackInfoReturnable allocation. */
     @SuppressWarnings("unchecked")
-    @Overwrite
-    public <U> Optional<U> getMemory(MemoryModuleType<U> type) {
+    @WrapMethod(method = "getMemory(Lnet/minecraft/world/entity/ai/memory/MemoryModuleType;)Ljava/util/Optional;")
+    private <U> Optional<U> prts$fastGetMemory(MemoryModuleType<U> type, Operation<Optional<U>> original) {
         Optional<? extends ExpirableValue<?>> opt = this.prts$fastMemorySlot(type);
         if (opt == null) {
             throw new IllegalStateException("Unregistered memory fetched: " + type);
@@ -305,10 +303,9 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         return opt.isEmpty() ? Optional.empty() : Optional.of((U) opt.get().getValue());
     }
 
-    /** @author PRTS @reason Direct dense memory-array lookup avoiding CallbackInfoReturnable allocation. */
     @SuppressWarnings("unchecked")
-    @Overwrite
-    public <U> Optional<U> getMemoryInternal(MemoryModuleType<U> type) {
+    @WrapMethod(method = "getMemoryInternal(Lnet/minecraft/world/entity/ai/memory/MemoryModuleType;)Ljava/util/Optional;")
+    private <U> Optional<U> prts$fastGetMemoryInternal(MemoryModuleType<U> type, Operation<Optional<U>> original) {
         Optional<? extends ExpirableValue<?>> opt = this.prts$fastMemorySlot(type);
         if (opt == null) {
             return null;
@@ -408,9 +405,8 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         this.prts$nonCoreDirty = true;
     }
 
-    /** @author PRTS @reason Cached active-activity array avoiding CallbackInfoReturnable allocation. */
-    @Overwrite
-    public boolean isActive(Activity activity) {
+    @WrapMethod(method = "isActive(Lnet/minecraft/world/entity/schedule/Activity;)Z")
+    private boolean prts$fastIsActive(Activity activity, Operation<Boolean> original) {
         Activity[] arr = this.prts$activeActivityArray;
         if (this.prts$activeSetDirty || arr == null) {
             arr = this.activeActivities.toArray(new Activity[0]);
@@ -426,9 +422,8 @@ public abstract class PrtsBrainFastTickMixin<E extends LivingEntity> implements 
         return false;
     }
 
-    /** @author PRTS @reason Cached active non-core activity avoiding CallbackInfoReturnable allocation. */
-    @Overwrite
-    public Optional<Activity> getActiveNonCoreActivity() {
+    @WrapMethod(method = "getActiveNonCoreActivity()Ljava/util/Optional;")
+    private Optional<Activity> prts$fastGetActiveNonCoreActivity(Operation<Optional<Activity>> original) {
         if (this.prts$nonCoreDirty || this.prts$cachedNonCoreActivity == null) {
             Optional<Activity> found = Optional.empty();
             for (Activity act : this.activeActivities) {

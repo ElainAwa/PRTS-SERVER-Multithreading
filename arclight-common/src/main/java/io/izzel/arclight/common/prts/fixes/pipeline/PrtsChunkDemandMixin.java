@@ -4,6 +4,8 @@
  * delayed or reordered; every count is read only while the demand tap is installed. */
 package io.izzel.arclight.common.prts.fixes.pipeline;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalLongRef;
 import io.izzel.arclight.api.ArclightPlatform;
@@ -28,7 +30,6 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -157,15 +158,10 @@ public abstract class PrtsChunkDemandMixin {
         return cached;
     }
 
-    /**
-     * @author PRTS
-     * @reason Serve admitted worker chunk reads through the lock-free wave cache and read-demand
-     *     bridge without per-call Mixin wrapper allocations while preserving the exact main-thread
-     *     lookup and demand-accounting path.
-     */
-    @Overwrite
+    @WrapMethod(method = "getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/ChunkAccess;")
     @Nullable
-    public ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean blocking) {
+    private ChunkAccess prts$wrapGetChunk(int x, int z, ChunkStatus status, boolean blocking,
+                                          Operation<ChunkAccess> original) {
         Thread current = Thread.currentThread();
         if (current != mainThread) {
             if (current instanceof PrtsChunkDemand.WorkerChunkCache wt && wt.chunkDemandActive()) {
@@ -239,7 +235,7 @@ public abstract class PrtsChunkDemandMixin {
                     .await((ServerChunkCache) (Object) this, x, z, status, blocking);
             }
             return CompletableFuture.supplyAsync(
-                () -> this.getChunk(x, z, status, blocking), prts$mainLoop()).join();
+                () -> ((ServerChunkCache) (Object) this).getChunk(x, z, status, blocking), prts$mainLoop()).join();
         }
         // Main-thread hot fast path: serve already-resident chunks directly from the 4-slot L1
         // cache or visible holder before touching observer clocks, CHM counters, or synchronized
@@ -291,16 +287,13 @@ public abstract class PrtsChunkDemandMixin {
         return result;
     }
 
-    /**
-     * @author prts
-     * @reason Combine main-thread ticking-chunk fast path and admitted worker FULL-chunk lookup
-     *     into one zero-allocation getChunkNow method, eliminating per-call CallbackInfoReturnable
-     *     overhead while preserving NeoForge currentlyLoading and vanilla cache semantics.
-     */
-    @Overwrite
+    @WrapMethod(method = "getChunkNow(II)Lnet/minecraft/world/level/chunk/LevelChunk;")
     @Nullable
-    public LevelChunk getChunkNow(int x, int z) {
+    private LevelChunk prts$wrapGetChunkNow(int x, int z, Operation<LevelChunk> original) {
         Thread current = Thread.currentThread();
+        if (current == mainThread && !KernelSettings.entityOrChunkParallelFast()) {
+            return original.call(x, z);
+        }
         if (current != mainThread) {
             if (current instanceof PrtsChunkDemand.WorkerChunkCache wt && wt.chunkDemandActive()) {
                 long chunkPos = ChunkPos.asLong(x, z);
