@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -530,20 +531,28 @@ public final class FlatDagScheduler {
         private final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
         private final AtomicReference<Thread> waiter = new AtomicReference<>();
         private final boolean[] gateNodes;
+        private final Runnable onAllNodesComplete;
+        private final AtomicBoolean completionHookRan = new AtomicBoolean();
         private volatile boolean done;
         private volatile boolean cancelledUnstarted;
 
         Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers) {
-            this(pool, graph, runner, laneGate, maxWorkers, null);
+            this(pool, graph, runner, laneGate, maxWorkers, null, null);
         }
 
         Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers,
                   int[] gateIds) {
+            this(pool, graph, runner, laneGate, maxWorkers, gateIds, null);
+        }
+
+        Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers,
+                  int[] gateIds, Runnable onAllNodesComplete) {
             this.pool = pool;
             this.graph = graph;
             this.runner = runner;
             this.laneGate = laneGate;
             this.maxWorkers = Math.max(1, maxWorkers);
+            this.onAllNodesComplete = onAllNodesComplete;
             int n = graph.nodeCount;
             this.inDegree = Arrays.copyOf(graph.initialInDegree, n);
             this.readyBuf = new int[n];
@@ -608,6 +617,14 @@ public final class FlatDagScheduler {
 
         void start() {
             if (done) {
+                if (onAllNodesComplete != null && !cancelledUnstarted
+                        && completionHookRan.compareAndSet(false, true)) {
+                    try {
+                        onAllNodesComplete.run();
+                    } catch (Throwable failure) {
+                        firstFailure.compareAndSet(null, failure);
+                    }
+                }
                 return;
             }
             int[] roots = graph.initialReady;
@@ -856,6 +873,14 @@ public final class FlatDagScheduler {
 
         private void completeIfZero(int left) {
             if (left <= 0) {
+                if (onAllNodesComplete != null && !cancelledUnstarted
+                        && completionHookRan.compareAndSet(false, true)) {
+                    try {
+                        onAllNodesComplete.run();
+                    } catch (Throwable failure) {
+                        firstFailure.compareAndSet(null, failure);
+                    }
+                }
                 done = true;
                 Thread w = waiter.get();
                 if (w != null) {
@@ -870,13 +895,21 @@ public final class FlatDagScheduler {
 
     /** Launches {@code graph} asynchronously on {@code pool}. */
     public static Execution launchAsync(WorkerPool pool, Graph graph, IntConsumer runner) {
-        return launchAsync(pool, graph, runner, null, pool == null ? 1 : pool.count());
+        return launchAsync(pool, graph, runner, null, pool == null ? 1 : pool.count(), null, null);
     }
 
     /** Launches {@code graph} asynchronously on {@code pool} with optional {@link LaneGate} and held gate nodes. */
     public static Execution launchAsync(WorkerPool pool, Graph graph, IntConsumer runner,
                                         LaneGate laneGate, int maxWorkers, int[] gateIds) {
-        Execution exec = new Execution(pool, graph, runner, laneGate, maxWorkers, gateIds);
+        return launchAsync(pool, graph, runner, laneGate, maxWorkers, gateIds, null);
+    }
+
+    /** Launches {@code graph} asynchronously with an optional completion hook executed by the final
+     * worker thread strictly before publishing {@code done = true} and unparking the waiter. */
+    public static Execution launchAsync(WorkerPool pool, Graph graph, IntConsumer runner,
+                                        LaneGate laneGate, int maxWorkers, int[] gateIds,
+                                        Runnable onAllNodesComplete) {
+        Execution exec = new Execution(pool, graph, runner, laneGate, maxWorkers, gateIds, onAllNodesComplete);
         exec.start();
         return exec;
     }
@@ -884,7 +917,7 @@ public final class FlatDagScheduler {
     /** Launches {@code graph} asynchronously on {@code pool} with an optional {@link LaneGate}. */
     public static Execution launchAsync(WorkerPool pool, Graph graph, IntConsumer runner,
                                         LaneGate laneGate, int maxWorkers) {
-        return launchAsync(pool, graph, runner, laneGate, maxWorkers, null);
+        return launchAsync(pool, graph, runner, laneGate, maxWorkers, null, null);
     }
 
     /** Executes {@code graph} to completion on {@code pool}, participating on worker callers or

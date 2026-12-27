@@ -19,6 +19,8 @@ import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModDomain;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModIdentityResolver;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopology;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopologyWiring;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
@@ -763,6 +765,7 @@ public final class BlockEntityParallelRuntime {
             WORLDS.remove(worldId);
             AdaptiveFootprintRegistry.evictWorld(worldId);
             RegionTopologyWiring.evictWorld(worldId);
+            RegionBudgetScheduler.evictWorld(worldId);
         }
     }
 
@@ -1464,29 +1467,30 @@ public final class BlockEntityParallelRuntime {
         if (deltaNew != null) {
             RegionTickDagRuntime.PreLaunchedBeDag dag =
                 RegionTickDagRuntime.consumeActiveBeDag(worldIdEarly, cached);
-            executeCachedModWave(level, cached, dag, beWaveSeq);
+            int executed = executeCachedModWave(level, cached, dag, beWaveSeq, false);
             if (deltaNew.isEmpty()) {
                 cached.deltaStreak = 0;
                 state.drainDirtyCompatChunks();
                 long latestAddedEpoch = state.compatAddedEpoch.get();
                 RegionTickDagRuntime.registerCachedBeWave(worldIdEarly, cached, cached.boundedWave,
                     cached.laneWave, vanillaBeChunks, state.compatAddedEpoch::get, latestAddedEpoch,
-                    ruleVer, circuitVer, adaptiveVer, state::beginOrGetBeWaveSeq);
+                    ruleVer, circuitVer, adaptiveVer, null, state::beginOrGetBeWaveSeq);
             } else {
                 executeDeltaNewTickers(level, state, worldIdEarly, deltaNew, epoch, beWaveSeq);
+                executed += deltaNew.size();
                 cached.deltaStreak++;
                 long latestAddedEpoch = state.compatAddedEpoch.get();
                 if (cached.deltaStreak >= CachedModWave.MAX_DELTA_STREAK) {
                     cached.forceRebuild = true;
                     RegionTickDagRuntime.registerCachedBeWave(worldIdEarly, null, null, null, null,
-                        null, 0L, 0, 0L, 0L, null);
+                        null, 0L, 0, 0L, 0L, null, null);
                 } else {
                     RegionTickDagRuntime.registerCachedBeWave(worldIdEarly, cached, cached.boundedWave,
                         cached.laneWave, vanillaBeChunks, state.compatAddedEpoch::get, latestAddedEpoch,
-                        ruleVer, circuitVer, adaptiveVer, state::beginOrGetBeWaveSeq);
+                        ruleVer, circuitVer, adaptiveVer, null, state::beginOrGetBeWaveSeq);
                 }
             }
-            COMPAT_BES_EXECUTED.addAndGet(count);
+            COMPAT_BES_EXECUTED.addAndGet(executed);
             return;
         }
         LongOpenHashSet drainedDirtyChunks = state.drainDirtyCompatChunks();
@@ -1513,16 +1517,17 @@ public final class BlockEntityParallelRuntime {
                 ruleVer, circuitVer, adaptiveVer, beWaveSeq);
             if (incremental != null) {
                 state.cachedModWave = incremental;
+                int executed;
                 if (drainedHadExecuted && nonBridgeExecutedActions != null) {
-                    executeRemainingCompatAfterDrain(level, incremental, beWaveSeq, nonBridgeExecutedActions);
+                    executed = executeRemainingCompatAfterDrain(level, incremental, beWaveSeq, nonBridgeExecutedActions);
                 } else {
-                    executeCachedModWave(level, incremental, null, beWaveSeq);
+                    executed = executeCachedModWave(level, incremental, null, beWaveSeq, false);
                 }
                 long latestAddedEpoch = state.compatAddedEpoch.get();
                 RegionTickDagRuntime.registerCachedBeWave(worldId, incremental, incremental.boundedWave,
                     incremental.laneWave, vanillaBeChunks, state.compatAddedEpoch::get, latestAddedEpoch,
-                    ruleVer, circuitVer, adaptiveVer, state::beginOrGetBeWaveSeq);
-                COMPAT_BES_EXECUTED.addAndGet(count);
+                    ruleVer, circuitVer, adaptiveVer, null, state::beginOrGetBeWaveSeq);
+                COMPAT_BES_EXECUTED.addAndGet(executed);
                 return;
             }
         }
@@ -1684,49 +1689,141 @@ public final class BlockEntityParallelRuntime {
             }
         }
 
-        ModTopologyWaveRuntime.PreparedWave boundedWave = boundedUnits.isEmpty()
-            ? null : ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
+        ModTopologyWaveRuntime.PreparedWave boundedWave = null;
         ModTopologyWaveRuntime.PreparedWave laneWave = null;
-        if (laneUnits != null && !laneUnits.isEmpty()) {
-            if (boundedWave != null) {
-                if (RegionTickDagRuntime.enabled() && boundedWave.allMutexFree()) {
-                    // Keep boundedWave strictly mutex-free so RegionTickDagRuntime pre-launches
-                    // both bounded and lane BE waves concurrently with the entity phase.
-                    laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
-                } else {
-                    List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
-                    boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
-                    if (!deferredLane.isEmpty()) {
-                        laneWave = ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
-                    }
-                }
-            } else if (laneUnits.size() < MIN_MOD_LANE_WAVE_UNITS) {
-                for (int i = 0, ln = laneTickers.size(); i < ln; i++) {
-                    TickingBlockEntity folded = laneTickers.get(i);
-                    BlockPos pos = folded.getPos();
-                    ResolvedEntry inlineEntry = new ResolvedEntry((byte) 1,
-                        ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4), null);
-                    if (folded instanceof TickerBridge tb) {
-                        tb.prts$setCachedWave(nextWaveId, inlineEntry);
-                    } else if (fallbackCache != null) {
-                        fallbackCache.put(folded, inlineEntry);
-                    }
-                }
-                if (inlineTickers == null) {
-                    inlineTickers = laneTickers;
-                } else {
-                    inlineTickers.addAll(laneTickers);
-                }
-            } else {
-                laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
-            }
-        }
         TickingBlockEntity[] overlapArr = null;
         TickingBlockEntity[] laneOverlapArr = null;
         TickingBlockEntity[] inlineArr = null;
+        boolean overlapRanDuringBuild = false;
+        boolean canOffloadBuild = boundedUnits.size() >= 32
+            && pool != null && pool.accepting() && pool.count() >= 2
+            && !ModWaveScope.active();
+        if (canOffloadBuild) {
+            boolean separateLane = laneUnits != null && !laneUnits.isEmpty()
+                && RegionTickDagRuntime.enabled();
+            if (inlineTickers != null && !inlineTickers.isEmpty() && !drainedHadExecuted) {
+                LongOpenHashSet workerFootprint = new LongOpenHashSet(Math.max(16, boundedUnits.size() * 2));
+                collectUnitFootprints(worldId, boundedUnits, workerFootprint);
+                if (laneUnits != null && !laneUnits.isEmpty()) {
+                    collectUnitFootprints(worldId, laneUnits, workerFootprint);
+                }
+                List<TickingBlockEntity> preDisjoint = null;
+                List<TickingBlockEntity> remainingInline = null;
+                for (int i = 0, in = inlineTickers.size(); i < in; i++) {
+                    TickingBlockEntity ticker = inlineTickers.get(i);
+                    BlockPos pos = ticker.getPos();
+                    long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                    if (!chunkWithinFootprintRadius(ck, workerFootprint, 2)) {
+                        if (preDisjoint == null) {
+                            preDisjoint = new ArrayList<>(8);
+                        }
+                        preDisjoint.add(ticker);
+                    } else {
+                        if (remainingInline == null) {
+                            remainingInline = new ArrayList<>(8);
+                        }
+                        remainingInline.add(ticker);
+                    }
+                }
+                if (preDisjoint != null) {
+                    overlapArr = preDisjoint.toArray(new TickingBlockEntity[0]);
+                    inlineTickers = remainingInline;
+                }
+            }
+            final List<ModTopologyWaveRuntime.WorkUnit> boundedFinal = boundedUnits;
+            final List<ModTopologyWaveRuntime.WorkUnit> laneFinal = separateLane ? laneUnits : null;
+            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> boundedFuture = new CompletableFuture<>();
+            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> laneFuture =
+                laneFinal != null ? new CompletableFuture<>() : null;
+            boolean boundedSubmitted = pool.submitFast(() -> {
+                try {
+                    boundedFuture.complete(ModTopologyWaveRuntime.prepareWave(worldId, boundedFinal));
+                } catch (Throwable t) {
+                    boundedFuture.completeExceptionally(t);
+                }
+            });
+            boolean laneSubmitted = laneFuture != null && pool.submitFast(() -> {
+                try {
+                    laneFuture.complete(ModTopologyWaveRuntime.prepareWave(worldId, laneFinal));
+                } catch (Throwable t) {
+                    laneFuture.completeExceptionally(t);
+                }
+            });
+            if (overlapArr != null) {
+                runOverlapInlineTickers(overlapArr, beWaveSeq);
+                overlapRanDuringBuild = true;
+            }
+            if (!boundedSubmitted) {
+                boundedWave = ModTopologyWaveRuntime.prepareWave(worldId, boundedFinal);
+            } else {
+                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                    boundedFuture, true, false, null);
+                boundedWave = boundedFuture.join();
+            }
+            if (laneFinal != null) {
+                if (!laneSubmitted) {
+                    laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneFinal);
+                } else {
+                    io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                        laneFuture, true, false, null);
+                    laneWave = laneFuture.join();
+                }
+                if (boundedWave != null && !boundedWave.allMutexFree()) {
+                    List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneFinal.size());
+                    boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(
+                        boundedWave, laneFinal, deferredLane);
+                    laneWave = deferredLane.isEmpty()
+                        ? null : ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
+                }
+            } else if (laneUnits != null && !laneUnits.isEmpty()) {
+                List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
+                boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(
+                    boundedWave, laneUnits, deferredLane);
+                if (!deferredLane.isEmpty()) {
+                    laneWave = ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
+                }
+            }
+        } else {
+            boundedWave = boundedUnits.isEmpty()
+                ? null : ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
+            if (laneUnits != null && !laneUnits.isEmpty()) {
+                if (boundedWave != null) {
+                    if (RegionTickDagRuntime.enabled() && boundedWave.allMutexFree()) {
+                        // Keep boundedWave strictly mutex-free so RegionTickDagRuntime pre-launches
+                        // both bounded and lane BE waves concurrently with the entity phase.
+                        laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
+                    } else {
+                        List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
+                        boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
+                        if (!deferredLane.isEmpty()) {
+                            laneWave = ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
+                        }
+                    }
+                } else if (laneUnits.size() < MIN_MOD_LANE_WAVE_UNITS) {
+                    for (int i = 0, ln = laneTickers.size(); i < ln; i++) {
+                        TickingBlockEntity folded = laneTickers.get(i);
+                        BlockPos pos = folded.getPos();
+                        ResolvedEntry inlineEntry = new ResolvedEntry((byte) 1,
+                            ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4), null);
+                        if (folded instanceof TickerBridge tb) {
+                            tb.prts$setCachedWave(nextWaveId, inlineEntry);
+                        } else if (fallbackCache != null) {
+                            fallbackCache.put(folded, inlineEntry);
+                        }
+                    }
+                    if (inlineTickers == null) {
+                        inlineTickers = laneTickers;
+                    } else {
+                        inlineTickers.addAll(laneTickers);
+                    }
+                } else {
+                    laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
+                }
+            }
+        }
         if (inlineTickers != null && !inlineTickers.isEmpty()) {
             List<TickingBlockEntity> remainingInline = inlineTickers;
-            if (boundedWave != null && boundedWave.islandCount() >= 1) {
+            if (overlapArr == null && boundedWave != null && boundedWave.islandCount() >= 1) {
                 List<TickingBlockEntity> disjoint = null;
                 List<TickingBlockEntity> postWave = null;
                 for (int i = 0, in = remainingInline.size(); i < in; i++) {
@@ -1782,16 +1879,61 @@ public final class BlockEntityParallelRuntime {
             compatAddedEpoch, compatStructureEpoch, ruleVer, circuitVer, adaptiveVer,
             gameTime, state.lastMutationTick);
         state.cachedModWave = built;
+        int executed;
         if (drainedHadExecuted && nonBridgeExecutedActions != null) {
-            executeRemainingCompatAfterDrain(level, built, beWaveSeq, nonBridgeExecutedActions);
+            executed = executeRemainingCompatAfterDrain(level, built, beWaveSeq, nonBridgeExecutedActions);
         } else {
-            executeCachedModWave(level, built, null, beWaveSeq);
+            executed = executeCachedModWave(level, built, null, beWaveSeq, overlapRanDuringBuild);
         }
         long latestAddedEpoch = state.compatAddedEpoch.get();
         RegionTickDagRuntime.registerCachedBeWave(worldId, built, built.boundedWave, built.laneWave,
             vanillaBeChunks, state.compatAddedEpoch::get, latestAddedEpoch, ruleVer, circuitVer, adaptiveVer,
-            state::beginOrGetBeWaveSeq);
-        COMPAT_BES_EXECUTED.addAndGet(count);
+            null, state::beginOrGetBeWaveSeq);
+        COMPAT_BES_EXECUTED.addAndGet(executed);
+    }
+
+    private static void collectUnitFootprints(String worldId, List<ModTopologyWaveRuntime.WorkUnit> units,
+                                              LongOpenHashSet out) {
+        for (int i = 0, n = units.size(); i < n; i++) {
+            ModTopologyWaveRuntime.WorkUnit u = units.get(i);
+            long[] seeds = u.initialChunks();
+            int halo = u.haloRadius();
+            if (seeds != null) {
+                for (long sc : seeds) {
+                    if (halo <= 0) {
+                        out.add(sc);
+                    } else {
+                        int cx = ChunkPos.getX(sc);
+                        int cz = ChunkPos.getZ(sc);
+                        for (int dx = -halo; dx <= halo; dx++) {
+                            for (int dz = -halo; dz <= halo; dz++) {
+                                out.add(ChunkPos.asLong(cx + dx, cz + dz));
+                            }
+                        }
+                    }
+                }
+            }
+            String tk = u.topologyKey();
+            if (tk != null && !tk.isEmpty() && !tk.equals(u.circuitGroup())) {
+                AdaptiveFootprintRegistry.copyInto(worldId, tk, out);
+            }
+        }
+    }
+
+    private static boolean chunkWithinFootprintRadius(long ck, LongOpenHashSet footprint, int radius) {
+        if (footprint == null || footprint.isEmpty()) {
+            return false;
+        }
+        int cx = ChunkPos.getX(ck);
+        int cz = ChunkPos.getZ(ck);
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                if (footprint.contains(ChunkPos.asLong(cx + dx, cz + dz))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void notifyVanillaComponentDone(RegionTickDagRuntime.PreLaunchedBeDag dag,
@@ -2120,14 +2262,60 @@ public final class BlockEntityParallelRuntime {
             }
         }
 
-        ModTopologyWaveRuntime.PreparedWave boundedWave = recomposeCachedWave(
-            worldId, prev.boundedWave, dirtyBounded, topoSnap, macroCount,
+        RecomposePlan boundedPlan = extractRecomposePlan(
+            prev.boundedWave, dirtyBounded, topoSnap, macroCount,
             dirtyRegionMask, dirtyUnknownChunks, dirtyFootprintChunks, dirtyTopoKeys,
             nextWaveId, nextFallbackCache);
-        ModTopologyWaveRuntime.PreparedWave laneWave = recomposeCachedWave(
-            worldId, prev.laneWave, dirtyLane, topoSnap, macroCount,
+        RecomposePlan lanePlan = extractRecomposePlan(
+            prev.laneWave, dirtyLane, topoSnap, macroCount,
             dirtyRegionMask, dirtyUnknownChunks, dirtyFootprintChunks, dirtyTopoKeys,
             nextWaveId, nextFallbackCache);
+        ModTopologyWaveRuntime.PreparedWave boundedWave;
+        ModTopologyWaveRuntime.PreparedWave laneWave;
+        int totalRebuildUnits = (boundedPlan != null ? boundedPlan.rebuildUnits.size() : 0)
+            + (lanePlan != null ? lanePlan.rebuildUnits.size() : 0);
+        if (totalRebuildUnits >= 32 && pool != null && pool.accepting() && pool.count() >= 2
+                && !ModWaveScope.active()) {
+            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> bFut =
+                boundedPlan != null ? new CompletableFuture<>() : null;
+            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> lFut =
+                lanePlan != null ? new CompletableFuture<>() : null;
+            boolean bSub = bFut != null && pool.submitFast(() -> {
+                try {
+                    bFut.complete(executeRecomposePlan(worldId, boundedPlan));
+                } catch (Throwable t) {
+                    bFut.completeExceptionally(t);
+                }
+            });
+            boolean lSub = lFut != null && pool.submitFast(() -> {
+                try {
+                    lFut.complete(executeRecomposePlan(worldId, lanePlan));
+                } catch (Throwable t) {
+                    lFut.completeExceptionally(t);
+                }
+            });
+            if (bFut == null) {
+                boundedWave = null;
+            } else if (!bSub) {
+                boundedWave = executeRecomposePlan(worldId, boundedPlan);
+            } else {
+                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                    bFut, true, false, null);
+                boundedWave = bFut.join();
+            }
+            if (lFut == null) {
+                laneWave = null;
+            } else if (!lSub) {
+                laneWave = executeRecomposePlan(worldId, lanePlan);
+            } else {
+                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                    lFut, true, false, null);
+                laneWave = lFut.join();
+            }
+        } else {
+            boundedWave = boundedPlan != null ? executeRecomposePlan(worldId, boundedPlan) : null;
+            laneWave = lanePlan != null ? executeRecomposePlan(worldId, lanePlan) : null;
+        }
 
         TickingBlockEntity[] overlapArr = null;
         TickingBlockEntity[] laneOverlapArr = null;
@@ -2213,9 +2401,13 @@ public final class BlockEntityParallelRuntime {
         return fallbackCache != null ? fallbackCache.get(ticker) : null;
     }
 
+    private record RecomposePlan(@Nullable ModTopologyWaveRuntime.PreparedWave prevWave,
+                                 @Nullable boolean[] keep,
+                                 List<ModTopologyWaveRuntime.WorkUnit> rebuildUnits) {
+    }
+
     @Nullable
-    private static ModTopologyWaveRuntime.PreparedWave recomposeCachedWave(
-            String worldId,
+    private static RecomposePlan extractRecomposePlan(
             @Nullable ModTopologyWaveRuntime.PreparedWave prevWave,
             @Nullable List<ModTopologyWaveRuntime.WorkUnit> dirtyUnits,
             RegionTopology.MacroRegionSnapshot topoSnap, int macroCount,
@@ -2225,7 +2417,7 @@ public final class BlockEntityParallelRuntime {
             @Nullable java.util.IdentityHashMap<TickingBlockEntity, ResolvedEntry> nextFallbackCache) {
         if (prevWave == null) {
             return (dirtyUnits == null || dirtyUnits.isEmpty())
-                ? null : ModTopologyWaveRuntime.prepareWave(worldId, dirtyUnits);
+                ? null : new RecomposePlan(null, null, dirtyUnits);
         }
         ModTopologyWaveRuntime.SuperIsland[] islands = prevWave.islands();
         int n = islands.length;
@@ -2293,7 +2485,18 @@ public final class BlockEntityParallelRuntime {
                 }
             }
         }
-        return ModTopologyWaveRuntime.PreparedWave.recompose(worldId, prevWave, keep, rebuildUnits);
+        return new RecomposePlan(prevWave, keep, rebuildUnits);
+    }
+
+    @Nullable
+    private static ModTopologyWaveRuntime.PreparedWave executeRecomposePlan(
+            String worldId, RecomposePlan plan) {
+        if (plan.prevWave == null) {
+            return plan.rebuildUnits.isEmpty()
+                ? null : ModTopologyWaveRuntime.prepareWave(worldId, plan.rebuildUnits);
+        }
+        return ModTopologyWaveRuntime.PreparedWave.recompose(
+            worldId, plan.prevWave, plan.keep, plan.rebuildUnits);
     }
 
     static final class TickerAction implements Runnable {
@@ -2332,9 +2535,9 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
-    static void executeRemainingCompatAfterDrain(ServerLevel level, CachedModWave built,
-                                                 long beWaveSeq,
-                                                 @Nullable List<Runnable> nonBridgeExecutedActions) {
+    static int executeRemainingCompatAfterDrain(ServerLevel level, CachedModWave built,
+                                                long beWaveSeq,
+                                                @Nullable List<Runnable> nonBridgeExecutedActions) {
         java.util.Set<TickingBlockEntity> fallbackExecutedTickers = null;
         if (nonBridgeExecutedActions != null && !nonBridgeExecutedActions.isEmpty()) {
             fallbackExecutedTickers = java.util.Collections.newSetFromMap(
@@ -2346,24 +2549,37 @@ public final class BlockEntityParallelRuntime {
                 }
             }
         }
-        runRemainingPreparedUnits(level, built.boundedWave, beWaveSeq, fallbackExecutedTickers);
-        runRemainingInlineArray(built.overlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
-        runRemainingPreparedUnits(level, built.laneWave, beWaveSeq, fallbackExecutedTickers);
-        runRemainingInlineArray(built.laneOverlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
-        runRemainingInlineArray(built.inlineTickers, beWaveSeq, fallbackExecutedTickers);
+        int executed = 0;
+        executed += runRemainingPreparedUnits(level, built.boundedWave, beWaveSeq, fallbackExecutedTickers, true);
+        executed += runRemainingInlineArray(built.overlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
+        executed += runRemainingPreparedUnits(level, built.laneWave, beWaveSeq, fallbackExecutedTickers, false);
+        executed += runRemainingInlineArray(built.laneOverlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
+        executed += runRemainingInlineArray(built.inlineTickers, beWaveSeq, fallbackExecutedTickers);
+        return executed;
     }
 
-    private static void runRemainingPreparedUnits(
+    private static int runRemainingPreparedUnits(
             ServerLevel level,
             ModTopologyWaveRuntime.PreparedWave wave,
             long beWaveSeq,
-            @Nullable java.util.Set<TickingBlockEntity> fallbackExecutedTickers) {
+            @Nullable java.util.Set<TickingBlockEntity> fallbackExecutedTickers,
+            boolean applyBudgetMask) {
         if (wave == null) {
-            return;
+            return 0;
+        }
+        boolean[] activeMask = null;
+        if (applyBudgetMask) {
+            WorkerPool pool = SharedRuntime.shared().pool();
+            int workers = pool != null ? Math.max(1, pool.count()) : 1;
+            String worldId = level != null ? level.dimension().location().toString() : null;
+            activeMask = wave.selectActiveIslands(worldId, beWaveSeq, workers);
         }
         ModTopologyWaveRuntime.SuperIsland[] islands = wave.islands();
         List<ModTopologyWaveRuntime.WorkUnit> remaining = new ArrayList<>(wave.totalUnits());
         for (int i = 0; i < islands.length; i++) {
+            if (activeMask != null && !activeMask[i]) {
+                continue;
+            }
             List<ModTopologyWaveRuntime.WorkUnit> units = islands[i].units();
             for (int j = 0, un = units.size(); j < un; j++) {
                 ModTopologyWaveRuntime.WorkUnit u = units.get(j);
@@ -2383,7 +2599,7 @@ public final class BlockEntityParallelRuntime {
             }
         }
         if (remaining.isEmpty()) {
-            return;
+            return 0;
         }
         if (remaining.size() >= 8) {
             ModTopologyWaveRuntime.runWave(level, ModDomain.Kind.BLOCK_ENTITY, remaining);
@@ -2392,25 +2608,29 @@ public final class BlockEntityParallelRuntime {
                 remaining.get(i).action().run();
             }
         }
+        return remaining.size();
     }
 
-    private static void runRemainingInlineArray(
+    private static int runRemainingInlineArray(
             TickingBlockEntity[] tickers, long beWaveSeq,
             @Nullable java.util.Set<TickingBlockEntity> fallbackExecutedTickers) {
         if (tickers == null) {
-            return;
+            return 0;
         }
+        int executed = 0;
         for (int i = 0; i < tickers.length; i++) {
             TickingBlockEntity ticker = tickers[i];
             if (ticker != null && !ticker.isRemoved()
                 && shouldRunInlineTicker(ticker, beWaveSeq)
                 && (fallbackExecutedTickers == null || !fallbackExecutedTickers.contains(ticker))) {
                 ticker.tick();
+                executed++;
                 if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                     tb.prts$setLastExecutedSeq(beWaveSeq);
                 }
             }
         }
+        return executed;
     }
 
     private static boolean shouldRunInlineTicker(TickingBlockEntity ticker, long beWaveSeq) {
@@ -2448,47 +2668,78 @@ public final class BlockEntityParallelRuntime {
         return new long[]{own, ChunkPos.asLong(cx + dx, cz + dz)};
     }
 
-    static void executeCachedModWave(ServerLevel level, CachedModWave wave,
-                                     RegionTickDagRuntime.PreLaunchedBeDag preLaunchedDag,
-                                     long beWaveSeq) {
+    static int executeCachedModWave(ServerLevel level, CachedModWave wave,
+                                    RegionTickDagRuntime.PreLaunchedBeDag preLaunchedDag,
+                                    long beWaveSeq) {
+        return executeCachedModWave(level, wave, preLaunchedDag, beWaveSeq, false);
+    }
+
+    static int executeCachedModWave(ServerLevel level, CachedModWave wave,
+                                    RegionTickDagRuntime.PreLaunchedBeDag preLaunchedDag,
+                                    long beWaveSeq, boolean overlapAlreadyRan) {
         boolean laneAlreadyRan = false;
+        int executedCount = 0;
         if (wave.boundedWave != null) {
-            TickingBlockEntity[] overlap = wave.overlapInlineTickers;
-            Runnable hostOverlap = overlap == null ? null : () -> runOverlapInlineTickers(overlap, beWaveSeq);
+            TickingBlockEntity[] overlap = overlapAlreadyRan ? null : wave.overlapInlineTickers;
+            int[] overlapCountRef = new int[1];
+            Runnable hostOverlap = overlap == null ? null
+                : () -> overlapCountRef[0] = runOverlapInlineTickers(overlap, beWaveSeq);
             if (preLaunchedDag != null) {
                 laneAlreadyRan = preLaunchedDag.laneWaveExecuted();
                 preLaunchedDag.finishRemainingOnHost(level, hostOverlap);
-            } else if (wave.laneWave != null) {
+                executedCount += preLaunchedDag.executedBoundedUnits() + overlapCountRef[0];
+            } else {
                 WorkerPool pool = SharedRuntime.shared().pool();
-                ModTopologyWaveRuntime.ActiveWave unified =
-                    pool != null && pool.accepting() && pool.count() > 1
-                        ? ModTopologyWaveRuntime.launchUnifiedWavesAsync(
-                            pool, level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, wave.laneWave, true)
-                        : null;
-                if (unified != null) {
-                    laneAlreadyRan = true;
-                    try {
-                        if (hostOverlap != null) {
-                            hostOverlap.run();
+                int workers = pool != null ? Math.max(1, pool.count()) : 1;
+                String worldId = level != null ? level.dimension().location().toString() : null;
+                boolean[] activeMask = wave.boundedWave.selectActiveIslands(worldId, beWaveSeq, workers);
+                executedCount += wave.boundedWave.executedUnitCount(activeMask);
+                if (wave.laneWave != null) {
+                    ModTopologyWaveRuntime.ActiveWave unified =
+                        pool != null && pool.accepting() && pool.count() > 1
+                            ? ModTopologyWaveRuntime.launchUnifiedWavesAsync(
+                                pool, level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, wave.laneWave,
+                                true, activeMask, beWaveSeq)
+                            : null;
+                    if (unified != null) {
+                        laneAlreadyRan = true;
+                        try {
+                            if (hostOverlap != null) {
+                                hostOverlap.run();
+                            }
+                        } finally {
+                            unified.awaitAndFinishOnHost();
                         }
-                    } finally {
-                        unified.awaitAndFinishOnHost();
+                    } else {
+                        ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY,
+                            wave.boundedWave, hostOverlap, activeMask, beWaveSeq);
                     }
                 } else {
-                    ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, hostOverlap);
+                    ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY,
+                        wave.boundedWave, hostOverlap, activeMask, beWaveSeq);
                 }
-            } else {
-                ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, hostOverlap);
+                executedCount += overlapCountRef[0];
             }
-        } else if (wave.overlapInlineTickers != null) {
-            runOverlapInlineTickers(wave.overlapInlineTickers, beWaveSeq);
+            if (overlapAlreadyRan && wave.overlapInlineTickers != null) {
+                executedCount += wave.overlapInlineTickers.length;
+            }
+        } else if (!overlapAlreadyRan && wave.overlapInlineTickers != null) {
+            executedCount += runOverlapInlineTickers(wave.overlapInlineTickers, beWaveSeq);
         }
         if (wave.laneWave != null && !laneAlreadyRan) {
             TickingBlockEntity[] laneOverlap = wave.laneOverlapInlineTickers;
-            Runnable hostLaneOverlap = laneOverlap == null ? null : () -> runOverlapInlineTickers(laneOverlap, beWaveSeq);
+            int[] laneOverlapCountRef = new int[1];
+            Runnable hostLaneOverlap = laneOverlap == null ? null
+                : () -> laneOverlapCountRef[0] = runOverlapInlineTickers(laneOverlap, beWaveSeq);
             ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.laneWave, hostLaneOverlap);
-        } else if (wave.laneOverlapInlineTickers != null) {
-            runOverlapInlineTickers(wave.laneOverlapInlineTickers, beWaveSeq);
+            executedCount += wave.laneWave.totalUnits() + laneOverlapCountRef[0];
+        } else {
+            if (wave.laneWave != null) {
+                executedCount += wave.laneWave.totalUnits();
+            }
+            if (wave.laneOverlapInlineTickers != null) {
+                executedCount += runOverlapInlineTickers(wave.laneOverlapInlineTickers, beWaveSeq);
+            }
         }
         TickingBlockEntity[] inline = wave.inlineTickers;
         if (inline != null) {
@@ -2496,12 +2747,14 @@ public final class BlockEntityParallelRuntime {
                 TickingBlockEntity ticker = inline[i];
                 if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
                     ticker.tick();
+                    executedCount++;
                     if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                         tb.prts$setLastExecutedSeq(beWaveSeq);
                     }
                 }
             }
         }
+        return executedCount;
     }
 
     static void executeDeltaNewTickers(ServerLevel level, WorldGraphState state, String worldId,
@@ -2580,11 +2833,13 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
-    private static void runOverlapInlineTickers(TickingBlockEntity[] overlap, long beWaveSeq) {
+    private static int runOverlapInlineTickers(TickingBlockEntity[] overlap, long beWaveSeq) {
+        int executed = 0;
         for (int i = 0; i < overlap.length; i++) {
             TickingBlockEntity ticker = overlap[i];
             if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
                 ticker.tick();
+                executed++;
                 if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                     tb.prts$setLastExecutedSeq(beWaveSeq);
                 }
@@ -2593,6 +2848,7 @@ public final class BlockEntityParallelRuntime {
                 ModTopologyWaveRuntime.pumpCooperativeHostOnce();
             }
         }
+        return executed;
     }
 
     private static boolean runComponentOnWorker(ServerLevel level, String worldId, WorldGraphState state,
@@ -2773,6 +3029,7 @@ public final class BlockEntityParallelRuntime {
         if (worldId != null) {
             WORLDS.remove(worldId);
             RegionTopologyWiring.evictWorld(worldId);
+            RegionBudgetScheduler.evictWorld(worldId);
         }
     }
 }

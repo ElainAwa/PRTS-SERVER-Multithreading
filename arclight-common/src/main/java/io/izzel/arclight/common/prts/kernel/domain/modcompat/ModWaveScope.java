@@ -565,6 +565,13 @@ public final class ModWaveScope {
         return deferredComparatorPositions != null && !deferredComparatorPositions.isEmpty();
     }
 
+    /** Whether this island accumulated any host-thread deferred action or comparator update. */
+    public boolean hasPendingHostFlush() {
+        return (committedWorldSyncActions != null && !committedWorldSyncActions.isEmpty())
+            || (deferredPostActions != null && !deferredPostActions.isEmpty())
+            || (deferredComparatorPositions != null && !deferredComparatorPositions.isEmpty());
+    }
+
     /** Runs all deferred post-wave actions in deterministic submission order on the host thread. */
     public void flushOnHost() {
         flushOnHost(null);

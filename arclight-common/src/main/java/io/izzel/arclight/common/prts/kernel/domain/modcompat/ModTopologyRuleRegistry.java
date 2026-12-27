@@ -659,6 +659,7 @@ public final class ModTopologyRuleRegistry {
             ModTopologyWaveRuntime.heaviestIsland(ModDomain.Kind.BLOCK_ENTITY));
         appendHeaviestIslandLine(lines, "Top Entity Island",
             ModTopologyWaveRuntime.heaviestIsland(ModDomain.Kind.ENTITY));
+        lines.addAll(io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler.diagnosticLines());
 
         List<Map.Entry<String, ModDomain.Tier>> downgrades = new ArrayList<>();
         for (Map.Entry<String, ModDomain.Tier> entry : cb.activeOverrides().entrySet()) {
