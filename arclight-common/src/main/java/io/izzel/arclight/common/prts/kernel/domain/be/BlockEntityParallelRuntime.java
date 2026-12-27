@@ -672,7 +672,21 @@ public final class BlockEntityParallelRuntime {
         }
     };
 
+    private static final class NonSevereBeFaultStreak {
+        long windowStartTick = Long.MIN_VALUE;
+        int count;
+    }
+
     private static final Set<Class<?>> DEMOTED_CLASSES = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<Class<?>, NonSevereBeFaultStreak> NON_SEVERE_BE_FAULTS =
+        new ConcurrentHashMap<>();
+    private static volatile java.util.function.Predicate<net.minecraft.world.level.block.Block> moddedBlockItemHandlerProbe;
+
+    /** Installs the NeoForge BlockCapability ItemHandler provider probe without coupling common to NeoForge. */
+    public static void installModdedBlockItemHandlerProbe(
+            @Nullable java.util.function.Predicate<net.minecraft.world.level.block.Block> probe) {
+        moddedBlockItemHandlerProbe = probe;
+    }
     private static final ConcurrentHashMap<String, WorldGraphState> WORLDS = new ConcurrentHashMap<>();
     private static final AtomicInteger NON_WORKER_SCOPES = new AtomicInteger();
     private static final ThreadLocal<Scope> FALLBACK_SCOPE = new ThreadLocal<>();
@@ -808,17 +822,119 @@ public final class BlockEntityParallelRuntime {
         return false;
     }
 
-    private static boolean isModdedTransferTargetAt(ServerLevel level, BlockPos targetPos) {
+    static boolean isModdedTransferTargetAt(ServerLevel level, BlockPos targetPos) {
         LevelChunk chunk = level.getChunkSource().getChunkNow(targetPos.getX() >> 4, targetPos.getZ() >> 4);
         if (chunk == null) {
             return true;
         }
-        BlockState state = chunk.getBlockState(targetPos);
-        if (!state.isAir() && !state.getBlock().getClass().getName().startsWith("net.minecraft.")) {
+        BlockEntity neighborBe = chunk.getBlockEntities().get(targetPos);
+        if (neighborBe != null && !neighborBe.getClass().getName().startsWith("net.minecraft.")) {
             return true;
         }
-        BlockEntity neighborBe = chunk.getBlockEntities().get(targetPos);
-        return neighborBe != null && !neighborBe.getClass().getName().startsWith("net.minecraft.");
+        BlockState state = chunk.getBlockState(targetPos);
+        if (state.isAir()) {
+            return false;
+        }
+        net.minecraft.world.level.block.Block block = state.getBlock();
+        if (block.getClass().getName().startsWith("net.minecraft.")) {
+            return false;
+        }
+        if (block instanceof net.minecraft.world.WorldlyContainerHolder || state.hasBlockEntity()) {
+            return true;
+        }
+        java.util.function.Predicate<net.minecraft.world.level.block.Block> probe = moddedBlockItemHandlerProbe;
+        return probe != null && probe.test(block);
+    }
+
+    /** Admits exact vanilla HopperBlockEntity/CrafterBlockEntity into L1_5_TOPOLOGY compat waves
+     * only when Bukkit hopper events have 0 listeners and no live ItemEntity sits above a hopper. */
+    static boolean canRunVanillaCompatBeInTopologyWave(@Nullable ServerLevel level,
+                                                       @Nullable BlockPos pos,
+                                                       @Nullable BlockEntity be) {
+        if (be == null) {
+            return false;
+        }
+        Class<?> cls = be.getClass();
+        if (cls == CrafterBlockEntity.class) {
+            return true;
+        }
+        if (cls != HopperBlockEntity.class) {
+            return false;
+        }
+        if (io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryMoveItemListeners()
+                || io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryPickupItemListeners()
+                || io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasHopperInventorySearchListeners()) {
+            return false;
+        }
+        if (level == null || pos == null) {
+            return false;
+        }
+        Object storage = ((io.izzel.arclight.common.bridge.core.world.level.entity.PersistentEntitySectionManagerBridge)
+            level.entityManager).getSectionStorage();
+        if (!(storage instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityCollisionIndex.StorageBridge sb)) {
+            return false;
+        }
+        double x = pos.getX();
+        double y = pos.getY();
+        double z = pos.getZ();
+        return !sb.prts$hasItemEntitiesInBox(x, y, z, x + 1.0D, y + 2.0D, z + 1.0D);
+    }
+
+    private static boolean isHostOnlyVanillaCompatBe(@Nullable ServerLevel level,
+                                                     @Nullable BlockPos pos,
+                                                     @Nullable BlockEntity be) {
+        if (be == null || be.isRemoved()) {
+            return true;
+        }
+        return be.getClass().getName().startsWith("net.minecraft.")
+            && !canRunVanillaCompatBeInTopologyWave(level, pos, be);
+    }
+
+    private static final ClassValue<Boolean> EXEMPT_HOST_MAIN_BE_CLASS = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            String name = type.getName();
+            if (name.startsWith("net.minecraft.")) {
+                return Boolean.TRUE;
+            }
+            if (name.contains("Contraption") || name.contains("TrackObserver")
+                    || name.contains("Signal") || name.contains("TrackTargeting")
+                    || name.contains("StationBlockEntity")) {
+                return Boolean.TRUE;
+            }
+            for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                String cn = cur.getName();
+                if (cn.equals("com.simibubi.create.content.trains.station.StationBlockEntity")
+                        || cn.startsWith("com.simibubi.create.content.contraptions.")) {
+                    return Boolean.TRUE;
+                }
+                for (Class<?> iface : cur.getInterfaces()) {
+                    if (isExemptHostMainBeInterface(iface)) {
+                        return Boolean.TRUE;
+                    }
+                }
+            }
+            return Boolean.FALSE;
+        }
+    };
+
+    private static boolean isExemptHostMainBeInterface(Class<?> iface) {
+        String n = iface.getName();
+        if (n.equals("com.simibubi.create.content.contraptions.IControlContraption")
+                || n.equals("com.simibubi.create.content.contraptions.IDisplayAssemblyExceptions")) {
+            return true;
+        }
+        for (Class<?> parent : iface.getInterfaces()) {
+            if (isExemptHostMainBeInterface(parent)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns true for vanilla BEs and Create contraption/train/signal controllers that must never skip ticks. */
+    static boolean isExemptHostMainBe(@Nullable BlockEntity be) {
+        return be == null || EXEMPT_HOST_MAIN_BE_CLASS.get(be.getClass());
     }
 
     /** Whether a block entity participates in the 6-neighbor DEVICE_TRANSFER_NETWORK graph. */
@@ -1389,7 +1505,8 @@ public final class BlockEntityParallelRuntime {
         LongOpenHashSet set = null;
         for (int i = 0, n = entries.size(); i < n; i++) {
             Entry e = entries.get(i);
-            if (isSelfContainedVanillaBe(e.blockEntity())) {
+            BlockEntity be = e.blockEntity();
+            if (isSelfContainedVanillaBe(be)) {
                 continue;
             }
             if (set == null) {
@@ -1397,6 +1514,23 @@ public final class BlockEntityParallelRuntime {
             }
             BlockPos vp = e.pos();
             set.add(ChunkPos.asLong(vp.getX() >> 4, vp.getZ() >> 4));
+            if ((be instanceof HopperBlockEntity || be instanceof CrafterBlockEntity)
+                    && ((vp.getX() & 15) == 0 || (vp.getX() & 15) == 15
+                        || (vp.getZ() & 15) == 0 || (vp.getZ() & 15) == 15)) {
+                if (be instanceof HopperBlockEntity) {
+                    BlockPos above = vp.above();
+                    set.add(ChunkPos.asLong(above.getX() >> 4, above.getZ() >> 4));
+                    Direction facing = be.getBlockState().getOptionalValue(HopperBlock.FACING).orElse(Direction.DOWN);
+                    BlockPos target = vp.relative(facing);
+                    set.add(ChunkPos.asLong(target.getX() >> 4, target.getZ() >> 4));
+                } else {
+                    FrontAndTop ori = be.getBlockState().getOptionalValue(BlockStateProperties.ORIENTATION).orElse(null);
+                    if (ori != null) {
+                        BlockPos target = vp.relative(ori.front());
+                        set.add(ChunkPos.asLong(target.getX() >> 4, target.getZ() >> 4));
+                    }
+                }
+            }
         }
         return set;
     }
@@ -1512,7 +1646,7 @@ public final class BlockEntityParallelRuntime {
                 && cached.adaptiveVersion == adaptiveVer
                 && cached.withinRefreshWindow(gameTime)
                 && topoSnap != null && topoSnap.regionCount() >= 2) {
-            CachedModWave incremental = tryBuildIncrementalModWave(worldId, state, cached, compatTickers,
+            CachedModWave incremental = tryBuildIncrementalModWave(level, worldId, state, cached, compatTickers,
                 drainedDirtyChunks, topoSnap, epoch, compatAddedEpoch, compatStructureEpoch,
                 ruleVer, circuitVer, adaptiveVer, beWaveSeq);
             if (incremental != null) {
@@ -1560,7 +1694,7 @@ public final class BlockEntityParallelRuntime {
                     long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                     resolvedChunkKeys[i] = ck;
                     BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-                    if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                    if (isHostOnlyVanillaCompatBe(level, pos, be)) {
                         kinds[i] = 1;
                         continue;
                     }
@@ -1630,7 +1764,7 @@ public final class BlockEntityParallelRuntime {
                 long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                 BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
                 ResolvedEntry entry;
-                if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                if (isHostOnlyVanillaCompatBe(level, pos, be)) {
                     if (inlineTickers == null) {
                         inlineTickers = new ArrayList<>(8);
                     }
@@ -1750,7 +1884,7 @@ public final class BlockEntityParallelRuntime {
                 }
             });
             if (overlapArr != null) {
-                runOverlapInlineTickers(overlapArr, beWaveSeq);
+                runOverlapInlineTickers(level, overlapArr, beWaveSeq);
                 overlapRanDuringBuild = true;
             }
             if (!boundedSubmitted) {
@@ -1913,9 +2047,9 @@ public final class BlockEntityParallelRuntime {
                     }
                 }
             }
-            String tk = u.topologyKey();
-            if (tk != null && !tk.isEmpty() && !tk.equals(u.circuitGroup())) {
-                AdaptiveFootprintRegistry.copyInto(worldId, tk, out);
+            String aKey = u.adaptiveKey();
+            if (!aKey.isEmpty() && !aKey.equals(u.circuitGroup())) {
+                AdaptiveFootprintRegistry.copyInto(worldId, aKey, out);
             }
         }
     }
@@ -1963,7 +2097,8 @@ public final class BlockEntityParallelRuntime {
     /** Rebuilds only the mutated macro-regions of a cached mod BE wave, reusing resolved WorkUnits
      * and prebuilt SuperIslands/ChunkDagPlans for every untouched macro-region. */
     @Nullable
-    static CachedModWave tryBuildIncrementalModWave(String worldId, WorldGraphState state,
+    static CachedModWave tryBuildIncrementalModWave(@Nullable ServerLevel level,
+                                                    String worldId, WorldGraphState state,
                                                     CachedModWave prev,
                                                     List<TickingBlockEntity> compatTickers,
                                                     @Nullable LongOpenHashSet drainedDirtyChunks,
@@ -2131,7 +2266,7 @@ public final class BlockEntityParallelRuntime {
                     BlockPos pos = ticker.getPos();
                     resolvedChunkKeys[i] = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                     BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-                    if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                    if (isHostOnlyVanillaCompatBe(level, pos, be)) {
                         kinds[i] = 1;
                         continue;
                     }
@@ -2200,7 +2335,7 @@ public final class BlockEntityParallelRuntime {
                 long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                 BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
                 ResolvedEntry nextEntry;
-                if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+                if (isHostOnlyVanillaCompatBe(level, pos, be)) {
                     if (inlineTickers == null) {
                         inlineTickers = new ArrayList<>(8);
                     }
@@ -2550,11 +2685,11 @@ public final class BlockEntityParallelRuntime {
             }
         }
         int executed = 0;
-        executed += runRemainingPreparedUnits(level, built.boundedWave, beWaveSeq, fallbackExecutedTickers, true);
-        executed += runRemainingInlineArray(built.overlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
-        executed += runRemainingPreparedUnits(level, built.laneWave, beWaveSeq, fallbackExecutedTickers, false);
-        executed += runRemainingInlineArray(built.laneOverlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
-        executed += runRemainingInlineArray(built.inlineTickers, beWaveSeq, fallbackExecutedTickers);
+        executed += runRemainingPreparedUnits(level, built.boundedWave, beWaveSeq, fallbackExecutedTickers, false);
+        executed += runRemainingInlineArray(level, built.overlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
+        executed += runRemainingPreparedUnits(level, built.laneWave, beWaveSeq, fallbackExecutedTickers, true);
+        executed += runRemainingInlineArray(level, built.laneOverlapInlineTickers, beWaveSeq, fallbackExecutedTickers);
+        executed += runRemainingInlineArray(level, built.inlineTickers, beWaveSeq, fallbackExecutedTickers);
         return executed;
     }
 
@@ -2563,17 +2698,16 @@ public final class BlockEntityParallelRuntime {
             ModTopologyWaveRuntime.PreparedWave wave,
             long beWaveSeq,
             @Nullable java.util.Set<TickingBlockEntity> fallbackExecutedTickers,
-            boolean applyBudgetMask) {
+            boolean isLaneWave) {
         if (wave == null) {
             return 0;
         }
-        boolean[] activeMask = null;
-        if (applyBudgetMask) {
-            WorkerPool pool = SharedRuntime.shared().pool();
-            int workers = pool != null ? Math.max(1, pool.count()) : 1;
-            String worldId = level != null ? level.dimension().location().toString() : null;
-            activeMask = wave.selectActiveIslands(worldId, beWaveSeq, workers);
-        }
+        WorkerPool pool = SharedRuntime.shared().pool();
+        int workers = pool != null ? Math.max(1, pool.count()) : 1;
+        String worldId = level != null ? level.dimension().location().toString() : null;
+        boolean[] activeMask = isLaneWave
+            ? wave.selectActiveLaneIslands(worldId, beWaveSeq, RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY)
+            : wave.selectActiveIslands(worldId, beWaveSeq, workers);
         ModTopologyWaveRuntime.SuperIsland[] islands = wave.islands();
         List<ModTopologyWaveRuntime.WorkUnit> remaining = new ArrayList<>(wave.totalUnits());
         for (int i = 0; i < islands.length; i++) {
@@ -2612,25 +2746,63 @@ public final class BlockEntityParallelRuntime {
     }
 
     private static int runRemainingInlineArray(
+            @Nullable ServerLevel level,
             TickingBlockEntity[] tickers, long beWaveSeq,
             @Nullable java.util.Set<TickingBlockEntity> fallbackExecutedTickers) {
         if (tickers == null) {
             return 0;
         }
+        String worldId = level != null ? level.dimension().location().toString() : null;
+        boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
         int executed = 0;
         for (int i = 0; i < tickers.length; i++) {
             TickingBlockEntity ticker = tickers[i];
             if (ticker != null && !ticker.isRemoved()
                 && shouldRunInlineTicker(ticker, beWaveSeq)
                 && (fallbackExecutedTickers == null || !fallbackExecutedTickers.contains(ticker))) {
-                ticker.tick();
-                executed++;
-                if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
-                    tb.prts$setLastExecutedSeq(beWaveSeq);
+                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq)) {
+                    executed++;
                 }
             }
         }
         return executed;
+    }
+
+    private static boolean runHostInlineTickerWithBudget(@Nullable String worldId, boolean hostBudget,
+                                                         TickingBlockEntity ticker, long beWaveSeq) {
+        if (!hostBudget || worldId == null) {
+            ticker.tick();
+            if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
+                tb.prts$setLastExecutedSeq(beWaveSeq);
+            }
+            return true;
+        }
+        BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+        if (isExemptHostMainBe(be)) {
+            ticker.tick();
+            if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
+                tb.prts$setLastExecutedSeq(beWaveSeq);
+            }
+            return true;
+        }
+        BlockPos pos = ticker.getPos();
+        long sectorKey = RegionBudgetScheduler.sectorKeyOfChunk(
+            ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+        String label = be.getClass().getSimpleName();
+        if (!RegionBudgetScheduler.tryAdmitHostMainUnit(worldId, beWaveSeq, sectorKey, label)) {
+            return false;
+        }
+        long t0 = System.nanoTime();
+        try {
+            ticker.tick();
+            if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
+                tb.prts$setLastExecutedSeq(beWaveSeq);
+            }
+        } finally {
+            RegionBudgetScheduler.recordHostMainUnitElapsed(
+                worldId, beWaveSeq, sectorKey, label, System.nanoTime() - t0);
+        }
+        return true;
     }
 
     private static boolean shouldRunInlineTicker(TickingBlockEntity ticker, long beWaveSeq) {
@@ -2679,30 +2851,34 @@ public final class BlockEntityParallelRuntime {
                                     long beWaveSeq, boolean overlapAlreadyRan) {
         boolean laneAlreadyRan = false;
         int executedCount = 0;
+        String worldId = level != null ? level.dimension().location().toString() : null;
         if (wave.boundedWave != null) {
             TickingBlockEntity[] overlap = overlapAlreadyRan ? null : wave.overlapInlineTickers;
             int[] overlapCountRef = new int[1];
             Runnable hostOverlap = overlap == null ? null
-                : () -> overlapCountRef[0] = runOverlapInlineTickers(overlap, beWaveSeq);
+                : () -> overlapCountRef[0] = runOverlapInlineTickers(level, overlap, beWaveSeq);
             if (preLaunchedDag != null) {
                 laneAlreadyRan = preLaunchedDag.laneWaveExecuted();
                 preLaunchedDag.finishRemainingOnHost(level, hostOverlap);
-                executedCount += preLaunchedDag.executedBoundedUnits() + overlapCountRef[0];
+                executedCount += preLaunchedDag.executedBoundedUnits()
+                    + preLaunchedDag.executedLaneUnits() + overlapCountRef[0];
             } else {
                 WorkerPool pool = SharedRuntime.shared().pool();
                 int workers = pool != null ? Math.max(1, pool.count()) : 1;
-                String worldId = level != null ? level.dimension().location().toString() : null;
                 boolean[] activeMask = wave.boundedWave.selectActiveIslands(worldId, beWaveSeq, workers);
                 executedCount += wave.boundedWave.executedUnitCount(activeMask);
                 if (wave.laneWave != null) {
+                    boolean[] laneMask = wave.laneWave.selectActiveLaneIslands(
+                        worldId, beWaveSeq, RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY);
                     ModTopologyWaveRuntime.ActiveWave unified =
                         pool != null && pool.accepting() && pool.count() > 1
                             ? ModTopologyWaveRuntime.launchUnifiedWavesAsync(
                                 pool, level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, wave.laneWave,
-                                true, activeMask, beWaveSeq)
+                                true, activeMask, laneMask, beWaveSeq)
                             : null;
                     if (unified != null) {
                         laneAlreadyRan = true;
+                        executedCount += wave.laneWave.executedUnitCount(laneMask);
                         try {
                             if (hostOverlap != null) {
                                 hostOverlap.run();
@@ -2724,32 +2900,31 @@ public final class BlockEntityParallelRuntime {
                 executedCount += wave.overlapInlineTickers.length;
             }
         } else if (!overlapAlreadyRan && wave.overlapInlineTickers != null) {
-            executedCount += runOverlapInlineTickers(wave.overlapInlineTickers, beWaveSeq);
+            executedCount += runOverlapInlineTickers(level, wave.overlapInlineTickers, beWaveSeq);
         }
         if (wave.laneWave != null && !laneAlreadyRan) {
             TickingBlockEntity[] laneOverlap = wave.laneOverlapInlineTickers;
             int[] laneOverlapCountRef = new int[1];
             Runnable hostLaneOverlap = laneOverlap == null ? null
-                : () -> laneOverlapCountRef[0] = runOverlapInlineTickers(laneOverlap, beWaveSeq);
-            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.laneWave, hostLaneOverlap);
-            executedCount += wave.laneWave.totalUnits() + laneOverlapCountRef[0];
+                : () -> laneOverlapCountRef[0] = runOverlapInlineTickers(level, laneOverlap, beWaveSeq);
+            boolean[] laneMask = wave.laneWave.selectActiveLaneIslands(
+                worldId, beWaveSeq, RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY);
+            ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY,
+                wave.laneWave, hostLaneOverlap, laneMask, beWaveSeq);
+            executedCount += wave.laneWave.executedUnitCount(laneMask) + laneOverlapCountRef[0];
         } else {
-            if (wave.laneWave != null) {
-                executedCount += wave.laneWave.totalUnits();
-            }
             if (wave.laneOverlapInlineTickers != null) {
-                executedCount += runOverlapInlineTickers(wave.laneOverlapInlineTickers, beWaveSeq);
+                executedCount += runOverlapInlineTickers(level, wave.laneOverlapInlineTickers, beWaveSeq);
             }
         }
         TickingBlockEntity[] inline = wave.inlineTickers;
         if (inline != null) {
+            boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
             for (int i = 0; i < inline.length; i++) {
                 TickingBlockEntity ticker = inline[i];
                 if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
-                    ticker.tick();
-                    executedCount++;
-                    if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
-                        tb.prts$setLastExecutedSeq(beWaveSeq);
+                    if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq)) {
+                        executedCount++;
                     }
                 }
             }
@@ -2773,14 +2948,14 @@ public final class BlockEntityParallelRuntime {
                 continue;
             }
             BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-            if (be == null || be.isRemoved() || be.getClass().getName().startsWith("net.minecraft.")) {
+            BlockPos pos = ticker.getPos();
+            if (isHostOnlyVanillaCompatBe(level, pos, be)) {
                 if (serialDelta == null) {
                     serialDelta = new ArrayList<>(4);
                 }
                 serialDelta.add(ticker);
                 continue;
             }
-            BlockPos pos = ticker.getPos();
             long posLong = pos.asLong();
             long spatialComp = Long.MIN_VALUE;
             if (state.containsDeviceNode(posLong)) {
@@ -2833,15 +3008,16 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
-    private static int runOverlapInlineTickers(TickingBlockEntity[] overlap, long beWaveSeq) {
+    private static int runOverlapInlineTickers(@Nullable ServerLevel level,
+                                               TickingBlockEntity[] overlap, long beWaveSeq) {
+        String worldId = level != null ? level.dimension().location().toString() : null;
+        boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
         int executed = 0;
         for (int i = 0; i < overlap.length; i++) {
             TickingBlockEntity ticker = overlap[i];
             if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
-                ticker.tick();
-                executed++;
-                if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
-                    tb.prts$setLastExecutedSeq(beWaveSeq);
+                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq)) {
+                    executed++;
                 }
             }
             if ((i & 7) == 7) {
@@ -2885,8 +3061,12 @@ public final class BlockEntityParallelRuntime {
                         continue;
                     }
                     hadRetry = true;
-                    DEMOTED_CLASSES.add(entry.blockEntity().getClass());
-                    CIRCUIT_BREAKER_DEMOTIONS.incrementAndGet();
+                    Class<?> beCls = entry.blockEntity().getClass();
+                    if (ModCircuitBreaker.isSevereConcurrentFault(fault)
+                            || recordNonSevereBeFaultAndShouldDemote(beCls, level.getGameTime())) {
+                        DEMOTED_CLASSES.add(beCls);
+                        CIRCUIT_BREAKER_DEMOTIONS.incrementAndGet();
+                    }
                     synchronized (retries) {
                         retries.add(entry.ticker());
                     }
@@ -2904,6 +3084,25 @@ public final class BlockEntityParallelRuntime {
             unbind(priorScope);
         }
         return hadRetry;
+    }
+
+    private static boolean recordNonSevereBeFaultAndShouldDemote(Class<?> beCls, long tick) {
+        NonSevereBeFaultStreak streak = NON_SEVERE_BE_FAULTS.computeIfAbsent(beCls,
+            ignored -> new NonSevereBeFaultStreak());
+        synchronized (streak) {
+            if (streak.windowStartTick == Long.MIN_VALUE || tick - streak.windowStartTick > 100L) {
+                streak.windowStartTick = tick;
+                streak.count = 1;
+            } else {
+                streak.count++;
+            }
+            if (streak.count >= 3) {
+                streak.windowStartTick = Long.MIN_VALUE;
+                streak.count = 0;
+                return true;
+            }
+            return false;
+        }
     }
 
     private static boolean hasNearbyAlivePlayerFast(BlockPos pos, int range,

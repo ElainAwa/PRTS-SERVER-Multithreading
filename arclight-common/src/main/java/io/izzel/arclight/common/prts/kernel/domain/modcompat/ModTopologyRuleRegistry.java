@@ -30,10 +30,18 @@ import java.util.concurrent.atomic.AtomicLong;
  * spatial auto-partitioning for stateless-static local mod machines). */
 public final class ModTopologyRuleRegistry {
 
-    /** Declarative rule mapping a base class or package prefix to a topology key and footprint halo. */
+    /** Declarative rule mapping a base class or package prefix to a topology key, optional local
+     * fallback topology, and footprint halo. */
     public record Rule(String ruleId, String baseClassName, String packagePrefix,
                        String[] accessorChain, String keyPrefix, int footprintRadius,
-                       boolean crossDimension, String fixedKey, ModDomain.Tier tier) {
+                       boolean crossDimension, String fixedKey, ModDomain.Tier tier,
+                       String[] fallbackAccessorChain, String fallbackKeyPrefix) {
+        public Rule(String ruleId, String baseClassName, String packagePrefix,
+                    String[] accessorChain, String keyPrefix, int footprintRadius,
+                    boolean crossDimension, String fixedKey, ModDomain.Tier tier) {
+            this(ruleId, baseClassName, packagePrefix, accessorChain, keyPrefix,
+                footprintRadius, crossDimension, fixedKey, tier, new String[0], "");
+        }
     }
 
     /** Resolved scheduling assignment for one live mod object (BlockEntity, Entity, or hub unit). */
@@ -65,15 +73,18 @@ public final class ModTopologyRuleRegistry {
         final boolean spatialAuto;
         final boolean unsafeHost;
         final CompiledAccessor[] chain;
+        final CompiledAccessor[] fallbackChain;
 
         CompiledBinding(Rule rule, String modId, String classCircuitKey,
-                        boolean spatialAuto, boolean unsafeHost, CompiledAccessor[] chain) {
+                        boolean spatialAuto, boolean unsafeHost, CompiledAccessor[] chain,
+                        CompiledAccessor[] fallbackChain) {
             this.rule = rule;
             this.modId = modId;
             this.classCircuitKey = classCircuitKey;
             this.spatialAuto = spatialAuto;
             this.unsafeHost = unsafeHost;
             this.chain = chain;
+            this.fallbackChain = fallbackChain;
         }
     }
 
@@ -460,7 +471,8 @@ public final class ModTopologyRuleRegistry {
             minecoloniesCitizenShardingEnabled()
                 ? new String[0] : new String[]{"getCitizenColonyHandler()", "getColonyId()"},
             minecoloniesCitizenShardingEnabled() ? "minecolonies:citizen-cell" : "minecolonies:colony",
-            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY,
+            new String[]{"getCitizenColonyHandler()", "getColonyId()"}, "minecolonies:colony"));
         // AE2 networked block entities share an IGrid across chunks and quantum-linked dimensions.
         RULES.add(new Rule(
             "ae2-grid-be", "appeng.blockentity.grid.AENetworkedBlockEntity", "",
@@ -490,7 +502,17 @@ public final class ModTopologyRuleRegistry {
             "functionalstorage-drawer", "com.buuz135.functionalstorage.block.tile.ControllableDrawerTile", "",
             new String[]{"getControllerPos()"},
             "functionalstorage:ctrl", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Keep vanilla block entities routed through compatTickers pinned to the host thread.
+        // Vanilla hoppers/crafters admitted through BlockEntityParallelRuntime's compat safety gate
+        // run alongside adjacent modded containers in L1_5_TOPOLOGY instead of dropping to host.
+        RULES.add(new Rule(
+            "vanilla-hopper-compat", "net.minecraft.world.level.block.entity.HopperBlockEntity",
+            "net.minecraft.world.level.block.entity.", new String[0], "minecraft:hopper_compat",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-crafter-compat", "net.minecraft.world.level.block.entity.CrafterBlockEntity",
+            "net.minecraft.world.level.block.entity.", new String[0], "minecraft:crafter_compat",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Keep other vanilla block entities routed through compatTickers pinned to the host thread.
         RULES.add(new Rule(
             "vanilla-be-host", "", "net.minecraft.world.level.block.entity.",
             new String[0], "minecraft:be", 0, false, "", ModDomain.Tier.L0_MAIN));
@@ -593,12 +615,29 @@ public final class ModTopologyRuleRegistry {
                 return new Resolution(ModDomain.Tier.L1_LANE, modId, laneGroup, classKey,
                     mutex, mutex, Math.max(0, r.footprintRadius()), true);
             }
-            String extracted = binding.chain.length == 0 ? null : extractKey(instance, binding.chain);
+            int haloBoost = Math.max(
+                ModCircuitBreaker.haloBoost(classKey, domain),
+                Math.max(ModCircuitBreaker.haloBoost(r.ruleId(), domain),
+                    ModCircuitBreaker.haloBoost(laneGroup, domain)));
+            int effectiveRadius = Math.min(2, Math.max(0, r.footprintRadius()) + haloBoost);
+            boolean useFallback = binding.fallbackChain.length > 0
+                && (ModCircuitBreaker.useFallbackTopology(classKey, domain)
+                    || ModCircuitBreaker.useFallbackTopology(r.ruleId(), domain)
+                    || ModCircuitBreaker.useFallbackTopology(laneGroup, domain));
+            String extracted;
+            String keyPrefix;
+            if (useFallback) {
+                extracted = extractKey(instance, binding.fallbackChain);
+                keyPrefix = !r.fallbackKeyPrefix().isEmpty() ? r.fallbackKeyPrefix() : r.keyPrefix();
+            } else {
+                extracted = binding.chain.length == 0 ? null : extractKey(instance, binding.chain);
+                keyPrefix = r.keyPrefix();
+            }
             String topoKey;
             if (extracted != null && !extracted.isEmpty()) {
                 topoKey = r.crossDimension()
-                    ? r.keyPrefix() + ":" + extracted
-                    : r.keyPrefix() + ":" + worldId + ":" + extracted;
+                    ? keyPrefix + ":" + extracted
+                    : keyPrefix + ":" + worldId + ":" + extracted;
             } else if (pos != null) {
                 topoKey = "";
             } else {
@@ -606,17 +645,21 @@ public final class ModTopologyRuleRegistry {
             }
             String mutex = r.crossDimension() ? "topo:" + topoKey : "";
             return new Resolution(effective, modId, laneGroup, classKey, topoKey, mutex,
-                Math.max(0, r.footprintRadius()), r.crossDimension());
+                effectiveRadius, r.crossDimension());
         }
 
         if (binding.spatialAuto && (spatialComponentId != Long.MIN_VALUE || pos != null)) {
             ModDomain.Tier effective = ModCircuitBreaker.effectiveTier(classKey, domain, ModDomain.Tier.L1_5_TOPOLOGY);
             effective = ModCircuitBreaker.effectiveTier(laneGroup, domain, effective);
             if (effective == ModDomain.Tier.L1_5_TOPOLOGY || effective == ModDomain.Tier.L2_REGION) {
+                int haloBoost = Math.max(
+                    ModCircuitBreaker.haloBoost(classKey, domain),
+                    ModCircuitBreaker.haloBoost(laneGroup, domain));
                 String topoKey = spatialComponentId != Long.MIN_VALUE
                     ? "spatial:" + worldId + ":" + laneGroup + ":" + spatialComponentId
                     : "";
-                return new Resolution(effective, modId, laneGroup, classKey, topoKey, "", 0, false);
+                return new Resolution(effective, modId, laneGroup, classKey, topoKey, "",
+                    Math.min(2, haloBoost), false);
             }
             if (effective == ModDomain.Tier.L0_MAIN) {
                 return new Resolution(ModDomain.Tier.L0_MAIN, modId, laneGroup, classKey, "", "", 0, false);
@@ -831,12 +874,14 @@ public final class ModTopologyRuleRegistry {
         String name = type.getName();
         String classCircuitKey = "cls:" + name;
         if (isPinnedL0Package(name)) {
-            return new CompiledBinding(null, modId, classCircuitKey, false, true, new CompiledAccessor[0]);
+            return new CompiledBinding(null, modId, classCircuitKey, false, true,
+                new CompiledAccessor[0], new CompiledAccessor[0]);
         }
         if (hasTypeInHierarchy(type, "com.simibubi.create.content.kinetics.fan.EncasedFanBlockEntity")
                 && isClassPresent(type.getClassLoader(),
                     "org.stellarvan.stellarcreateoptimization.kinetics.fan.FanAirCurrentTracker")) {
-            return new CompiledBinding(null, modId, classCircuitKey, false, true, new CompiledAccessor[0]);
+            return new CompiledBinding(null, modId, classCircuitKey, false, true,
+                new CompiledAccessor[0], new CompiledAccessor[0]);
         }
         for (Rule r : RULES) {
             if (matchesRule(type, name, r)) {
@@ -844,17 +889,20 @@ public final class ModTopologyRuleRegistry {
                     RuntimeClassSafetyAnalyzer.Profile subSafety =
                         RuntimeClassSafetyAnalyzer.analyzeUntil(type, r.baseClassName());
                     if (subSafety.tier() == RuntimeClassSafetyAnalyzer.SafetyTier.UNSAFE_HOST) {
-                        return new CompiledBinding(null, modId, classCircuitKey, false, true, new CompiledAccessor[0]);
+                        return new CompiledBinding(null, modId, classCircuitKey, false, true,
+                            new CompiledAccessor[0], new CompiledAccessor[0]);
                     }
                     if (!subSafety.isStatelessLocal()) {
                         Rule laneRule = new Rule(
                             r.ruleId() + ":addon-lane:" + modId, "", "",
                             new String[0], modId, r.footprintRadius(), true, modId, ModDomain.Tier.L1_LANE);
-                        return new CompiledBinding(laneRule, modId, classCircuitKey, false, false, new CompiledAccessor[0]);
+                        return new CompiledBinding(laneRule, modId, classCircuitKey, false, false,
+                            new CompiledAccessor[0], new CompiledAccessor[0]);
                     }
                 }
                 CompiledAccessor[] chain = compileChain(type, r.accessorChain());
-                return new CompiledBinding(r, modId, classCircuitKey, false, false, chain);
+                CompiledAccessor[] fallbackChain = compileChain(type, r.fallbackAccessorChain());
+                return new CompiledBinding(r, modId, classCircuitKey, false, false, chain, fallbackChain);
             }
         }
         boolean spatial = false;
@@ -875,7 +923,8 @@ public final class ModTopologyRuleRegistry {
                 spatial = true;
             }
         }
-        return new CompiledBinding(null, modId, classCircuitKey, spatial, unsafeHost, new CompiledAccessor[0]);
+        return new CompiledBinding(null, modId, classCircuitKey, spatial, unsafeHost,
+            new CompiledAccessor[0], new CompiledAccessor[0]);
     }
 
     private static boolean requiresCrossModSubclassAudit(String className, Rule rule) {

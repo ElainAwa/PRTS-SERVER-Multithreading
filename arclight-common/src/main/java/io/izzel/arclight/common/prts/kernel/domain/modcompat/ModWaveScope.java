@@ -722,4 +722,8 @@ public final class ModWaveScope {
     public ModDomain.Tier tier() {
         return tier;
     }
+
+    public long gameTime() {
+        return gameTime;
+    }
 }

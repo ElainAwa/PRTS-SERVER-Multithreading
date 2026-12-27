@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
 import net.neoforged.neoforge.items.VanillaInventoryCodeHooks;
@@ -101,8 +102,11 @@ public abstract class PrtsVanillaInventoryHooksParallelGuardMixin {
             }
         }
 
-        if (OwnerUnitPermit.hasHostPumpedWorkerLease() && prts$isModdedTransferTarget(handler, destination)) {
-            if (!OwnerReadDemand.isMultiWorldBarrierActive() && OwnerHostEventDispatch.active()) {
+        boolean hostPumped = OwnerUnitPermit.hasHostPumpedWorkerLease();
+        boolean inModWave = ModWaveScope.active();
+        if ((hostPumped || inModWave) && prts$isModdedTransferTarget(handler, destination)) {
+            if (hostPumped && !inModWave
+                    && !OwnerReadDemand.isMultiWorldBarrierActive() && OwnerHostEventDispatch.active()) {
                 return OwnerHostEventDispatch.callOnHost(() -> original.call(optional, mapper));
             }
             Object key = destination != null ? destination : handler;

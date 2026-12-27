@@ -26,21 +26,31 @@ public final class RegionBudgetScheduler {
 
     public static final int DOMAIN_BLOCK_ENTITY = 0;
     public static final int DOMAIN_ENTITY = 1;
-    private static final int DOMAIN_COUNT = 2;
+    public static final int DOMAIN_HOST_MAIN = 2;
+    private static final int DOMAIN_COUNT = 3;
 
     public static final String SLICING_ENABLED_PROPERTY = "arclight.prts.regionBudgetSlicing";
     public static final String SLICE_BUDGET_MS_PROPERTY = "arclight.prts.regionSliceBudgetMs";
     public static final String OFFENDER_MS_PROPERTY = "arclight.prts.regionOffenderMs";
     public static final String GLOBAL_TICK_TRIGGER_MS_PROPERTY = "arclight.prts.regionGlobalTickTriggerMs";
 
+    static final long TARGET_TICK_NANOS = 42_000_000L;
+    static final double MIN_PRESSURE_SCALE = 0.35d;
+    static final double IDLE_WORKER_DOMAIN_MIN_SCALE = 0.75d;
     static final long WALL_PRESSURE_TRIGGER_NANOS = 28_000_000L;
     static final long ENTITY_WALL_PRESSURE_TRIGGER_NANOS = 22_000_000L;
+    static final long HOST_WALL_PRESSURE_TRIGGER_NANOS = 15_000_000L;
     static final long BE_EXIT_WALL_NANOS = 20_000_000L;
     static final long ENTITY_EXIT_WALL_NANOS = 15_000_000L;
+    static final long HOST_EXIT_WALL_NANOS = 8_000_000L;
     static final long BE_HEALTHY_SECTOR_CPU_FLOOR_NANOS = 6_000_000L;
     static final long ENTITY_HEALTHY_SECTOR_CPU_FLOOR_NANOS = 5_000_000L;
+    static final long HOST_HEALTHY_SECTOR_CPU_FLOOR_NANOS = 1_500_000L;
+    static final long HOST_MAIN_TARGET_NANOS = 10_000_000L;
     static final long HEALTHY_SECTOR_MAX_ISLAND_NANOS = 10_000_000L;
-    static final long MIN_HEAVY_SECTOR_BUDGET_NANOS = 4_000_000L;
+    static final long MIN_HEAVY_SECTOR_BUDGET_NANOS = 2_000_000L;
+    static final int MAX_SECTOR_CONSECUTIVE_SKIPS = 3;
+    static final int VANILLA_ENTITY_OVERLOAD_MIN_MOBS = 48;
     static final long LATCH_MIN_HOLD_TICKS = 40L;
     static final long COLD_ISLAND_EST_NANOS = 250_000L;
     static final int STALE_EVICT_SIZE_THRESHOLD = 512;
@@ -65,8 +75,12 @@ public final class RegionBudgetScheduler {
         if (!KernelSettings.entityOrChunkParallelFast()) {
             return false;
         }
+        return !isExplicitlyDisabled();
+    }
+
+    private static boolean isExplicitlyDisabled() {
         String raw = System.getProperty(SLICING_ENABLED_PROPERTY);
-        return raw == null || !raw.equalsIgnoreCase("false");
+        return raw != null && raw.equalsIgnoreCase("false");
     }
 
     static long sliceBudgetNanos() {
@@ -90,24 +104,54 @@ public final class RegionBudgetScheduler {
     }
 
     private static long domainTargetWallNanos(int domainId) {
+        if (domainId == DOMAIN_HOST_MAIN) {
+            return HOST_MAIN_TARGET_NANOS;
+        }
         long base = sliceBudgetNanos();
         return domainId == DOMAIN_ENTITY ? Math.max(6_000_000L, (base * 3L) >>> 2) : base;
     }
 
     private static long domainWallTriggerNanos(int domainId) {
+        if (domainId == DOMAIN_HOST_MAIN) {
+            return HOST_WALL_PRESSURE_TRIGGER_NANOS;
+        }
         return domainId == DOMAIN_ENTITY ? ENTITY_WALL_PRESSURE_TRIGGER_NANOS : WALL_PRESSURE_TRIGGER_NANOS;
     }
 
     private static long domainExitWallNanos(int domainId) {
+        if (domainId == DOMAIN_HOST_MAIN) {
+            return HOST_EXIT_WALL_NANOS;
+        }
         return domainId == DOMAIN_ENTITY ? ENTITY_EXIT_WALL_NANOS : BE_EXIT_WALL_NANOS;
     }
 
     private static long healthySectorCpuFloorNanos(int domainId) {
+        if (domainId == DOMAIN_HOST_MAIN) {
+            return HOST_HEALTHY_SECTOR_CPU_FLOOR_NANOS;
+        }
         return domainId == DOMAIN_ENTITY ? ENTITY_HEALTHY_SECTOR_CPU_FLOOR_NANOS : BE_HEALTHY_SECTOR_CPU_FLOOR_NANOS;
     }
 
     private static int normalizeDomain(int domainId) {
-        return domainId == DOMAIN_ENTITY ? DOMAIN_ENTITY : DOMAIN_BLOCK_ENTITY;
+        if (domainId == DOMAIN_ENTITY) {
+            return DOMAIN_ENTITY;
+        }
+        if (domainId == DOMAIN_HOST_MAIN) {
+            return DOMAIN_HOST_MAIN;
+        }
+        return DOMAIN_BLOCK_ENTITY;
+    }
+
+    private static double computePressureScale(long globalWall, int dom,
+                                               DomainBudgetState ds, int effectiveWorkers) {
+        double scale = globalWall > TARGET_TICK_NANOS
+            ? Math.max(MIN_PRESSURE_SCALE, Math.min(1.0d, (double) TARGET_TICK_NANOS / (double) globalWall))
+            : 1.0d;
+        if (effectiveWorkers > 1 && dom != DOMAIN_HOST_MAIN
+                && ds.waveWallEwmaNanos > 0L && ds.waveWallEwmaNanos <= domainExitWallNanos(dom)) {
+            scale = Math.max(scale, IDLE_WORKER_DOMAIN_MIN_SCALE);
+        }
+        return scale;
     }
 
     private static int parseClampedInt(String prop, int defVal, int min, int max) {
@@ -139,6 +183,182 @@ public final class RegionBudgetScheduler {
     /** Returns the current rolling EWMA of active server tick wall-clock time in nanoseconds. */
     public static long globalTickWallEwmaNanos() {
         return GLOBAL_TICK_WALL_EWMA_NANOS.get();
+    }
+
+    /** Returns true when slicing is currently latched for {@code (worldId, domainId)}. */
+    public static boolean isSlicingLatched(String worldId, int domainId) {
+        if (!enabled() || worldId == null) {
+            return false;
+        }
+        if (GLOBAL_TICK_WALL_EWMA_NANOS.get() > globalTickTriggerNanos()) {
+            return true;
+        }
+        WorldBudgetState world = WORLDS.get(worldId);
+        return world != null && world.domains[normalizeDomain(domainId)].slicingLatched;
+    }
+
+    /** Fast host-thread check for whether global tick pressure warrants DOMAIN_HOST_MAIN budgeting. */
+    public static boolean isGlobalPressureLatched(String worldId) {
+        if (!enabled() || worldId == null) {
+            return false;
+        }
+        if (GLOBAL_TICK_WALL_EWMA_NANOS.get() > globalTickTriggerNanos()) {
+            return true;
+        }
+        WorldBudgetState world = WORLDS.get(worldId);
+        return world != null && world.domains[DOMAIN_HOST_MAIN].slicingLatched;
+    }
+
+    /** Deterministic safe-point admission for non-exempt vanilla mobs in overloaded sectors. */
+    public static boolean shouldAdmitVanillaEntityInOverloadedSector(
+            String worldId, long tickSeq, long sectorKey, int sectorMobCount, int indexInSector) {
+        return shouldAdmitVanillaEntityInOverloadedSectorInternal(
+            worldId, tickSeq, sectorKey, sectorMobCount, indexInSector, false);
+    }
+
+    static boolean shouldAdmitVanillaEntityInOverloadedSectorInternal(
+            String worldId, long tickSeq, long sectorKey, int sectorMobCount,
+            int indexInSector, boolean bypassConfigGate) {
+        if ((!bypassConfigGate && !enabled()) || sectorMobCount < VANILLA_ENTITY_OVERLOAD_MIN_MOBS) {
+            return true;
+        }
+        if (GLOBAL_TICK_WALL_EWMA_NANOS.get() <= 50_000_000L) {
+            return true;
+        }
+        if (!bypassConfigGate && !isSlicingLatched(worldId, DOMAIN_ENTITY)) {
+            return true;
+        }
+        int stride = Math.min(4, Math.max(2, sectorMobCount / 24));
+        int phase = Math.floorMod((int) tickSeq + indexInSector + Long.hashCode(sectorKey), stride);
+        if (phase == 0) {
+            return true;
+        }
+        TOTAL_SKIPPED_ISLANDS.incrementAndGet();
+        return false;
+    }
+
+    /** Evaluates safe-point sector admission for one non-exempt L0_MAIN host BE or entity. */
+    public static boolean tryAdmitHostMainUnit(String worldId, long tickSeq,
+                                               long sectorKey, String label) {
+        return tryAdmitHostMainUnitInternal(worldId, tickSeq, sectorKey, label, false);
+    }
+
+    static boolean tryAdmitHostMainUnitInternal(String worldId, long tickSeq,
+                                                long sectorKey, String label,
+                                                boolean bypassConfigGate) {
+        if ((!bypassConfigGate && !enabled()) || worldId == null) {
+            return true;
+        }
+        long globalWall = GLOBAL_TICK_WALL_EWMA_NANOS.get();
+        long globalTrigger = globalTickTriggerNanos();
+        long globalExit = globalTickExitNanos(globalTrigger);
+        WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
+        DomainBudgetState ds = world.domains[DOMAIN_HOST_MAIN];
+        if (ds.lastDecisionTick != tickSeq) {
+            ds.lastDecisionTick = tickSeq;
+            ds.lastTickDueIslands = 0;
+            ds.lastTickAdmittedIslands = 0;
+            ds.lastTickOverloadedSectors = 0;
+            ds.lastTickSlicingActive = false;
+            ds.pruneStaleIfNeeded(tickSeq);
+        }
+        boolean trigger = globalWall > globalTrigger || ds.waveWallEwmaNanos > HOST_WALL_PRESSURE_TRIGGER_NANOS;
+        if (trigger) {
+            ds.slicingLatched = true;
+            long holdUntil = tickSeq + LATCH_MIN_HOLD_TICKS;
+            if (holdUntil > ds.latchHoldUntilTick) {
+                ds.latchHoldUntilTick = holdUntil;
+            }
+        } else if (ds.slicingLatched && tickSeq >= ds.latchHoldUntilTick
+                && globalWall <= globalExit && ds.waveWallEwmaNanos <= HOST_EXIT_WALL_NANOS) {
+            ds.slicingLatched = false;
+        }
+        ds.lastTickDueIslands++;
+        if (!ds.slicingLatched) {
+            ds.lastTickAdmittedIslands++;
+            return true;
+        }
+        double scale = computePressureScale(globalWall, DOMAIN_HOST_MAIN, ds, 1);
+        ds.lastPressureScale = scale;
+        long hostCap = Math.max(3_000_000L, (long) (HOST_MAIN_TARGET_NANOS * scale));
+        long healthyFloor = (long) (HOST_HEALTHY_SECTOR_CPU_FLOOR_NANOS * Math.max(0.50d, scale));
+        SectorBucket bucket = ds.sectors.get(sectorKey);
+        if (bucket == null) {
+            bucket = new SectorBucket(sectorKey);
+            ds.sectors.put(sectorKey, bucket);
+        }
+        bucket.lastSeenTick = tickSeq;
+        if (label != null && !label.isEmpty() && bucket.topLabel.isEmpty()) {
+            bucket.topLabel = label;
+        }
+        if (bucket.lastDecisionTick != tickSeq) {
+            if (bucket.lastTickCpuAccum > 0L) {
+                long prevSample = bucket.lastTickCpuAccum;
+                bucket.ewmaTotalCpuNanos = bucket.ewmaTotalCpuNanos == 0L
+                    ? prevSample : ((bucket.ewmaTotalCpuNanos * 7L + prevSample) >>> 3);
+                bucket.lastTickCpuAccum = 0L;
+            }
+            bucket.lastDecisionTick = tickSeq;
+            bucket.lastSumCpuNanos = bucket.ewmaTotalCpuNanos;
+            if (bucket.ewmaTotalCpuNanos > healthyFloor && bucket.ewmaTotalCpuNanos > hostCap) {
+                int stride = (int) Math.min(4L, Math.max(2L,
+                    (bucket.ewmaTotalCpuNanos + hostCap - 1L) / hostCap));
+                boolean run = Math.floorMod((int) tickSeq + Long.hashCode(sectorKey), stride) == 0;
+                bucket.lastTickHostAdmitted = run;
+                bucket.lastTickSliced = !run;
+                bucket.updateAdmittedRatio(run ? 1 : 0, 1);
+                ds.lastTickOverloadedSectors++;
+            } else {
+                bucket.lastTickHostAdmitted = true;
+                bucket.lastTickSliced = false;
+                bucket.updateAdmittedRatio(1, 1);
+            }
+        }
+        if (bucket.lastTickHostAdmitted) {
+            ds.lastTickAdmittedIslands++;
+            return true;
+        }
+        ds.lastTickSlicingActive = true;
+        ds.everSliced = true;
+        TOTAL_SKIPPED_ISLANDS.incrementAndGet();
+        return false;
+    }
+
+    /** Records measured host-thread execution time for a DOMAIN_HOST_MAIN sector unit. */
+    public static void recordHostMainUnitElapsed(String worldId, long tickSeq, long sectorKey,
+                                                 String label, long elapsedNanos) {
+        if (worldId == null || elapsedNanos <= 0L || isExplicitlyDisabled()) {
+            return;
+        }
+        WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
+        DomainBudgetState ds = world.domains[DOMAIN_HOST_MAIN];
+        SectorBucket bucket = ds.sectors.get(sectorKey);
+        if (bucket == null) {
+            if (ds.sectors.size() >= MAX_ENTRIES_HARD_CAP) {
+                return;
+            }
+            bucket = new SectorBucket(sectorKey);
+            ds.sectors.put(sectorKey, bucket);
+        }
+        bucket.lastSeenTick = tickSeq;
+        if (label != null && !label.isEmpty()) {
+            bucket.topLabel = label;
+        }
+        if (bucket.lastElapsedTick != tickSeq) {
+            if (bucket.lastTickCpuAccum > 0L) {
+                long prevSample = bucket.lastTickCpuAccum;
+                bucket.ewmaTotalCpuNanos = bucket.ewmaTotalCpuNanos == 0L
+                    ? prevSample : ((bucket.ewmaTotalCpuNanos * 7L + prevSample) >>> 3);
+            }
+            bucket.lastElapsedTick = tickSeq;
+            bucket.lastTickCpuAccum = elapsedNanos;
+        } else {
+            bucket.lastTickCpuAccum += elapsedNanos;
+        }
+        if (bucket.ewmaTotalCpuNanos == 0L) {
+            bucket.ewmaTotalCpuNanos = bucket.lastTickCpuAccum;
+        }
+        bucket.lastSumCpuNanos = Math.max(bucket.ewmaTotalCpuNanos, bucket.lastTickCpuAccum);
     }
 
     /** Packs a chunk coordinate into its 8x8 chunk (128x128 block) sector key. */
@@ -186,14 +406,14 @@ public final class RegionBudgetScheduler {
         WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
         DomainBudgetState ds = world.domains[dom];
         int effectiveWorkers = Math.max(1, workerCount);
-        long offenderThreshold = offenderThresholdNanos();
+        long baseOffenderThreshold = offenderThresholdNanos();
         long globalWall = GLOBAL_TICK_WALL_EWMA_NANOS.get();
         long globalTrigger = globalTickTriggerNanos();
         long globalExit = globalTickExitNanos(globalTrigger);
         long domainTrigger = domainWallTriggerNanos(dom);
         long domainExit = domainExitWallNanos(dom);
-        long healthyFloor = healthySectorCpuFloorNanos(dom);
-        long domainTarget = domainTargetWallNanos(dom);
+        long baseHealthyFloor = healthySectorCpuFloorNanos(dom);
+        long baseDomainTarget = domainTargetWallNanos(dom);
 
         synchronized (ds) {
             boolean freshTick = ds.lastDecisionTick != tickSeq;
@@ -203,12 +423,13 @@ public final class RegionBudgetScheduler {
                 ds.lastTickAdmittedIslands = islandCount;
                 ds.lastTickOverloadedSectors = 0;
                 ds.lastTickSlicingActive = false;
+                long coolStep = ds.slicingLatched ? ds.activeOffenderThresholdNanos : baseOffenderThreshold;
                 var oit = ds.offenders.values().iterator();
                 while (oit.hasNext()) {
                     OffenderEntry entry = oit.next();
                     if (entry.debtNanos > 0L) {
                         entry.cooledTick = tickSeq;
-                        entry.debtNanos = Math.max(0L, entry.debtNanos - offenderThreshold);
+                        entry.debtNanos = Math.max(0L, entry.debtNanos - coolStep);
                     }
                 }
             }
@@ -241,6 +462,8 @@ public final class RegionBudgetScheduler {
             }
 
             if (!ds.slicingLatched) {
+                ds.lastPressureScale = 1.0d;
+                ds.activeOffenderThresholdNanos = baseOffenderThreshold;
                 return finishNonSliced(ds, freshTick, tickSeq, islandCount, anyCooledOffender, cooledMask);
             }
 
@@ -260,9 +483,21 @@ public final class RegionBudgetScheduler {
                 long unslicedDemandWallEst = Math.max(maxDueIsland, totalDueCpu / effectiveWorkers);
                 if (unslicedDemandWallEst <= domainExit) {
                     ds.slicingLatched = false;
+                    ds.lastPressureScale = 1.0d;
+                    ds.activeOffenderThresholdNanos = baseOffenderThreshold;
                     return finishNonSliced(ds, freshTick, tickSeq, islandCount, anyCooledOffender, cooledMask);
                 }
             }
+
+            double pressureScale = computePressureScale(globalWall, dom, ds, effectiveWorkers);
+            ds.lastPressureScale = pressureScale;
+            long effectiveDomainTarget = Math.max(4_000_000L, (long) (baseDomainTarget * pressureScale));
+            long effectiveHealthyFloor = (long) (baseHealthyFloor * Math.max(0.50d, pressureScale));
+            ds.activeOffenderThresholdNanos = Math.max(4_000_000L, (long) (baseOffenderThreshold * pressureScale));
+            boolean idleWorkerDomain = effectiveWorkers > 1 && dom != DOMAIN_HOST_MAIN
+                && ds.waveWallEwmaNanos > 0L && ds.waveWallEwmaNanos <= domainExit;
+            int budgetWorkers = idleWorkerDomain
+                ? effectiveWorkers : Math.max(1, Math.min(effectiveWorkers, 4));
 
             Long2ObjectOpenHashMap<IntArrayList> grouped = new Long2ObjectOpenHashMap<>(16);
             for (int i = 0; i < islandCount; i++) {
@@ -318,7 +553,7 @@ public final class RegionBudgetScheduler {
                     bucket.topLabel = topLabel;
                 }
 
-                if (sumCpu <= healthyFloor && maxIsland <= HEALTHY_SECTOR_MAX_ISLAND_NANOS) {
+                if (sumCpu <= effectiveHealthyFloor && maxIsland <= HEALTHY_SECTOR_MAX_ISLAND_NANOS) {
                     int admittedHere = 0;
                     for (int k = 0; k < sCount; k++) {
                         int idx = idxs.getInt(k);
@@ -331,6 +566,9 @@ public final class RegionBudgetScheduler {
                             totalAdmitted++;
                             healthyCpuUsed += estNanos[idx];
                         }
+                    }
+                    if (freshTick) {
+                        bucket.consecutiveSectorSkips = 0;
                     }
                     bucket.updateAdmittedRatio(admittedHere, sCount);
                     bucket.lastTickSliced = admittedHere < sCount;
@@ -347,9 +585,9 @@ public final class RegionBudgetScheduler {
                 if (hCount > 1) {
                     heavySectors.sort((a, b) -> Long.compare(a.sumCpu, b.sumCpu));
                 }
-                long globalDomainCpuBudget = domainTarget * effectiveWorkers;
-                long remainingCpuBudget = Math.max(domainTarget, globalDomainCpuBudget - healthyCpuUsed);
-                long singleSectorCap = domainTarget * Math.max(1, Math.min(effectiveWorkers, 2));
+                long globalDomainCpuBudget = effectiveDomainTarget * budgetWorkers;
+                long remainingCpuBudget = Math.max(effectiveDomainTarget, globalDomainCpuBudget - healthyCpuUsed);
+                long singleSectorCap = effectiveDomainTarget;
 
                 for (int h = 0; h < hCount; h++) {
                     HeavySectorPlan plan = heavySectors.get(h);
@@ -360,7 +598,7 @@ public final class RegionBudgetScheduler {
                     long sectorBudget = Math.max(MIN_HEAVY_SECTOR_BUDGET_NANOS,
                         Math.min(singleSectorCap, fairShare));
 
-                    if (plan.sumCpu <= sectorBudget) {
+                    if (plan.sumCpu <= sectorBudget && bucket.crossTickDebtNanos < sectorBudget) {
                         int admittedHere = 0;
                         long admittedCpu = 0L;
                         for (int k = 0; k < sCount; k++) {
@@ -376,12 +614,31 @@ public final class RegionBudgetScheduler {
                             }
                         }
                         remainingCpuBudget = Math.max(0L, remainingCpuBudget - admittedCpu);
+                        if (freshTick) {
+                            bucket.consecutiveSectorSkips = 0;
+                        }
                         bucket.updateAdmittedRatio(admittedHere, sCount);
                         bucket.lastTickSliced = admittedHere < sCount;
                         continue;
                     }
 
                     overloadedSectors++;
+                    boolean cooledWholeSector = bucket.lastSectorCooldownTick == tickSeq;
+                    if (!cooledWholeSector && freshTick
+                            && bucket.crossTickDebtNanos >= sectorBudget
+                            && bucket.consecutiveSectorSkips < MAX_SECTOR_CONSECUTIVE_SKIPS) {
+                        bucket.crossTickDebtNanos = Math.max(0L, bucket.crossTickDebtNanos - sectorBudget);
+                        bucket.consecutiveSectorSkips++;
+                        bucket.lastSectorCooldownTick = tickSeq;
+                        cooledWholeSector = true;
+                    }
+                    if (cooledWholeSector) {
+                        totalSkipped += sCount;
+                        bucket.updateAdmittedRatio(0, sCount);
+                        bucket.lastTickSliced = true;
+                        continue;
+                    }
+
                     int start = Math.floorMod(bucket.rotationCursor, sCount);
                     int admittedHere = 0;
                     int cooledHere = 0;
@@ -410,8 +667,16 @@ public final class RegionBudgetScheduler {
                     totalSkipped += skippedHere;
                     offenderSkipped += cooledHere;
                     remainingCpuBudget = Math.max(0L, remainingCpuBudget - admittedCpu);
-                    if (freshTick && admittedHere > 0 && admittedHere < sCount) {
-                        bucket.rotationCursor = nextCursor;
+                    if (freshTick) {
+                        bucket.consecutiveSectorSkips = 0;
+                        if (admittedHere > 0 && admittedHere < sCount) {
+                            bucket.rotationCursor = nextCursor;
+                        }
+                        if (admittedHere == 1 && admittedCpu > sectorBudget) {
+                            long maxDebt = sectorBudget * MAX_SECTOR_CONSECUTIVE_SKIPS;
+                            bucket.crossTickDebtNanos = Math.min(maxDebt,
+                                bucket.crossTickDebtNanos + (admittedCpu - sectorBudget));
+                        }
                     }
                     bucket.updateAdmittedRatio(admittedHere, sCount);
                     bucket.lastTickSliced = skippedHere > 0;
@@ -478,9 +743,12 @@ public final class RegionBudgetScheduler {
             }
         }
         IslandCostEntry cached = ds.fingerprintEwma.get(fingerprints[idx]);
-        if (cached != null && cached.ewmaNanos > 0L) {
-            cached.lastSeenTick = tickSeq;
-            return cached.ewmaNanos;
+        if (cached != null) {
+            long v = cached.ewmaNanos;
+            if (v > 0L) {
+                cached.lastSeenTick = tickSeq;
+                return v;
+            }
         }
         return COLD_ISLAND_EST_NANOS;
     }
@@ -510,69 +778,73 @@ public final class RegionBudgetScheduler {
             fingerprint, debugLabel, elapsedNanos);
     }
 
-    /** Records actual single-island execution cost for {@code domainId}; updates bounded per-fingerprint
-     * EWMA unconditionally and accumulates deficit debt only above the offender threshold. */
+    /** Lock-free hot-path island cost recorder; acquires {@code synchronized (ds)} only for rare
+     * slow-island offenders while capping {@code fingerprintEwma} at {@link #MAX_ENTRIES_HARD_CAP}. */
     public static void recordIslandActual(String worldId, int domainId, long tickSeq,
                                           long anchorChunk, long fingerprint, String debugLabel,
                                           long elapsedNanos) {
-        if (worldId == null || elapsedNanos <= 0L) {
+        if (worldId == null || elapsedNanos <= 0L || isExplicitlyDisabled()) {
             return;
         }
-        DomainBudgetState ds = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new)
-            .domains[normalizeDomain(domainId)];
-        long threshold = offenderThresholdNanos();
+        int dom = normalizeDomain(domainId);
+        DomainBudgetState ds = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new).domains[dom];
+        long threshold = ds.slicingLatched ? ds.activeOffenderThresholdNanos : offenderThresholdNanos();
         boolean isOffender = elapsedNanos > threshold;
-        long warnEwmaNanos = elapsedNanos;
-        int warnStride = 1;
-        String warnLabel = debugLabel != null ? debugLabel : "";
 
-        synchronized (ds) {
-            IslandCostEntry cost = ds.fingerprintEwma.get(fingerprint);
-            if (cost == null) {
-                cost = new IslandCostEntry(fingerprint);
-                ds.fingerprintEwma.put(fingerprint, cost);
+        IslandCostEntry cost = ds.fingerprintEwma.get(fingerprint);
+        if (cost != null) {
+            if (isOffender || dom != DOMAIN_BLOCK_ENTITY || (tickSeq & 7L) == 0L || cost.ewmaNanos == 0L) {
+                long prev = cost.ewmaNanos;
+                cost.ewmaNanos = prev == 0L ? elapsedNanos : ((prev * 3L + elapsedNanos) >>> 2);
+                cost.lastSeenTick = tickSeq;
             }
-            cost.lastSeenTick = tickSeq;
-            cost.ewmaNanos = cost.ewmaNanos == 0L
-                ? elapsedNanos : ((cost.ewmaNanos * 3L + elapsedNanos) >>> 2);
-
-            if (isOffender) {
-                OffenderEntry entry = ds.offenders.get(fingerprint);
-                if (entry == null) {
-                    entry = new OffenderEntry(fingerprint, anchorChunk, debugLabel);
-                    ds.offenders.put(fingerprint, entry);
-                }
-                entry.lastSeenTick = tickSeq;
-                entry.ewmaNanos = entry.ewmaNanos == 0L
-                    ? elapsedNanos : ((entry.ewmaNanos * 3L + elapsedNanos) >>> 2);
-                if (debugLabel != null && !debugLabel.isEmpty()) {
-                    entry.label = debugLabel;
-                }
-                long credit = (threshold * 4L) / 5L;
-                long added = Math.max(1L, elapsedNanos - credit);
-                long maxDebt = threshold * 3L;
-                entry.debtNanos = Math.min(maxDebt, entry.debtNanos + added);
-                warnEwmaNanos = entry.ewmaNanos;
-                warnStride = 1 + (int) Math.min(3L, (entry.debtNanos + threshold - 1L) / threshold);
-                warnLabel = entry.label;
-            }
-            ds.pruneStaleIfNeeded(tickSeq);
+        } else if (ds.fingerprintEwma.size() < MAX_ENTRIES_HARD_CAP) {
+            IslandCostEntry created = ds.fingerprintEwma.computeIfAbsent(fingerprint, IslandCostEntry::new);
+            long prev = created.ewmaNanos;
+            created.ewmaNanos = prev == 0L ? elapsedNanos : ((prev * 3L + elapsedNanos) >>> 2);
+            created.lastSeenTick = tickSeq;
         }
 
-        if (isOffender) {
-            int bx = (ChunkPos.getX(anchorChunk) << 4) + 8;
-            int bz = (ChunkPos.getZ(anchorChunk) << 4) + 8;
-            String msStr = String.format("%.2f", warnEwmaNanos / 1_000_000.0d);
-            LOGGER.debug("[PRTS-region-budget] Slow island offender in {} at (~{}, ~{}) [{}]: ewma={} ms, stride=1/{} ticks",
-                worldId, bx, bz, warnLabel, msStr, warnStride);
-            if (KernelSettings.diagnosticsLogging()) {
-                long now = System.nanoTime();
-                long last = LAST_GLOBAL_WARN_NANOS.get();
-                if ((last == 0L || now - last >= GLOBAL_WARN_INTERVAL_NANOS)
-                        && LAST_GLOBAL_WARN_NANOS.compareAndSet(last, now)) {
-                    LOGGER.info("[PRTS-region-budget] Slow island offender in {} at (~{}, ~{}) [{}]: ewma={} ms, stride=1/{} ticks",
-                        worldId, bx, bz, warnLabel, msStr, warnStride);
-                }
+        if (!isOffender) {
+            return;
+        }
+
+        long warnEwmaNanos;
+        int warnStride;
+        String warnLabel;
+        synchronized (ds) {
+            OffenderEntry entry = ds.offenders.get(fingerprint);
+            if (entry == null) {
+                entry = new OffenderEntry(fingerprint, anchorChunk, debugLabel);
+                ds.offenders.put(fingerprint, entry);
+            }
+            entry.lastSeenTick = tickSeq;
+            entry.ewmaNanos = entry.ewmaNanos == 0L
+                ? elapsedNanos : ((entry.ewmaNanos * 3L + elapsedNanos) >>> 2);
+            if (debugLabel != null && !debugLabel.isEmpty()) {
+                entry.label = debugLabel;
+            }
+            long credit = (threshold * 4L) / 5L;
+            long added = Math.max(1L, elapsedNanos - credit);
+            long maxDebt = threshold * 3L;
+            entry.debtNanos = Math.min(maxDebt, entry.debtNanos + added);
+            warnEwmaNanos = entry.ewmaNanos;
+            warnStride = 1 + (int) Math.min(3L, (entry.debtNanos + threshold - 1L) / threshold);
+            warnLabel = entry.label;
+        }
+
+        int bx = (ChunkPos.getX(anchorChunk) << 4) + 8;
+        int bz = (ChunkPos.getZ(anchorChunk) << 4) + 8;
+        String msStr = String.format("%.2f", warnEwmaNanos / 1_000_000.0d);
+        LOGGER.debug("[PRTS-region-budget] Slow island offender in {} at (~{}, ~{}) [{}]: ewma={} ms, stride=1/{} ticks",
+            worldId, bx, bz, warnLabel, msStr, warnStride);
+        if (KernelSettings.diagnosticsLogging()) {
+            long now = System.nanoTime();
+            long last = LAST_GLOBAL_WARN_NANOS.get();
+            if ((last == 0L || now - last >= GLOBAL_WARN_INTERVAL_NANOS)
+                    && LAST_GLOBAL_WARN_NANOS.compareAndSet(last, now)) {
+                LOGGER.info("[PRTS-region-budget] Slow island offender in {} at (~{}, ~{}) [{}]: ewma={} ms, stride=1/{} ticks",
+                    worldId, bx, bz, warnLabel, msStr, warnStride);
             }
         }
     }
@@ -605,9 +877,14 @@ public final class RegionBudgetScheduler {
         TOTAL_WORKER_SCOPES_EVALUATED.set(0L);
     }
 
+    static int fingerprintCacheSizeForTest(String worldId, int domainId) {
+        WorldBudgetState w = WORLDS.get(worldId);
+        return w == null ? 0 : w.domains[normalizeDomain(domainId)].fingerprintEwma.size();
+    }
+
     /** Builds honest operator diagnostic lines for {@code /prts kernel modcompat}. */
     public static List<String> diagnosticLines() {
-        List<String> lines = new ArrayList<>(5);
+        List<String> lines = new ArrayList<>(6);
         boolean active = enabled();
         long skipped = TOTAL_SKIPPED_ISLANDS.get();
         long offenderSkips = TOTAL_OFFENDER_COOLDOWNS.get();
@@ -623,26 +900,37 @@ public final class RegionBudgetScheduler {
         int entOverloaded = 0;
         int entAdmitted = 0;
         int entDue = 0;
-        List<SectorDiag> topSectors = new ArrayList<>(6);
+        int hostOverloaded = 0;
+        int hostAdmitted = 0;
+        int hostDue = 0;
+        double minScale = 1.0d;
+        List<SectorDiag> topSectors = new ArrayList<>(8);
 
         for (Map.Entry<String, WorldBudgetState> e : WORLDS.entrySet()) {
             WorldBudgetState world = e.getValue();
             for (int d = 0; d < DOMAIN_COUNT; d++) {
                 DomainBudgetState ds = world.domains[d];
-                String domTag = d == DOMAIN_ENTITY ? "ENT" : "BE";
+                String domTag = d == DOMAIN_ENTITY ? "ENT" : (d == DOMAIN_HOST_MAIN ? "HOST" : "BE");
                 synchronized (ds) {
                     if (ds.everSliced || ds.lastTickSlicingActive || ds.slicingLatched) {
                         anySliced = true;
+                    }
+                    if (ds.lastPressureScale < minScale) {
+                        minScale = ds.lastPressureScale;
                     }
                     totalSectors += ds.sectors.size();
                     if (d == DOMAIN_BLOCK_ENTITY) {
                         beOverloaded += ds.lastTickOverloadedSectors;
                         beAdmitted += ds.lastTickAdmittedIslands;
                         beDue += ds.lastTickDueIslands;
-                    } else {
+                    } else if (d == DOMAIN_ENTITY) {
                         entOverloaded += ds.lastTickOverloadedSectors;
                         entAdmitted += ds.lastTickAdmittedIslands;
                         entDue += ds.lastTickDueIslands;
+                    } else {
+                        hostOverloaded += ds.lastTickOverloadedSectors;
+                        hostAdmitted += ds.lastTickAdmittedIslands;
+                        hostDue += ds.lastTickDueIslands;
                     }
                     var sit = ds.sectors.values().iterator();
                     while (sit.hasNext()) {
@@ -656,15 +944,17 @@ public final class RegionBudgetScheduler {
             }
         }
 
-        int overloaded = beOverloaded + entOverloaded;
+        int overloaded = beOverloaded + entOverloaded + hostOverloaded;
         String mode = !active ? "DISABLED" : (anySliced ? "SAFE_SLICING" : "FULL_PASSTHROUGH");
         String emptyPct = totalEval > 0L
             ? String.format("%.1f%%", (emptySkipped * 100.0d) / totalEval) : "0.0%";
         lines.add(TAG + "§7RegionBudget: §fmode=" + mode
             + " §7| tickEwma=§f" + String.format("%.1fms", tickEwma / 1_000_000.0d)
+            + " §7| scale=§f" + String.format("%.2f", minScale)
             + " §7| sectors=§f" + totalSectors + " §7(overloaded=§f" + overloaded + "§7)"
             + " | [BE] §f" + beAdmitted + "/" + beDue + "§7(ov=§f" + beOverloaded + "§7)"
             + " [ENT] §f" + entAdmitted + "/" + entDue + "§7(ov=§f" + entOverloaded + "§7)"
+            + " [HOST] §f" + hostAdmitted + "/" + hostDue + "§7(ov=§f" + hostOverloaded + "§7)"
             + " | skipped=§f" + skipped + " §7(offenders=§f" + offenderSkips + "§7)"
             + " | workerEmptySkip=§f" + emptyPct);
 
@@ -699,6 +989,13 @@ public final class RegionBudgetScheduler {
         long ewmaTotalCpuNanos;
         long lastSumCpuNanos;
         long lastMaxIslandNanos;
+        long crossTickDebtNanos;
+        int consecutiveSectorSkips;
+        long lastSectorCooldownTick = Long.MIN_VALUE;
+        long lastDecisionTick = Long.MIN_VALUE;
+        long lastElapsedTick = Long.MIN_VALUE;
+        long lastTickCpuAccum;
+        boolean lastTickHostAdmitted = true;
         int rotationCursor;
         int lastIslandCount;
         long lastSeenTick;
@@ -718,8 +1015,8 @@ public final class RegionBudgetScheduler {
 
     private static final class IslandCostEntry {
         final long fingerprint;
-        long ewmaNanos;
-        long lastSeenTick;
+        volatile long ewmaNanos;
+        volatile long lastSeenTick;
 
         IslandCostEntry(long fingerprint) {
             this.fingerprint = fingerprint;
@@ -745,9 +1042,11 @@ public final class RegionBudgetScheduler {
     private static final class DomainBudgetState {
         final Long2ObjectOpenHashMap<SectorBucket> sectors = new Long2ObjectOpenHashMap<>(32);
         final Long2ObjectOpenHashMap<OffenderEntry> offenders = new Long2ObjectOpenHashMap<>(16);
-        final Long2ObjectOpenHashMap<IslandCostEntry> fingerprintEwma = new Long2ObjectOpenHashMap<>(64);
+        final ConcurrentHashMap<Long, IslandCostEntry> fingerprintEwma = new ConcurrentHashMap<>(64);
         long waveWallEwmaNanos;
-        boolean slicingLatched;
+        volatile boolean slicingLatched;
+        volatile long activeOffenderThresholdNanos = 15_000_000L;
+        volatile double lastPressureScale = 1.0d;
         long latchHoldUntilTick = Long.MIN_VALUE;
         long lastDecisionTick = Long.MIN_VALUE;
         int lastTickDueIslands;
@@ -782,7 +1081,7 @@ public final class RegionBudgetScheduler {
                 }
             }
             if (fingerprintEwma.size() > STALE_EVICT_SIZE_THRESHOLD) {
-                var it = fingerprintEwma.long2ObjectEntrySet().fastIterator();
+                var it = fingerprintEwma.entrySet().iterator();
                 while (it.hasNext()) {
                     var e = it.next();
                     if (currentTick - e.getValue().lastSeenTick > STALE_EVICT_AGE_TICKS) {
@@ -834,7 +1133,9 @@ public final class RegionBudgetScheduler {
 
     private static final class WorldBudgetState {
         final String worldId;
-        final DomainBudgetState[] domains = { new DomainBudgetState(), new DomainBudgetState() };
+        final DomainBudgetState[] domains = {
+            new DomainBudgetState(), new DomainBudgetState(), new DomainBudgetState()
+        };
 
         WorldBudgetState(String worldId) {
             this.worldId = worldId;

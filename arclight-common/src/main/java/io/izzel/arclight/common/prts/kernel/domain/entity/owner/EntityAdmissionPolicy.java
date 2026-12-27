@@ -100,7 +100,14 @@ public final class EntityAdmissionPolicy {
     private static final Set<String> MOD_BLACKLIST = ConcurrentHashMap.newKeySet();
     private static final java.util.concurrent.atomic.AtomicInteger AI_POLICY_VERSION =
         new java.util.concurrent.atomic.AtomicInteger(1);
+    private static final class FaultStreak {
+        long windowStartTick = Long.MIN_VALUE;
+        int count;
+    }
+
     private static final ConcurrentHashMap<Class<?>, String> QUARANTINED_MOD_CLASSES =
+        new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, FaultStreak> NON_SEVERE_FAULT_STREAKS =
         new ConcurrentHashMap<>();
     private static volatile java.util.function.BiConsumer<Class<?>, Throwable> quarantineListener;
     private static volatile Boolean tier1Override;
@@ -386,6 +393,24 @@ public final class EntityAdmissionPolicy {
         if (!nonVanillaClass && !foreignAi) {
             return false;
         }
+        if (!io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker
+                .isSevereConcurrentFault(failure)) {
+            long tick = entity.level() != null ? entity.level().getGameTime() : 0L;
+            FaultStreak streak = NON_SEVERE_FAULT_STREAKS.computeIfAbsent(type, ignored -> new FaultStreak());
+            synchronized (streak) {
+                if (streak.windowStartTick == Long.MIN_VALUE || tick - streak.windowStartTick > 100L) {
+                    streak.windowStartTick = tick;
+                    streak.count = 1;
+                } else {
+                    streak.count++;
+                }
+                if (streak.count < 3) {
+                    return false;
+                }
+                streak.windowStartTick = Long.MIN_VALUE;
+                streak.count = 0;
+            }
+        }
         String reason = failure == null ? "worker-failure"
             : failure.getClass().getSimpleName() + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
         if (QUARANTINED_MOD_CLASSES.putIfAbsent(type, reason) == null) {
@@ -418,6 +443,7 @@ public final class EntityAdmissionPolicy {
     /** Clears dynamic quarantine entries (used by tests or explicit operator reset). */
     public static void clearQuarantine() {
         QUARANTINED_MOD_CLASSES.clear();
+        NON_SEVERE_FAULT_STREAKS.clear();
     }
 
     /** Loads optional mod admission lists from kernel.yml without altering its default layout. */
@@ -466,6 +492,7 @@ public final class EntityAdmissionPolicy {
         MOD_WHITELIST.clear();
         MOD_BLACKLIST.clear();
         QUARANTINED_MOD_CLASSES.clear();
+        NON_SEVERE_FAULT_STREAKS.clear();
         loadPatternSet(MOD_WHITELIST, System.getProperty(MOD_WHITELIST_PROPERTY, ""));
         loadPatternSet(MOD_BLACKLIST, System.getProperty(MOD_BLACKLIST_PROPERTY, ""));
         AI_POLICY_VERSION.incrementAndGet();

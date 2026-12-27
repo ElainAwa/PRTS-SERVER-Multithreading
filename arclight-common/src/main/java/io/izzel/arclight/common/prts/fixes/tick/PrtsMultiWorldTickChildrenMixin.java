@@ -8,6 +8,7 @@ import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler;
 import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
@@ -37,6 +38,9 @@ public abstract class PrtsMultiWorldTickChildrenMixin {
     @WrapMethod(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V")
     private void prts$trackWorkerPoolTickActive(BooleanSupplier hasTimeLeft, Operation<Void> original) {
         boolean recordWall = KernelSettings.entityOrChunkParallelFast();
+        if (recordWall) {
+            ModCircuitBreaker.onServerTick(((MinecraftServer) (Object) this).getTickCount());
+        }
         long tickStart = recordWall ? System.nanoTime() : 0L;
         WorkerPool pool = SharedRuntime.shared().pool();
         if (pool != null) {

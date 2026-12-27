@@ -39,6 +39,18 @@ public final class ModTopologyWaveRuntime {
     public record WorkUnit(String worldId, String circuitGroup, ModDomain.Kind domain,
                            ModDomain.Tier tier, String topologyKey, String processMutexKey,
                            long[] initialChunks, int haloRadius, Runnable action) {
+        /** Returns a stable per-instance or per-cell adaptive footprint key so spatially sharded
+         * units with empty {@code topologyKey} persist and reload learned conflict chunks without
+         * polluting the entire class circuit group. */
+        public String adaptiveKey() {
+            if (topologyKey != null && !topologyKey.isEmpty()) {
+                return topologyKey;
+            }
+            if (initialChunks != null && initialChunks.length > 0 && circuitGroup != null && !circuitGroup.isEmpty()) {
+                return "cell:" + circuitGroup + ":" + initialChunks[0];
+            }
+            return circuitGroup != null ? circuitGroup : "";
+        }
     }
 
     /** Merged super-island of causally or spatially coupled work units with precomputed budget anchors. */
@@ -156,14 +168,14 @@ public final class ModTopologyWaveRuntime {
             return dot >= 0 && dot + 1 < s.length() ? s.substring(dot + 1) : s;
         }
 
-        /** Returns the instance-scoped topology key eligible for {@link AdaptiveFootprintRegistry},
-         * or empty string for spatially partitioned or lane-wide islands. */
+        /** Returns the instance- or cell-scoped key eligible for {@link AdaptiveFootprintRegistry},
+         * or empty string for lane-wide islands. */
         public String adaptiveFootprintKey() {
             if (units != null && !units.isEmpty()) {
                 WorkUnit head = units.get(0);
-                String topo = head.topologyKey();
-                if (topo != null && !topo.isEmpty() && !topo.equals(head.circuitGroup())) {
-                    return topo;
+                String key = head.adaptiveKey();
+                if (!key.isEmpty() && !key.equals(head.circuitGroup())) {
+                    return key;
                 }
                 return "";
             }
@@ -272,6 +284,49 @@ public final class ModTopologyWaveRuntime {
         }
     }
 
+    /** Immutable cached flat DAG skeleton pairing one bounded {@link PreparedWave} with one lane
+     * wave so repeated {@code launchUnifiedWavesAsync} calls skip O(N+E) edge reconstruction and
+     * preserve a frozen {@code laneIslandAtSlot} snapshot immune to concurrent order refreshes. */
+    static final class StaticUnifiedGraph {
+        final PreparedWave laneWave;
+        final int boundedOrderEpoch;
+        final int laneOrderEpoch;
+        final int flatBoundedCount;
+        final int totalNodes;
+        final int[] nodeIsland;
+        final int[] nodeShard;
+        final int[] islandNodeCounts;
+        final int[] laneIslandAtSlot;
+        final String[] boundedFootprintKeys;
+        final String[] laneFootprintKeys;
+        final FlatDagScheduler.Graph unifiedGraph;
+
+        StaticUnifiedGraph(PreparedWave laneWave, int boundedOrderEpoch, int laneOrderEpoch,
+                           int flatBoundedCount, int totalNodes, int[] nodeIsland, int[] nodeShard,
+                           int[] islandNodeCounts, int[] laneIslandAtSlot,
+                           String[] boundedFootprintKeys, String[] laneFootprintKeys,
+                           FlatDagScheduler.Graph unifiedGraph) {
+            this.laneWave = laneWave;
+            this.boundedOrderEpoch = boundedOrderEpoch;
+            this.laneOrderEpoch = laneOrderEpoch;
+            this.flatBoundedCount = flatBoundedCount;
+            this.totalNodes = totalNodes;
+            this.nodeIsland = nodeIsland;
+            this.nodeShard = nodeShard;
+            this.islandNodeCounts = islandNodeCounts;
+            this.laneIslandAtSlot = laneIslandAtSlot;
+            this.boundedFootprintKeys = boundedFootprintKeys;
+            this.laneFootprintKeys = laneFootprintKeys;
+            this.unifiedGraph = unifiedGraph;
+        }
+
+        boolean matches(PreparedWave b, PreparedWave l) {
+            return this.laneWave == l
+                && this.boundedOrderEpoch == b.orderEpoch()
+                && this.laneOrderEpoch == l.orderEpoch();
+        }
+    }
+
     /** Pre-partitioned, cost-adaptive LPT wave plan reusable across steady-state ticks with zero
      * per-tick union-find or footprint rebuilding. */
     public static final class PreparedWave {
@@ -280,6 +335,7 @@ public final class ModTopologyWaveRuntime {
         private final Long2IntOpenHashMap declaredOwner;
         private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> sharedChunkOwners;
         private volatile FlatDagScheduler.Graph islandConflictGraph;
+        private volatile StaticUnifiedGraph cachedUnifiedGraph;
         private final boolean allMutexFree;
         private final int totalUnits;
         private final long[] islandCostNanos;
@@ -693,6 +749,56 @@ public final class ModTopologyWaveRuntime {
                 islands.length, anchorChunks, budgetFingerprints, budgetLabels, islandCostNanos, workerCount);
         }
 
+        /** Selects active L1_LANE islands under single-core wall-clock budgeting while unconditionally
+         * exempting Create train/signal lanes so railway signaling never skips frames. */
+        public boolean[] selectActiveLaneIslands(String resolvedWorld, long tickSeq, int budgetDomain) {
+            boolean[] mask = RegionBudgetScheduler.selectActiveIslands(resolvedWorld, budgetDomain, tickSeq,
+                islands.length, anchorChunks, budgetFingerprints, budgetLabels, islandCostNanos, 1);
+            if (mask == null) {
+                return null;
+            }
+            boolean anySkipped = false;
+            for (int i = 0; i < islands.length; i++) {
+                if (!mask[i] && isExemptTrainLane(islands[i])) {
+                    mask[i] = true;
+                }
+                if (!mask[i]) {
+                    anySkipped = true;
+                }
+            }
+            return anySkipped ? mask : null;
+        }
+
+        private static boolean isExemptTrainLane(SuperIsland isl) {
+            if (isl == null) {
+                return false;
+            }
+            String fp = isl.primaryFootprintKey();
+            if (fp != null && (fp.contains("create:trains") || fp.contains("create:train"))) {
+                return true;
+            }
+            String cg = isl.primaryCircuitGroup();
+            if (cg != null && cg.contains("com.simibubi.create.content.trains.")) {
+                return true;
+            }
+            for (String mk : isl.processMutexKeys()) {
+                if (mk != null && mk.contains("create:trains")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        StaticUnifiedGraph getOrBuildUnifiedGraph(PreparedWave laneWave) {
+            StaticUnifiedGraph cached = this.cachedUnifiedGraph;
+            if (cached != null && cached.matches(this, laneWave)) {
+                return cached;
+            }
+            StaticUnifiedGraph built = buildStaticUnifiedGraph(this, laneWave);
+            this.cachedUnifiedGraph = built;
+            return built;
+        }
+
         /** Counts total units belonging to islands admitted by {@code activeMask} (all when null). */
         public int executedUnitCount(boolean[] activeMask) {
             if (activeMask == null) {
@@ -930,13 +1036,13 @@ public final class ModTopologyWaveRuntime {
                             lastWorld = uWorld;
                             hasAdaptive = AdaptiveFootprintRegistry.hasWorld(uWorld);
                         }
-                        String topo = u.topologyKey();
-                        if (hasAdaptive && topo != null && !topo.isEmpty() && !topo.equals(u.circuitGroup())) {
+                        String aKey = u.adaptiveKey();
+                        if (hasAdaptive && !aKey.isEmpty() && !aKey.equals(u.circuitGroup())) {
                             if (adaptiveScratch == null) {
                                 adaptiveScratch = new LongOpenHashSet(8);
                             }
                             adaptiveScratch.clear();
-                            AdaptiveFootprintRegistry.copyInto(uWorld, topo, adaptiveScratch);
+                            AdaptiveFootprintRegistry.copyInto(uWorld, aKey, adaptiveScratch);
                             fp.addAll(adaptiveScratch);
                         }
                     }
@@ -1245,9 +1351,10 @@ public final class ModTopologyWaveRuntime {
                     lastAdaptiveWorld = uWorld;
                     lastAdaptivePresent = AdaptiveFootprintRegistry.hasWorld(uWorld);
                 }
-                if (lastAdaptivePresent && hasTopo && !topo.equals(u.circuitGroup())) {
+                String aKey = u.adaptiveKey();
+                if (lastAdaptivePresent && !aKey.isEmpty() && !aKey.equals(u.circuitGroup())) {
                     adaptiveScratch.clear();
-                    AdaptiveFootprintRegistry.copyInto(uWorld, topo, adaptiveScratch);
+                    AdaptiveFootprintRegistry.copyInto(uWorld, aKey, adaptiveScratch);
                     if (!adaptiveScratch.isEmpty()) {
                         fp.addAll(adaptiveScratch);
                     }
@@ -1532,10 +1639,10 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
                 if (!bridges && hasAdaptiveWorld) {
-                    String topo = u.topologyKey();
-                    if (topo != null && !topo.isEmpty() && !topo.equals(u.circuitGroup())) {
+                    String aKey = u.adaptiveKey();
+                    if (!aKey.isEmpty() && !aKey.equals(u.circuitGroup())) {
                         adaptiveScratch.clear();
-                        AdaptiveFootprintRegistry.copyInto(boundedWave.worldId, topo, adaptiveScratch);
+                        AdaptiveFootprintRegistry.copyInto(boundedWave.worldId, aKey, adaptiveScratch);
                         if (!adaptiveScratch.isEmpty()) {
                             var it = adaptiveScratch.iterator();
                             while (it.hasNext()) {
@@ -1834,7 +1941,7 @@ public final class ModTopologyWaveRuntime {
                                                       SuperIsland isl, long elapsedNanos,
                                                       AtomicLong executedCpuSum, AtomicLong maxExecutedIsland,
                                                       AtomicInteger executedIslandCount) {
-        if (budgetDomain < 0 || elapsedNanos <= 0L) {
+        if (budgetDomain < 0 || elapsedNanos <= 0L || !RegionBudgetScheduler.enabled()) {
             return;
         }
         RegionBudgetScheduler.recordIslandActual(worldId, budgetDomain, budgetTickSeq,
@@ -2537,7 +2644,11 @@ public final class ModTopologyWaveRuntime {
                 FlatDagScheduler.LaneGate laneGate = new FlatDagScheduler.LaneGate() {
                     @Override
                     public boolean isGatedNode(int nodeId) {
-                        return islands[order[nodeId]].processMutexKeys().length > 0;
+                        int idx = order[nodeId];
+                        if (activeMask != null && !activeMask[idx]) {
+                            return false;
+                        }
+                        return islands[idx].processMutexKeys().length > 0;
                     }
 
                     @Override
@@ -2688,50 +2799,16 @@ public final class ModTopologyWaveRuntime {
             manageDeferral, null, 0L);
     }
 
-    /** Launches {@code boundedWave} and {@code laneWave} together with optional bounded island mask. */
-    public static ActiveWave launchUnifiedWavesAsync(WorkerPool pool, ServerLevel level,
-                                                     ModDomain.Kind domain,
-                                                     PreparedWave boundedWave,
-                                                     PreparedWave laneWave,
-                                                     boolean manageDeferral,
-                                                     boolean[] activeMask,
-                                                     long budgetTickSeq) {
-        if (laneWave == null || laneWave.islands.length == 0) {
-            return launchPreparedWaveAsync(pool, level, domain, boundedWave, manageDeferral,
-                activeMask, budgetTickSeq);
-        }
-        if (boundedWave == null || boundedWave.islands.length == 0) {
-            return launchPreparedWaveAsync(pool, level, domain, laneWave, manageDeferral,
-                null, budgetTickSeq);
-        }
-        if (pool == null || !pool.accepting() || pool.count() < 1 || ModWaveScope.active()) {
-            return null;
-        }
+    private static StaticUnifiedGraph buildStaticUnifiedGraph(PreparedWave boundedWave,
+                                                              PreparedWave laneWave) {
         SuperIsland[] bIslands = boundedWave.islands;
         SuperIsland[] lIslands = laneWave.islands;
         int bn = bIslands.length;
         int ln = lIslands.length;
-        String worldId = level != null ? level.dimension().location().toString() : boundedWave.worldId;
-        long gameTime = level != null ? level.getGameTime() : 0L;
-        int[] bOrder = boundedWave.dispatchOrder();
-        int[] lOrder = laneWave.dispatchOrder();
-
-        ModWaveScope.WaveClaimBoard claimBoard = new ModWaveScope.WaveClaimBoard(
-            worldId, boundedWave.declaredOwner, laneWave.declaredOwner, bn);
-        ModWaveScope[] bScopes = new ModWaveScope[bn];
-        for (int i = 0; i < bn; i++) {
-            SuperIsland island = bIslands[i];
-            bScopes[i] = new ModWaveScope(level, worldId, i, island.adaptiveFootprintKey(),
-                island.primaryCircuitGroup(), domain, island.primaryTier(),
-                gameTime, island.footprintChunks(), claimBoard);
-        }
-        ModWaveScope[] lScopes = new ModWaveScope[ln];
-        for (int i = 0; i < ln; i++) {
-            SuperIsland island = lIslands[i];
-            lScopes[i] = new ModWaveScope(level, worldId, bn + i, island.adaptiveFootprintKey(),
-                island.primaryCircuitGroup(), domain, island.primaryTier(),
-                gameTime, island.footprintChunks(), claimBoard);
-        }
+        int bEpoch = boundedWave.orderEpoch();
+        int lEpoch = laneWave.orderEpoch();
+        int[] bOrder = boundedWave.dispatchOrder().clone();
+        int[] lOrder = laneWave.dispatchOrder().clone();
 
         int flatBoundedCount = 0;
         for (int slot = 0; slot < bn; slot++) {
@@ -2749,27 +2826,25 @@ public final class ModTopologyWaveRuntime {
         int[] nodeShard = new int[flatBoundedCount];
         int[] islandNodeBase = new int[bn];
         int[] islandTailNode = new int[bn];
-        AtomicInteger[] islandRemainingNodes = new AtomicInteger[bn];
-        AtomicBoolean[] islandReclaimed = new AtomicBoolean[bn];
-        AtomicReferenceArray<ModWaveScope> nonEmptyBoundedScopes = new AtomicReferenceArray<>(bn);
-        AtomicBoolean anyNonEmptyBoundedScope = new AtomicBoolean();
-        AtomicBoolean workerBoundedRefreshed = new AtomicBoolean();
-        AtomicBoolean workerLaneRefreshed = new AtomicBoolean();
-        AtomicBoolean anyLaneRejected = new AtomicBoolean();
+        int[] islandNodeCounts = new int[bn];
+        String[] boundedFpKeys = new String[bn];
+        String[] laneFpKeys = new String[ln];
         Arrays.fill(islandTailNode, -1);
-        ModWaveScope[][] chunkChildScopes = boundedWave.hasAnyChunkDagPlan() ? new ModWaveScope[bn][] : null;
-        AtomicLong[] islandCostAccum = boundedWave.hasAnyChunkDagPlan() ? new AtomicLong[bn] : null;
-        it.unimi.dsi.fastutil.ints.IntArrayList edgeFrom = new it.unimi.dsi.fastutil.ints.IntArrayList(totalNodes * 3);
-        it.unimi.dsi.fastutil.ints.IntArrayList edgeTo = new it.unimi.dsi.fastutil.ints.IntArrayList(totalNodes * 3);
+
+        int conflictEdges = boundedWave.hasIslandConflictGraph()
+            ? boundedWave.islandConflictGraph().edgeCount() : 0;
+        int estEdges = Math.max(32, conflictEdges + totalNodes * 6 + ln * 16);
+        it.unimi.dsi.fastutil.ints.IntArrayList edgeFrom = new it.unimi.dsi.fastutil.ints.IntArrayList(estEdges);
+        it.unimi.dsi.fastutil.ints.IntArrayList edgeTo = new it.unimi.dsi.fastutil.ints.IntArrayList(estEdges);
 
         int cursor = 0;
         for (int slot = 0; slot < bn; slot++) {
             int idx = bOrder[slot];
             islandNodeBase[idx] = cursor;
-            islandReclaimed[idx] = new AtomicBoolean();
+            boundedFpKeys[idx] = bIslands[idx].adaptiveFootprintKey();
             ChunkDagPlan plan = boundedWave.chunkDagPlan(idx);
             if (plan == null) {
-                islandRemainingNodes[idx] = new AtomicInteger(1);
+                islandNodeCounts[idx] = 1;
                 nodeIsland[cursor] = idx;
                 nodeShard[cursor] = -1;
                 cursor++;
@@ -2777,17 +2852,13 @@ public final class ModTopologyWaveRuntime {
             }
             int k = plan.chunkShards.length;
             boolean hasTail = plan.tailUnits != null && plan.tailUnits.length > 0;
-            islandRemainingNodes[idx] = new AtomicInteger(k + (hasTail ? 1 : 0));
+            islandNodeCounts[idx] = k + (hasTail ? 1 : 0);
             int base = cursor;
-            ModWaveScope[] children = new ModWaveScope[k];
             for (int s = 0; s < k; s++) {
-                children[s] = plan.forkScope(bScopes[idx], s);
                 nodeIsland[cursor] = idx;
                 nodeShard[cursor] = s;
                 cursor++;
             }
-            chunkChildScopes[idx] = children;
-            islandCostAccum[idx] = new AtomicLong();
             int tailNode = -1;
             if (hasTail) {
                 tailNode = cursor;
@@ -2816,13 +2887,14 @@ public final class ModTopologyWaveRuntime {
 
         appendIslandConflictEdges(boundedWave, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
 
-        // Link lane islands only to overlapping bounded nodes and earlier overlapping lane islands.
+        int[] seenBoundedMark = new int[bn];
+        int markEpoch = 0;
         for (int ls = 0; ls < ln; ls++) {
             int li = lOrder[ls];
+            laneFpKeys[li] = lIslands[li].adaptiveFootprintKey();
             int laneNode = flatBoundedCount + ls;
             LongOpenHashSet lChunks = lIslands[li].footprintChunks();
-            it.unimi.dsi.fastutil.ints.IntOpenHashSet touchedBounded =
-                new it.unimi.dsi.fastutil.ints.IntOpenHashSet(4);
+            final int epochNow = ++markEpoch;
             var lIt = lChunks.iterator();
             while (lIt.hasNext()) {
                 long lChunk = lIt.nextLong();
@@ -2831,7 +2903,8 @@ public final class ModTopologyWaveRuntime {
                 for (int dx = -1; dx <= 1; dx++) {
                     for (int dz = -1; dz <= 1; dz++) {
                         boundedWave.forEachOwnerIsland(ChunkPos.asLong(lcx + dx, lcz + dz), bOwner -> {
-                            if (touchedBounded.add(bOwner)) {
+                            if (seenBoundedMark[bOwner] != epochNow) {
+                                seenBoundedMark[bOwner] = epochNow;
                                 int bShards = boundedWave.chunkDagShardCount(bOwner);
                                 if (bShards == 0) {
                                     edgeFrom.add(islandNodeBase[bOwner]);
@@ -2865,6 +2938,101 @@ public final class ModTopologyWaveRuntime {
             }
         }
 
+        FlatDagScheduler.Graph unifiedGraph = FlatDagScheduler.Graph.build(
+            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size());
+        return new StaticUnifiedGraph(laneWave, bEpoch, lEpoch, flatBoundedCount, totalNodes,
+            nodeIsland, nodeShard, islandNodeCounts, lOrder, boundedFpKeys, laneFpKeys, unifiedGraph);
+    }
+
+    /** Launches {@code boundedWave} and {@code laneWave} together with optional bounded island mask. */
+    public static ActiveWave launchUnifiedWavesAsync(WorkerPool pool, ServerLevel level,
+                                                     ModDomain.Kind domain,
+                                                     PreparedWave boundedWave,
+                                                     PreparedWave laneWave,
+                                                     boolean manageDeferral,
+                                                     boolean[] activeMask,
+                                                     long budgetTickSeq) {
+        return launchUnifiedWavesAsync(pool, level, domain, boundedWave, laneWave,
+            manageDeferral, activeMask, null, budgetTickSeq);
+    }
+
+    /** Launches {@code boundedWave} and {@code laneWave} together with optional bounded and lane masks. */
+    public static ActiveWave launchUnifiedWavesAsync(WorkerPool pool, ServerLevel level,
+                                                     ModDomain.Kind domain,
+                                                     PreparedWave boundedWave,
+                                                     PreparedWave laneWave,
+                                                     boolean manageDeferral,
+                                                     boolean[] activeMask,
+                                                     boolean[] laneActiveMask,
+                                                     long budgetTickSeq) {
+        if (laneWave == null || laneWave.islands.length == 0) {
+            return launchPreparedWaveAsync(pool, level, domain, boundedWave, manageDeferral,
+                activeMask, budgetTickSeq);
+        }
+        if (boundedWave == null || boundedWave.islands.length == 0) {
+            return launchPreparedWaveAsync(pool, level, domain, laneWave, manageDeferral,
+                laneActiveMask, budgetTickSeq);
+        }
+        if (pool == null || !pool.accepting() || pool.count() < 1 || ModWaveScope.active()) {
+            return null;
+        }
+        SuperIsland[] bIslands = boundedWave.islands;
+        SuperIsland[] lIslands = laneWave.islands;
+        int bn = bIslands.length;
+        int ln = lIslands.length;
+        String worldId = level != null ? level.dimension().location().toString() : boundedWave.worldId;
+        long gameTime = level != null ? level.getGameTime() : 0L;
+
+        StaticUnifiedGraph skeleton = boundedWave.getOrBuildUnifiedGraph(laneWave);
+        final int flatBoundedCount = skeleton.flatBoundedCount;
+        final int totalNodes = skeleton.totalNodes;
+        final int[] nodeIsland = skeleton.nodeIsland;
+        final int[] nodeShard = skeleton.nodeShard;
+        final int[] laneIslandAtSlot = skeleton.laneIslandAtSlot;
+
+        ModWaveScope.WaveClaimBoard claimBoard = new ModWaveScope.WaveClaimBoard(
+            worldId, boundedWave.declaredOwner, laneWave.declaredOwner, bn);
+        ModWaveScope[] bScopes = new ModWaveScope[bn];
+        AtomicInteger[] islandRemainingNodes = new AtomicInteger[bn];
+        AtomicBoolean[] islandReclaimed = new AtomicBoolean[bn];
+        for (int i = 0; i < bn; i++) {
+            SuperIsland island = bIslands[i];
+            bScopes[i] = new ModWaveScope(level, worldId, i, skeleton.boundedFootprintKeys[i],
+                island.primaryCircuitGroup(), domain, island.primaryTier(),
+                gameTime, island.footprintChunks(), claimBoard);
+            islandRemainingNodes[i] = new AtomicInteger(skeleton.islandNodeCounts[i]);
+            islandReclaimed[i] = new AtomicBoolean();
+        }
+        ModWaveScope[] lScopes = new ModWaveScope[ln];
+        for (int i = 0; i < ln; i++) {
+            SuperIsland island = lIslands[i];
+            lScopes[i] = new ModWaveScope(level, worldId, bn + i, skeleton.laneFootprintKeys[i],
+                island.primaryCircuitGroup(), domain, island.primaryTier(),
+                gameTime, island.footprintChunks(), claimBoard);
+        }
+
+        AtomicReferenceArray<ModWaveScope> nonEmptyBoundedScopes = new AtomicReferenceArray<>(bn);
+        AtomicBoolean anyNonEmptyBoundedScope = new AtomicBoolean();
+        AtomicBoolean workerBoundedRefreshed = new AtomicBoolean();
+        AtomicBoolean workerLaneRefreshed = new AtomicBoolean();
+        AtomicBoolean anyLaneRejected = new AtomicBoolean();
+        ModWaveScope[][] chunkChildScopes = boundedWave.hasAnyChunkDagPlan() ? new ModWaveScope[bn][] : null;
+        AtomicLong[] islandCostAccum = boundedWave.hasAnyChunkDagPlan() ? new AtomicLong[bn] : null;
+        if (chunkChildScopes != null) {
+            for (int i = 0; i < bn; i++) {
+                ChunkDagPlan plan = boundedWave.chunkDagPlan(i);
+                if (plan != null) {
+                    int k = plan.chunkShards.length;
+                    ModWaveScope[] children = new ModWaveScope[k];
+                    for (int s = 0; s < k; s++) {
+                        children[s] = plan.forkScope(bScopes[i], s);
+                    }
+                    chunkChildScopes[i] = children;
+                    islandCostAccum[i] = new AtomicLong();
+                }
+            }
+        }
+
         int admittedBounded = 0;
         if (activeMask == null) {
             admittedBounded = bn;
@@ -2875,11 +3043,20 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         }
+        int admittedLane = 0;
+        if (laneActiveMask == null) {
+            admittedLane = ln;
+        } else {
+            for (int i = 0; i < ln; i++) {
+                if (laneActiveMask[i]) {
+                    admittedLane++;
+                }
+            }
+        }
         WAVES_EXECUTED.incrementAndGet();
-        ISLANDS_EXECUTED.addAndGet(admittedBounded + ln);
+        ISLANDS_EXECUTED.addAndGet(admittedBounded + admittedLane);
         boolean deferEntered = manageDeferral && CooperativeWait.enterWaveDeferral();
-        FlatDagScheduler.Graph unifiedGraph = FlatDagScheduler.Graph.build(
-            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size());
+        FlatDagScheduler.Graph unifiedGraph = skeleton.unifiedGraph;
         java.util.concurrent.ConcurrentLinkedQueue<DeferredLaneTask> laneRejected =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
         boolean[] boundedRejectedFlags = new boolean[bn];
@@ -2896,16 +3073,26 @@ public final class ModTopologyWaveRuntime {
             public boolean isGatedNode(int nodeId) {
                 if (nodeId < boundedNodesFinal) {
                     int idx = nodeIsland[nodeId];
+                    if (activeMask != null && !activeMask[idx]) {
+                        return false;
+                    }
                     return nodeShard[nodeId] == -1 && bIslands[idx].processMutexKeys().length > 0;
                 }
                 int ls = nodeId - boundedNodesFinal;
-                return lIslands[lOrder[ls]].processMutexKeys().length > 0;
+                int li = laneIslandAtSlot[ls];
+                if (laneActiveMask != null && !laneActiveMask[li]) {
+                    return false;
+                }
+                return lIslands[li].processMutexKeys().length > 0;
             }
 
             @Override
             public boolean tryGate(WorkerPool targetPool, int nodeId, Runnable body) {
                 if (nodeId < boundedNodesFinal) {
                     int idx = nodeIsland[nodeId];
+                    if (activeMask != null && !activeMask[idx]) {
+                        return false;
+                    }
                     int shard = nodeShard[nodeId];
                     if (shard == -1 && bIslands[idx].processMutexKeys().length > 0) {
                         boolean accepted = ModLaneCoordinator.submitExclusive(
@@ -2920,7 +3107,10 @@ public final class ModTopologyWaveRuntime {
                     return false;
                 }
                 int ls = nodeId - boundedNodesFinal;
-                int li = lOrder[ls];
+                int li = laneIslandAtSlot[ls];
+                if (laneActiveMask != null && !laneActiveMask[li]) {
+                    return false;
+                }
                 String[] mutexes = lIslands[li].processMutexKeys();
                 if (mutexes.length == 0) {
                     return false;
@@ -3003,7 +3193,10 @@ public final class ModTopologyWaveRuntime {
                 if (laneRejectedFlags[ls]) {
                     return;
                 }
-                int li = lOrder[ls];
+                int li = laneIslandAtSlot[ls];
+                if (laneActiveMask != null && !laneActiveMask[li]) {
+                    return;
+                }
                 long t0 = System.nanoTime();
                 try {
                     executeIslandOnWorker(worldId, lIslands[li], lScopes[li]);
@@ -3557,8 +3750,8 @@ public final class ModTopologyWaveRuntime {
         if (u == null) {
             return null;
         }
-        String topo = u.topologyKey();
-        return (topo != null && !topo.isEmpty() && !topo.equals(u.circuitGroup())) ? topo : null;
+        String key = u.adaptiveKey();
+        return (!key.isEmpty() && !key.equals(u.circuitGroup())) ? key : null;
     }
 
     private static void runInlineOrdered(List<WorkUnit> units) {

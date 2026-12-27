@@ -131,6 +131,7 @@ public final class PrtsKernelEvents {
         installVanillaGameEventProbe();
         installPlayerTickEventProbes();
         installTickAndDespawnEventProbes();
+        installModdedBlockItemHandlerProbe();
         if (!reloadHookInstalled) {
             PrtsConfigManager.addReloadListener(PrtsKernelEvents::syncSubscription);
             PrtsConfigManager.addReloadListener(PrtsKernelEvents::requestReloadReset);
@@ -234,6 +235,23 @@ public final class PrtsKernelEvents {
             io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
                 .installLevelTickPreProbe(() -> true);
         }
+    }
+
+    private static void installModdedBlockItemHandlerProbe() {
+        try {
+            java.lang.reflect.Field providersField =
+                net.neoforged.neoforge.capabilities.BlockCapability.class.getDeclaredField("providers");
+            providersField.setAccessible(true);
+            Object raw = providersField.get(net.neoforged.neoforge.capabilities.Capabilities.ItemHandler.BLOCK);
+            if (raw instanceof java.util.Map<?, ?> map) {
+                io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime
+                    .installModdedBlockItemHandlerProbe(block -> block != null && map.containsKey(block));
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime
+            .installModdedBlockItemHandlerProbe(null);
     }
 
     private static synchronized void syncSubscription() {

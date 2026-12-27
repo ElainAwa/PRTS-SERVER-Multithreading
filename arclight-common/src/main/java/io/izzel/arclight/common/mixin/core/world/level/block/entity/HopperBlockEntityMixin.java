@@ -98,7 +98,8 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
             }
             stack = CraftItemStack.asNMSCopy(event.getItem());
         }
-        HopperConservationShadow.Snapshot shadow = io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.active()
+        HopperConservationShadow.Snapshot shadow = (io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.active()
+            || io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active())
             ? null : HopperConservationShadow.begin(source, destination);
         try {
             return (ItemStack) DecorationOps.callsite().invoke(source, destination, stack, direction);
@@ -137,7 +138,8 @@ public abstract class HopperBlockEntityMixin extends BaseContainerBlockEntityMix
             }
             stack = CraftItemStack.asNMSCopy(event.getItem());
         }
-        HopperConservationShadow.Snapshot shadow = io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.active()
+        HopperConservationShadow.Snapshot shadow = (io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime.active()
+            || io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.active())
             ? null : HopperConservationShadow.begin(source, destination);
         try {
             return (ItemStack) DecorationOps.callsite().invoke(source, destination, stack, direction);

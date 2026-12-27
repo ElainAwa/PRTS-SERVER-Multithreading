@@ -5,17 +5,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Domain-wide circuit breaker enforcing strictly downward tier demotion (L2 -> L1.5 -> L1 -> L0)
- * on runtime exceptions or repeated cross-island write conflicts without ever replaying a partial
- * tick. Hard main-thread mods (for example persistence coordinators) remain pinned at L0. */
+/** Domain-wide circuit breaker separating cross-island footprint expansion from severe concurrency
+ * faults. Cross-island write conflicts escalate through halo boost, local topology fallback, and
+ * bounded cooldown-probed L1_LANE isolation without ever dropping to L0_MAIN. */
 public final class ModCircuitBreaker {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ModCircuitBreaker.class);
@@ -31,15 +32,32 @@ public final class ModCircuitBreaker {
 
     private static final class Entry {
         volatile ModDomain.Tier tier;
-        final AtomicInteger consecutiveConflicts = new AtomicInteger();
-        final AtomicLong lastConflictTick = new AtomicLong(Long.MIN_VALUE);
+        volatile int haloBoost;
+        volatile boolean useFallbackTopology;
+        long conflictWindowStart = Long.MIN_VALUE;
+        int conflictWindowCount;
+        int sustainedConflictWindows;
+        long conflictDemotedAtTick = Long.MIN_VALUE;
+        int conflictProbeCount;
+        long faultWindowStart = Long.MIN_VALUE;
+        int faultWindowCount;
 
         Entry(ModDomain.Tier initial) {
             this.tier = initial;
         }
     }
 
-    private static final int CONFLICT_DEMOTION_THRESHOLD = 3;
+    static final long CONFLICT_WINDOW_TICKS = 40L;
+    static final int L1_HALO_BOOST_THRESHOLD = 8;
+    static final int L2_FALLBACK_CONFLICTS_PER_WINDOW = 8;
+    static final int L2_FALLBACK_SUSTAINED_WINDOWS = 2;
+    static final int L3_LANE_CONFLICTS_PER_WINDOW = 12;
+    static final int L3_LANE_SUSTAINED_WINDOWS = 3;
+    static final long CONFLICT_PROBE_COOLDOWN_TICKS = 1200L;
+    static final int MAX_CONFLICT_PROBES = 2;
+    static final long FAULT_WINDOW_TICKS = 100L;
+    static final int NON_SEVERE_FAULT_THRESHOLD = 3;
+
     private static final int DOMAIN_COUNT = ModDomain.Kind.values().length;
     private static final Set<String> HARD_L0_MODS = ConcurrentHashMap.newKeySet();
 
@@ -49,6 +67,8 @@ public final class ModCircuitBreaker {
 
     private static final ConcurrentHashMap<String, Entry[]> ENTRIES = new ConcurrentHashMap<>();
     private static final AtomicLong VERSION = new AtomicLong(1L);
+    private static final AtomicLong LAST_OBSERVED_TICK = new AtomicLong(0L);
+    private static final AtomicBoolean HAS_PENDING_PROBES = new AtomicBoolean(false);
     private static final AtomicLong TOTAL_DEMOTIONS = new AtomicLong();
     private static final AtomicLong TOTAL_EXCEPTIONS = new AtomicLong();
     private static final AtomicLong TOTAL_CONFLICTS = new AtomicLong();
@@ -57,9 +77,62 @@ public final class ModCircuitBreaker {
     private ModCircuitBreaker() {
     }
 
-    /** Monotonic version bumped whenever any hard L0 pin or circuit demotion changes. */
+    /** Monotonic version bumped whenever any hard L0 pin, halo boost, fallback, or demotion changes. */
     public static long version() {
         return VERSION.get();
+    }
+
+    /** Per-tick host hook driving bounded cooldown probe recovery for conflict-demoted L1_LANE groups. */
+    public static void onServerTick(long tickSeq) {
+        if (tickSeq > 0L) {
+            LAST_OBSERVED_TICK.lazySet(tickSeq);
+        }
+        if (!HAS_PENDING_PROBES.get() || ENTRIES.isEmpty()) {
+            return;
+        }
+        boolean anyPending = false;
+        boolean recoveredAny = false;
+        ModDomain.Kind[] kinds = ModDomain.Kind.values();
+        for (Map.Entry<String, Entry[]> mapEntry : ENTRIES.entrySet()) {
+            String groupId = mapEntry.getKey();
+            Entry[] perDomain = mapEntry.getValue();
+            for (int d = 0; d < perDomain.length; d++) {
+                Entry entry = perDomain[d];
+                if (entry == null) {
+                    continue;
+                }
+                synchronized (entry) {
+                    if (entry.conflictDemotedAtTick == Long.MIN_VALUE) {
+                        continue;
+                    }
+                    if (entry.tier != ModDomain.Tier.L1_LANE || entry.conflictProbeCount >= MAX_CONFLICT_PROBES) {
+                        entry.conflictDemotedAtTick = Long.MIN_VALUE;
+                        continue;
+                    }
+                    if (tickSeq - entry.conflictDemotedAtTick >= CONFLICT_PROBE_COOLDOWN_TICKS) {
+                        entry.tier = ModDomain.Tier.L1_5_TOPOLOGY;
+                        entry.haloBoost = 1;
+                        entry.useFallbackTopology = true;
+                        entry.conflictProbeCount++;
+                        entry.conflictDemotedAtTick = Long.MIN_VALUE;
+                        entry.conflictWindowStart = Long.MIN_VALUE;
+                        entry.conflictWindowCount = 0;
+                        entry.sustainedConflictWindows = 0;
+                        recoveredAny = true;
+                        LOGGER.info("[PRTS-modcompat] probe-recovered {}:{} to L1_5_TOPOLOGY (probe {}/{})",
+                            groupId, kinds[d], entry.conflictProbeCount, MAX_CONFLICT_PROBES);
+                    } else {
+                        anyPending = true;
+                    }
+                }
+            }
+        }
+        if (!anyPending) {
+            HAS_PENDING_PROBES.set(false);
+        }
+        if (recoveredAny) {
+            VERSION.incrementAndGet();
+        }
     }
 
     /** Pins a mod id permanently to L0 main-thread execution across all domains. */
@@ -88,6 +161,26 @@ public final class ModCircuitBreaker {
         return false;
     }
 
+    /** Returns the active halo radius boost (0 or 1) learned for {@code (groupId, domain)}. */
+    public static int haloBoost(String groupId, ModDomain.Kind domain) {
+        Entry entry = lookupEntry(groupId, domain);
+        return entry != null ? entry.haloBoost : 0;
+    }
+
+    /** Returns true when repeated cross-island conflicts activated local fallback topology for this group. */
+    public static boolean useFallbackTopology(String groupId, ModDomain.Kind domain) {
+        Entry entry = lookupEntry(groupId, domain);
+        return entry != null && entry.useFallbackTopology;
+    }
+
+    private static Entry lookupEntry(String groupId, ModDomain.Kind domain) {
+        if (groupId == null || groupId.isEmpty() || domain == null || ENTRIES.isEmpty()) {
+            return null;
+        }
+        Entry[] perDomain = ENTRIES.get(groupId);
+        return perDomain != null ? perDomain[domain.ordinal()] : null;
+    }
+
     /** Resolves the effective tier for {@code (groupId, domain)} capped by any active demotion. */
     public static ModDomain.Tier effectiveTier(String groupId, ModDomain.Kind domain,
                                                ModDomain.Tier candidate) {
@@ -97,14 +190,7 @@ public final class ModCircuitBreaker {
         if (isHardPinnedL0(groupId)) {
             return ModDomain.Tier.L0_MAIN;
         }
-        if (ENTRIES.isEmpty()) {
-            return candidate;
-        }
-        Entry[] perDomain = ENTRIES.get(groupId);
-        if (perDomain == null) {
-            return candidate;
-        }
-        Entry entry = perDomain[domain.ordinal()];
+        Entry entry = lookupEntry(groupId, domain);
         if (entry == null) {
             return candidate;
         }
@@ -127,11 +213,55 @@ public final class ModCircuitBreaker {
         }
     }
 
-    /** Records an unhandled worker failure and demotes the group strictly one tier downward. */
+    /** Returns true for structural concurrency faults requiring immediate single-strike demotion. */
+    public static boolean isSevereConcurrentFault(Throwable cause) {
+        Throwable cur = cause;
+        int depth = 0;
+        while (cur != null && depth++ < 8) {
+            if (cur instanceof ConcurrentModificationException
+                    || cur instanceof ArrayIndexOutOfBoundsException
+                    || cur instanceof IndexOutOfBoundsException
+                    || cur instanceof NullPointerException
+                    || cur instanceof IllegalStateException
+                    || cur instanceof AssertionError
+                    || cur instanceof LinkageError) {
+                return true;
+            }
+            Throwable next = cur.getCause();
+            if (next == null && cur instanceof net.minecraft.ReportedException re && re.getReport() != null) {
+                next = re.getReport().getException();
+            }
+            if (next == cur) {
+                break;
+            }
+            cur = next;
+        }
+        return false;
+    }
+
+    private static long resolveTick(long candidateTick) {
+        if (candidateTick > 0L) {
+            LAST_OBSERVED_TICK.lazySet(candidateTick);
+            return candidateTick;
+        }
+        ModWaveScope scope = ModWaveScope.current();
+        if (scope != null && scope.gameTime() > 0L) {
+            return scope.gameTime();
+        }
+        long last = LAST_OBSERVED_TICK.get();
+        return last > 0L ? last : 1L;
+    }
+
+    /** Records an unhandled worker failure; severe concurrency faults demote immediately while
+     * non-severe logic exceptions require 3 occurrences within 100 ticks. */
     public static ModDomain.Tier recordFailure(String groupId, ModDomain.Kind domain,
                                                ModDomain.Tier currentTier, Throwable cause) {
+        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                .unwrapColdChunkPending(cause) != null) {
+            return currentTier == null ? ModDomain.Tier.L1_5_TOPOLOGY : currentTier;
+        }
         if (ModWaveScope.unwrapCrossIslandWrite(cause) != null) {
-            return recordCrossIslandConflict(groupId, domain, currentTier, 0L);
+            return recordCrossIslandConflict(groupId, domain, currentTier, resolveTick(0L));
         }
         TOTAL_EXCEPTIONS.incrementAndGet();
         if (groupId == null || groupId.isEmpty() || domain == null) {
@@ -139,19 +269,40 @@ public final class ModCircuitBreaker {
         }
         ModDomain.Tier base = currentTier == null ? ModDomain.Tier.L1_LANE : currentTier;
         Entry entry = getOrCreateEntry(groupId, domain, base);
+        boolean severe = isSevereConcurrentFault(cause);
+        long nowTick = resolveTick(0L);
         ModDomain.Tier next;
+        boolean demoted = false;
         synchronized (entry) {
+            if (!severe) {
+                if (entry.faultWindowStart == Long.MIN_VALUE || nowTick - entry.faultWindowStart > FAULT_WINDOW_TICKS) {
+                    entry.faultWindowStart = nowTick;
+                    entry.faultWindowCount = 1;
+                } else {
+                    entry.faultWindowCount++;
+                }
+                if (entry.faultWindowCount < NON_SEVERE_FAULT_THRESHOLD) {
+                    return entry.tier.ordinal() < base.ordinal() ? entry.tier : base;
+                }
+                entry.faultWindowStart = Long.MIN_VALUE;
+                entry.faultWindowCount = 0;
+            }
             ModDomain.Tier effective = entry.tier.ordinal() < base.ordinal() ? entry.tier : base;
             next = effective.demote();
             if (next != entry.tier) {
                 entry.tier = next;
+                entry.conflictDemotedAtTick = Long.MIN_VALUE;
                 TOTAL_DEMOTIONS.incrementAndGet();
                 VERSION.incrementAndGet();
+                demoted = true;
             }
-            entry.consecutiveConflicts.set(0);
+            entry.conflictWindowCount = 0;
+            entry.sustainedConflictWindows = 0;
         }
-        LOGGER.warn("[PRTS-modcompat] demoted {}:{} from {} to {} after worker fault: {}",
-            groupId, domain, base, next, formatFault(cause));
+        if (demoted) {
+            LOGGER.warn("[PRTS-modcompat] demoted {}:{} from {} to {} after worker fault: {}",
+                groupId, domain, base, next, formatFault(cause));
+        }
         return next;
     }
 
@@ -180,8 +331,9 @@ public final class ModCircuitBreaker {
         return sb.toString();
     }
 
-    /** Records a true cross-island write conflict; first occurrences expand the footprint for
-     * next-tick union-find merging, and repeated conflicts demote one tier downward. */
+    /** Records a cross-island write conflict with 3-stage escalation: L1 halo boost (+1),
+     * L2 local topology fallback, and L3 sustained 3-window L1_LANE demotion (never L0_MAIN)
+     * with bounded 1200-tick cooldown probe recovery. */
     public static ModDomain.Tier recordCrossIslandConflict(String groupId, ModDomain.Kind domain,
                                                            ModDomain.Tier currentTier, long gameTime) {
         TOTAL_CONFLICTS.incrementAndGet();
@@ -189,24 +341,79 @@ public final class ModCircuitBreaker {
             return ModDomain.Tier.L0_MAIN;
         }
         ModDomain.Tier base = currentTier == null ? ModDomain.Tier.L1_5_TOPOLOGY : currentTier;
+        if (base == ModDomain.Tier.L0_MAIN) {
+            return ModDomain.Tier.L0_MAIN;
+        }
+        long tick = resolveTick(gameTime);
         Entry entry = getOrCreateEntry(groupId, domain, base);
         synchronized (entry) {
-            long prev = entry.lastConflictTick.getAndSet(gameTime);
-            int streak = (prev != Long.MIN_VALUE && gameTime - prev <= 20L)
-                ? entry.consecutiveConflicts.incrementAndGet()
-                : entry.consecutiveConflicts.updateAndGet(ignored -> 1);
-            if (streak >= CONFLICT_DEMOTION_THRESHOLD) {
-                ModDomain.Tier effective = entry.tier.ordinal() < base.ordinal() ? entry.tier : base;
-                ModDomain.Tier next = effective.demote();
-                if (next != entry.tier) {
-                    entry.tier = next;
-                    TOTAL_DEMOTIONS.incrementAndGet();
-                    VERSION.incrementAndGet();
+            if (entry.tier == ModDomain.Tier.L1_LANE || entry.tier == ModDomain.Tier.L0_MAIN) {
+                return entry.tier;
+            }
+            boolean newWindow = entry.conflictWindowStart == Long.MIN_VALUE
+                || tick - entry.conflictWindowStart >= CONFLICT_WINDOW_TICKS;
+            if (newWindow) {
+                boolean contiguous = entry.conflictWindowStart != Long.MIN_VALUE
+                    && tick - entry.conflictWindowStart < (CONFLICT_WINDOW_TICKS * 3L);
+                if (!contiguous) {
+                    entry.sustainedConflictWindows = 0;
                 }
-                entry.consecutiveConflicts.set(0);
-                LOGGER.warn("[PRTS-modcompat] demoted {}:{} to {} after {} cross-island conflicts",
-                    groupId, domain, next, streak);
-                return next;
+                entry.conflictWindowStart = tick;
+                entry.conflictWindowCount = 1;
+            } else {
+                entry.conflictWindowCount++;
+            }
+
+            if (entry.haloBoost == 0) {
+                if (entry.conflictWindowCount >= L1_HALO_BOOST_THRESHOLD) {
+                    entry.haloBoost = 1;
+                    entry.conflictWindowStart = Long.MIN_VALUE;
+                    entry.conflictWindowCount = 0;
+                    entry.sustainedConflictWindows = 0;
+                    VERSION.incrementAndGet();
+                    LOGGER.info("[PRTS-modcompat] escalated {}:{} haloBoost=1 after {} cross-island conflicts",
+                        groupId, domain, L1_HALO_BOOST_THRESHOLD);
+                }
+                return entry.tier;
+            }
+
+            if (!entry.useFallbackTopology) {
+                if (entry.conflictWindowCount == L2_FALLBACK_CONFLICTS_PER_WINDOW) {
+                    entry.sustainedConflictWindows++;
+                    if (entry.sustainedConflictWindows >= L2_FALLBACK_SUSTAINED_WINDOWS) {
+                        entry.useFallbackTopology = true;
+                        entry.conflictWindowStart = Long.MIN_VALUE;
+                        entry.conflictWindowCount = 0;
+                        entry.sustainedConflictWindows = 0;
+                        VERSION.incrementAndGet();
+                        LOGGER.info("[PRTS-modcompat] activated local fallback topology for {}:{} after {} sustained conflict windows",
+                            groupId, domain, L2_FALLBACK_SUSTAINED_WINDOWS);
+                    }
+                }
+                return entry.tier;
+            }
+
+            if (entry.conflictWindowCount == L3_LANE_CONFLICTS_PER_WINDOW) {
+                entry.sustainedConflictWindows++;
+                if (entry.sustainedConflictWindows >= L3_LANE_SUSTAINED_WINDOWS) {
+                    ModDomain.Tier effective = entry.tier.ordinal() < base.ordinal() ? entry.tier : base;
+                    ModDomain.Tier next = effective == ModDomain.Tier.L1_LANE ? ModDomain.Tier.L1_LANE : ModDomain.Tier.L1_LANE;
+                    if (entry.tier != next) {
+                        entry.tier = next;
+                        TOTAL_DEMOTIONS.incrementAndGet();
+                        VERSION.incrementAndGet();
+                    }
+                    if (entry.conflictProbeCount < MAX_CONFLICT_PROBES) {
+                        entry.conflictDemotedAtTick = tick;
+                        HAS_PENDING_PROBES.set(true);
+                    }
+                    entry.conflictWindowStart = Long.MIN_VALUE;
+                    entry.conflictWindowCount = 0;
+                    entry.sustainedConflictWindows = 0;
+                    LOGGER.warn("[PRTS-modcompat] demoted {}:{} to L1_LANE after {} sustained conflict windows",
+                        groupId, domain, L3_LANE_SUSTAINED_WINDOWS);
+                    return entry.tier;
+                }
             }
             return entry.tier;
         }
@@ -245,6 +452,8 @@ public final class ModCircuitBreaker {
         TOTAL_EXCEPTIONS.set(0);
         TOTAL_CONFLICTS.set(0);
         TOTAL_DYNAMIC_CLAIMS.set(0);
+        LAST_OBSERVED_TICK.set(0L);
+        HAS_PENDING_PROBES.set(false);
         VERSION.incrementAndGet();
     }
 }
