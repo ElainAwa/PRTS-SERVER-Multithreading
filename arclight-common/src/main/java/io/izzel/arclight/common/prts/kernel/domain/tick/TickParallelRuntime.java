@@ -355,9 +355,13 @@ public final class TickParallelRuntime {
                 }
             }
         };
-        int workers = Math.min(pool.count(), Math.max(1, slices - 1));
+        boolean onWorker = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread;
+        boolean workerOnly = !onWorker && !WorkerPool.hostStealParallelWorkEnabled();
+        int workers = Math.min(pool.count(), workerOnly ? slices : Math.max(1, slices - 1));
         int submitted = pool.submitFastFanout(workers, drain);
-        drain.run();
+        if (!workerOnly || submitted == 0) {
+            drain.run();
+        }
         if (submitted > 0 && !done.isDone()) {
             io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(done, false, false, null);
         }
@@ -1178,10 +1182,17 @@ public final class TickParallelRuntime {
         return true;
     }
 
-    /** Breaks giant fluid mega-islands into greedy conflict-free spatial waves: radius-1 waves for
-     * chunk-interior ticks (local x/z in [1,14], writes stay in own chunk and reads span <=5 blocks)
-     * plus radius-2 waves for chunk-border ticks. Greedy coloring packs the heaviest chunks first to
-     * minimize sequential tick barriers and thread wakeups while preserving strict disjointness. */
+    /** True when {@code (blockX, blockZ)} lies in {@code [2..13] x [2..13]} of its chunk, so a
+     * 1-block fluid write stays in {@code [1..14]} and its 1-block neighbor notify never leaves the chunk. */
+    static boolean isInteriorFluidCoord(int blockX, int blockZ) {
+        int lx = blockX & 15;
+        int lz = blockZ & 15;
+        return lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13;
+    }
+
+    /** Breaks giant fluid mega-islands into conflict-free spatial DAG waves: radius-1 waves for
+     * strict chunk-interior ticks ([2..13] x [2..13], zero cross-chunk writes or neighbor notifies)
+     * plus radius-2 waves for outer 2-block border ticks. */
     @SuppressWarnings("unchecked")
     private static <T> void runColoredFluidTickWave(ServerLevel level, LevelTicks<T> ownerTicks,
                                                     List<ScheduledTick<T>> drained,
@@ -1194,10 +1205,8 @@ public final class TickParallelRuntime {
             ScheduledTick<T> t = drained.get(i);
             int x = t.pos().getX();
             int z = t.pos().getZ();
-            int lx = x & 15;
-            int lz = z & 15;
             long key = ChunkPos.asLong(x >> 4, z >> 4);
-            if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14) {
+            if (isInteriorFluidCoord(x, z)) {
                 if (interiorByChunk == null) {
                     interiorByChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(64);
                 }
@@ -1222,11 +1231,11 @@ public final class TickParallelRuntime {
         }
         int totalIslands = 0;
         if (interiorByChunk != null && !interiorByChunk.isEmpty()) {
-            totalIslands += runFluidChunkDag(level, ownerTicks, interiorByChunk, ticker, pool);
+            totalIslands += runFluidChunkDag(level, ownerTicks, interiorByChunk, ticker, pool, 1);
         }
         if (borderByChunk != null && !borderByChunk.isEmpty()) {
             if (borderTickCount >= 16 && borderByChunk.size() >= 2) {
-                totalIslands += runFluidChunkDag(level, ownerTicks, borderByChunk, ticker, pool);
+                totalIslands += runFluidChunkDag(level, ownerTicks, borderByChunk, ticker, pool, 2);
             } else {
                 var bit = it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterator(borderByChunk);
                 while (bit.hasNext()) {
@@ -1324,7 +1333,7 @@ public final class TickParallelRuntime {
     private static <T> int runFluidChunkDag(
             ServerLevel level, LevelTicks<T> ownerTicks,
             it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<ScheduledTick<T>>> byChunk,
-            BiConsumer<BlockPos, T> ticker, WorkerPool pool) {
+            BiConsumer<BlockPos, T> ticker, WorkerPool pool, int conflictRadius) {
         int chunkCount = byChunk.size();
         if (chunkCount == 0) {
             return 0;
@@ -1346,6 +1355,7 @@ public final class TickParallelRuntime {
         int[] weights = new int[chunkCount];
         Scope[] scopes = new Scope[chunkCount];
         Throwable[] failures = new Throwable[chunkCount];
+        int boxRadius = Math.max(0, conflictRadius - 1);
         int idx = 0;
         var fit = it.unimi.dsi.fastutil.longs.Long2ObjectMaps.fastIterator(byChunk);
         while (fit.hasNext()) {
@@ -1356,13 +1366,13 @@ public final class TickParallelRuntime {
             weights[idx] = ticks.size();
             passIslands[idx] = new Island<>(idx, ticks, null, ck);
             scopes[idx] = new Scope(level, SharedBlockMutex.Owner.REDSTONE,
-                ChunkPos.getX(ck), ChunkPos.getZ(ck), 1,
+                ChunkPos.getX(ck), ChunkPos.getZ(ck), boxRadius,
                 ownerTicks, (List<ScheduledTick<?>>) (List<?>) ticks);
             idx++;
         }
         io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler.Graph graph =
             io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler.Graph
-                .buildChunkNeighborhood(chunkKeys, weights, 2);
+                .buildChunkNeighborhood(chunkKeys, weights, conflictRadius);
         // Keep allowHostSteal=false so primary server thread never binds a worker Scope while pumping.
         io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler.execute(
             pool,
@@ -1426,11 +1436,19 @@ public final class TickParallelRuntime {
                 try {
                     ticker.accept(tick.pos(), tick.type());
                 } catch (OwnerReadDemand.ColdChunkPendingSignal ignored) {
-                    // Urgent background structure preheat scheduled; continue remaining ticks in island.
+                    // Cold chunk read deferred without blocking host; continue remaining ticks in island.
+                } catch (Throwable thrown) {
+                    if (OwnerReadDemand.unwrapColdChunkPending(thrown) != null) {
+                        continue;
+                    }
+                    failures[index] = thrown;
+                    return;
                 }
             }
         } catch (Throwable thrown) {
-            failures[index] = thrown;
+            if (OwnerReadDemand.unwrapColdChunkPending(thrown) == null) {
+                failures[index] = thrown;
+            }
         } finally {
             OwnerRandomContext.exit();
             unbind(priorScope);
@@ -1455,6 +1473,7 @@ public final class TickParallelRuntime {
         final int count;
         final CompletableFuture<Void> samplingDone;
         final java.util.function.BooleanSupplier stealer;
+        volatile TickRandomBatchRuntime.PrebuiltRandomDag prebuiltDag;
 
         PreparedRandomBatch(ServerLevel level, String worldId, TickRandomBatchRuntime.ChunkSample[] samples, int count,
                             CompletableFuture<Void> samplingDone,

@@ -371,7 +371,8 @@ public abstract class PrtsChunkDurableSaveMixin {
             PRTS_PREBUILT_NBT.set(cache);
             ownedCache.set(true);
         }
-        this.prts$parallelEncodeBatch(dirty.subList(0, firstBatch), cache, forced == 0);
+        this.prts$parallelEncodeBatch(dirty.subList(0, firstBatch), cache,
+            !WorkerPool.hostStealParallelWorkEnabled());
         if (firstBatch < dirty.size()) {
             PRTS_PREBUILT_QUEUE.set(dirty);
             PRTS_PREBUILT_CURSOR.set(new int[]{firstBatch});

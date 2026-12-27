@@ -662,7 +662,11 @@ public final class FlatDagScheduler {
                 waiter.set(self);
                 try {
                     if (!done) {
-                        java.util.function.BooleanSupplier primaryStealer = allowHostSteal
+                        boolean effectiveHostSteal = allowHostSteal
+                            && (!CooperativeWait.isPrimaryHostThread()
+                                || WorkerPool.hostStealParallelWorkEnabled()
+                                || pool == null || !pool.accepting() || pool.count() <= 0);
+                        java.util.function.BooleanSupplier primaryStealer = effectiveHostSteal
                             ? this::tryStealOne
                             : () -> activeWorkers.get() == 0 && tryStealOne();
                         java.util.function.BooleanSupplier stealer = secondaryStealer == null

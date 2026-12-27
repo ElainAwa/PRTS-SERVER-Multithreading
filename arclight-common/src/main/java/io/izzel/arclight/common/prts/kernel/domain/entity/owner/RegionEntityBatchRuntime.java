@@ -721,7 +721,9 @@ public final class RegionEntityBatchRuntime {
                         serialOverlapWork.run();
                     }
                     java.util.function.BooleanSupplier preBeStealer =
-                        () -> preBeDagRef[0] != null && preBeDagRef[0].tryStealTailOnHost();
+                        WorkerPool.hostStealParallelWorkEnabled()
+                            ? () -> preBeDagRef[0] != null && preBeDagRef[0].tryStealTailOnHost()
+                            : null;
                     if (modActiveRef[0] != null) {
                         modActiveRef[0].awaitAndFinishOnHost(preBeStealer);
                     } else {
@@ -2761,9 +2763,10 @@ public final class RegionEntityBatchRuntime {
                 hostOverlapPrep.run();
             }
 
-            long stealYieldNanos = workerCount >= 2 && readyCount >= workerCount * 4 ? 20_000L : 0L;
+            boolean allowSteal = onHostThread && WorkerPool.hostStealParallelWorkEnabled();
+            long stealYieldNanos = allowSteal && workerCount >= 2 && readyCount >= workerCount * 4 ? 20_000L : 0L;
             long stealCooldownNanos = 0L;
-            java.util.function.BooleanSupplier hostStealer = onHostThread ? () -> {
+            java.util.function.BooleanSupplier hostStealer = allowSteal ? () -> {
                 int stolenSlot = claimVanillaTail(readyDeque, conflictRootCount);
                 if (stolenSlot >= 0) {
                     boolean enteredPermit = !OwnerUnitPermit.authorized();
@@ -2897,12 +2900,14 @@ public final class RegionEntityBatchRuntime {
                         }
                     }
                 } catch (OwnerReadDemand.ColdChunkPendingSignal ignored) {
-                    // Cold structure metadata preheat was scheduled asynchronously; skip this tick step cleanly.
+                    // Cold chunk read deferred without blocking host; skip this tick step cleanly.
                 } catch (Throwable thrown) {
-                    failures[cur] = thrown;
-                    anyFailure.set(true);
-                    if (cf != null) {
-                        cf.set(true);
+                    if (OwnerReadDemand.unwrapColdChunkPending(thrown) == null) {
+                        failures[cur] = thrown;
+                        anyFailure.set(true);
+                        if (cf != null) {
+                            cf.set(true);
+                        }
                     }
                 } finally {
                     OwnerWorkerSideEffects fx = OwnerWorkerSideEffects.unbind(priorFx);

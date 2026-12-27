@@ -672,8 +672,16 @@ public final class NaturalSpawnerParallelRuntime {
                 .enter(level, "natural_spawn", sliceSeed);
             try {
                 for (int i = start; i < end; i++) {
-                    NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
-                        batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
+                    try {
+                        NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
+                            batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
+                    } catch (Throwable thrown) {
+                        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                                .unwrapColdChunkPending(thrown) != null) {
+                            continue;
+                        }
+                        throw thrown;
+                    }
                 }
             } finally {
                 io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext.exit();
@@ -737,32 +745,34 @@ public final class NaturalSpawnerParallelRuntime {
             } else {
                 net.minecraft.server.MinecraftServer server = level.getServer();
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
-                long yieldNanos = (onHost && submitted >= 2) ? 40_000L : 20_000L;
+                boolean allowSteal = !onHost || WorkerPool.hostStealParallelWorkEnabled();
+                long yieldNanos = (allowSteal && onHost && submitted >= 2) ? 40_000L : 20_000L;
                 long cooldownNanos = 0L;
                 long launchNanos = System.nanoTime();
                 if (onHost && hostOverlapWork != null && !waveDone.isDone()) {
                     hostOverlapWork.run();
                 }
-                long remainingYield = Math.max(0L, yieldNanos - (System.nanoTime() - launchNanos));
+                long remainingYield = allowSteal ? Math.max(0L, yieldNanos - (System.nanoTime() - launchNanos)) : 0L;
+                java.util.function.BooleanSupplier hostStealer = allowSteal ? () -> {
+                    int s = cursor.getAndIncrement();
+                    if (s >= totalSlices) {
+                        return secondaryStealer != null && secondaryStealer.getAsBoolean();
+                    }
+                    int from = s * grain;
+                    try {
+                        sliceRunner.run(from, Math.min(count, from + grain));
+                    } catch (Throwable thrown) {
+                        failedSlices[s] = true;
+                        firstFailure.compareAndSet(null, thrown);
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            waveDone.complete(null);
+                        }
+                    }
+                    return true;
+                } : null;
                 io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    waveDone, true, true, () -> {
-                        int s = cursor.getAndIncrement();
-                        if (s >= totalSlices) {
-                            return secondaryStealer != null && secondaryStealer.getAsBoolean();
-                        }
-                        int from = s * grain;
-                        try {
-                            sliceRunner.run(from, Math.min(count, from + grain));
-                        } catch (Throwable thrown) {
-                            failedSlices[s] = true;
-                            firstFailure.compareAndSet(null, thrown);
-                        } finally {
-                            if (remaining.decrementAndGet() == 0) {
-                                waveDone.complete(null);
-                            }
-                        }
-                        return true;
-                    }, remainingYield, cooldownNanos);
+                    waveDone, true, true, hostStealer, remainingYield, cooldownNanos);
             }
         }
         PARALLEL_WAVES.incrementAndGet();

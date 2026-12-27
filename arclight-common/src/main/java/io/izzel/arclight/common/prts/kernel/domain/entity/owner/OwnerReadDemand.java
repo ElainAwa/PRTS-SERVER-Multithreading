@@ -111,6 +111,7 @@ public final class OwnerReadDemand {
     private static final AtomicLong ASYNC_STRUCTURE_HITS = new AtomicLong();
     private static final AtomicLong ASYNC_STRUCTURE_PREHEATS = new AtomicLong();
     private static final AtomicLong ASYNC_STRUCTURE_SIGNALS = new AtomicLong();
+    private static final AtomicLong ASYNC_FULL_COLD_SIGNALS = new AtomicLong();
     private static volatile boolean ASYNC_COLD_DEMAND_V2 =
         !Boolean.getBoolean("arclight.prts.legacyBlockingColdDemand");
     private static final AtomicInteger PREHEAT_IN_FLIGHT = new AtomicInteger();
@@ -265,6 +266,10 @@ public final class OwnerReadDemand {
 
     public static long asyncStructureSignals() {
         return ASYNC_STRUCTURE_SIGNALS.get();
+    }
+
+    public static long asyncFullColdSignals() {
+        return ASYNC_FULL_COLD_SIGNALS.get();
     }
 
     private static boolean isStructureMetadataStatus(ChunkStatus status) {
@@ -455,6 +460,14 @@ public final class OwnerReadDemand {
                 ASYNC_STRUCTURE_SIGNALS.incrementAndGet();
                 throw ColdChunkPendingSignal.INSTANCE;
             }
+        }
+        if (ASYNC_COLD_DEMAND_V2 && cache != null && status == ChunkStatus.FULL && blocking
+            && !isPrimaryHostThread()
+            && !isThreadOwningAnyCache(Thread.currentThread())
+            && !io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime.isWorkerActive()
+            && (OwnerBodyMarker.active() || OwnerWorkerSideEffects.active() || ModWaveScope.active())) {
+            ASYNC_FULL_COLD_SIGNALS.incrementAndGet();
+            throw ColdChunkPendingSignal.INSTANCE;
         }
         Request request = enqueue(cache, x, z, status, blocking, worldId, holderGeneration,
             consumerSegment, logicalTick, position);

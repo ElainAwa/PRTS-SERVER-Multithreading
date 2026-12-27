@@ -366,17 +366,36 @@ public final class WorkerPool {
         }
     };
 
-    /** Executes {@code [0, count)} across pool workers plus the calling thread using dynamic
-     * chunk stealing and a work-count completion barrier, so the caller returns as soon as the
-     * last real slice finishes without waiting for unstarted queued helper tasks. */
+    /** Diagnostic property allowing the primary server thread to steal parallel slices (default false). */
+    public static final String HOST_STEAL_PARALLEL_WORK_PROPERTY = "arclight.prts.hostStealParallelWork";
+    private static volatile boolean HOST_STEAL_PARALLEL_WORK =
+        Boolean.getBoolean(HOST_STEAL_PARALLEL_WORK_PROPERTY);
+
+    /** Returns true only when diagnostic host-thread stealing of parallel worker slices is enabled. */
+    public static boolean hostStealParallelWorkEnabled() {
+        return HOST_STEAL_PARALLEL_WORK;
+    }
+
+    static void setHostStealParallelWorkForTests(boolean enabled) {
+        HOST_STEAL_PARALLEL_WORK = enabled;
+    }
+
+    /** Executes {@code [0, count)} across pool workers using dynamic chunk stealing and a work-count
+     * completion barrier. Non-worker callers (such as the primary server thread) offload all slices
+     * to workers by default, falling back inline only if the pool rejects submission; nested worker
+     * callers still participate directly to prevent pool starvation. */
     public void parallelFor(int count, int minChunk, RangeTask task) {
         if (count <= 0) {
             return;
         }
         int chunk = Math.max(minChunk, (count + 47) / 48);
         int chunks = (count + chunk - 1) / chunk;
-        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Math.max(12, count() - 3) : 24;
-        int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
+        boolean onWorker = Thread.currentThread() instanceof PrtsWorkerThread;
+        boolean workerOnly = !onWorker && !HOST_STEAL_PARALLEL_WORK;
+        int cap = onWorker ? Math.max(12, count() - 3) : 24;
+        int workers = workerOnly
+            ? Math.min(cap, Math.min(count(), chunks))
+            : Math.min(cap, Math.min(count() - 1, chunks - 1));
         if (workers <= 0 || !accepting()) {
             task.run(0, count);
             return;
@@ -406,6 +425,16 @@ public final class WorkerPool {
                 }
             }
         });
+        if (workerOnly && submitted > 0) {
+            if (!allDone.isDone()) {
+                awaitSingle(allDone);
+            }
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                rethrowUnchecked(failure);
+            }
+            return;
+        }
         int doneLocal = 0;
         try {
             int idx;
@@ -433,23 +462,31 @@ public final class WorkerPool {
     }
 
     /** Executes {@code [0, count)} using dynamic chunk stealing with a unique slot index in
-     * {@code [0, slots)} per participating thread (slot 0 is always the calling thread) and a
-     * work-count completion barrier. Returns the number of slots {@code slots <= maxSlots}. */
+     * {@code [0, slots)} per participating thread and a work-count completion barrier. Non-worker
+     * callers offload all slots to pool workers by default while returning {@code slots <= maxSlots}. */
     public int parallelForIndexed(int count, int minChunk, int maxSlots, IndexedRangeTask task) {
         if (count <= 0) {
             return 0;
         }
+        int boundedSlots = Math.max(1, maxSlots);
         int chunk = Math.max(minChunk, (count + 47) / 48);
         int chunks = (count + chunk - 1) / chunk;
-        int cap = Thread.currentThread() instanceof PrtsWorkerThread
-            ? Math.min(Math.max(12, count() - 3), maxSlots - 1) : (maxSlots - 1);
-        int workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
+        boolean onWorker = Thread.currentThread() instanceof PrtsWorkerThread;
+        boolean workerOnly = !onWorker && !HOST_STEAL_PARALLEL_WORK;
+        int workers;
+        if (workerOnly) {
+            workers = Math.min(count(), Math.min(chunks, boundedSlots));
+        } else {
+            int cap = onWorker
+                ? Math.min(Math.max(12, count() - 3), boundedSlots - 1) : (boundedSlots - 1);
+            workers = Math.min(cap, Math.min(count() - 1, chunks - 1));
+        }
         if (workers <= 0 || !accepting()) {
             task.run(0, 0, count);
             return 1;
         }
         AtomicInteger sliceCursor = new AtomicInteger(0);
-        AtomicInteger slotAllocator = new AtomicInteger(1);
+        AtomicInteger slotAllocator = new AtomicInteger(workerOnly ? 0 : 1);
         AtomicInteger remaining = new AtomicInteger(chunks);
         CompletableFuture<Void> allDone = new CompletableFuture<>();
         java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
@@ -475,7 +512,18 @@ public final class WorkerPool {
                 }
             }
         };
-        int allocated = 1 + submitFastFanout(workers, workerTask);
+        int submitted = submitFastFanout(workers, workerTask);
+        if (workerOnly && submitted > 0) {
+            if (!allDone.isDone()) {
+                awaitSingle(allDone);
+            }
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                rethrowUnchecked(failure);
+            }
+            return submitted;
+        }
+        int allocated = 1 + submitted;
         int doneLocal = 0;
         try {
             int idx;

@@ -69,6 +69,53 @@ final class TickRandomBatchRuntime {
         }
     }
 
+    /** Immutable chunk-neighborhood conflict DAG prebuilt on the finishing sampling worker. */
+    static final class PrebuiltRandomDag {
+        final List<ChunkSample> parallelSamples;
+        final long[] chunkKeys;
+        final int[] shardRadii;
+        final long parallelHitsTotal;
+        final FlatDagScheduler.Graph graph;
+
+        PrebuiltRandomDag(List<ChunkSample> parallelSamples, long[] chunkKeys, int[] shardRadii,
+                          long parallelHitsTotal, FlatDagScheduler.Graph graph) {
+            this.parallelSamples = parallelSamples;
+            this.chunkKeys = chunkKeys;
+            this.shardRadii = shardRadii;
+            this.parallelHitsTotal = parallelHitsTotal;
+            this.graph = graph;
+        }
+    }
+
+    static PrebuiltRandomDag buildRandomDagFromSamples(ChunkSample[] samples, int count) {
+        List<ChunkSample> parallelSamples = new ArrayList<>(Math.min(count, 64));
+        for (int i = 0; i < count; i++) {
+            ChunkSample s = samples[i];
+            if (s != null && s.parallelHits != null && !s.parallelHits.isEmpty()) {
+                parallelSamples.add(s);
+            }
+        }
+        int pCount = parallelSamples.size();
+        if (pCount < MIN_DAG_PARALLEL_CHUNKS) {
+            return null;
+        }
+        long[] chunkKeys = new long[pCount];
+        int[] weights = new int[pCount];
+        int[] shardRadii = new int[pCount];
+        long totalHits = 0L;
+        for (int i = 0; i < pCount; i++) {
+            ChunkSample s = parallelSamples.get(i);
+            chunkKeys[i] = s.chunk.getPos().toLong();
+            int hits = s.parallelHits.size();
+            weights[i] = hits;
+            totalHits += hits;
+            shardRadii[i] = computeRandomChunkWriteRadius(s.parallelHits);
+        }
+        FlatDagScheduler.Graph graph =
+            FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(chunkKeys, weights, shardRadii);
+        return new PrebuiltRandomDag(parallelSamples, chunkKeys, shardRadii, totalHits, graph);
+    }
+
 
     /** Opens a random-tick collection batch for ServerChunkCache.tickChunks when parallel is enabled. */
     static boolean beginRandomTickBatch(ServerLevel level) {
@@ -128,6 +175,8 @@ final class TickRandomBatchRuntime {
         AtomicInteger cursor = new AtomicInteger(0);
         AtomicInteger remaining = new AtomicInteger(totalSlices);
         CompletableFuture<Void> samplingDone = new CompletableFuture<>();
+        final TickParallelRuntime.PreparedRandomBatch[] batchHolder =
+            new TickParallelRuntime.PreparedRandomBatch[1];
         java.util.function.BooleanSupplier sliceStealer = () -> {
             int s = cursor.getAndIncrement();
             if (s >= totalSlices) {
@@ -148,11 +197,25 @@ final class TickRandomBatchRuntime {
                 throw t;
             } finally {
                 if (remaining.decrementAndGet() == 0) {
+                    if (!samplingDone.isCompletedExceptionally()) {
+                        try {
+                            PrebuiltRandomDag prebuilt = buildRandomDagFromSamples(samples, count);
+                            TickParallelRuntime.PreparedRandomBatch holder = batchHolder[0];
+                            if (holder != null) {
+                                holder.prebuiltDag = prebuilt;
+                            }
+                        } catch (Throwable ignored) {
+                            // Fall back to host-side graph construction if prebuild fails.
+                        }
+                    }
                     samplingDone.complete(null);
                 }
             }
             return true;
         };
+        TickParallelRuntime.PreparedRandomBatch prepared =
+            new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone, sliceStealer);
+        batchHolder[0] = prepared;
         int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
         int submitted = pool.submitFastFanout(workers, () -> {
             while (sliceStealer.getAsBoolean()) {
@@ -164,7 +227,7 @@ final class TickRandomBatchRuntime {
                 // Run inline when worker pool cannot accept tasks.
             }
         }
-        return new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone, sliceStealer);
+        return prepared;
     }
 
     /** Joins an overlapping random-tick sampling wave and executes the 9-color disjoint mutation waves. */
@@ -173,13 +236,16 @@ final class TickRandomBatchRuntime {
             return;
         }
         if (!prepared.samplingDone.isDone()) {
+            java.util.function.BooleanSupplier stealer =
+                WorkerPool.hostStealParallelWorkEnabled() ? prepared.stealer : null;
             io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                prepared.samplingDone, true, true, prepared.stealer);
+                prepared.samplingDone, true, true, stealer);
         } else {
             prepared.samplingDone.join();
         }
         WorkerPool pool = SharedRuntime.shared().ensurePool();
-        executeSampledRandomBatch(level, prepared.worldId, prepared.samples, prepared.count, pool);
+        executeSampledRandomBatch(level, prepared.worldId, prepared.samples, prepared.count, pool,
+            prepared.prebuiltDag);
     }
 
     /** Flushes the active random-tick batch via two-stage parallel sampling + 9-color disjoint waves. */
@@ -225,12 +291,14 @@ final class TickRandomBatchRuntime {
                 }
             }
         });
-        executeSampledRandomBatch(level, worldId, samples, count, pool);
+        executeSampledRandomBatch(level, worldId, samples, count, pool, null);
     }
 
     private static void executeSampledRandomBatch(ServerLevel level, String worldId,
-                                                  ChunkSample[] samples, int count, WorkerPool pool) {
-        List<ChunkSample> parallelSamples = new ArrayList<>(Math.min(count, 64));
+                                                  ChunkSample[] samples, int count, WorkerPool pool,
+                                                  PrebuiltRandomDag prebuiltDag) {
+        List<ChunkSample> parallelSamples = prebuiltDag != null
+            ? prebuiltDag.parallelSamples : new ArrayList<>(Math.min(count, 64));
         List<ChunkSample> mainThreadSamples = null;
 
         for (int i = 0; i < count; i++) {
@@ -246,7 +314,7 @@ final class TickRandomBatchRuntime {
                     level.tickPrecipitation(s.precipHits.get(p));
                 }
             }
-            if (s.parallelHits != null && !s.parallelHits.isEmpty()) {
+            if (prebuiltDag == null && s.parallelHits != null && !s.parallelHits.isEmpty()) {
                 parallelSamples.add(s);
             }
             if (s.mainThreadHits != null && !s.mainThreadHits.isEmpty()) {
@@ -267,25 +335,36 @@ final class TickRandomBatchRuntime {
                     executeSampleOnServerThread(level, s, true);
                 }
             } else {
-                long[] chunkKeys = new long[pCount];
-                int[] weights = new int[pCount];
-                int[] shardRadii = new int[pCount];
+                long[] chunkKeys;
+                int[] shardRadii;
+                FlatDagScheduler.Graph graph;
+                if (prebuiltDag != null) {
+                    chunkKeys = prebuiltDag.chunkKeys;
+                    shardRadii = prebuiltDag.shardRadii;
+                    parallelHitsTotal = prebuiltDag.parallelHitsTotal;
+                    graph = prebuiltDag.graph;
+                } else {
+                    chunkKeys = new long[pCount];
+                    int[] weights = new int[pCount];
+                    shardRadii = new int[pCount];
+                    for (int i = 0; i < pCount; i++) {
+                        ChunkSample s = parallelSamples.get(i);
+                        ChunkPos cp = s.chunk.getPos();
+                        chunkKeys[i] = cp.toLong();
+                        int hits = s.parallelHits.size();
+                        weights[i] = hits;
+                        parallelHitsTotal += hits;
+                        shardRadii[i] = computeRandomChunkWriteRadius(s.parallelHits);
+                    }
+                    graph = FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(chunkKeys, weights, shardRadii);
+                }
                 TickParallelRuntime.Scope[] scopes = new TickParallelRuntime.Scope[pCount];
                 Throwable[] failures = new Throwable[pCount];
                 for (int i = 0; i < pCount; i++) {
-                    ChunkSample s = parallelSamples.get(i);
-                    ChunkPos cp = s.chunk.getPos();
-                    chunkKeys[i] = cp.toLong();
-                    int hits = s.parallelHits.size();
-                    weights[i] = hits;
-                    parallelHitsTotal += hits;
-                    int r = computeRandomChunkWriteRadius(s.parallelHits);
-                    shardRadii[i] = r;
+                    ChunkPos cp = parallelSamples.get(i).chunk.getPos();
                     scopes[i] = new TickParallelRuntime.Scope(
-                        level, SharedBlockMutex.Owner.RANDOM_TICK, cp.x, cp.z, r, null, null);
+                        level, SharedBlockMutex.Owner.RANDOM_TICK, cp.x, cp.z, shardRadii[i], null, null);
                 }
-                FlatDagScheduler.Graph graph =
-                    FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(chunkKeys, weights, shardRadii);
                 List<ChunkSample> overlappedHostSamples = null;
                 if (mainThreadSamples != null && !mainThreadSamples.isEmpty() && !KernelSettings.modParallel()) {
                     it.unimi.dsi.fastutil.longs.LongOpenHashSet parSet =
@@ -523,9 +602,11 @@ final class TickRandomBatchRuntime {
         try {
             executeHits(level, sample.parallelHits);
         } catch (OwnerReadDemand.ColdChunkPendingSignal ignored) {
-            // Cold structure metadata query deferred to background preheat.
+            // Cold chunk read deferred without blocking host.
         } catch (Throwable thrown) {
-            failures[index] = thrown;
+            if (OwnerReadDemand.unwrapColdChunkPending(thrown) == null) {
+                failures[index] = thrown;
+            }
         } finally {
             OwnerRandomContext.exit();
             if (wt != null) {

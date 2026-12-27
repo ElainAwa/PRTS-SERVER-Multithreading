@@ -1104,7 +1104,8 @@ public final class PlayerRegionParallelRuntime {
         int slices = (count + step - 1) / step;
         boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
         int cap = primary ? pool.count() : Math.max(12, Math.max(1, pool.count() - 3));
-        boolean hostCanSteal = primary && hostOverlapWork == null && slices >= 2;
+        boolean hostCanSteal = primary && hostOverlapWork == null && slices >= 2
+            && WorkerPool.hostStealParallelWorkEnabled();
         int workers = Math.min(hostCanSteal ? (slices - 1) : slices, Math.max(1, cap));
         java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
         java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(slices);
