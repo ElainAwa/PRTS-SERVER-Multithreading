@@ -31,7 +31,7 @@ import java.util.UUID;
 @Pseudo
 @Mixin(
     targets = "com.simibubi.create.content.logistics.packagerLink.LogisticsManager",
-    priority = 400,
+    priority = 1500,
     remap = false
 )
 public abstract class PrtsCfcLogisticsAugmentWorkerMixin {
@@ -97,8 +97,10 @@ public abstract class PrtsCfcLogisticsAugmentWorkerMixin {
                 MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
                 if (server != null && !server.isSameThread()
                     && PrtsModConcurrency.containsCfcProductionPattern(order)) {
-                    scope.deferWorldSyncAction(
-                        () -> original.call(freqId, type, order, ignoredHandler, address));
+                    Object capturedPlan =
+                        PrtsModConcurrency.captureClcPlanScope(order.getClass().getClassLoader());
+                    scope.deferWorldSyncAction(() -> PrtsModConcurrency.runWithClcPlanScope(
+                        capturedPlan, () -> original.call(freqId, type, order, ignoredHandler, address)));
                     return true;
                 }
             }

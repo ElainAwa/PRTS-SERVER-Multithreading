@@ -3320,6 +3320,8 @@ public final class PrtsModConcurrency {
         }
     }
 
+    private static final String CREATE_PACKAGE_ORDER_WITH_CRAFTS_CLASS =
+        "com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts";
     private static final Object CFC_PATTERN_INIT_LOCK = new Object();
     private static volatile boolean cfcPatternHandlesResolved;
     private static volatile MethodHandle cfcOrderOrderedStacks;
@@ -3327,10 +3329,16 @@ public final class PrtsModConcurrency {
     private static volatile MethodHandle cfcBigStackItemGetter;
     private static volatile MethodHandle cfcIsProductionPattern;
 
+    private static final Object CLC_PLAN_SCOPE_INIT_LOCK = new Object();
+    private static volatile boolean clcPlanScopeResolved;
+    private static volatile MethodHandle clcPlanScopeCurrent;
+    private static volatile MethodHandle clcPlanScopeRun;
+
     /** Returns true when a Create PackageOrderWithCrafts contains any Factory Controller
      * ProductionPatternItem stack; returns false if unavailable or if no pattern is present. */
     public static boolean containsCfcProductionPattern(Object order) {
-        if (order == null) {
+        if (order == null
+            || !CREATE_PACKAGE_ORDER_WITH_CRAFTS_CLASS.equals(order.getClass().getName())) {
             return false;
         }
         ensureCfcPatternHandles(order.getClass());
@@ -3364,6 +3372,79 @@ public final class PrtsModConcurrency {
             return false;
         }
         return false;
+    }
+
+    /** Captures the calling thread's Create: Logistics Control PlanScope, or null if absent. */
+    public static Object captureClcPlanScope() {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        return captureClcPlanScope(cl != null ? cl : PrtsModConcurrency.class.getClassLoader());
+    }
+
+    /** Captures the calling thread's Create: Logistics Control PlanScope using {@code loaderHint}. */
+    public static Object captureClcPlanScope(ClassLoader loaderHint) {
+        ensureClcPlanScopeHandles(loaderHint);
+        MethodHandle current = clcPlanScopeCurrent;
+        if (current == null) {
+            return null;
+        }
+        try {
+            return current.invokeExact();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Executes {@code action} inside a previously captured CLC PlanScope, or directly if null. */
+    public static void runWithClcPlanScope(Object plan, Runnable action) {
+        if (action == null) {
+            return;
+        }
+        if (plan == null) {
+            action.run();
+            return;
+        }
+        ensureClcPlanScopeHandles(plan.getClass().getClassLoader());
+        MethodHandle run = clcPlanScopeRun;
+        if (run == null) {
+            action.run();
+            return;
+        }
+        try {
+            run.invokeExact(plan, action);
+        } catch (RuntimeException | Error ex) {
+            throw ex;
+        } catch (Throwable ex) {
+            throw new RuntimeException(ex);
+        }
+    }
+
+    private static void ensureClcPlanScopeHandles(ClassLoader loaderHint) {
+        if (clcPlanScopeResolved) {
+            return;
+        }
+        synchronized (CLC_PLAN_SCOPE_INIT_LOCK) {
+            if (clcPlanScopeResolved) {
+                return;
+            }
+            try {
+                ClassLoader cl = loaderHint != null
+                    ? loaderHint : PrtsModConcurrency.class.getClassLoader();
+                Class<?> scopeCls = Class.forName(
+                    "io.github.nbcss.logisticscontrol.order.PlanScope", false, cl);
+                Class<?> planCls = Class.forName(
+                    "io.github.nbcss.logisticscontrol.filter.FilterPlan", false, cl);
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                clcPlanScopeCurrent = lookup.unreflect(scopeCls.getMethod("current"))
+                    .asType(MethodType.methodType(Object.class));
+                clcPlanScopeRun = lookup.unreflect(scopeCls.getMethod("run", planCls, Runnable.class))
+                    .asType(MethodType.methodType(void.class, Object.class, Runnable.class));
+            } catch (Throwable ignored) {
+                clcPlanScopeCurrent = null;
+                clcPlanScopeRun = null;
+            } finally {
+                clcPlanScopeResolved = true;
+            }
+        }
     }
 
     private static void ensureCfcPatternHandles(Class<?> orderClass) {

@@ -13,16 +13,17 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.Coerce;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
 /** Defers worker-originated Deployer broadcastAllPackageRequest calls that include Create: Factory
- * Controller production patterns to the host post-wave flush so order splitting runs on main thread. */
+ * Controller production patterns to the host post-wave flush before CLC consumes pending plans. */
 @LoadIfMod(modid = "createfactorycontroller", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(
     targets = "net.liukrast.deployer.lib.logistics.packagerLink.LogisticsGenericManager",
-    priority = 400,
+    priority = 1500,
     remap = false
 )
 public abstract class PrtsCfcDeployerBroadcastWorkerMixin {
@@ -41,8 +42,13 @@ public abstract class PrtsCfcDeployerBroadcastWorkerMixin {
                 MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
                 if (server != null && !server.isSameThread()
                     && PrtsModConcurrency.containsCfcProductionPattern(order)) {
-                    scope.deferWorldSyncAction(
-                        () -> original.call(order, freqId, type, genericOrders, address));
+                    Map<?, ?> ordersSnapshot = (genericOrders == null || genericOrders.isEmpty())
+                        ? Map.of() : new LinkedHashMap<>(genericOrders);
+                    Object capturedPlan =
+                        PrtsModConcurrency.captureClcPlanScope(order.getClass().getClassLoader());
+                    scope.deferWorldSyncAction(() -> PrtsModConcurrency.runWithClcPlanScope(
+                        capturedPlan,
+                        () -> original.call(order, freqId, type, ordersSnapshot, address)));
                     return true;
                 }
             }
