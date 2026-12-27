@@ -412,10 +412,10 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "lootr-entity", "", "noobanidus.mods.lootr.common.entity.",
             new String[0], "lootr:entity", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create seat entities have zero mutable static state and shard spatially with a 1-chunk halo.
+        // Create seat entities are stationary (noPhysics=true, only check own blockPosition SeatBlock).
         RULES.add(new Rule(
             "create-seat", "com.simibubi.create.content.contraptions.actors.seat.SeatEntity", "",
-            new String[0], "create:seat", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+            new String[0], "create:seat", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create super glue entities only copy prior coords in tick() and never read or write neighbor chunks.
         RULES.add(new Rule(
             "create-super-glue", "com.simibubi.create.content.contraptions.glue.SuperGlueEntity", "",
@@ -594,12 +594,7 @@ public final class ModTopologyRuleRegistry {
                     ? r.keyPrefix() + ":" + extracted
                     : r.keyPrefix() + ":" + worldId + ":" + extracted;
             } else if (pos != null) {
-                if ("minecolonies:citizen-cell".equals(r.keyPrefix())) {
-                    long cell = ChunkPos.asLong(pos.getX() >> 5, pos.getZ() >> 5);
-                    topoKey = r.keyPrefix() + ":" + worldId + ":cell:" + cell;
-                } else {
-                    topoKey = "";
-                }
+                topoKey = "";
             } else {
                 topoKey = "lane:" + laneGroup;
             }

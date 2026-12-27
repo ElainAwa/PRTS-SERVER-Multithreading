@@ -960,6 +960,10 @@ public final class WorkerPool {
         if (maxToWake <= 0) {
             return;
         }
+        // Cap synchronous host-thread unpark fanout to 2; woken workers cascade remaining wakes
+        // in O(log W) before executing tasks, avoiding host-thread futex contention storms.
+        int limit = (maxToWake > 2 && !(Thread.currentThread() instanceof PrtsWorkerThread))
+            ? 2 : maxToWake;
         PrtsWorkerThread[] workers = this.workerArray;
         int n = workers.length;
         if (n == 0) {
@@ -976,7 +980,7 @@ public final class WorkerPool {
                 long claim = 0L;
                 int picked = 0;
                 long rem = rotated;
-                while (rem != 0L && picked < maxToWake) {
+                while (rem != 0L && picked < limit) {
                     int tz = Long.numberOfTrailingZeros(rem);
                     rem &= rem - 1L;
                     int idx = (tz + rot) & 63;
@@ -1009,13 +1013,20 @@ public final class WorkerPool {
         }
         int start = (wakeCursor.getAndIncrement() & 0x7FFFFFFF) % n;
         int woken = 0;
-        for (int i = 0; i < n && woken < maxToWake; i++) {
+        for (int i = 0; i < n && woken < limit; i++) {
             PrtsWorkerThread w = workers[(start + i) % n];
             if (w.parked && !w.retired) {
                 w.parked = false;
                 LockSupport.unpark(w);
                 woken++;
             }
+        }
+    }
+
+    private void cascadeWakeIfNeeded() {
+        int rem = fastQueued.get() + legacyQueued.get();
+        if (rem > 0 && (parkedMask.get() != 0L || parkedCount.get() > 0)) {
+            wakeParked(Math.min(rem, 2));
         }
     }
 
@@ -1102,6 +1113,7 @@ public final class WorkerPool {
         while (!shuttingDown.get()) {
             Runnable fast = pollFastTask(prtsSelf);
             if (fast != null) {
+                cascadeWakeIfNeeded();
                 runFastTask(fast);
                 recentlyActive = true;
                 if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
@@ -1112,6 +1124,7 @@ public final class WorkerPool {
             }
             Item item = legacyQueued.get() > 0 ? poll() : null;
             if (item != null) {
+                cascadeWakeIfNeeded();
                 runItem(item, true);
                 recentlyActive = true;
                 if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
@@ -1122,6 +1135,9 @@ public final class WorkerPool {
             }
             if (recentlyActive) {
                 long spinBudget = spinBudgetNanos(spec.count(), availCores, this.tickActive);
+                if (this.tickActive && spinBudget > 0L && prtsSelf != null && prtsSelf.poolIndex < 2) {
+                    spinBudget = Math.max(spinBudget, DEFAULT_ACTIVE_SPIN_NANOS);
+                }
                 if (spinBudget > 0L) {
                     long spinDeadline = System.nanoTime() + spinBudget;
                     int iter = 0;

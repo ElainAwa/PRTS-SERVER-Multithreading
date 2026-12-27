@@ -36,6 +36,11 @@ public final class RegionTickDagRuntime {
 
     public static final String DAG_ENABLED_PROPERTY = "arclight.prts.regionTickDag";
     private static final int MAX_MACRO_REGIONS = 64;
+    static final long MAX_COMPAT_ADDED_EPOCH_DELTA = 8L;
+
+    static boolean withinAllowedEpochDelta(long currentEpoch, long baseEpoch) {
+        return currentEpoch >= baseEpoch && (currentEpoch - baseEpoch) <= MAX_COMPAT_ADDED_EPOCH_DELTA;
+    }
 
     private record RegisteredBeWave(Object cacheToken,
                                     ModTopologyWaveRuntime.PreparedWave boundedWave,
@@ -49,7 +54,7 @@ public final class RegionTickDagRuntime {
                                     Runnable onBeforeLaunch) {
         boolean stillValid() {
             return isDagEligibleWave(boundedWave, laneWave)
-                && epochSupplier.getAsLong() == compatEpoch
+                && withinAllowedEpochDelta(epochSupplier.getAsLong(), compatEpoch)
                 && ModTopologyRuleRegistry.version() == ruleVer
                 && ModCircuitBreaker.version() == circuitVer
                 && AdaptiveFootprintRegistry.version() == adaptiveVer;
@@ -169,7 +174,18 @@ public final class RegionTickDagRuntime {
             this.gateHostByRegion = gateHostByRegion;
             this.gateVanillaByRegion = gateVanillaByRegion;
             this.allGateIds = allGateIds;
-            FlatDagScheduler.LaneGate laneGate = this.laneCount > 0 ? this::gateLaneNode : null;
+            FlatDagScheduler.LaneGate laneGate = this.laneCount > 0 ? new FlatDagScheduler.LaneGate() {
+                @Override
+                public boolean isGatedNode(int nodeId) {
+                    return nodeId >= flatBoundedCount && nodeId < flatBoundedCount + laneCount
+                        && laneIslands[nodeId - flatBoundedCount].processMutexKeys().length > 0;
+                }
+
+                @Override
+                public boolean tryGate(WorkerPool targetPool, int nodeId, Runnable body) {
+                    return gateLaneNode(targetPool, nodeId, body);
+                }
+            } : null;
             this.execution = FlatDagScheduler.launchAsync(
                 pool,
                 graph,
@@ -281,7 +297,7 @@ public final class RegionTickDagRuntime {
             if (gateParByRegion == null || regionId < 0 || regionId >= macroRegionCount) {
                 return;
             }
-            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+            if (!withinAllowedEpochDelta(epochSupplier.getAsLong(), expectedEpoch) || !pool.accepting()) {
                 return;
             }
             execution.releaseGate(gateParByRegion[regionId]);
@@ -292,7 +308,7 @@ public final class RegionTickDagRuntime {
             if (gateHostByRegion == null || regionId < 0 || regionId >= macroRegionCount) {
                 return;
             }
-            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+            if (!withinAllowedEpochDelta(epochSupplier.getAsLong(), expectedEpoch) || !pool.accepting()) {
                 return;
             }
             execution.releaseGate(gateHostByRegion[regionId]);
@@ -303,7 +319,7 @@ public final class RegionTickDagRuntime {
             if (gateVanillaByRegion == null || regionId < 0 || regionId >= macroRegionCount) {
                 return;
             }
-            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+            if (!withinAllowedEpochDelta(epochSupplier.getAsLong(), expectedEpoch) || !pool.accepting()) {
                 return;
             }
             execution.releaseGate(gateVanillaByRegion[regionId]);
@@ -315,7 +331,7 @@ public final class RegionTickDagRuntime {
                 return;
             }
             tierBLaunched = true;
-            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+            if (!withinAllowedEpochDelta(epochSupplier.getAsLong(), expectedEpoch) || !pool.accepting()) {
                 return;
             }
             execution.releaseGate(gateParEntities);
@@ -332,7 +348,7 @@ public final class RegionTickDagRuntime {
                 return;
             }
             hostEntitiesReleased = true;
-            if (epochSupplier.getAsLong() != expectedEpoch || !pool.accepting()) {
+            if (!withinAllowedEpochDelta(epochSupplier.getAsLong(), expectedEpoch) || !pool.accepting()) {
                 return;
             }
             execution.releaseGate(gateParEntities);
@@ -778,6 +794,9 @@ public final class RegionTickDagRuntime {
             }
         }
 
+        ModTopologyWaveRuntime.appendIslandConflictEdges(
+            prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
+
         ModWaveScope[] laneScopes = null;
         if (attachLane) {
             ModTopologyWaveRuntime.SuperIsland[] lIslands = lanePrepared.islands();
@@ -795,7 +814,7 @@ public final class RegionTickDagRuntime {
                     gateHost, gateHostByRegion, laneNode, edgeFrom, edgeTo);
                 addSetGateEdges(lChunks, vanillaBe, activeTopo, macroCount,
                     gateVanilla, gateVanillaByRegion, laneNode, edgeFrom, edgeTo);
-                IntOpenHashSet touchedBounded = null;
+                IntOpenHashSet touchedBounded = new IntOpenHashSet(4);
                 var lIt = lChunks.iterator();
                 while (lIt.hasNext()) {
                     long lChunk = lIt.nextLong();
@@ -803,11 +822,7 @@ public final class RegionTickDagRuntime {
                     int lcz = ChunkPos.getZ(lChunk);
                     for (int dx = -1; dx <= 1; dx++) {
                         for (int dz = -1; dz <= 1; dz++) {
-                            int bOwner = prepared.ownerIslandOf(ChunkPos.asLong(lcx + dx, lcz + dz));
-                            if (bOwner >= 0) {
-                                if (touchedBounded == null) {
-                                    touchedBounded = new IntOpenHashSet(4);
-                                }
+                            prepared.forEachOwnerIsland(ChunkPos.asLong(lcx + dx, lcz + dz), bOwner -> {
                                 if (touchedBounded.add(bOwner)) {
                                     int bShards = prepared.chunkDagShardCount(bOwner);
                                     if (bShards == 0) {
@@ -831,7 +846,7 @@ public final class RegionTickDagRuntime {
                                         }
                                     }
                                 }
-                            }
+                            });
                         }
                     }
                 }

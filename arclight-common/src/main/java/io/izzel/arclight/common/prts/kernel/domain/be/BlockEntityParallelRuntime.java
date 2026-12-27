@@ -2458,6 +2458,25 @@ public final class BlockEntityParallelRuntime {
             if (preLaunchedDag != null) {
                 laneAlreadyRan = preLaunchedDag.laneWaveExecuted();
                 preLaunchedDag.finishRemainingOnHost(level, hostOverlap);
+            } else if (wave.laneWave != null) {
+                WorkerPool pool = SharedRuntime.shared().pool();
+                ModTopologyWaveRuntime.ActiveWave unified =
+                    pool != null && pool.accepting() && pool.count() > 1
+                        ? ModTopologyWaveRuntime.launchUnifiedWavesAsync(
+                            pool, level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, wave.laneWave, true)
+                        : null;
+                if (unified != null) {
+                    laneAlreadyRan = true;
+                    try {
+                        if (hostOverlap != null) {
+                            hostOverlap.run();
+                        }
+                    } finally {
+                        unified.awaitAndFinishOnHost();
+                    }
+                } else {
+                    ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, hostOverlap);
+                }
             } else {
                 ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.BLOCK_ENTITY, wave.boundedWave, hostOverlap);
             }

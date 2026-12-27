@@ -28,6 +28,12 @@ public final class FlatDagScheduler {
         /** Returns true if {@code nodeId} requires exclusive gating and was accepted by the gate;
          * returns false to run {@code nodeId} immediately on the normal ready queue. */
         boolean tryGate(WorkerPool pool, int nodeId, Runnable body);
+
+        /** Returns true when {@code nodeId} may require gating; lock-free nodes returning false
+         * preserve zero-overhead inline successor chaining inside worker loops. */
+        default boolean isGatedNode(int nodeId) {
+            return true;
+        }
     }
 
     /** Immutable CSR representation of a static acyclic task graph. */
@@ -824,6 +830,7 @@ public final class FlatDagScheduler {
 
         private int releaseSuccessorsAndFinish(int nodeId, boolean allowInlineNext) {
             int nextInline = EMPTY_SLOT;
+            int pushed = 0;
             int start = graph.edgeHead[nodeId];
             int end = graph.edgeHead[nodeId + 1];
             for (int e = start; e < end; e++) {
@@ -831,12 +838,16 @@ public final class FlatDagScheduler {
                 if (((int) INT_ARRAY.getAndAdd(inDegree, succ, -1)) == 1) {
                     if (cancelledUnstarted) {
                         releaseSuccessorsAndFinish(succ, false);
-                    } else if (allowInlineNext && nextInline == EMPTY_SLOT && laneGate == null) {
+                    } else if (allowInlineNext && nextInline == EMPTY_SLOT
+                            && (laneGate == null || !laneGate.isGatedNode(succ))) {
                         nextInline = succ;
-                    } else {
-                        scheduleReadyNode(succ, true);
+                    } else if (scheduleReadyNode(succ, false)) {
+                        pushed++;
                     }
                 }
+            }
+            if (pushed > 0) {
+                spawnWorkersUpTo(Math.min(pushed, maxWorkers));
             }
             int left = remaining.decrementAndGet();
             completeIfZero(left);

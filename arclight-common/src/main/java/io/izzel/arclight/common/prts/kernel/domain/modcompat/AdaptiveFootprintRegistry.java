@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * or lane group so subsequent ticks merge intersecting islands ahead of execution. */
 public final class AdaptiveFootprintRegistry {
 
-    private static final int MAX_LEARNED_CHUNKS_PER_KEY = 512;
+    private static final int MAX_LEARNED_CHUNKS_PER_KEY = 32;
     private static final int MAX_KEYS_PER_WORLD = 16_384;
 
     private static final ConcurrentHashMap<String, ConcurrentHashMap<String, LongOpenHashSet>> WORLDS =

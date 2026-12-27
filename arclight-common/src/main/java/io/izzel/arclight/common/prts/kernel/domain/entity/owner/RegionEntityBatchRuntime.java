@@ -1945,10 +1945,8 @@ public final class RegionEntityBatchRuntime {
         }
         ModTopologyWaveRuntime.PreparedWave boundedWave =
             ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
-        List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneUnits.size());
-        boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(boundedWave, laneUnits, deferredLane);
-        ModTopologyWaveRuntime.PreparedWave laneWave = deferredLane.isEmpty()
-            ? null : ModTopologyWaveRuntime.prepareWave(worldId, deferredLane);
+        ModTopologyWaveRuntime.PreparedWave laneWave =
+            ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
         return new SeparatedEntityWaves(boundedWave, laneWave);
     }
 
