@@ -15,6 +15,9 @@ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -3314,6 +3317,92 @@ public final class PrtsModConcurrency {
                 this.counts = new ConcurrentHashMap<>();
             }
             return this.counts;
+        }
+    }
+
+    private static final Object CFC_PATTERN_INIT_LOCK = new Object();
+    private static volatile boolean cfcPatternHandlesResolved;
+    private static volatile MethodHandle cfcOrderOrderedStacks;
+    private static volatile MethodHandle cfcPackageOrderStacks;
+    private static volatile MethodHandle cfcBigStackItemGetter;
+    private static volatile MethodHandle cfcIsProductionPattern;
+
+    /** Returns true when a Create PackageOrderWithCrafts contains any Factory Controller
+     * ProductionPatternItem stack; returns false if unavailable or if no pattern is present. */
+    public static boolean containsCfcProductionPattern(Object order) {
+        if (order == null) {
+            return false;
+        }
+        ensureCfcPatternHandles(order.getClass());
+        MethodHandle orderedStacks = cfcOrderOrderedStacks;
+        MethodHandle orderStacks = cfcPackageOrderStacks;
+        MethodHandle stackGetter = cfcBigStackItemGetter;
+        MethodHandle isPattern = cfcIsProductionPattern;
+        if (orderedStacks == null || orderStacks == null || stackGetter == null || isPattern == null) {
+            return false;
+        }
+        try {
+            Object packageOrder = orderedStacks.invokeExact(order);
+            if (packageOrder == null) {
+                return false;
+            }
+            List<?> stacks = (List<?>) orderStacks.invokeExact(packageOrder);
+            if (stacks == null || stacks.isEmpty()) {
+                return false;
+            }
+            for (int i = 0, n = stacks.size(); i < n; i++) {
+                Object big = stacks.get(i);
+                if (big == null) {
+                    continue;
+                }
+                Object stack = stackGetter.invokeExact(big);
+                if (stack != null && (boolean) isPattern.invokeExact(stack)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private static void ensureCfcPatternHandles(Class<?> orderClass) {
+        if (cfcPatternHandlesResolved) {
+            return;
+        }
+        synchronized (CFC_PATTERN_INIT_LOCK) {
+            if (cfcPatternHandlesResolved) {
+                return;
+            }
+            try {
+                ClassLoader loader = orderClass.getClassLoader();
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                java.lang.reflect.Method mOrdered = orderClass.getMethod("orderedStacks");
+                Class<?> pkgOrderCls = mOrdered.getReturnType();
+                java.lang.reflect.Method mStacks = pkgOrderCls.getMethod("stacks");
+                Class<?> bigStackCls = Class.forName(
+                    "com.simibubi.create.content.logistics.BigItemStack", false, loader);
+                java.lang.reflect.Field fStack = bigStackCls.getField("stack");
+                Class<?> patternItemCls = Class.forName(
+                    "io.github.nbcss.createfactorycontroller.content.item.ProductionPatternItem", false, loader);
+                java.lang.reflect.Method mIsPattern = patternItemCls.getMethod("isPattern", fStack.getType());
+
+                cfcOrderOrderedStacks = lookup.unreflect(mOrdered)
+                    .asType(MethodType.methodType(Object.class, Object.class));
+                cfcPackageOrderStacks = lookup.unreflect(mStacks)
+                    .asType(MethodType.methodType(List.class, Object.class));
+                cfcBigStackItemGetter = lookup.unreflectGetter(fStack)
+                    .asType(MethodType.methodType(Object.class, Object.class));
+                cfcIsProductionPattern = lookup.unreflect(mIsPattern)
+                    .asType(MethodType.methodType(boolean.class, Object.class));
+            } catch (Throwable ignored) {
+                cfcOrderOrderedStacks = null;
+                cfcPackageOrderStacks = null;
+                cfcBigStackItemGetter = null;
+                cfcIsProductionPattern = null;
+            } finally {
+                cfcPatternHandlesResolved = true;
+            }
         }
     }
 }

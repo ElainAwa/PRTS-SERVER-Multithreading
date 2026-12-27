@@ -282,6 +282,12 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
             new String[0], "create:contraption", 0, false, "", ModDomain.Tier.L0_MAIN));
+        // Create: Factory Controller mutates shared PromiseCounts, DeployerBackend, SavedData stores,
+        // and issues main-thread-gated production orders; pin to host thread.
+        RULES.add(new Rule(
+            "create-factory-controller",
+            "io.github.nbcss.createfactorycontroller.content.block.FactoryControllerBlockEntity", "",
+            new String[0], "createfactorycontroller:controller", 0, false, "", ModDomain.Tier.L0_MAIN));
         // Create trains/signals share a cross-dimension TrackGraph: isolate on one dedicated L1 lane.
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
