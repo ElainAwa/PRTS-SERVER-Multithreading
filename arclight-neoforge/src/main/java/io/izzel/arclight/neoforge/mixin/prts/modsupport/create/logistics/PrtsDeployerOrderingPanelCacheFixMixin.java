@@ -40,7 +40,8 @@ public abstract class PrtsDeployerOrderingPanelCacheFixMixin {
             opcode = Opcodes.GETFIELD
         ),
         remap = false,
-        require = 0
+        require = 0,
+        expect = 0
     )
     private int prts$readUnloadedLinksForInvalidateGuard(
         @Coerce Object instance, Operation<Integer> original) {
