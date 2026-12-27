@@ -123,18 +123,19 @@ final class TickRandomBatchRuntime {
         ChunkSample[] samples = new ChunkSample[count];
         FluidState emptyFluid = net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
 
-        int grain = 64;
+        int grain = 32;
         int totalSlices = (count + grain - 1) / grain;
         AtomicInteger cursor = new AtomicInteger(0);
         AtomicInteger remaining = new AtomicInteger(totalSlices);
         CompletableFuture<Void> samplingDone = new CompletableFuture<>();
-        int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
-        int submitted = pool.submitFastFanout(workers, () -> {
-            int doneLocal = 0;
-            int s;
-            while ((s = cursor.getAndIncrement()) < totalSlices) {
-                int from = s * grain;
-                int to = Math.min(count, from + grain);
+        java.util.function.BooleanSupplier sliceStealer = () -> {
+            int s = cursor.getAndIncrement();
+            if (s >= totalSlices) {
+                return false;
+            }
+            int from = s * grain;
+            int to = Math.min(count, from + grain);
+            try {
                 for (int i = from; i < to; i++) {
                     ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
                         raining, thundering, thunderChance, emptyFluid);
@@ -142,23 +143,28 @@ final class TickRandomBatchRuntime {
                         samples[i] = hit;
                     }
                 }
-                doneLocal++;
+            } catch (Throwable t) {
+                samplingDone.completeExceptionally(t);
+                throw t;
+            } finally {
+                if (remaining.decrementAndGet() == 0) {
+                    samplingDone.complete(null);
+                }
             }
-            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                samplingDone.complete(null);
+            return true;
+        };
+        int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
+        int submitted = pool.submitFastFanout(workers, () -> {
+            while (sliceStealer.getAsBoolean()) {
+                // Drain slices until exhausted.
             }
         });
         if (submitted == 0) {
-            for (int i = 0; i < count; i++) {
-                ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
-                    raining, thundering, thunderChance, emptyFluid);
-                if (hit != null) {
-                    samples[i] = hit;
-                }
+            while (sliceStealer.getAsBoolean()) {
+                // Run inline when worker pool cannot accept tasks.
             }
-            samplingDone.complete(null);
         }
-        return new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone);
+        return new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone, sliceStealer);
     }
 
     /** Joins an overlapping random-tick sampling wave and executes the 9-color disjoint mutation waves. */
@@ -168,7 +174,7 @@ final class TickRandomBatchRuntime {
         }
         if (!prepared.samplingDone.isDone()) {
             io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                prepared.samplingDone, true, true, null);
+                prepared.samplingDone, true, true, prepared.stealer);
         } else {
             prepared.samplingDone.join();
         }

@@ -15,3 +15,6 @@ run
 
 # 测试副产品日志（构建/单测输出）
 arclight-common/logs/
+tools/mixin-dynamic-test/build/
+tools/mixin-dynamic-test/reports/
+tools/mixin-dynamic-test/__pycache__/

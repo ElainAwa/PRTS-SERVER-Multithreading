@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.kernel.domain.chunk.save;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -47,10 +48,15 @@ public final class RegionSingleWriter {
         }
     }
 
+    private static final int REGIONS_CAP = 16_384;
+    private static final int REGIONS_TARGET = 8_192;
+
     private static final class Region {
 
-        private long writtenRevision = -1L;
+        private volatile long writtenRevision = -1L;
         private long written;
+        private int inFlight;
+        private volatile boolean failedObligation;
     }
 
     private final Map<String, Region> regions = new LinkedHashMap<>();
@@ -72,47 +78,80 @@ public final class RegionSingleWriter {
         Region region;
         synchronized (regions) {
             region = regions.computeIfAbsent(regionFile, key -> new Region());
+            region.inFlight++;
         }
-        synchronized (region) {
-            if (targetRevision < region.writtenRevision) {
-                staleRejected++;
-                return new Result(Outcome.STALE_REVISION, targetRevision, region.writtenRevision,
+        try {
+            synchronized (region) {
+                if (targetRevision < region.writtenRevision) {
+                    staleRejected++;
+                    return new Result(Outcome.STALE_REVISION, targetRevision, region.writtenRevision,
+                        Failure.NONE);
+                }
+                if (targetRevision == region.writtenRevision) {
+                    idempotent++;
+                    return new Result(Outcome.IDEMPOTENT, targetRevision, region.writtenRevision,
+                        Failure.NONE);
+                }
+                activeWriters++;
+                maxActiveWriters = Math.max(maxActiveWriters, activeWriters);
+                try {
+                    write.write();
+                } catch (ShortWriteException shortWrite) {
+                    region.failedObligation = true;
+                    shortWrites++;
+                    return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
+                        Failure.SHORT_WRITE);
+                } catch (java.nio.file.FileSystemException full) {
+                    region.failedObligation = true;
+                    diskFull++;
+                    return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
+                        Failure.DISK_FULL);
+                } catch (IOException io) {
+                    region.failedObligation = true;
+                    ioErrors++;
+                    return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
+                        Failure.IO_ERROR);
+                } finally {
+                    activeWriters--;
+                }
+                region.writtenRevision = targetRevision;
+                region.failedObligation = false;
+                region.written++;
+                return new Result(Outcome.WRITTEN, targetRevision, region.writtenRevision,
                     Failure.NONE);
             }
-            if (targetRevision == region.writtenRevision) {
-                idempotent++;
-                return new Result(Outcome.IDEMPOTENT, targetRevision, region.writtenRevision,
-                    Failure.NONE);
+        } finally {
+            synchronized (regions) {
+                region.inFlight--;
+                if (regions.size() > REGIONS_CAP) {
+                    evictIdleRegionsLocked();
+                }
             }
-            activeWriters++;
-            maxActiveWriters = Math.max(maxActiveWriters, activeWriters);
-            try {
-                write.write();
-            } catch (ShortWriteException shortWrite) {
-                shortWrites++;
-                return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
-                    Failure.SHORT_WRITE);
-            } catch (java.nio.file.FileSystemException full) {
-                diskFull++;
-                return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
-                    Failure.DISK_FULL);
-            } catch (IOException io) {
-                ioErrors++;
-                return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
-                    Failure.IO_ERROR);
-            } finally {
-                activeWriters--;
-            }
-            region.writtenRevision = targetRevision;
-            region.written++;
-            return new Result(Outcome.WRITTEN, targetRevision, region.writtenRevision,
-                Failure.NONE);
         }
     }
 
-    public synchronized long writtenRevision(String regionFile) {
-        Region region = regions.get(regionFile);
-        return region == null ? -1L : region.writtenRevision;
+    private void evictIdleRegionsLocked() {
+        Iterator<Map.Entry<String, Region>> it = regions.entrySet().iterator();
+        while (it.hasNext() && regions.size() > REGIONS_TARGET) {
+            Region candidate = it.next().getValue();
+            if (candidate.inFlight == 0 && !candidate.failedObligation) {
+                it.remove();
+            }
+        }
+    }
+
+    public long writtenRevision(String regionFile) {
+        synchronized (regions) {
+            Region region = regions.get(regionFile);
+            return region == null ? -1L : region.writtenRevision;
+        }
+    }
+
+    /** Current number of retained per-region state entries. */
+    public int trackedRegionCount() {
+        synchronized (regions) {
+            return regions.size();
+        }
     }
 
     public synchronized long staleRejected() {

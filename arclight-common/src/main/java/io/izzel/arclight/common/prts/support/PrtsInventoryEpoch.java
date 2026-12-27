@@ -56,6 +56,12 @@ public final class PrtsInventoryEpoch {
         void prts$bumpInventoryEpoch();
     }
 
+    /** Implemented by handlers that must run an explicit callback when a menu mutates a stack in place. */
+    public interface InPlaceSlotChangeBridge {
+
+        void prts$onInPlaceSlotChanged(int slot);
+    }
+
     /** Implemented by authoritative handlers that expose a compact ascending non-empty slot bitmap. */
     public interface NonEmptyBitmapHandler {
 
@@ -109,6 +115,14 @@ public final class PrtsInventoryEpoch {
 
     /** Notifies an underlying item handler that a container slot was mutated in place (e.g. menu merge). */
     public static void notifySlotChanged(Object handler) {
+        notifySlotChanged(handler, -1);
+    }
+
+    /** Notifies an underlying item handler that {@code slotIndex} was mutated in place. */
+    public static void notifySlotChanged(Object handler, int slotIndex) {
+        if (handler instanceof InPlaceSlotChangeBridge bridge && slotIndex >= 0) {
+            bridge.prts$onInPlaceSlotChanged(slotIndex);
+        }
         if (handler instanceof NonEmptyBitmapHandler bmp) {
             bmp.prts$invalidateBitmap();
         } else if (handler instanceof EpochTracked et) {

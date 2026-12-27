@@ -1,0 +1,5 @@
+name: PrtsMixinAuditHarness
+version: 1.0.0
+main: io.izzel.arclight.prts.audit.PrtsMixinAuditPlugin
+api-version: '1.21'
+description: Out-of-tree dynamic Mixin target force-load audit harness

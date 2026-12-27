@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.tick;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import io.izzel.arclight.common.prts.kernel.SharedRuntime;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
@@ -20,13 +23,33 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.function.BooleanSupplier;
 
-/** Flushes batched intra-chunk player moves, launches MultiWorldTickRuntime's concurrent
- * world-local phase, and preserves the primary world-tick crash if report enrichment fails. */
+/** Tracks active tick bounds for worker spin budgets, flushes batched intra-chunk player moves,
+ * launches MultiWorldTickRuntime's concurrent world-local phase, and preserves the primary
+ * world-tick crash if report enrichment fails. */
 @Mixin(MinecraftServer.class)
 public abstract class PrtsMultiWorldTickChildrenMixin {
 
     @Unique
     private static final Logger PRTS$LOGGER = LogManager.getLogger(PrtsMultiWorldTickChildrenMixin.class);
+
+    @WrapMethod(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V")
+    private void prts$trackWorkerPoolTickActive(BooleanSupplier hasTimeLeft, Operation<Void> original) {
+        WorkerPool pool = SharedRuntime.shared().pool();
+        if (pool != null) {
+            pool.setTickActive(true);
+        }
+        try {
+            original.call(hasTimeLeft);
+        } finally {
+            WorkerPool current = SharedRuntime.shared().pool();
+            if (current != null) {
+                current.setTickActive(false);
+            }
+            if (pool != null && pool != current) {
+                pool.setTickActive(false);
+            }
+        }
+    }
 
     @Inject(method = "tickChildren(Ljava/util/function/BooleanSupplier;)V",
         at = @At(value = "CONSTANT", args = "stringValue=levels"))

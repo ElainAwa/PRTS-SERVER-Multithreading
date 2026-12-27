@@ -52,7 +52,7 @@ public abstract class PrtsChunkMaterializationMixin {
             if (parallelEnabled && failure == null && materialized != null) {
                 long epoch = KernelModule.instance().guard().worldEpochs().epochOf(worldId);
                 ChunkParallelRuntime.instance().recordMaterialization(
-                    worldId, epoch, expectedGen, chunkPos, materialized);
+                    worldId, epoch, expectedGen, chunkPos, Boolean.TRUE);
                 ChunkRequestWiring.materialized(worldId, chunkPos, expectedGen,
                     PrtsChunkMaterialization.STATUS_FULL);
             }

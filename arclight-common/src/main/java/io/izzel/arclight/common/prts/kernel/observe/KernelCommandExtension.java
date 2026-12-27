@@ -108,7 +108,9 @@ public final class KernelCommandExtension implements PrtsCommandExtension {
 
     @Override
     public List<String> reloadLines() {
-        return KernelStatusLines.compact(KernelModule.instance());
+        KernelModule module = KernelModule.instance();
+        module.syncBackgroundExecutorParallelism();
+        return KernelStatusLines.compact(module);
     }
 
     @Override

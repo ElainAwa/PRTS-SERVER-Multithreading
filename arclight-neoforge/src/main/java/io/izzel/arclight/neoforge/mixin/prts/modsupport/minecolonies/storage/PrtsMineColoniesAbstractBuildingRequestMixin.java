@@ -161,6 +161,9 @@ public abstract class PrtsMineColoniesAbstractBuildingRequestMixin {
             token,
             reqType
         );
+        // Invoke original outside leafLock so HEAD hooks (e.g. postbox completion listeners) still
+        // fire; the vanilla body returns immediately because citizensByRequest no longer holds token.
+        original.call(manager, request);
         if (citizenId == null) {
             return;
         }
@@ -270,6 +273,8 @@ public abstract class PrtsMineColoniesAbstractBuildingRequestMixin {
                     "com.minecolonies.api.colony.requestsystem.request.IRequest", false, loader);
                 Class<?> tokenClass = Class.forName(
                     "com.minecolonies.api.colony.requestsystem.token.IToken", false, loader);
+                Class<?> commonBuildingClass = Class.forName(
+                    "com.minecolonies.api.colony.buildings.ICommonBuilding", false, loader);
                 Class<?> colonyClass = Class.forName("com.minecolonies.api.colony.IColony", false, loader);
                 Class<?> reqMgrClass = Class.forName(
                     "com.minecolonies.api.colony.requestsystem.manager.IRequestManager", false, loader);
@@ -284,7 +289,7 @@ public abstract class PrtsMineColoniesAbstractBuildingRequestMixin {
                     .asType(MethodType.methodType(Object.class, Object.class));
                 prts$requestGetRequest = lookup.unreflect(requestClass.getMethod("getRequest"))
                     .asType(MethodType.methodType(Object.class, Object.class));
-                prts$buildingGetColony = lookup.unreflect(buildingClass.getMethod("getColony"))
+                prts$buildingGetColony = lookup.unreflect(commonBuildingClass.getMethod("getColony"))
                     .asType(MethodType.methodType(Object.class, Object.class));
                 prts$colonyGetRequestManager = lookup.unreflect(colonyClass.getMethod("getRequestManager"))
                     .asType(MethodType.methodType(Object.class, Object.class));

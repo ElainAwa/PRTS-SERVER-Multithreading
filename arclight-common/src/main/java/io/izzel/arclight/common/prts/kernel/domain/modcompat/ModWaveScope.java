@@ -29,7 +29,8 @@ public final class ModWaveScope {
 
     /** Controlled fail-closed exception raised when a mod island attempts to write a chunk actively
      * owned by another concurrent island in the same wave. */
-    public static final class CrossIslandWriteException extends RuntimeException {
+    public static final class CrossIslandWriteException extends RuntimeException
+        implements io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps.ControlledSignal {
         private final String worldId;
         private final long chunkKey;
         private final int requesterIsland;

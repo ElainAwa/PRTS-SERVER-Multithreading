@@ -58,7 +58,7 @@ public abstract class PrtsLevelStructureGrowCaptureMixin {
             return result;
         } catch (Throwable thrown) {
             try {
-                decision.abort(level);
+                decision.abort(level, thrown);
             } catch (Throwable cleanup) {
                 thrown.addSuppressed(cleanup);
             }

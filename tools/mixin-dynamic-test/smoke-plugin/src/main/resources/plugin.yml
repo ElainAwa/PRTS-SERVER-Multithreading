@@ -1,0 +1,5 @@
+name: PrtsBehaviorSmokeHarness
+version: 1.0.0
+main: io.izzel.arclight.prts.smoke.PrtsBehaviorSmokePlugin
+api-version: '1.21'
+load: POSTWORLD

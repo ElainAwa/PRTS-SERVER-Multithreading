@@ -572,13 +572,14 @@ public final class ServerThreadOwnerPhase {
         if (entity == null || module == null) {
             return false;
         }
+        String worldId = dimensionKey(entity.level());
+        boolean hasWorldEntityIsolation = isolatedEntityFilterFor(module.owners(), worldId).hasEntries();
         if (!NativeEntityPump.hasPendingComponents() && !NativeEntityPump.hasRetainedObligations()
-            && !module.owners().hasAnyIsolated()) {
+            && !hasWorldEntityIsolation) {
             return false;
         }
         // Always take the live object identity: a reused short id must never inherit an older
         // phase's uuid/generation and wrongly block the new object.
-        String worldId = dimensionKey(entity.level());
         long worldEpoch = module.guard().worldEpochs().epochOf(worldId);
         java.util.UUID uuid = entity.getUUID();
         long uuidHigh = uuid.getMostSignificantBits();
@@ -588,7 +589,8 @@ public final class ServerThreadOwnerPhase {
         if (worldEpoch <= 0L || generation <= 0L) {
             return false;
         }
-        if (actorIsolated(module.owners(), worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
+        if (hasWorldEntityIsolation
+            && actorIsolated(module.owners(), worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
             return true;
         }
         if (!NativeEntityPump.owns(worldId, worldEpoch, uuidHigh, uuidLow, generation)) {
@@ -598,6 +600,105 @@ public final class ServerThreadOwnerPhase {
         // old debt; the check is by object identity, not the live tick count.
         return phase == null || phase.component == null
             || !phase.component.manages(worldId, worldEpoch, uuidHigh, uuidLow, generation);
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, IsolatedEntityFilter>
+        ISOLATED_ENTITY_FILTERS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Immutable per-world parsed filter for isolated entity-state domains, rebuilt only when
+     * {@link io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry#isolationVersion()} changes. */
+    static final class IsolatedEntityFilter {
+
+        static final IsolatedEntityFilter EMPTY = new IsolatedEntityFilter(
+            null, -1L, new long[0], new long[0], new long[0]);
+
+        private final io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry;
+        private final long version;
+        private final long[] uuidHighs;
+        private final long[] uuidLows;
+        private final long[] generations;
+
+        private IsolatedEntityFilter(
+                io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry registry,
+                long version, long[] uuidHighs, long[] uuidLows, long[] generations) {
+            this.registry = registry;
+            this.version = version;
+            this.uuidHighs = uuidHighs;
+            this.uuidLows = uuidLows;
+            this.generations = generations;
+        }
+
+        boolean hasEntries() {
+            return this.uuidHighs.length > 0;
+        }
+
+        boolean matches(io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry owners,
+                        String worldId, long worldEpoch, net.minecraft.world.entity.Entity entity) {
+            int n = this.uuidHighs.length;
+            if (n == 0 || entity == null || owners == null || worldEpoch <= 0L) {
+                return false;
+            }
+            java.util.UUID uuid = entity.getUUID();
+            long hi = uuid.getMostSignificantBits();
+            long lo = uuid.getLeastSignificantBits();
+            for (int i = 0; i < n; i++) {
+                if (this.uuidHighs[i] == hi && this.uuidLows[i] == lo) {
+                    long gen = io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations
+                        .shared().generationOf(worldId, uuid);
+                    if (gen > 0L && gen == this.generations[i]
+                        && actorIsolated(owners, worldId, worldEpoch, hi, lo, gen)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    static IsolatedEntityFilter isolatedEntityFilterFor(
+            io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry owners, String worldId) {
+        if (owners == null || worldId == null || !owners.hasAnyIsolated()) {
+            return IsolatedEntityFilter.EMPTY;
+        }
+        long ver = owners.isolationVersion();
+        IsolatedEntityFilter cached = ISOLATED_ENTITY_FILTERS.get(worldId);
+        if (cached != null && cached.registry == owners && cached.version == ver) {
+            return cached;
+        }
+        List<io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry.OwnershipDomain> domains =
+            owners.isolatedEntityStateDomains(worldId);
+        if (domains.isEmpty()) {
+            IsolatedEntityFilter empty = new IsolatedEntityFilter(owners, ver, new long[0], new long[0], new long[0]);
+            ISOLATED_ENTITY_FILTERS.put(worldId, empty);
+            return empty;
+        }
+        long[] highs = new long[domains.size()];
+        long[] lows = new long[domains.size()];
+        long[] gens = new long[domains.size()];
+        int count = 0;
+        for (int i = 0, n = domains.size(); i < n; i++) {
+            String id = domains.get(i).domainId();
+            int p1 = id.indexOf(':');
+            int p2 = p1 < 0 ? -1 : id.indexOf(':', p1 + 1);
+            int p3 = p2 < 0 ? -1 : id.indexOf(':', p2 + 1);
+            if (p1 > 0 && p2 > p1 + 1 && p3 > p2 + 1 && p3 + 1 < id.length()) {
+                try {
+                    highs[count] = Long.parseLong(id.substring(p1 + 1, p2));
+                    lows[count] = Long.parseLong(id.substring(p2 + 1, p3));
+                    gens[count] = Long.parseLong(id.substring(p3 + 1));
+                    count++;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (count < highs.length) {
+            highs = java.util.Arrays.copyOf(highs, count);
+            lows = java.util.Arrays.copyOf(lows, count);
+            gens = java.util.Arrays.copyOf(gens, count);
+        }
+        IsolatedEntityFilter built = new IsolatedEntityFilter(owners, ver, highs, lows, gens);
+        ISOLATED_ENTITY_FILTERS.put(worldId, built);
+        return built;
     }
 
     static boolean actorIsolated(
@@ -1058,7 +1159,7 @@ public final class ServerThreadOwnerPhase {
             return false;
         }
         var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
-        if (module == null || module.owners().hasAnyIsolated()) {
+        if (module == null || module.owners().hasEntityBatchBlockingIsolation(dimensionKey(level))) {
             return false;
         }
         // RegionEntityBatchRuntime workers hold OwnerUnitPermit (eventShape=true), so any Bukkit
@@ -1102,7 +1203,7 @@ public final class ServerThreadOwnerPhase {
             return null;
         }
         var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
-        if (module == null || module.owners().hasAnyIsolated()
+        if (module == null || module.owners().hasEntityBatchBlockingIsolation(dimensionKey(level))
             || !EventChainAdmission.rowAdmissible(module.ownerSyncListeners().admission())) {
             return null;
         }
@@ -1137,6 +1238,10 @@ public final class ServerThreadOwnerPhase {
             return false;
         }
         LevelPhase phase = (LevelPhase) token;
+        var module = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        if (module != null && module.owners().hasAnyIsolated() && ownedByOldComponent(entity, phase)) {
+            return false;
+        }
         int id = entity.getId();
         net.minecraft.world.entity.Entity rowEntity = phase.rows.get(id);
         if (rowEntity != entity || entity.level() != phase.level) {

@@ -382,6 +382,13 @@ public final class RegionEntityBatchRuntime {
         boolean segmentsAdmitted = ServerThreadOwnerPhase.areRegionBatchSegmentsAdmitted();
         boolean tickInactiveVillagers = ((Object) level instanceof WorldBridge wb)
             && wb.bridge$spigotConfig() != null && wb.bridge$spigotConfig().tickInactiveVillagers;
+        var kernelModule = io.izzel.arclight.common.prts.kernel.KernelModule.instance();
+        io.izzel.arclight.common.prts.kernel.auth.OwnerRegistry owners =
+            kernelModule == null ? null : kernelModule.owners();
+        ServerThreadOwnerPhase.IsolatedEntityFilter isolatedFilter =
+            ServerThreadOwnerPhase.isolatedEntityFilterFor(owners, residentWorldId);
+        long isolatedWorldEpoch = (isolatedFilter.hasEntries() && kernelModule != null)
+            ? kernelModule.guard().worldEpochs().epochOf(residentWorldId) : 0L;
 
         // 0 = skip / handled inline inactive, 1 = parallel eligible, 2 = serial on Server thread,
         // 3 = parallel eligible + reset Mob.noActionTime=0 on worker (fast checkDespawn),
@@ -408,6 +415,10 @@ public final class RegionEntityBatchRuntime {
             for (int i = from; i < to; i++) {
                 Entity e = snapshot[i];
                 if (e == null || e.isRemoved()) {
+                    continue;
+                }
+                if (isolatedFilter.hasEntries()
+                    && isolatedFilter.matches(owners, residentWorldId, isolatedWorldEpoch, e)) {
                     continue;
                 }
                 if (shouldDiscard.test(e)) {
@@ -1357,7 +1368,8 @@ public final class RegionEntityBatchRuntime {
                 ModTopologyRuleRegistry.Resolution res = modResolutions.get(i);
                 BlockPos pos = entity.blockPosition();
                 int radius = res.footprintRadius();
-                long[] seed = buildModEntitySeedChunks(entity, pos, radius);
+                long[] seed = buildModEntitySeedChunks(entity, pos, radius,
+                    CREATE_SUPER_GLUE_CIRCUIT_KEY.equals(res.circuitKey()));
                 String circuitKey = res.circuitKey();
                 units.add(new ModTopologyWaveRuntime.WorkUnit(
                     worldId, circuitKey, ModDomain.Kind.ENTITY, res.tier(),
@@ -1547,7 +1559,7 @@ public final class RegionEntityBatchRuntime {
         if (EntityAdmissionPolicy.isQuarantined(type) || meta.compatBoss()) {
             return null;
         }
-        if (entity.isVehicle() && hasPlayerPassenger(entity)) {
+        if (entity.isVehicle() && hasHostOnlyPassenger(worldId, entity)) {
             return null;
         }
         ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
@@ -1616,11 +1628,26 @@ public final class RegionEntityBatchRuntime {
         return true;
     }
 
-    private static boolean hasPlayerPassenger(Entity vehicle) {
+    private static boolean hasHostOnlyPassenger(String worldId, Entity vehicle) {
         List<Entity> passengers = vehicle.getPassengers();
         for (int i = 0, n = passengers.size(); i < n; i++) {
             Entity p = passengers.get(i);
-            if (p instanceof Player || (p.isVehicle() && hasPlayerPassenger(p))) {
+            if (p instanceof Player || !p.isAlive() || p.portalProcess != null) {
+                return true;
+            }
+            Class<?> pType = p.getClass();
+            EntityClassFastMeta pMeta = ENTITY_CLASS_META.get(pType);
+            if (EntityAdmissionPolicy.isQuarantined(pType) || pMeta.compatBoss()) {
+                return true;
+            }
+            if (!pMeta.vanillaPackage()) {
+                ModTopologyRuleRegistry.Resolution pRes = ModTopologyRuleRegistry.resolve(
+                    p, worldId, p.blockPosition(), Long.MIN_VALUE, ModDomain.Kind.ENTITY);
+                if (!pRes.tier().allowsParallelWave()) {
+                    return true;
+                }
+            }
+            if (p.isVehicle() && hasHostOnlyPassenger(worldId, p)) {
                 return true;
             }
         }
@@ -1804,7 +1831,8 @@ public final class RegionEntityBatchRuntime {
             ModTopologyRuleRegistry.Resolution res = modResolutions.get(i);
             BlockPos pos = entity.blockPosition();
             int radius = res.footprintRadius();
-            long[] seed = buildModEntitySeedChunks(entity, pos, radius);
+            long[] seed = buildModEntitySeedChunks(entity, pos, radius,
+                CREATE_SUPER_GLUE_CIRCUIT_KEY.equals(res.circuitKey()));
             units.add(new ModTopologyWaveRuntime.WorkUnit(
                 worldId, res.circuitKey(), ModDomain.Kind.ENTITY, res.tier(),
                 res.topologyKey(), res.processMutexKey(), seed, radius,
@@ -2961,7 +2989,18 @@ public final class RegionEntityBatchRuntime {
         return completed;
     }
 
+    static final String CREATE_SUPER_GLUE_CIRCUIT_KEY =
+        "cls:com.simibubi.create.content.contraptions.glue.SuperGlueEntity";
+
     static long[] buildModEntitySeedChunks(Entity entity, BlockPos pos, int radius) {
+        return buildModEntitySeedChunks(entity, pos, radius, false);
+    }
+
+    static long[] buildModEntitySeedChunks(Entity entity, BlockPos pos, int radius,
+                                           boolean singleCenterChunk) {
+        if (radius == 0 && singleCenterChunk) {
+            return new long[]{ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4)};
+        }
         if (entity != null) {
             net.minecraft.world.phys.AABB bb = entity.getBoundingBox();
             if (bb != null) {

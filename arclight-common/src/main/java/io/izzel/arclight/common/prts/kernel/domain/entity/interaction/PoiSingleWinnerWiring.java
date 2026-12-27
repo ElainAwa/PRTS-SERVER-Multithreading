@@ -529,10 +529,22 @@ public final class PoiSingleWinnerWiring {
             }
             throw denied;
         }
+        int ticketsBefore = record.getFreeTickets();
         boolean result;
         try {
             result = nativeCall.getAsBoolean();
         } catch (RuntimeException | Error failure) {
+            if (io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps.isControlledSignal(failure)
+                && record.getFreeTickets() == ticketsBefore
+                && (occurrence == null || (!occurrence.snapshot().retired()
+                    && occurrence.snapshot().generation() == credential.generation))) {
+                try {
+                    endCredential(credential, null);
+                } catch (RuntimeException releaseFailure) {
+                    failure.addSuppressed(releaseFailure);
+                }
+                throw failure;
+            }
             if (occurrence != null) {
                 occurrence.markCapacityUnknown();
             }

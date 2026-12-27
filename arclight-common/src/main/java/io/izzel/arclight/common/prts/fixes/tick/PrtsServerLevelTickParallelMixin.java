@@ -389,9 +389,7 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
             boolean isDropOrProjectile = entity instanceof net.minecraft.world.entity.item.ItemEntity
                 || entity instanceof net.minecraft.world.entity.ExperienceOrb
                 || entity instanceof net.minecraft.world.entity.projectile.Projectile;
-            boolean canDefer = isDropOrProjectile
-                || org.bukkit.event.entity.CreatureSpawnEvent.getHandlerList().getRegisteredListeners().length == 0;
-            if (canDefer) {
+            if (isDropOrProjectile) {
                 CreatureSpawnEvent.SpawnReason reason = OwnerWorkerSideEffects.takeSpawnReason();
                 boolean queued = ModWaveScope.deferOnActiveWorkerScope(() -> {
                     if (!entity.isRemoved() && self.getEntity(entity.getUUID()) == null) {

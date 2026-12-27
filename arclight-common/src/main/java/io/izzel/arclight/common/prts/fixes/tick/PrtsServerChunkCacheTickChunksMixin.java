@@ -604,7 +604,8 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
             }
             TickParallelRuntime.PreparedRandomBatch randPrep =
                 TickParallelRuntime.startRandomTickSamplingAsync(this.level);
-            NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level, this::prts$flushDirtyBroadcasts);
+            NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level, this::prts$flushDirtyBroadcasts,
+                randPrep == null ? null : randPrep.stealer());
             if (randPrep != null) {
                 TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
             } else {
@@ -615,7 +616,8 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
         }
         TickParallelRuntime.PreparedRandomBatch randPrep =
             TickParallelRuntime.startRandomTickSamplingAsync(this.level);
-        NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level, this::prts$flushDirtyBroadcasts);
+        NaturalSpawnerParallelRuntime.finishSpawnBatch(this.level, this::prts$flushDirtyBroadcasts,
+            randPrep == null ? null : randPrep.stealer());
         if (randPrep != null) {
             TickParallelRuntime.finishPreparedRandomTickBatch(this.level, randPrep);
         } else {

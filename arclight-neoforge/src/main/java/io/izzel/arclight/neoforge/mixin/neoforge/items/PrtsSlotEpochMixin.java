@@ -17,7 +17,7 @@ public abstract class PrtsSlotEpochMixin {
     @Inject(method = "setChanged()V", at = @At("HEAD"))
     private void prts$notifyItemHandlerSlotChanged(CallbackInfo ci) {
         if ((Object) this instanceof SlotItemHandler sih) {
-            PrtsInventoryEpoch.notifySlotChanged(sih.getItemHandler());
+            PrtsInventoryEpoch.notifySlotChanged(sih.getItemHandler(), sih.getContainerSlot());
         }
     }
 }

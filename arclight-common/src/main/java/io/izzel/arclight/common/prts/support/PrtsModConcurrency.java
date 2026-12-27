@@ -20,12 +20,16 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Random;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.Spliterator;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,8 +40,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import net.minecraft.world.item.ItemStack;
 
 /** Thread-safe random proxies, leaf-locked store helpers, and concurrent collections for mod adaptation. */
@@ -1646,6 +1653,549 @@ public final class PrtsModConcurrency {
                 return false;
             }
             return super.containsValue(value);
+        }
+    }
+
+    /** Bridge implemented by a colony request manager to expose its reentrant per-colony lock. */
+    public interface ColonyRequestLockBridge {
+        ReentrantLock prts$colonyRequestLock();
+    }
+
+    private static final ClassValue<java.lang.invoke.MethodHandle> JOB_GET_COLONY = new ClassValue<>() {
+        @Override
+        protected java.lang.invoke.MethodHandle computeValue(Class<?> type) {
+            try {
+                java.lang.reflect.Method m = type.getMethod("getColony");
+                m.setAccessible(true);
+                return java.lang.invoke.MethodHandles.lookup().unreflect(m);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    };
+
+    private static final ClassValue<java.lang.invoke.MethodHandle> COLONY_GET_REQ_MGR = new ClassValue<>() {
+        @Override
+        protected java.lang.invoke.MethodHandle computeValue(Class<?> type) {
+            try {
+                java.lang.reflect.Method m = type.getMethod("getRequestManager");
+                m.setAccessible(true);
+                return java.lang.invoke.MethodHandles.lookup().unreflect(m);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    };
+
+    /** Resolves the per-colony reentrant request lock for a MineColonies job instance, or null. */
+    public static ReentrantLock resolveJobColonyRequestLock(Object job) {
+        if (job == null) {
+            return null;
+        }
+        java.lang.invoke.MethodHandle getColony = JOB_GET_COLONY.get(job.getClass());
+        if (getColony == null) {
+            return null;
+        }
+        try {
+            Object colony = getColony.invoke(job);
+            if (colony == null) {
+                return null;
+            }
+            java.lang.invoke.MethodHandle getReqMgr = COLONY_GET_REQ_MGR.get(colony.getClass());
+            if (getReqMgr == null) {
+                return null;
+            }
+            Object mgr = getReqMgr.invoke(colony);
+            return mgr instanceof ColonyRequestLockBridge bridge ? bridge.prts$colonyRequestLock() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Idempotently upgrades a LinkedList into a descriptor-preserving synchronized snapshot list. */
+    @SuppressWarnings("unchecked")
+    public static <E> LinkedList<E> newSynchronizedLinkedList(Collection<E> initial) {
+        if (initial instanceof SynchronizedSnapshotLinkedList<?> existing) {
+            return (LinkedList<E>) existing;
+        }
+        SynchronizedSnapshotLinkedList<E> list = new SynchronizedSnapshotLinkedList<>();
+        if (initial != null && !initial.isEmpty()) {
+            list.addAll(initial);
+        }
+        return list;
+    }
+
+    /** Idempotently upgrades a List into an ArrayList-compatible synchronized snapshot list. */
+    @SuppressWarnings("unchecked")
+    public static <E> List<E> newSynchronizedArrayList(Collection<E> initial) {
+        if (initial instanceof SynchronizedSnapshotArrayList<?> existing) {
+            return (List<E>) existing;
+        }
+        SynchronizedSnapshotArrayList<E> list = new SynchronizedSnapshotArrayList<>();
+        if (initial != null && !initial.isEmpty()) {
+            list.addAll(initial);
+        }
+        return list;
+    }
+
+    /** Idempotently upgrades a Set into a ConcurrentHashMap-backed key set preserving elements. */
+    @SuppressWarnings("unchecked")
+    public static <E> Set<E> newConcurrentSet(Collection<E> initial) {
+        if (initial instanceof ConcurrentHashMap.KeySetView<?, ?> existing) {
+            return (Set<E>) existing;
+        }
+        Set<E> set = ConcurrentHashMap.newKeySet();
+        if (initial != null && !initial.isEmpty()) {
+            for (E item : initial) {
+                if (item != null) {
+                    set.add(item);
+                }
+            }
+        }
+        return set;
+    }
+
+    /** Synchronized LinkedList subclass preserving exact LinkedList bytecode descriptors while
+     * serving defensive snapshot iterators so concurrent readers never observe CME or link tearing. */
+    public static final class SynchronizedSnapshotLinkedList<E> extends LinkedList<E> {
+
+        @Override
+        public synchronized E getFirst() {
+            return super.getFirst();
+        }
+
+        @Override
+        public synchronized E getLast() {
+            return super.getLast();
+        }
+
+        @Override
+        public synchronized E removeFirst() {
+            return super.removeFirst();
+        }
+
+        @Override
+        public synchronized E removeLast() {
+            return super.removeLast();
+        }
+
+        @Override
+        public synchronized void addFirst(E e) {
+            super.addFirst(e);
+        }
+
+        @Override
+        public synchronized void addLast(E e) {
+            super.addLast(e);
+        }
+
+        @Override
+        public synchronized boolean contains(Object o) {
+            return super.contains(o);
+        }
+
+        @Override
+        public synchronized boolean containsAll(Collection<?> c) {
+            return super.containsAll(c);
+        }
+
+        @Override
+        public synchronized int size() {
+            return super.size();
+        }
+
+        @Override
+        public synchronized boolean isEmpty() {
+            return super.isEmpty();
+        }
+
+        @Override
+        public synchronized boolean add(E e) {
+            return super.add(e);
+        }
+
+        @Override
+        public synchronized boolean remove(Object o) {
+            return super.remove(o);
+        }
+
+        @Override
+        public synchronized boolean addAll(Collection<? extends E> c) {
+            return super.addAll(c);
+        }
+
+        @Override
+        public synchronized boolean addAll(int index, Collection<? extends E> c) {
+            return super.addAll(index, c);
+        }
+
+        @Override
+        public synchronized boolean removeAll(Collection<?> c) {
+            return super.removeAll(c);
+        }
+
+        @Override
+        public synchronized boolean retainAll(Collection<?> c) {
+            return super.retainAll(c);
+        }
+
+        @Override
+        public synchronized boolean removeIf(Predicate<? super E> filter) {
+            return super.removeIf(filter);
+        }
+
+        @Override
+        public synchronized void clear() {
+            super.clear();
+        }
+
+        @Override
+        public synchronized E get(int index) {
+            return super.get(index);
+        }
+
+        @Override
+        public synchronized E set(int index, E element) {
+            return super.set(index, element);
+        }
+
+        @Override
+        public synchronized void add(int index, E element) {
+            super.add(index, element);
+        }
+
+        @Override
+        public synchronized E remove(int index) {
+            return super.remove(index);
+        }
+
+        @Override
+        public synchronized int indexOf(Object o) {
+            return super.indexOf(o);
+        }
+
+        @Override
+        public synchronized int lastIndexOf(Object o) {
+            return super.lastIndexOf(o);
+        }
+
+        @Override
+        public synchronized E peek() {
+            return super.peek();
+        }
+
+        @Override
+        public synchronized E element() {
+            return super.element();
+        }
+
+        @Override
+        public synchronized E poll() {
+            return super.poll();
+        }
+
+        @Override
+        public synchronized E remove() {
+            return super.remove();
+        }
+
+        @Override
+        public synchronized boolean offer(E e) {
+            return super.offer(e);
+        }
+
+        @Override
+        public synchronized boolean offerFirst(E e) {
+            return super.offerFirst(e);
+        }
+
+        @Override
+        public synchronized boolean offerLast(E e) {
+            return super.offerLast(e);
+        }
+
+        @Override
+        public synchronized E peekFirst() {
+            return super.peekFirst();
+        }
+
+        @Override
+        public synchronized E peekLast() {
+            return super.peekLast();
+        }
+
+        @Override
+        public synchronized E pollFirst() {
+            return super.pollFirst();
+        }
+
+        @Override
+        public synchronized E pollLast() {
+            return super.pollLast();
+        }
+
+        @Override
+        public synchronized void push(E e) {
+            super.push(e);
+        }
+
+        @Override
+        public synchronized E pop() {
+            return super.pop();
+        }
+
+        @Override
+        public synchronized boolean removeFirstOccurrence(Object o) {
+            return super.removeFirstOccurrence(o);
+        }
+
+        @Override
+        public synchronized boolean removeLastOccurrence(Object o) {
+            return super.removeLastOccurrence(o);
+        }
+
+        @Override
+        public synchronized Object[] toArray() {
+            return super.toArray();
+        }
+
+        @Override
+        public synchronized <T> T[] toArray(T[] a) {
+            return super.toArray(a);
+        }
+
+        @Override
+        public synchronized Iterator<E> iterator() {
+            return new ArrayList<>(this).iterator();
+        }
+
+        @Override
+        public synchronized ListIterator<E> listIterator() {
+            return new ArrayList<>(this).listIterator();
+        }
+
+        @Override
+        public synchronized ListIterator<E> listIterator(int index) {
+            return new ArrayList<>(this).listIterator(index);
+        }
+
+        @Override
+        public synchronized Iterator<E> descendingIterator() {
+            LinkedList<E> copy = new LinkedList<>(this);
+            return copy.descendingIterator();
+        }
+
+        @Override
+        public synchronized Spliterator<E> spliterator() {
+            return new ArrayList<>(this).spliterator();
+        }
+
+        @Override
+        public synchronized List<E> subList(int fromIndex, int toIndex) {
+            return new ArrayList<>(super.subList(fromIndex, toIndex));
+        }
+
+        @Override
+        public synchronized void forEach(Consumer<? super E> action) {
+            super.forEach(action);
+        }
+
+        @Override
+        public synchronized void sort(Comparator<? super E> c) {
+            super.sort(c);
+        }
+
+        @Override
+        public synchronized void replaceAll(UnaryOperator<E> operator) {
+            super.replaceAll(operator);
+        }
+
+        @Override
+        public synchronized Object clone() {
+            SynchronizedSnapshotLinkedList<E> copy = new SynchronizedSnapshotLinkedList<>();
+            copy.addAll(this);
+            return copy;
+        }
+
+        @Override
+        public synchronized boolean equals(Object o) {
+            return super.equals(o);
+        }
+
+        @Override
+        public synchronized int hashCode() {
+            return super.hashCode();
+        }
+
+        @Override
+        public synchronized String toString() {
+            return super.toString();
+        }
+    }
+
+    /** Synchronized ArrayList subclass serving defensive snapshot iterators for concurrent list queues. */
+    public static final class SynchronizedSnapshotArrayList<E> extends ArrayList<E> {
+
+        @Override
+        public synchronized int size() {
+            return super.size();
+        }
+
+        @Override
+        public synchronized boolean isEmpty() {
+            return super.isEmpty();
+        }
+
+        @Override
+        public synchronized boolean contains(Object o) {
+            return super.contains(o);
+        }
+
+        @Override
+        public synchronized boolean containsAll(Collection<?> c) {
+            return super.containsAll(c);
+        }
+
+        @Override
+        public synchronized int indexOf(Object o) {
+            return super.indexOf(o);
+        }
+
+        @Override
+        public synchronized int lastIndexOf(Object o) {
+            return super.lastIndexOf(o);
+        }
+
+        @Override
+        public synchronized Object[] toArray() {
+            return super.toArray();
+        }
+
+        @Override
+        public synchronized <T> T[] toArray(T[] a) {
+            return super.toArray(a);
+        }
+
+        @Override
+        public synchronized E get(int index) {
+            return super.get(index);
+        }
+
+        @Override
+        public synchronized E set(int index, E element) {
+            return super.set(index, element);
+        }
+
+        @Override
+        public synchronized boolean add(E e) {
+            return super.add(e);
+        }
+
+        @Override
+        public synchronized void add(int index, E element) {
+            super.add(index, element);
+        }
+
+        @Override
+        public synchronized E remove(int index) {
+            return super.remove(index);
+        }
+
+        @Override
+        public synchronized boolean remove(Object o) {
+            return super.remove(o);
+        }
+
+        @Override
+        public synchronized void clear() {
+            super.clear();
+        }
+
+        @Override
+        public synchronized boolean addAll(Collection<? extends E> c) {
+            return super.addAll(c);
+        }
+
+        @Override
+        public synchronized boolean addAll(int index, Collection<? extends E> c) {
+            return super.addAll(index, c);
+        }
+
+        @Override
+        public synchronized boolean removeAll(Collection<?> c) {
+            return super.removeAll(c);
+        }
+
+        @Override
+        public synchronized boolean retainAll(Collection<?> c) {
+            return super.retainAll(c);
+        }
+
+        @Override
+        public synchronized boolean removeIf(Predicate<? super E> filter) {
+            return super.removeIf(filter);
+        }
+
+        @Override
+        public synchronized Iterator<E> iterator() {
+            return new ArrayList<>(this).iterator();
+        }
+
+        @Override
+        public synchronized ListIterator<E> listIterator() {
+            return new ArrayList<>(this).listIterator();
+        }
+
+        @Override
+        public synchronized ListIterator<E> listIterator(int index) {
+            return new ArrayList<>(this).listIterator(index);
+        }
+
+        @Override
+        public synchronized Spliterator<E> spliterator() {
+            return new ArrayList<>(this).spliterator();
+        }
+
+        @Override
+        public synchronized List<E> subList(int fromIndex, int toIndex) {
+            return new ArrayList<>(super.subList(fromIndex, toIndex));
+        }
+
+        @Override
+        public synchronized void forEach(Consumer<? super E> action) {
+            super.forEach(action);
+        }
+
+        @Override
+        public synchronized void sort(Comparator<? super E> c) {
+            super.sort(c);
+        }
+
+        @Override
+        public synchronized void replaceAll(UnaryOperator<E> operator) {
+            super.replaceAll(operator);
+        }
+
+        @Override
+        public synchronized Object clone() {
+            SynchronizedSnapshotArrayList<E> copy = new SynchronizedSnapshotArrayList<>();
+            copy.addAll(this);
+            return copy;
+        }
+
+        @Override
+        public synchronized boolean equals(Object o) {
+            return super.equals(o);
+        }
+
+        @Override
+        public synchronized int hashCode() {
+            return super.hashCode();
+        }
+
+        @Override
+        public synchronized String toString() {
+            return super.toString();
         }
     }
 

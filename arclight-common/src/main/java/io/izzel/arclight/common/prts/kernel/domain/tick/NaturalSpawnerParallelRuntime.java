@@ -611,6 +611,13 @@ public final class NaturalSpawnerParallelRuntime {
     /** Flushes the collected spawn batch across WorkerPool while optionally executing read-only
      * {@code hostOverlapWork} on the server thread before awaiting worker completion. */
     public static void finishSpawnBatch(ServerLevel level, Runnable hostOverlapWork) {
+        finishSpawnBatch(level, hostOverlapWork, null);
+    }
+
+    /** Flushes the collected spawn batch across WorkerPool while executing optional
+     * {@code hostOverlapWork} and stealing from {@code secondaryStealer} once spawn slices drain. */
+    public static void finishSpawnBatch(ServerLevel level, Runnable hostOverlapWork,
+                                        java.util.function.BooleanSupplier secondaryStealer) {
         SpawnBatch batch = ACTIVE_BATCH.get();
         if (batch == null || batch.level != level) {
             return;
@@ -683,7 +690,7 @@ public final class NaturalSpawnerParallelRuntime {
         };
         java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
             new java.util.concurrent.atomic.AtomicReference<>();
-        int grain = 8;
+        int grain = 4;
         int totalSlices = (count + grain - 1) / grain;
         boolean[] failedSlices = new boolean[totalSlices];
         if (!ArclightServer.isPrimaryThread()) {
@@ -730,8 +737,8 @@ public final class NaturalSpawnerParallelRuntime {
             } else {
                 net.minecraft.server.MinecraftServer server = level.getServer();
                 boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
-                long yieldNanos = (onHost && submitted >= 2) ? 150_000L : 40_000L;
-                long cooldownNanos = (onHost && submitted >= 2) ? 50_000L : 0L;
+                long yieldNanos = (onHost && submitted >= 2) ? 40_000L : 20_000L;
+                long cooldownNanos = 0L;
                 long launchNanos = System.nanoTime();
                 if (onHost && hostOverlapWork != null && !waveDone.isDone()) {
                     hostOverlapWork.run();
@@ -741,7 +748,7 @@ public final class NaturalSpawnerParallelRuntime {
                     waveDone, true, true, () -> {
                         int s = cursor.getAndIncrement();
                         if (s >= totalSlices) {
-                            return false;
+                            return secondaryStealer != null && secondaryStealer.getAsBoolean();
                         }
                         int from = s * grain;
                         try {

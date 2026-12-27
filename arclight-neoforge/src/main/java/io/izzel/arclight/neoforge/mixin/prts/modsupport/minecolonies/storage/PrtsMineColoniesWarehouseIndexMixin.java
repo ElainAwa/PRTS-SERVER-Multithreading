@@ -37,7 +37,8 @@ public abstract class PrtsMineColoniesWarehouseIndexMixin {
                                                          @Local(argsOnly = true, ordinal = 0) int count,
                                                          @Local(argsOnly = true, ordinal = 1) int leftOver) {
         List<BlockPos> all = original.call(building);
-        if (!KernelSettings.modParallel() || itemStack == null || itemStack.isEmpty() || count + leftOver <= 0) {
+        if (!KernelSettings.modParallel() || !PrtsWarehouseItemIndex.isEnabled()
+            || itemStack == null || itemStack.isEmpty() || count + leftOver <= 0) {
             return all;
         }
         BlockEntity self = (BlockEntity) (Object) this;
@@ -58,7 +59,8 @@ public abstract class PrtsMineColoniesWarehouseIndexMixin {
                                                           Operation<List<BlockPos>> original,
                                                           @Local(argsOnly = true) ItemStack stack) {
         List<BlockPos> all = original.call(building);
-        if (!KernelSettings.modParallel() || stack == null || stack.isEmpty()) {
+        if (!KernelSettings.modParallel() || !PrtsWarehouseItemIndex.isEnabled()
+            || stack == null || stack.isEmpty()) {
             return all;
         }
         BlockEntity self = (BlockEntity) (Object) this;

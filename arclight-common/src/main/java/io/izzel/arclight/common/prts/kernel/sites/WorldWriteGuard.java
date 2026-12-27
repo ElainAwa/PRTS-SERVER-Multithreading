@@ -764,6 +764,11 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
 
     @Override
     public void abortBlockWrite(Object levelRef) {
+        abortBlockWrite(levelRef, null);
+    }
+
+    @Override
+    public void abortBlockWrite(Object levelRef, Throwable cause) {
         java.util.Deque<PendingLanding> pending = pendingLandings.get();
         PendingLanding landing = pending.peek();
         if (landing == null) {
@@ -771,6 +776,15 @@ public final class WorldWriteGuard implements PrtsWorldWriteTaps.BlockWriteTap, 
         }
         try {
             if (landing.resource() != null) {
+                if (PrtsWorldWriteTaps.isControlledSignal(cause)) {
+                    boolean clean = confirmSectionCompletion(landing.resourceDomain(), levelRef,
+                        landing.position(), false, landing.sectionMutation());
+                    releaseSection(landing.resourceDomain(), !clean);
+                    if (clean) {
+                        unlandedWrites.increment();
+                    }
+                    return;
+                }
                 // The native body left by an exception: its effect is unknown, so the section right
                 // is isolated and retained instead of released as if nothing had been written.
                 releaseSection(landing.resourceDomain(), true);

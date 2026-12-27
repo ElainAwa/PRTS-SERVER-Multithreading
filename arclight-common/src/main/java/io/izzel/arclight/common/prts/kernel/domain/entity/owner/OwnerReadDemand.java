@@ -28,7 +28,8 @@ public final class OwnerReadDemand {
 
     /** Stackless control-flow signal raised when an off-thread structure query triggers urgent
      * background preheat instead of blocking the frame on synchronous cold chunk generation. */
-    public static final class ColdChunkPendingSignal extends RuntimeException {
+    public static final class ColdChunkPendingSignal extends RuntimeException
+        implements io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps.ControlledSignal {
         public static final ColdChunkPendingSignal INSTANCE = new ColdChunkPendingSignal();
 
         private ColdChunkPendingSignal() {
@@ -102,7 +103,7 @@ public final class OwnerReadDemand {
     private static final AtomicInteger ACTIVE_WAVE_DEFERRALS = new AtomicInteger();
     private static final ConcurrentLinkedQueue<Runnable> DEFERRED_LIFECYCLE_EVENTS =
         new ConcurrentLinkedQueue<>();
-    private static final int STRUCTURE_CACHE_LIMIT = 16_384;
+    private static final int STRUCTURE_CACHE_LIMIT = 4_096;
     private static final ConcurrentHashMap<ServerChunkCache, ConcurrentLongObjectMap<ChunkAccess>> STRUCTURE_CACHE =
         new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ServerChunkCache, Set<Long>> IN_FLIGHT_PREHEAT =
@@ -176,6 +177,26 @@ public final class OwnerReadDemand {
             STRUCTURE_CACHE.remove(cache);
             IN_FLIGHT_PREHEAT.remove(cache);
         }
+    }
+
+    /** Evicts one unloaded chunk from the off-thread structure cache and preheat tracker. */
+    public static void evictStructureChunk(ServerChunkCache cache, long chunkPos) {
+        if (cache == null) {
+            return;
+        }
+        ConcurrentLongObjectMap<ChunkAccess> map = STRUCTURE_CACHE.get(cache);
+        if (map != null) {
+            map.remove(chunkPos);
+        }
+        Set<Long> inFlight = IN_FLIGHT_PREHEAT.get(cache);
+        if (inFlight != null) {
+            inFlight.remove(chunkPos);
+        }
+    }
+
+    /** Returns true while any hot parallel tick wave currently holds a lifecycle deferral. */
+    public static boolean hasActiveWaveDeferral() {
+        return ACTIVE_WAVE_DEFERRALS.get() > 0;
     }
 
     /** Records a chunk that has reached at least STRUCTURE_STARTS into the concurrent read cache. */
@@ -561,7 +582,8 @@ public final class OwnerReadDemand {
         return PENDING_COUNT.get() > 0;
     }
 
-    private static boolean isPrimaryHostThread() {
+    /** Returns true when called on the primary server thread. */
+    public static boolean isPrimaryHostThread() {
         if (OwnerHostEventDispatch.isPrimaryHostThread()) {
             return true;
         }

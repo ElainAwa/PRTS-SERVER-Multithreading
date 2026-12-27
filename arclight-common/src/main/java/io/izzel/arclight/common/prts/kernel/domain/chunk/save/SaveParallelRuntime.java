@@ -69,6 +69,8 @@ public final class SaveParallelRuntime {
         volatile SaveManifestVector.Manifest lastManifest;
     }
 
+    private static final int PERSISTED_KEYS_CAP = 16_384;
+
     private static final SaveParallelRuntime INSTANCE = new SaveParallelRuntime();
     private static final AtomicLong STORAGE_INSTANCE_SEQ = new AtomicLong();
 
@@ -130,6 +132,10 @@ public final class SaveParallelRuntime {
         if (ok) {
             state.persistedKeys.add(saveKey);
             savesPersisted.incrementAndGet();
+            if (state.persistedKeys.size() > PERSISTED_KEYS_CAP) {
+                long minKeep = state.revisionKeySeq.get() - PERSISTED_KEYS_CAP;
+                state.persistedKeys.removeIf(k -> k < minKeep || state.ledger.level(k) == null);
+            }
         }
         return ok;
     }
@@ -159,7 +165,7 @@ public final class SaveParallelRuntime {
         int promoted = 0;
         for (Long key : state.persistedKeys) {
             if (state.persistedKeys.remove(key)) {
-                if (state.ledger.advance(key, SaveWatermarkLedger.Level.DURABLE, "fsync")) {
+                if (state.ledger.promotePersistedToDurable(key, "fsync")) {
                     promoted++;
                     savesDurable.incrementAndGet();
                 }
@@ -227,6 +233,12 @@ public final class SaveParallelRuntime {
 
     public RegionSingleWriter regionWriter(String worldId) {
         return world(worldId).regionWriter;
+    }
+
+    /** Current number of pending persisted keys awaiting durable flush in one world. */
+    public int persistedKeyCount(String worldId) {
+        WorldSaveState state = worlds.get(worldId == null ? "" : worldId);
+        return state == null ? 0 : state.persistedKeys.size();
     }
 
     public SaveManifestVector.Manifest lastManifest(String worldId) {

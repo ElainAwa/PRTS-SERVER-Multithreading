@@ -23,12 +23,9 @@ public final class EntityObjectGenerations {
 
     /** Memory guard of the seen-pair table: past it the oldest pair is forgotten, which only makes
      * a later write-back refuse. */
-    private static final int CAP = 1 << 20;
-    private static final int PAGE_SHIFT = 10;
-    private static final int PAGE_SIZE = 1 << PAGE_SHIFT;
-    private static final int PAGE_MASK = PAGE_SIZE - 1;
-    private static final int MAX_PAGES = 1024;
-    private static final int FAST_LIMIT = MAX_PAGES << PAGE_SHIFT;
+    private static final int CAP = 1 << 16;
+    private static final int FAST_SLOTS = 1 << 16;
+    private static final int FAST_MASK = FAST_SLOTS - 1;
 
     private static final EntityObjectGenerations SHARED = new EntityObjectGenerations();
 
@@ -54,8 +51,7 @@ public final class EntityObjectGenerations {
         volatile long epoch;
         final ConcurrentHashMap<UUID, IdSlot> entries = new ConcurrentHashMap<>();
         final ConcurrentLinkedQueue<UUID> fifo = new ConcurrentLinkedQueue<>();
-        final AtomicReferenceArray<AtomicReferenceArray<IdSlot>> byEntityId =
-            new AtomicReferenceArray<>(MAX_PAGES);
+        final AtomicReferenceArray<IdSlot> byEntityId = new AtomicReferenceArray<>(FAST_SLOTS);
 
         WorldTable(String worldId, long epoch) {
             this.worldId = worldId;
@@ -63,23 +59,12 @@ public final class EntityObjectGenerations {
         }
 
         IdSlot getByEntityId(int entityId) {
-            if (entityId >= 0 && entityId < FAST_LIMIT) {
-                AtomicReferenceArray<IdSlot> page = byEntityId.get(entityId >>> PAGE_SHIFT);
-                return page == null ? null : page.get(entityId & PAGE_MASK);
-            }
-            return null;
+            return entityId >= 0 ? byEntityId.get(entityId & FAST_MASK) : null;
         }
 
         void bindEntityId(int entityId, IdSlot slot) {
-            if (entityId >= 0 && entityId < FAST_LIMIT) {
-                int pageIdx = entityId >>> PAGE_SHIFT;
-                AtomicReferenceArray<IdSlot> page = byEntityId.get(pageIdx);
-                if (page == null) {
-                    AtomicReferenceArray<IdSlot> created = new AtomicReferenceArray<>(PAGE_SIZE);
-                    page = byEntityId.compareAndSet(pageIdx, null, created)
-                        ? created : byEntityId.get(pageIdx);
-                }
-                page.set(entityId & PAGE_MASK, slot);
+            if (entityId >= 0) {
+                byEntityId.set(entityId & FAST_MASK, slot);
             }
         }
     }
@@ -179,32 +164,48 @@ public final class EntityObjectGenerations {
         table.entries.put(uuid, slot);
         table.fifo.add(uuid);
         if (totalSize.incrementAndGet() > CAP) {
-            evictOne(table);
+            evictOne(table, uuid);
         }
         return slot;
     }
 
-    private void evictOne(WorldTable preferred) {
-        UUID oldest = preferred.fifo.poll();
-        if (oldest != null) {
-            IdSlot removed = preferred.entries.remove(oldest);
-            if (removed != null) {
-                removed.evicted = true;
-                totalSize.decrementAndGet();
-                return;
-            }
-        }
-        for (WorldTable table : worlds.values()) {
-            UUID candidate = table.fifo.poll();
-            if (candidate != null) {
-                IdSlot removed = table.entries.remove(candidate);
-                if (removed != null) {
-                    removed.evicted = true;
-                    totalSize.decrementAndGet();
-                    return;
+    private void evictOne(WorldTable preferred, UUID justInserted) {
+        WorldTable victim = preferred;
+        if (preferred.entries.size() <= 1) {
+            int largest = 0;
+            for (WorldTable table : worlds.values()) {
+                if (table != preferred && table.entries.size() > largest) {
+                    largest = table.entries.size();
+                    victim = table;
                 }
             }
         }
+        if (tryEvictFrom(victim, justInserted)) {
+            return;
+        }
+        for (WorldTable table : worlds.values()) {
+            if (table != victim && tryEvictFrom(table, justInserted)) {
+                return;
+            }
+        }
+    }
+
+    private boolean tryEvictFrom(WorldTable table, UUID keep) {
+        UUID oldest = table.fifo.poll();
+        if (oldest == null) {
+            return false;
+        }
+        if (oldest.equals(keep)) {
+            table.fifo.add(oldest);
+            return false;
+        }
+        IdSlot removed = table.entries.remove(oldest);
+        if (removed != null) {
+            removed.evicted = true;
+            totalSize.decrementAndGet();
+            return true;
+        }
+        return false;
     }
 
     /** The lifecycle generation of one pair in one world, or zero when it was never observed. */
@@ -255,6 +256,11 @@ public final class EntityObjectGenerations {
             return slot.entry;
         }
         return null;
+    }
+
+    /** Current total tracked entity generation entries across all worlds. */
+    public int trackedEntryCount() {
+        return totalSize.get();
     }
 
     private WorldTable resolveWorld(String worldId) {

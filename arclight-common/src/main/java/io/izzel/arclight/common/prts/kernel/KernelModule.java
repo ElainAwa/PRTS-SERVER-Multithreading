@@ -246,12 +246,34 @@ public final class KernelModule {
     private final ChunkDemandObserver chunkDemand = new ChunkDemandObserver();
     private static final int CACHED_AVAIL_CORES =
         Math.max(2, Runtime.getRuntime().availableProcessors());
-    private static final int CACHED_COLD_CAP = CACHED_AVAIL_CORES <= 8
-        ? Math.max(2, CACHED_AVAIL_CORES / 4)
-        : Math.max(4, CACHED_AVAIL_CORES - 6);
-    private static final int CACHED_COLD_SURGE = CACHED_AVAIL_CORES <= 8
-        ? 1
-        : Math.min(4, Math.max(2, CACHED_AVAIL_CORES / 6));
+    private static final int CACHED_COLD_CAP = resolveBoundedIntProperty(
+        "arclight.prts.chunkColdThreads",
+        CACHED_AVAIL_CORES <= 8
+            ? 1
+            : (CACHED_AVAIL_CORES <= 16 ? 2 : Math.min(4, Math.max(2, CACHED_AVAIL_CORES / 6))),
+        CACHED_AVAIL_CORES);
+    private static final int CACHED_COLD_SURGE = CACHED_AVAIL_CORES <= 16 ? 1 : 2;
+    private static final int CACHED_IO_CAP = resolveBoundedIntProperty(
+        "arclight.prts.chunkIoThreads",
+        CACHED_AVAIL_CORES <= 8 ? 1 : Math.min(3, Math.max(2, CACHED_AVAIL_CORES / 8)),
+        CACHED_AVAIL_CORES);
+    private static final int CACHED_IO_SURGE = 1;
+
+    private static int resolveBoundedIntProperty(String prop, int fallback, int maxAllowed) {
+        String raw = System.getProperty(prop);
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            if (parsed > 0) {
+                return Math.min(maxAllowed, parsed);
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return fallback;
+    }
+
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
             () -> {
@@ -269,8 +291,10 @@ public final class KernelModule {
                 }
                 return pool != null && pool.accepting() ? pool.executor() : null;
             },
-            () -> CACHED_COLD_CAP,
-            CACHED_COLD_SURGE);
+            () -> io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                .hasActiveWaveDeferral() ? 1 : CACHED_COLD_CAP,
+            CACHED_COLD_SURGE,
+            true);
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkIoExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
             () -> {
@@ -288,8 +312,9 @@ public final class KernelModule {
                 }
                 return pool != null && pool.accepting() ? pool.executor() : null;
             },
-            () -> CACHED_COLD_CAP,
-            CACHED_COLD_SURGE);
+            () -> CACHED_IO_CAP,
+            CACHED_IO_SURGE,
+            true);
     private final SelfCostTap selfCosts = new SelfCostTap();
     private final SharePlanner shares = new SharePlanner();
     /** The internal child split of the world-resource row: the pipeline tap measures generation and
@@ -700,6 +725,7 @@ public final class KernelModule {
         guard.versionSlots(versionSlots);
         guard.controlledSlots(controlledSlots);
         guard.ownerRegistry(owners);
+        versionSlots.bindOwnerRegistry(owners);
         // The claim point seats a declared job's slot and reports the batches that landed.
         claims.table(controlledSlots);
         claims.owners(owners);
@@ -850,6 +876,7 @@ public final class KernelModule {
             syncWaitSiteTap(false);
             syncPipelineRowTap(false);
             syncLoadProbe(false);
+            restoreBackgroundExecutorParallelism();
             shutdownDomains();
             return;
         }
@@ -928,6 +955,10 @@ public final class KernelModule {
             if (worldId != null) {
                 owners.noteWorldEpoch(worldId, guard.worldEpochs().epochOf(worldId));
             }
+        }
+        boolean wantBgCap = KernelSettings.chunkParallel();
+        if (!backgroundCapEvaluated || backgroundLastWantCap != wantBgCap) {
+            syncBackgroundExecutorParallelism();
         }
         if (isMinimalObservationTick()) {
             if (PrtsWorldWriteTaps.installed()) {
@@ -2345,8 +2376,116 @@ public final class KernelModule {
         noteOwnerSettlement();
         chunkColdExecutor.drainInline();
         chunkIoExecutor.drainInline();
+        restoreBackgroundExecutorParallelism();
         // The module owns the shared runtime and closes it after the domains released their passes.
         SharedRuntime.shared().close();
+    }
+
+    public static final String BACKGROUND_WORKER_THREADS_PROPERTY = "arclight.prts.backgroundWorkerThreads";
+
+    private final Object backgroundPoolLock = new Object();
+    private volatile int backgroundOriginalParallelism = -1;
+    private volatile boolean backgroundCapEvaluated;
+    private volatile boolean backgroundLastWantCap;
+
+    /** Computes the target parallelism for vanilla's background ForkJoinPool. */
+    public static int computeBackgroundWorkerTarget(int availableProcessors, int originalParallelism,
+                                                    String prtsOverride, String vanillaMaxBgProp) {
+        if (originalParallelism <= 1) {
+            return Math.max(1, originalParallelism);
+        }
+        if (prtsOverride != null && !prtsOverride.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(prtsOverride.trim());
+                return parsed <= 0 ? originalParallelism : Math.min(originalParallelism, parsed);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (vanillaMaxBgProp != null && !vanillaMaxBgProp.isBlank()) {
+            return originalParallelism;
+        }
+        int autoTarget;
+        if (availableProcessors <= 8) {
+            autoTarget = 2;
+        } else if (availableProcessors <= 16) {
+            autoTarget = 3;
+        } else {
+            autoTarget = Math.min(6, Math.max(4, availableProcessors / 4));
+        }
+        return Math.min(originalParallelism, autoTarget);
+    }
+
+    /** Applies or restores parallelism capping on vanilla's background ForkJoinPool. */
+    public void syncBackgroundExecutorParallelism() {
+        java.util.concurrent.ExecutorService bg;
+        try {
+            bg = net.minecraft.Util.backgroundExecutor();
+        } catch (Throwable ignored) {
+            backgroundCapEvaluated = true;
+            return;
+        }
+        if (!(bg instanceof java.util.concurrent.ForkJoinPool fjp)) {
+            backgroundCapEvaluated = true;
+            return;
+        }
+        boolean wantCap = KernelSettings.enabled() && KernelSettings.chunkParallel();
+        syncBackgroundForkJoinPool(fjp, wantCap, Runtime.getRuntime().availableProcessors(),
+            System.getProperty(BACKGROUND_WORKER_THREADS_PROPERTY),
+            System.getProperty("max.bg.threads"));
+    }
+
+    /** Restores vanilla's background ForkJoinPool to its original parallelism when previously capped. */
+    public void restoreBackgroundExecutorParallelism() {
+        if (backgroundOriginalParallelism <= 0) {
+            backgroundLastWantCap = false;
+            return;
+        }
+        java.util.concurrent.ExecutorService bg;
+        try {
+            bg = net.minecraft.Util.backgroundExecutor();
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (bg instanceof java.util.concurrent.ForkJoinPool fjp) {
+            syncBackgroundForkJoinPool(fjp, false, Runtime.getRuntime().availableProcessors(),
+                System.getProperty(BACKGROUND_WORKER_THREADS_PROPERTY),
+                System.getProperty("max.bg.threads"));
+        }
+    }
+
+    /** Applies or restores parallelism capping on an explicit ForkJoinPool instance and returns
+     * the target parallelism. */
+    public static int applyBackgroundForkJoinCap(java.util.concurrent.ForkJoinPool fjp,
+                                                 int originalParallelism, boolean capEnabled,
+                                                 int availableProcessors, String prtsOverride,
+                                                 String vanillaMaxBgProp) {
+        int current = fjp.getParallelism();
+        int target = capEnabled
+            ? computeBackgroundWorkerTarget(availableProcessors, originalParallelism, prtsOverride, vanillaMaxBgProp)
+            : originalParallelism;
+        if (current != target) {
+            fjp.setParallelism(target);
+            org.apache.logging.log4j.LogManager.getLogger("PRTS").info(
+                "Adjusted vanilla background ForkJoinPool parallelism: {} -> {} (original={}, cores={})",
+                current, target, originalParallelism, availableProcessors);
+        }
+        return target;
+    }
+
+    /** Applies or restores parallelism capping on an explicit ForkJoinPool instance while tracking
+     * this module's captured original parallelism. */
+    public void syncBackgroundForkJoinPool(java.util.concurrent.ForkJoinPool fjp, boolean capEnabled,
+                                           int availableProcessors, String prtsOverride,
+                                           String vanillaMaxBgProp) {
+        synchronized (backgroundPoolLock) {
+            if (backgroundOriginalParallelism <= 0) {
+                backgroundOriginalParallelism = fjp.getParallelism();
+            }
+            applyBackgroundForkJoinCap(fjp, backgroundOriginalParallelism, capEnabled,
+                availableProcessors, prtsOverride, vanillaMaxBgProp);
+            backgroundLastWantCap = capEnabled;
+            backgroundCapEvaluated = true;
+        }
     }
 
     /** The stop settlement line of every owner site; only the dormant two-owner path writes one. */

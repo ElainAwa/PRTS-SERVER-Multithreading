@@ -6,19 +6,78 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import javax.annotation.Nullable;
 
-/** Exposes the backing BlockEntity of LevelChunk$RebindableTickingBlockEntityWrapper. */
+/** Exposes the backing BlockEntity and wave metadata slots of RebindableTickingBlockEntityWrapper. */
 @Mixin(targets = "net.minecraft.world.level.chunk.LevelChunk$RebindableTickingBlockEntityWrapper")
 public abstract class PrtsRebindableTickingBlockEntityMixin implements BlockEntityParallelRuntime.TickerBridge {
 
     @Shadow
     private TickingBlockEntity ticker;
 
+    @Unique
+    private volatile long prts$lastExecutedSeq = Long.MIN_VALUE;
+
+    @Unique
+    private long prts$liveCompatSeq = Long.MIN_VALUE;
+
+    @Unique
+    private long prts$cachedWaveId;
+
+    @Unique
+    private Object prts$cachedResolvedEntry;
+
+    @Inject(method = "rebind(Lnet/minecraft/world/level/block/entity/TickingBlockEntity;)V", at = @At("HEAD"))
+    private void prts$invalidateWaveCacheOnRebind(TickingBlockEntity newTicker, CallbackInfo ci) {
+        this.prts$cachedWaveId = 0L;
+        this.prts$cachedResolvedEntry = null;
+    }
+
     @Override
     @Nullable
     public BlockEntity prts$blockEntity() {
         return this.ticker instanceof BlockEntityParallelRuntime.TickerBridge tb ? tb.prts$blockEntity() : null;
+    }
+
+    @Override
+    public long prts$lastExecutedSeq() {
+        return this.prts$lastExecutedSeq;
+    }
+
+    @Override
+    public void prts$setLastExecutedSeq(long seq) {
+        this.prts$lastExecutedSeq = seq;
+    }
+
+    @Override
+    public long prts$liveCompatSeq() {
+        return this.prts$liveCompatSeq;
+    }
+
+    @Override
+    public void prts$setLiveCompatSeq(long seq) {
+        this.prts$liveCompatSeq = seq;
+    }
+
+    @Override
+    public long prts$cachedWaveId() {
+        return this.prts$cachedWaveId;
+    }
+
+    @Override
+    @Nullable
+    public Object prts$cachedResolvedEntry() {
+        return this.prts$cachedResolvedEntry;
+    }
+
+    @Override
+    public void prts$setCachedWave(long waveId, @Nullable Object resolvedEntry) {
+        this.prts$cachedWaveId = waveId;
+        this.prts$cachedResolvedEntry = resolvedEntry;
     }
 }

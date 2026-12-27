@@ -2254,6 +2254,7 @@ public final class ModTopologyWaveRuntime {
             || topoKey.startsWith("create:item_vault:")
             || topoKey.startsWith("create_connected:item_silo:")
             || topoKey.startsWith("create:seat:")
+            || topoKey.startsWith("create:super_glue:")
             || topoKey.startsWith("guardvillagers:guard:")
             || topoKey.startsWith("alexsmobs:entity:")
             || topoKey.startsWith("minecraft:mob:")

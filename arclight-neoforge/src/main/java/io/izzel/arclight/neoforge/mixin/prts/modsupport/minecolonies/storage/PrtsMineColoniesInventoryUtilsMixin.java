@@ -144,7 +144,8 @@ public abstract class PrtsMineColoniesInventoryUtilsMixin {
                                                     @Coerce Object storage,
                                                     int count,
                                                     Operation<Integer> original) {
-        if (!KernelSettings.modParallel() || provider == null || storage == null || count <= 0) {
+        if (!KernelSettings.modParallel() || !PrtsWarehouseItemIndex.isEnabled()
+            || provider == null || storage == null || count <= 0) {
             return original.call(provider, storage, count);
         }
         int cached = prts$queryCachedBuildingCount(provider, storage);
@@ -157,7 +158,8 @@ public abstract class PrtsMineColoniesInventoryUtilsMixin {
     private static int prts$cachedGetCountFromBuilding(@Coerce Object provider,
                                                        @Coerce Object storage,
                                                        Operation<Integer> original) {
-        if (!KernelSettings.modParallel() || provider == null || storage == null) {
+        if (!KernelSettings.modParallel() || !PrtsWarehouseItemIndex.isEnabled()
+            || provider == null || storage == null) {
             return original.call(provider, storage);
         }
         int cached = prts$queryCachedBuildingCount(provider, storage);

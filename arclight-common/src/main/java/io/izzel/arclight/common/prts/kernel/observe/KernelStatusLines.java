@@ -24,19 +24,21 @@ public final class KernelStatusLines {
 
     /** Renders live server health and CPU/thread/core telemetry for {@code /prts status}. */
     public static List<String> status(KernelModule module) {
-        List<String> lines = new ArrayList<>(12);
+        List<String> lines = new ArrayList<>(14);
         lines.add(healthLine());
         lines.addAll(RuntimeResourceMonitor.formatLines(RuntimeResourceMonitor.snapshot()));
+        appendIsolationLine(lines, module, false);
         return lines;
     }
 
     /** Renders kernel engine, mod-patch, diagnostics, and hook state for {@code /prts kernel}. */
     public static List<String> kernelSummary(KernelModule module) {
-        List<String> lines = new ArrayList<>(6);
+        List<String> lines = new ArrayList<>(8);
         lines.add(engineLine(module));
         lines.add(modPatchesLine());
         lines.add(diagnosticsLine(module));
         lines.add(hooksLine());
+        appendIsolationLine(lines, module, true);
         return lines;
     }
 
@@ -142,6 +144,24 @@ public final class KernelStatusLines {
             lines.add(TAG + "§cWarning: " + gaps.size()
                 + " kernel hook(s) unreachable; ensure core fixes are active");
         }
+    }
+
+    private static void appendIsolationLine(List<String> lines, KernelModule module, boolean alwaysShow) {
+        if (module == null) {
+            return;
+        }
+        int isolatedCount = module.owners().isolatedCount();
+        if (!alwaysShow && isolatedCount <= 0) {
+            return;
+        }
+        if (isolatedCount <= 0) {
+            lines.add(TAG + "§7Owner Isolation: §a0 §7(isolatedDomains=0)");
+            return;
+        }
+        List<String> samples = module.owners().isolatedSummarySamples(3);
+        String suffix = samples.isEmpty() ? "" : " §8[" + String.join(", ", samples) + "]";
+        lines.add(TAG + "§7Owner Isolation: §e" + isolatedCount + " §7(isolatedDomains="
+            + isolatedCount + ")" + suffix);
     }
 
     private static MinecraftServer safeServer() {

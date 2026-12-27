@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * warehouses and buildings, updated incrementally from TileEntityRack lifecycle hooks. */
 public final class PrtsWarehouseItemIndex {
 
+    private static final String ENABLED_PROP = "arclight.prts.minecoloniesWarehouseIndex";
     public static final Item[] EMPTY_ITEMS = new Item[0];
     private static final Object[] EMPTY_KEYS = new Object[0];
     private static final int MAX_COUNT_CACHE_ENTRIES = 512;
@@ -26,6 +27,11 @@ public final class PrtsWarehouseItemIndex {
     private static final ConcurrentHashMap<String, WorldRegistry> WORLDS = new ConcurrentHashMap<>();
 
     private PrtsWarehouseItemIndex() {
+    }
+
+    /** Returns true unless disabled via {@code -Darclight.prts.minecoloniesWarehouseIndex=false}. */
+    public static boolean isEnabled() {
+        return !"false".equalsIgnoreCase(System.getProperty(ENABLED_PROP));
     }
 
     /** Bridge implemented by TileEntityRack to expose monotonic version and distinct contained items. */
@@ -36,6 +42,10 @@ public final class PrtsWarehouseItemIndex {
         Object[] prts$distinctItemKeys();
 
         void prts$onLevelAttached(Level level);
+
+        default boolean prts$isIndexTracked() {
+            return true;
+        }
     }
 
     /** Abstraction resolving a container position for unit-testable container synchronization. */
@@ -184,6 +194,33 @@ public final class PrtsWarehouseItemIndex {
         }
     }
 
+    /** Marks a rack untracked after a fallback content update so owning buildings scan it natively. */
+    public static void onRackUntracked(Level level, BlockPos pos, long version) {
+        if (level == null || level.isClientSide || pos == null) {
+            return;
+        }
+        onRackUntracked(worldId(level), pos, version);
+    }
+
+    /** Dimension-keyed overload marking a rack untracked for fallback scanning. */
+    public static void onRackUntracked(String worldId, BlockPos pos, long version) {
+        if (worldId == null || pos == null) {
+            return;
+        }
+        WorldRegistry reg = WORLDS.get(worldId);
+        if (reg == null) {
+            return;
+        }
+        CopyOnWriteArrayList<BuildingIndex> owners = reg.ownersByRackPos.get(pos.asLong());
+        if (owners == null || owners.isEmpty()) {
+            reg.unassignedRackGen.incrementAndGet();
+            return;
+        }
+        for (int i = 0, n = owners.size(); i < n; i++) {
+            owners.get(i).markRackUntracked(pos, version);
+        }
+    }
+
     /** Removes an unloaded or broken rack from all owning building indexes and invalidates count caches. */
     public static void onRackRemoved(Level level, BlockPos pos, long version) {
         if (level == null || level.isClientSide || pos == null) {
@@ -297,8 +334,8 @@ public final class PrtsWarehouseItemIndex {
 
         private volatile boolean seeded;
         private volatile int lastContainerCount = -1;
-        private volatile long lastFirstPos = Long.MIN_VALUE;
-        private volatile long lastLastPos = Long.MIN_VALUE;
+        private volatile long lastContainerXor = Long.MIN_VALUE;
+        private volatile long lastContainerSum = Long.MIN_VALUE;
         private volatile long lastUnassignedGen = -1L;
         private volatile List<BlockPos> untrackedFallback = List.of();
 
@@ -316,8 +353,23 @@ public final class PrtsWarehouseItemIndex {
             if (size == 0) {
                 return true;
             }
-            return containers.get(0).asLong() == this.lastFirstPos
-                && containers.get(size - 1).asLong() == this.lastLastPos;
+            long xor = 0L;
+            long sum = 0L;
+            for (int i = 0; i < size; i++) {
+                BlockPos pos = containers.get(i);
+                long packed = pos == null ? 0L : pos.asLong();
+                long mixed = mixPos(packed);
+                xor ^= mixed;
+                sum += mixed;
+            }
+            return xor == this.lastContainerXor && sum == this.lastContainerSum;
+        }
+
+        private static long mixPos(long packed) {
+            long x = packed + 0x9E3779B97F4A7C15L;
+            x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
+            x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
+            return x ^ (x >>> 31);
         }
 
         void syncContainers(List<BlockPos> containers, ContainerResolver resolver,
@@ -344,7 +396,7 @@ public final class PrtsWarehouseItemIndex {
                 }
                 loaded[i] = true;
                 Object container = resolver.getContainerAt(pos);
-                if (container instanceof RackIndexBridge rack) {
+                if (container instanceof RackIndexBridge rack && rack.prts$isIndexTracked()) {
                     resolvedRacks[i] = rack;
                     resolvedVersions[i] = rack.prts$rackVersion();
                     resolvedItems[i] = rack.prts$distinctItemKeys();
@@ -386,9 +438,17 @@ public final class PrtsWarehouseItemIndex {
                 this.registeredRacks.clear();
                 this.registeredRacks.putAll(nextRegistered);
                 this.untrackedFallback = untracked == null ? List.of() : List.copyOf(untracked);
+                long xor = 0L;
+                long sum = 0L;
+                for (int i = 0; i < size; i++) {
+                    BlockPos pos = containers.get(i);
+                    long mixed = mixPos(pos == null ? 0L : pos.asLong());
+                    xor ^= mixed;
+                    sum += mixed;
+                }
                 this.lastContainerCount = size;
-                this.lastFirstPos = size == 0 ? Long.MIN_VALUE : containers.get(0).asLong();
-                this.lastLastPos = size == 0 ? Long.MIN_VALUE : containers.get(size - 1).asLong();
+                this.lastContainerXor = xor;
+                this.lastContainerSum = sum;
                 this.lastUnassignedGen = unassignedGen;
                 this.seeded = true;
                 this.buildingEpoch.incrementAndGet();
@@ -410,9 +470,53 @@ public final class PrtsWarehouseItemIndex {
                 Long prevVer = this.rackVersionByPos.get(key);
                 if (prevVer == null || version >= prevVer.longValue()) {
                     applyRackItemsLocked(immutablePos, key, version, newItems);
+                    removeUntrackedFallbackLocked(immutablePos);
                 }
                 this.buildingEpoch.incrementAndGet();
             }
+        }
+
+        void markRackUntracked(BlockPos pos, long version) {
+            long key = pos.asLong();
+            BlockPos immutablePos = pos.immutable();
+            synchronized (this.lock) {
+                if (!this.registeredRacks.containsKey(key)) {
+                    return;
+                }
+                Long prevVer = this.rackVersionByPos.get(key);
+                if (prevVer == null || version >= prevVer.longValue()) {
+                    removeRackItemsLocked(immutablePos, key);
+                    this.rackVersionByPos.put(key, version);
+                    addUntrackedFallbackLocked(immutablePos);
+                }
+                this.buildingEpoch.incrementAndGet();
+            }
+        }
+
+        private void addUntrackedFallbackLocked(BlockPos pos) {
+            List<BlockPos> current = this.untrackedFallback;
+            if (current.contains(pos)) {
+                return;
+            }
+            ArrayList<BlockPos> next = new ArrayList<>(current.size() + 1);
+            next.addAll(current);
+            next.add(pos);
+            this.untrackedFallback = List.copyOf(next);
+        }
+
+        private void removeUntrackedFallbackLocked(BlockPos pos) {
+            List<BlockPos> current = this.untrackedFallback;
+            if (current.isEmpty() || !current.contains(pos)) {
+                return;
+            }
+            ArrayList<BlockPos> next = new ArrayList<>(current.size());
+            for (int i = 0, n = current.size(); i < n; i++) {
+                BlockPos existing = current.get(i);
+                if (!pos.equals(existing)) {
+                    next.add(existing);
+                }
+            }
+            this.untrackedFallback = next.isEmpty() ? List.of() : List.copyOf(next);
         }
 
         void bumpEpoch(BlockPos pos, long version) {

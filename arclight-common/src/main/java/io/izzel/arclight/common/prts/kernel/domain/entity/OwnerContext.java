@@ -11,13 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/**
- * The owner context of one process: the one OwnerRegistry, WriteVersionSlots and ArenaLedger every
- * owner site of the process shares, and the sites that may own work under them. A second owner is
- * another site of the same context, not a second module; a build that injects nothing keeps the
- * single main site and behaves exactly as before. The context is internal wiring: it adds no
- * configuration key and no readout.
- */
+/** Shared owner context bundling the process {@link OwnerRegistry}, {@link WriteVersionSlots},
+ * {@link ArenaLedger}, and registered owner sites for entity domain coordination. */
 public final class OwnerContext {
 
     private final OwnerRegistry registry;
@@ -30,6 +25,9 @@ public final class OwnerContext {
         this.registry = Objects.requireNonNull(registry, "registry");
         this.versions = Objects.requireNonNull(versions, "versions");
         this.arena = Objects.requireNonNull(arena, "arena");
+        if (this.versions != WriteVersionSlots.NOTHING) {
+            this.versions.bindOwnerRegistry(this.registry);
+        }
         sites.put(primary.siteId(), primary);
     }
 

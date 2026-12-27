@@ -205,6 +205,20 @@ public final class ModTopologyRuleRegistry {
     }
 
     private static void registerBuiltInRules() {
+        // Create contraption controllers, assemblers, train stations, and contraption entities
+        // mutate multi-chunk blocks and spawn/discard structural entities; pin to host thread.
+        RULES.add(new Rule(
+            "create-contraption-controller", "com.simibubi.create.content.contraptions.IControlContraption", "",
+            new String[0], "create:contraption_controller", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "create-contraption-assembler", "com.simibubi.create.content.contraptions.IDisplayAssemblyExceptions", "",
+            new String[0], "create:contraption_assembler", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "create-train-station", "com.simibubi.create.content.trains.station.StationBlockEntity", "",
+            new String[0], "create:train_station", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
+            new String[0], "create:contraption", 0, false, "", ModDomain.Tier.L0_MAIN));
         // Create trains/signals share a cross-dimension TrackGraph: isolate on one dedicated L1 lane.
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
@@ -329,15 +343,14 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "lootr-entity", "", "noobanidus.mods.lootr.common.entity.",
             new String[0], "lootr:entity", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create contraption entities execute in L1_5_TOPOLOGY across their full bounding-box chunk
-        // footprint plus 1-chunk halo; PrtsCreateContraptionGuardMixin defers disassemble() to host.
-        RULES.add(new Rule(
-            "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
-            new String[0], "create:contraption", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create seat entities have zero mutable static state and shard spatially with a 1-chunk halo.
         RULES.add(new Rule(
             "create-seat", "com.simibubi.create.content.contraptions.actors.seat.SeatEntity", "",
             new String[0], "create:seat", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create super glue entities only copy prior coords in tick() and never read or write neighbor chunks.
+        RULES.add(new Rule(
+            "create-super-glue", "com.simibubi.create.content.contraptions.glue.SuperGlueEntity", "",
+            new String[0], "create:super_glue", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Guard Villagers guards have only immutable static descriptors and shard spatially.
         RULES.add(new Rule(
             "guardvillagers-guard", "tallestegg.guardvillagers.common.entities.Guard", "",

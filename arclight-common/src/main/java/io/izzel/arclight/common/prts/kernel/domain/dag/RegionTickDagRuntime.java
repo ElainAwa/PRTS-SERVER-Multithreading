@@ -45,7 +45,8 @@ public final class RegionTickDagRuntime {
                                     long compatEpoch,
                                     int ruleVer,
                                     long circuitVer,
-                                    long adaptiveVer) {
+                                    long adaptiveVer,
+                                    Runnable onBeforeLaunch) {
         boolean stillValid() {
             return isDagEligibleWave(boundedWave, laneWave)
                 && epochSupplier.getAsLong() == compatEpoch
@@ -491,6 +492,19 @@ public final class RegionTickDagRuntime {
                                             LongOpenHashSet vanillaBeChunks,
                                             LongSupplier epochSupplier, long compatEpoch,
                                             int ruleVer, long circuitVer, long adaptiveVer) {
+        registerCachedBeWave(worldId, cacheToken, boundedWave, laneWave, vanillaBeChunks,
+            epochSupplier, compatEpoch, ruleVer, circuitVer, adaptiveVer, null);
+    }
+
+    /** Registers a world's cached BE wave with an optional pre-launch callback invoked on the host
+     * thread right before worker execution begins. */
+    public static void registerCachedBeWave(String worldId, Object cacheToken,
+                                            ModTopologyWaveRuntime.PreparedWave boundedWave,
+                                            ModTopologyWaveRuntime.PreparedWave laneWave,
+                                            LongOpenHashSet vanillaBeChunks,
+                                            LongSupplier epochSupplier, long compatEpoch,
+                                            int ruleVer, long circuitVer, long adaptiveVer,
+                                            Runnable onBeforeLaunch) {
         if (worldId == null || cacheToken == null || !isDagEligibleWave(boundedWave, laneWave)) {
             if (worldId != null) {
                 REGISTERED_BE.remove(worldId);
@@ -498,7 +512,7 @@ public final class RegionTickDagRuntime {
             return;
         }
         REGISTERED_BE.put(worldId, new RegisteredBeWave(cacheToken, boundedWave, laneWave, vanillaBeChunks,
-            epochSupplier, compatEpoch, ruleVer, circuitVer, adaptiveVer));
+            epochSupplier, compatEpoch, ruleVer, circuitVer, adaptiveVer, onBeforeLaunch));
     }
 
     /** Clears cached/active DAG state for an unloaded world. */
@@ -834,6 +848,9 @@ public final class RegionTickDagRuntime {
         }
         FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithGates(
             totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), allGateIds);
+        if (reg.onBeforeLaunch != null) {
+            reg.onBeforeLaunch.run();
+        }
         PreLaunchedBeDag dag = new PreLaunchedBeDag(worldId, reg.cacheToken, prepared,
             reg.epochSupplier, reg.compatEpoch, scopes, chunkChildScopes, chunkIslandCostAccum,
             nodeIsland, nodeShard, flatBoundedCount, pool,
@@ -906,8 +923,36 @@ public final class RegionTickDagRuntime {
         if (!dag.hadAnyExecutedWork()) {
             return null;
         }
+        int totalUnits = 0;
+        for (int i = 0; i < dag.flatNodeExecutedFlags.length; i++) {
+            if (!dag.flatNodeExecutedFlags[i].get()) {
+                continue;
+            }
+            int islandIdx = dag.nodeIsland[i];
+            int shard = dag.nodeShard[i];
+            if (shard == -1) {
+                totalUnits += dag.islands[islandIdx].units().size();
+            } else if (shard >= 0) {
+                var shardUnits = dag.prepared.chunkDagShardUnits(islandIdx, shard);
+                if (shardUnits != null) {
+                    totalUnits += shardUnits.length;
+                }
+            } else {
+                var tailUnits = dag.prepared.chunkDagTailUnits(islandIdx);
+                if (tailUnits != null) {
+                    totalUnits += tailUnits.length;
+                }
+            }
+        }
+        if (dag.laneIslands != null && dag.laneExecutedFlags != null) {
+            for (int i = 0; i < dag.laneIslands.length; i++) {
+                if (dag.laneExecutedFlags[i].get()) {
+                    totalUnits += dag.laneIslands[i].units().size();
+                }
+            }
+        }
         java.util.Set<Runnable> executed = java.util.Collections.newSetFromMap(
-            new java.util.IdentityHashMap<>(64));
+            new java.util.IdentityHashMap<>(Math.max(64, totalUnits)));
         for (int i = 0; i < dag.flatNodeExecutedFlags.length; i++) {
             if (!dag.flatNodeExecutedFlags[i].get()) {
                 continue;
@@ -946,6 +991,77 @@ public final class RegionTickDagRuntime {
             }
         }
         return executed;
+    }
+
+    /** Drains any stale pre-launched BE DAG, returning true if any island executed and appending
+     * only executed actions matching {@code fallbackFilter} to avoid per-drain map churn. */
+    public static boolean drainActiveBeDagForFallback(
+            String worldId,
+            java.util.function.Predicate<Runnable> fallbackFilter,
+            java.util.List<Runnable> outFallback) {
+        if (worldId == null) {
+            return false;
+        }
+        PreLaunchedBeDag dag = ACTIVE_DAGS.remove(worldId);
+        if (dag == null) {
+            return false;
+        }
+        dag.drainLaunchedOnlyOnHost();
+        if (!dag.hadAnyExecutedWork()) {
+            return false;
+        }
+        if (fallbackFilter != null && outFallback != null) {
+            for (int i = 0; i < dag.flatNodeExecutedFlags.length; i++) {
+                if (!dag.flatNodeExecutedFlags[i].get()) {
+                    continue;
+                }
+                int islandIdx = dag.nodeIsland[i];
+                int shard = dag.nodeShard[i];
+                if (shard == -1) {
+                    var units = dag.islands[islandIdx].units();
+                    for (int u = 0, un = units.size(); u < un; u++) {
+                        Runnable act = units.get(u).action();
+                        if (fallbackFilter.test(act)) {
+                            outFallback.add(act);
+                        }
+                    }
+                } else if (shard >= 0) {
+                    var shardUnits = dag.prepared.chunkDagShardUnits(islandIdx, shard);
+                    if (shardUnits != null) {
+                        for (int u = 0; u < shardUnits.length; u++) {
+                            Runnable act = shardUnits[u].action();
+                            if (fallbackFilter.test(act)) {
+                                outFallback.add(act);
+                            }
+                        }
+                    }
+                } else {
+                    var tailUnits = dag.prepared.chunkDagTailUnits(islandIdx);
+                    if (tailUnits != null) {
+                        for (int u = 0; u < tailUnits.length; u++) {
+                            Runnable act = tailUnits[u].action();
+                            if (fallbackFilter.test(act)) {
+                                outFallback.add(act);
+                            }
+                        }
+                    }
+                }
+            }
+            if (dag.laneIslands != null && dag.laneExecutedFlags != null) {
+                for (int i = 0; i < dag.laneIslands.length; i++) {
+                    if (dag.laneExecutedFlags[i].get()) {
+                        var units = dag.laneIslands[i].units();
+                        for (int u = 0, un = units.size(); u < un; u++) {
+                            Runnable act = units.get(u).action();
+                            if (fallbackFilter.test(act)) {
+                                outFallback.add(act);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     /** Ensures any pre-launched BE DAG for {@code worldId} is fully drained if BE ticking is skipped. */

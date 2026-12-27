@@ -25,6 +25,9 @@ import java.util.function.Supplier;
 public final class ChunkColdExecutor {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("PRTS-ChunkCold");
+    private static final int LOW_PRIORITY_BATCH_LIMIT = 4;
+    private static final int URGENT_THREAD_PRIORITY = 3;
+    private static final int NORMAL_THREAD_PRIORITY = 2;
 
     /** Scheduling lanes ordered from highest to lowest urgency. */
     public enum Priority {
@@ -66,6 +69,7 @@ public final class ChunkColdExecutor {
     private final Supplier<Executor> executorSupplier;
     private final IntSupplier maxConcurrencySupplier;
     private final int urgentSurge;
+    private final boolean lowPriority;
     private final PriorityBlockingQueue<Entry> urgentQueue = new PriorityBlockingQueue<>();
     private final PriorityBlockingQueue<Entry> normalQueue = new PriorityBlockingQueue<>();
     private final AtomicLong seq = new AtomicLong();
@@ -78,19 +82,26 @@ public final class ChunkColdExecutor {
 
     /** Creates a dispatcher backed by a supplied shared executor and dynamic concurrency bound. */
     public ChunkColdExecutor(Supplier<Executor> executorSupplier, IntSupplier maxConcurrencySupplier) {
-        this(executorSupplier, maxConcurrencySupplier, 0);
+        this(executorSupplier, maxConcurrencySupplier, 0, false);
     }
 
     /** Creates a dispatcher with an extra concurrency surge reserved exclusively for {@link Priority#URGENT} tasks. */
     public ChunkColdExecutor(Supplier<Executor> executorSupplier, IntSupplier maxConcurrencySupplier, int urgentSurge) {
+        this(executorSupplier, maxConcurrencySupplier, urgentSurge, false);
+    }
+
+    /** Creates a dispatcher with urgent surge slots and optional low-priority thread isolation. */
+    public ChunkColdExecutor(Supplier<Executor> executorSupplier, IntSupplier maxConcurrencySupplier,
+                             int urgentSurge, boolean lowPriority) {
         this.executorSupplier = Objects.requireNonNull(executorSupplier, "executorSupplier");
         this.maxConcurrencySupplier = Objects.requireNonNull(maxConcurrencySupplier, "maxConcurrencySupplier");
         this.urgentSurge = Math.max(0, urgentSurge);
+        this.lowPriority = lowPriority;
     }
 
     /** Creates a dispatcher over a fixed executor and concurrency cap. */
     public ChunkColdExecutor(Executor executor, int maxConcurrency) {
-        this(() -> executor, () -> Math.max(1, maxConcurrency), 0);
+        this(() -> executor, () -> Math.max(1, maxConcurrency), 0, false);
         Objects.requireNonNull(executor, "executor");
     }
 
@@ -218,14 +229,76 @@ public final class ChunkColdExecutor {
         }
     }
 
+    private static boolean isProtectedThread(Thread current) {
+        if (current instanceof io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool.PrtsWorkerThread) {
+            return true;
+        }
+        if ("Server thread".equals(current.getName())) {
+            return true;
+        }
+        return io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand.isPrimaryHostThread();
+    }
+
+    private static int targetPriorityFor(Entry entry) {
+        return entry.rank == Priority.URGENT.rank ? URGENT_THREAD_PRIORITY : NORMAL_THREAD_PRIORITY;
+    }
+
+    private Entry pollNextWithinBudget() {
+        int cap = Math.max(1, maxConcurrencySupplier.getAsInt());
+        int surgeCap = cap + urgentSurge;
+        int active = inFlight.get();
+        if (active <= surgeCap && urgentQueued.get() > 0) {
+            Entry urgent = pollUrgent();
+            if (urgent != null) {
+                return urgent;
+            }
+        }
+        if (active <= cap && normalQueued.get() > 0) {
+            return pollNormal();
+        }
+        return null;
+    }
+
     private void runEntry(Entry entry) {
+        Thread current = Thread.currentThread();
+        boolean adjustPriority = lowPriority && !isProtectedThread(current);
+        int savedPriority = adjustPriority ? current.getPriority() : -1;
+        int appliedPriority = savedPriority;
         try {
-            entry.task.run();
-            completed.incrementAndGet();
-        } catch (Throwable thrown) {
-            failed.incrementAndGet();
-            LOGGER.error("ChunkColdExecutor task failed", thrown);
+            Entry currentEntry = entry;
+            int ran = 0;
+            while (currentEntry != null) {
+                if (adjustPriority) {
+                    int desired = targetPriorityFor(currentEntry);
+                    if (appliedPriority != desired) {
+                        try {
+                            current.setPriority(desired);
+                            appliedPriority = desired;
+                        } catch (SecurityException ignored) {
+                            adjustPriority = false;
+                        }
+                    }
+                }
+                try {
+                    currentEntry.task.run();
+                    completed.incrementAndGet();
+                } catch (Throwable thrown) {
+                    failed.incrementAndGet();
+                    LOGGER.error("ChunkColdExecutor task failed", thrown);
+                }
+                ran++;
+                if (!lowPriority || ran >= LOW_PRIORITY_BATCH_LIMIT) {
+                    break;
+                }
+                currentEntry = pollNextWithinBudget();
+            }
         } finally {
+            if (adjustPriority && appliedPriority != savedPriority) {
+                try {
+                    current.setPriority(savedPriority);
+                } catch (SecurityException ignored) {
+                }
+            }
             inFlight.decrementAndGet();
             Executor backing = executorSupplier.get();
             if (backing != null && !isUnavailable(backing)) {

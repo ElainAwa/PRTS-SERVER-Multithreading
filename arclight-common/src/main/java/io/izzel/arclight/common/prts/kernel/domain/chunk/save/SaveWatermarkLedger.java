@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.chunk.save;
 
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.LongAdder;
@@ -60,6 +61,9 @@ public final class SaveWatermarkLedger {
         GLOBAL_PROGRESS.reset();
     }
 
+    private static final int CHUNKS_CAP = 16_384;
+    private static final int CHUNKS_TARGET = 8_192;
+
     private final Map<Long, State> chunks = new LinkedHashMap<>();
     private long advanced;
     private long failed;
@@ -86,6 +90,20 @@ public final class SaveWatermarkLedger {
         if (level == Level.PERSISTED || level == Level.DURABLE) {
             GLOBAL_PROGRESS.increment();
         }
+        evictCompletedIfOversized();
+        return true;
+    }
+
+    /** Promotes an existing persisted entry to durable without reinserting evicted history keys. */
+    public synchronized boolean promotePersistedToDurable(long chunkPos, String evidence) {
+        State current = chunks.get(chunkPos);
+        if (current == null || current.failure() != Failure.NONE || current.level() != Level.PERSISTED) {
+            return false;
+        }
+        chunks.put(chunkPos, new State(Level.DURABLE, Failure.NONE, false, evidence == null ? "" : evidence));
+        advanced++;
+        GLOBAL_PROGRESS.increment();
+        evictCompletedIfOversized();
         return true;
     }
 
@@ -109,7 +127,30 @@ public final class SaveWatermarkLedger {
         }
         chunks.put(chunkPos, new State(Level.RESTART_VERIFIED, Failure.NONE, false, "restart"));
         verified++;
+        evictCompletedIfOversized();
         return true;
+    }
+
+    private void evictCompletedIfOversized() {
+        if (chunks.size() <= CHUNKS_CAP) {
+            return;
+        }
+        Iterator<Map.Entry<Long, State>> it = chunks.entrySet().iterator();
+        while (it.hasNext() && chunks.size() > CHUNKS_TARGET) {
+            Map.Entry<Long, State> entry = it.next();
+            long key = entry.getKey();
+            State state = entry.getValue();
+            if (key == 0L || state.obligationRetained() || state.failure() != Failure.NONE
+                || state.level() == null || state.level().ordinal() < Level.PERSISTED.ordinal()) {
+                continue;
+            }
+            it.remove();
+        }
+    }
+
+    /** Current number of retained chunk watermark entries. */
+    public synchronized int trackedChunkCount() {
+        return chunks.size();
     }
 
     public synchronized Level level(long chunkPos) {

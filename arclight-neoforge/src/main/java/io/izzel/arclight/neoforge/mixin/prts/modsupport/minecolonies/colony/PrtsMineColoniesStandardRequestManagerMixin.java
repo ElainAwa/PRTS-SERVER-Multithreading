@@ -4,6 +4,7 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.minecolonies.colony;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
@@ -22,10 +23,15 @@ import java.util.function.Predicate;
 @LoadIfMod(modid = "minecolonies", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "com.minecolonies.core.colony.requestsystem.management.manager.StandardRequestManager", remap = false)
-public abstract class PrtsMineColoniesStandardRequestManagerMixin {
+public abstract class PrtsMineColoniesStandardRequestManagerMixin implements PrtsModConcurrency.ColonyRequestLockBridge {
 
     @Unique
     private final ReentrantLock prts$requestLock = new ReentrantLock();
+
+    @Override
+    public ReentrantLock prts$colonyRequestLock() {
+        return this.prts$requestLock;
+    }
 
     @Coerce
     @WrapMethod(

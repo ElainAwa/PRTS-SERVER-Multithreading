@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.auth;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -19,6 +22,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * is unknown after a partial effect: its right is kept past expiry, release and reset leave it in
  * place, and reads and writes are refused until its holder resolves it. */
 public final class OwnerRegistry {
+
+    private static final Logger LOGGER = LogManager.getLogger("PRTS-OwnerRegistry");
+    private static final long ISOLATION_LOG_WINDOW_NANOS = 10_000_000_000L;
+    private static final long ISOLATION_INITIAL_BURST = 16L;
+    private static final String BLOCK_SECTION_PREFIX = "block-section:";
+    private static final String POI_OCCUPANCY_PREFIX = "poi-occupancy:";
+    private static final String ENTITY_STATE_PREFIX = "entity-state:";
 
     private static final WriteLevel[] WRITE_LEVELS = WriteLevel.values();
 
@@ -1004,15 +1014,53 @@ public final class OwnerRegistry {
      * until the owning holder resolves it explicitly. */
     private final Map<OwnershipDomain, Long> isolated = new ConcurrentHashMap<>();
     private volatile boolean isolatedPresent;
+    private final AtomicLong isolationVersion = new AtomicLong(0L);
+    private final AtomicLong lastIsolationLogNanos = new AtomicLong(0L);
+    private final AtomicLong isolationLogCount = new AtomicLong(0L);
+    private final AtomicLong suppressedIsolationLogs = new AtomicLong(0L);
     /** The installed generation of each domain an in-flight or publishing body still owns. Set in
      * the acquisition's critical section; expiry, reset and world change do not retire it, and only
      * the release of that generation clears it. A pin names one generation. */
     private final Map<OwnershipDomain, Long> pinned = new ConcurrentHashMap<>(64);
     private volatile Map<OwnershipDomain, OwnerToken> activeWaveTokens;
     private volatile Map<OwnershipDomain, OwnerToken> activeWavePin;
+    private static final int RETIRED_COMPACT_THRESHOLD = 65_536;
+    private static final int RETIRED_FALLBACK_LIMIT = 49_152;
+    private static final int RETIRED_TRIM_TARGET = 32_768;
+    private static final long RETIRED_SAFETY_WINDOW = 4096L;
+
     private final ArrayList<OwnershipDomain> fastRetiredDirtyObject = new ArrayList<>(8192);
     private final ArrayList<OwnershipDomain> fastRetiredDirtyOther = new ArrayList<>(64);
     private long maxRetiredEpoch = Long.MIN_VALUE;
+    private long retiredFloorEpoch = Long.MIN_VALUE;
+    private int nextRetiredCompactThreshold = RETIRED_COMPACT_THRESHOLD;
+
+    /** Lock-free check for whether {@code domain} currently carries an active, pinned, or isolated right. */
+    public boolean isHeldOrPinnedOrIsolated(OwnershipDomain domain) {
+        if (domain == null) {
+            return false;
+        }
+        Map<OwnershipDomain, OwnerToken> waveToks = activeWaveTokens;
+        if (waveToks != null && waveToks.containsKey(domain)) {
+            return true;
+        }
+        if (tokens.containsKey(domain)) {
+            return true;
+        }
+        Map<OwnershipDomain, OwnerToken> wavePin = activeWavePin;
+        if (wavePin != null && wavePin.containsKey(domain)) {
+            return true;
+        }
+        if (pinned.containsKey(domain)) {
+            return true;
+        }
+        return isolatedPresent && isolated.containsKey(domain);
+    }
+
+    /** Current count of retained retired-epoch entries across fast dirty lists and the retired map. */
+    public synchronized int retiredEntryCount() {
+        return retired.size() + fastRetiredDirtyObject.size() + fastRetiredDirtyOther.size();
+    }
 
     private OwnerToken lookupTokenFast(OwnershipDomain domain) {
         Map<OwnershipDomain, OwnerToken> waveToks = activeWaveTokens;
@@ -1262,7 +1310,9 @@ public final class OwnerRegistry {
         }
         if (tokens.remove(domain, current)) {
             if (isolatedPresent) {
-                isolated.remove(domain);
+                if (isolated.remove(domain) != null) {
+                    isolationVersion.incrementAndGet();
+                }
                 isolatedPresent = !isolated.isEmpty();
             }
             clearPin(domain, current.epoch());
@@ -1296,7 +1346,9 @@ public final class OwnerRegistry {
             }
             if (tokens.remove(entry.getKey(), entry.getValue())) {
                 if (isolatedPresent) {
-                    isolated.remove(entry.getKey());
+                    if (isolated.remove(entry.getKey()) != null) {
+                        isolationVersion.incrementAndGet();
+                    }
                     isolatedPresent = !isolated.isEmpty();
                 }
                 retire(entry.getKey(), entry.getValue().epoch());
@@ -1355,7 +1407,9 @@ public final class OwnerRegistry {
             }
             if (tokens.remove(entry.getKey(), entry.getValue())) {
                 if (isolatedPresent) {
-                    isolated.remove(entry.getKey());
+                    if (isolated.remove(entry.getKey()) != null) {
+                        isolationVersion.incrementAndGet();
+                    }
                     isolatedPresent = !isolated.isEmpty();
                 }
                 retire(entry.getKey(), entry.getValue().epoch());
@@ -1384,8 +1438,12 @@ public final class OwnerRegistry {
         if (expected == null || !expected.equals(tokens.get(expected.domain()))) {
             return false;
         }
-        isolated.put(expected.domain(), expected.epoch());
+        Long prev = isolated.put(expected.domain(), expected.epoch());
         isolatedPresent = true;
+        isolationVersion.incrementAndGet();
+        if (prev == null) {
+            logDomainIsolation(expected.domain(), expected);
+        }
         return true;
     }
 
@@ -1398,8 +1456,12 @@ public final class OwnerRegistry {
             || !current.holderSiteId().equals(holderSiteId)) {
             return false;
         }
-        isolated.put(domain, current.epoch());
+        Long prev = isolated.put(domain, current.epoch());
         isolatedPresent = true;
+        isolationVersion.incrementAndGet();
+        if (prev == null) {
+            logDomainIsolation(domain, current);
+        }
         return true;
     }
 
@@ -1416,7 +1478,9 @@ public final class OwnerRegistry {
             || generation.longValue() != current.epoch()) {
             return false;
         }
-        isolated.remove(domain, generation);
+        if (isolated.remove(domain, generation)) {
+            isolationVersion.incrementAndGet();
+        }
         isolatedPresent = !isolated.isEmpty();
         return true;
     }
@@ -1424,6 +1488,143 @@ public final class OwnerRegistry {
     /** Whether any domain in this registry currently carries an isolation marker. */
     public boolean hasAnyIsolated() {
         return isolatedPresent;
+    }
+
+    /** Monotonic version incremented whenever the isolated domain set changes. */
+    public long isolationVersion() {
+        return isolationVersion.get();
+    }
+
+    /** Returns true when {@code worldId} carries a live isolation that cannot be guarded per block
+     * section, per POI position, or per individual entity object and must disable entity batching. */
+    public boolean hasEntityBatchBlockingIsolation(String worldId) {
+        if (!isolatedPresent) {
+            return false;
+        }
+        synchronized (this) {
+            for (Map.Entry<OwnershipDomain, Long> entry : isolated.entrySet()) {
+                OwnershipDomain domain = entry.getKey();
+                OwnerToken live = lookupTokenFast(domain);
+                if (live == null || entry.getValue().longValue() != live.epoch()) {
+                    continue;
+                }
+                if (worldId != null && !worldId.equals(domain.worldId())) {
+                    continue;
+                }
+                if (isEntityBatchBlockingDomain(domain)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static boolean isEntityBatchBlockingDomain(OwnershipDomain domain) {
+        WriteLevel level = domain.level();
+        String id = domain.domainId();
+        if (level == WriteLevel.SECTION && id.startsWith(BLOCK_SECTION_PREFIX)) {
+            return false;
+        }
+        if (level == WriteLevel.OBJECT
+            && (id.startsWith(POI_OCCUPANCY_PREFIX) || id.startsWith(ENTITY_STATE_PREFIX))) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Returns a snapshot of live isolated entity-state object domains for {@code worldId}. */
+    public List<OwnershipDomain> isolatedEntityStateDomains(String worldId) {
+        if (!isolatedPresent || worldId == null) {
+            return List.of();
+        }
+        synchronized (this) {
+            List<OwnershipDomain> result = null;
+            for (Map.Entry<OwnershipDomain, Long> entry : isolated.entrySet()) {
+                OwnershipDomain domain = entry.getKey();
+                if (domain.level() != WriteLevel.OBJECT
+                    || !worldId.equals(domain.worldId())
+                    || !domain.domainId().startsWith(ENTITY_STATE_PREFIX)) {
+                    continue;
+                }
+                OwnerToken live = lookupTokenFast(domain);
+                if (live != null && entry.getValue().longValue() == live.epoch()) {
+                    if (result == null) {
+                        result = new ArrayList<>(4);
+                    }
+                    result.add(domain);
+                }
+            }
+            return result == null ? List.of() : result;
+        }
+    }
+
+    /** Returns the number of live isolated domains currently retained in this registry. */
+    public int isolatedCount() {
+        if (!isolatedPresent) {
+            return 0;
+        }
+        synchronized (this) {
+            int count = 0;
+            for (Map.Entry<OwnershipDomain, Long> entry : isolated.entrySet()) {
+                OwnerToken live = lookupTokenFast(entry.getKey());
+                if (live != null && entry.getValue().longValue() == live.epoch()) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    /** Returns up to {@code limit} human-readable summaries of live isolated domains. */
+    public List<String> isolatedSummarySamples(int limit) {
+        if (!isolatedPresent || limit <= 0) {
+            return List.of();
+        }
+        synchronized (this) {
+            List<String> samples = new ArrayList<>(Math.min(limit, isolated.size()));
+            for (Map.Entry<OwnershipDomain, Long> entry : isolated.entrySet()) {
+                if (samples.size() >= limit) {
+                    break;
+                }
+                OwnershipDomain domain = entry.getKey();
+                OwnerToken live = lookupTokenFast(domain);
+                if (live != null && entry.getValue().longValue() == live.epoch()) {
+                    samples.add(domain.worldId() + "|" + domain.level() + "|" + domain.domainId());
+                }
+            }
+            return samples;
+        }
+    }
+
+    private void logDomainIsolation(OwnershipDomain domain, OwnerToken token) {
+        long seen = isolationLogCount.incrementAndGet();
+        long now = System.nanoTime();
+        boolean emit = seen <= ISOLATION_INITIAL_BURST;
+        if (!emit) {
+            long prev = lastIsolationLogNanos.get();
+            if (now - prev >= ISOLATION_LOG_WINDOW_NANOS
+                && lastIsolationLogNanos.compareAndSet(prev, now)) {
+                emit = true;
+            }
+        } else {
+            lastIsolationLogNanos.set(now);
+        }
+        if (!emit) {
+            suppressedIsolationLogs.incrementAndGet();
+            return;
+        }
+        long suppressed = suppressedIsolationLogs.getAndSet(0L);
+        if (suppressed > 0L) {
+            LOGGER.warn(
+                "Owner domain isolated: world={}, level={}, domain={}, holder={}, isolatedCount={} (suppressed={} prior logs)",
+                domain.worldId(), domain.level(), domain.domainId(), token.holderSiteId(),
+                isolated.size(), suppressed);
+        } else {
+            LOGGER.warn(
+                "Owner domain isolated: world={}, level={}, domain={}, holder={}, isolatedCount={}",
+                domain.worldId(), domain.level(), domain.domainId(), token.holderSiteId(),
+                isolated.size());
+        }
     }
 
     /** Whether the state of a domain is unknown because of a partial effect. Another level of the
@@ -1590,7 +1791,9 @@ public final class OwnerRegistry {
                 }
                 if (tokens.remove(domain, current)) {
                     if (!registryIsolatedEmpty) {
-                        isolated.remove(domain);
+                        if (isolated.remove(domain) != null) {
+                            isolationVersion.incrementAndGet();
+                        }
                         isolatedPresent = !isolated.isEmpty();
                     }
                     pinned.remove(domain, current.epoch());
@@ -1802,7 +2005,9 @@ public final class OwnerRegistry {
             // dead there, so a new incarnation starts without inheriting its fault.
             if (tokens.remove(entry.getKey(), entry.getValue())) {
                 if (isolatedPresent) {
-                    isolated.remove(entry.getKey());
+                    if (isolated.remove(entry.getKey()) != null) {
+                        isolationVersion.incrementAndGet();
+                    }
                     isolatedPresent = !isolated.isEmpty();
                 }
                 retire(entry.getKey(), entry.getValue().epoch());
@@ -1842,6 +2047,56 @@ public final class OwnerRegistry {
         if (epoch > maxRetiredEpoch) {
             maxRetiredEpoch = epoch;
         }
+        if (fastRetiredDirtyObject.size() + fastRetiredDirtyOther.size() + retired.size()
+                > nextRetiredCompactThreshold) {
+            compactRetiredLocked();
+        }
+    }
+
+    private void compactRetiredLocked() {
+        if (!fastRetiredDirtyObject.isEmpty()) {
+            flushFastRetired(fastRetiredDirtyObject);
+        }
+        if (!fastRetiredDirtyOther.isEmpty()) {
+            flushFastRetired(fastRetiredDirtyOther);
+        }
+        // Installed/pinned/isolated tokens bypass retiredEpochOf on renew/release, so long-lived
+        // isolated entities must not pin the transient compaction watermark.
+        long cutoff = maxRetiredEpoch - RETIRED_SAFETY_WINDOW;
+        evictRetiredUpToLocked(cutoff);
+        if (retired.size() > RETIRED_FALLBACK_LIMIT) {
+            long fallbackCutoff = maxRetiredEpoch - 1L;
+            if (fallbackCutoff > cutoff) {
+                evictRetiredUpToLocked(fallbackCutoff);
+            }
+        }
+        retired.trim(RETIRED_TRIM_TARGET);
+        nextRetiredCompactThreshold = Math.max(RETIRED_COMPACT_THRESHOLD,
+            retired.size() + RETIRED_TRIM_TARGET);
+    }
+
+    private void evictRetiredUpToLocked(long cutoff) {
+        var it = retired.object2LongEntrySet().fastIterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            OwnershipDomain domain = entry.getKey();
+            if (domain.level != WriteLevel.OBJECT && domain.level != WriteLevel.SECTION) {
+                continue;
+            }
+            long ep = entry.getLongValue();
+            if (ep > cutoff || isHeldOrPinnedOrIsolated(domain)) {
+                continue;
+            }
+            it.remove();
+            if (ep > retiredFloorEpoch) {
+                retiredFloorEpoch = ep;
+            }
+            if (domain.fastRetiredRegistry == this) {
+                domain.fastRetiredRegistry = null;
+                domain.fastRetiredEpoch = Long.MIN_VALUE;
+                domain.fastRetiredDirty = false;
+            }
+        }
     }
 
     private long retiredEpochOf(OwnershipDomain domain) {
@@ -1853,7 +2108,10 @@ public final class OwnerRegistry {
         if (!dirtyList.isEmpty()) {
             flushFastRetired(dirtyList);
         }
-        return retired.getLong(domain);
+        long exact = retired.getLong(domain);
+        return (domain.level == WriteLevel.OBJECT || domain.level == WriteLevel.SECTION)
+            ? Math.max(retiredFloorEpoch, exact)
+            : exact;
     }
 
     private void flushFastRetired(ArrayList<OwnershipDomain> dirtyList) {

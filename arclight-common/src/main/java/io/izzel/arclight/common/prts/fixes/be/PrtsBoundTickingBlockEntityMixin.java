@@ -48,10 +48,59 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
     @Unique
     private boolean prts$fastStateHit;
 
+    @Unique
+    private volatile long prts$lastExecutedSeq = Long.MIN_VALUE;
+
+    @Unique
+    private long prts$liveCompatSeq = Long.MIN_VALUE;
+
+    @Unique
+    private long prts$cachedWaveId;
+
+    @Unique
+    private Object prts$cachedResolvedEntry;
+
     @Override
     @Nullable
     public BlockEntity prts$blockEntity() {
         return this.blockEntity;
+    }
+
+    @Override
+    public long prts$lastExecutedSeq() {
+        return this.prts$lastExecutedSeq;
+    }
+
+    @Override
+    public void prts$setLastExecutedSeq(long seq) {
+        this.prts$lastExecutedSeq = seq;
+    }
+
+    @Override
+    public long prts$liveCompatSeq() {
+        return this.prts$liveCompatSeq;
+    }
+
+    @Override
+    public void prts$setLiveCompatSeq(long seq) {
+        this.prts$liveCompatSeq = seq;
+    }
+
+    @Override
+    public long prts$cachedWaveId() {
+        return this.prts$cachedWaveId;
+    }
+
+    @Override
+    @Nullable
+    public Object prts$cachedResolvedEntry() {
+        return this.prts$cachedResolvedEntry;
+    }
+
+    @Override
+    public void prts$setCachedWave(long waveId, @Nullable Object resolvedEntry) {
+        this.prts$cachedWaveId = waveId;
+        this.prts$cachedResolvedEntry = resolvedEntry;
     }
 
     @WrapOperation(method = "tick()V", at = @At(value = "INVOKE",

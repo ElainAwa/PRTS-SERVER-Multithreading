@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.kernel.domain.chunk.light;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +39,9 @@ public final class LightConvergenceGate {
         SUCCESSOR_REQUIRED,
         STALE_GENERATION
     }
+
+    private static final int METADATA_CAP = 65_536;
+    private static final int METADATA_TARGET = 32_768;
 
     private final Map<SectionKey, LightSectionRevision> sections = new LinkedHashMap<>();
     private final Map<SectionKey, LightSectionRevision> heightmaps = new LinkedHashMap<>();
@@ -82,6 +86,7 @@ public final class LightConvergenceGate {
     public synchronized void markDirty(SectionKey key, long revision) {
         revision(key).markDirty(revision);
         holderGenerations.merge(key.sectionPos(), key.holderGen(), Math::max);
+        evictInactiveGenerationsIfOversized();
     }
 
     /**
@@ -188,6 +193,7 @@ public final class LightConvergenceGate {
         unloaded.remove(sectionPos);
         evictOlderThan(sectionPos, holderGen, sections, sectionKeysByPos);
         evictOlderThan(sectionPos, holderGen, heightmaps, heightmapKeysByPos);
+        evictInactiveGenerationsIfOversized();
     }
 
     /** Marks one chunk unloaded; every later solve of it is refused instead of completed. */
@@ -195,6 +201,37 @@ public final class LightConvergenceGate {
         unloaded.add(sectionPos);
         evictAll(sectionPos, sections, sectionKeysByPos);
         evictAll(sectionPos, heightmaps, heightmapKeysByPos);
+        if (unloaded.size() > METADATA_CAP) {
+            Iterator<Long> it = unloaded.iterator();
+            while (it.hasNext() && unloaded.size() > METADATA_TARGET) {
+                it.next();
+                it.remove();
+            }
+        }
+        evictInactiveGenerationsIfOversized();
+    }
+
+    private void evictInactiveGenerationsIfOversized() {
+        if (holderGenerations.size() <= METADATA_CAP) {
+            return;
+        }
+        Iterator<Map.Entry<Long, Long>> it = holderGenerations.entrySet().iterator();
+        while (it.hasNext() && holderGenerations.size() > METADATA_TARGET) {
+            long pos = it.next().getKey();
+            if (!sectionKeysByPos.containsKey(pos) && !heightmapKeysByPos.containsKey(pos)) {
+                it.remove();
+            }
+        }
+    }
+
+    /** Current number of retained unloaded section markers. */
+    public synchronized int unloadedCount() {
+        return unloaded.size();
+    }
+
+    /** Current number of retained section holder generation entries. */
+    public synchronized int trackedGenerationCount() {
+        return holderGenerations.size();
     }
 
     private static void evictOlderThan(long sectionPos, long holderGen,

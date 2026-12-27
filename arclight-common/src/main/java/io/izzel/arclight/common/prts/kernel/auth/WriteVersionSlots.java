@@ -25,7 +25,13 @@ public final class WriteVersionSlots {
     /** The instance a guard asks while no slot source is wired into it. */
     public static final WriteVersionSlots NOTHING = new WriteVersionSlots();
 
+    private static final int SLOT_EVICT_THRESHOLD = 65_536;
+    private static final int SLOT_EVICT_TARGET = 32_768;
+
     private final Map<OwnershipDomain, Long> slots = new ConcurrentHashMap<>();
+    private final Object evictLock = new Object();
+    private volatile OwnerRegistry boundOwners;
+    private volatile int nextEvictThreshold = SLOT_EVICT_THRESHOLD;
     private final GrantedWriteGenerations planGrants = new GrantedWriteGenerations();
     private final Set<String> worlds = ConcurrentHashMap.newKeySet();
     private final AtomicLong nextVersion = new AtomicLong(1L);
@@ -102,6 +108,11 @@ public final class WriteVersionSlots {
         return grant(new OwnershipDomain(worldId, level, domainId));
     }
 
+    /** Binds the companion owner registry so idle transient slots can be evicted safely under load. */
+    public void bindOwnerRegistry(OwnerRegistry owners) {
+        this.boundOwners = owners;
+    }
+
     /** Grants the slot of an already-constructed domain key without allocating a new key. */
     public long grant(OwnershipDomain domain) {
         if (!enabled || domain == null || domain.worldId() == null || domain.domainId() == null) {
@@ -117,7 +128,43 @@ public final class WriteVersionSlots {
             return installed;
         }
         granted.incrementAndGet();
+        if (slots.size() > nextEvictThreshold) {
+            evictInactiveTransientSlots();
+        }
         return minted;
+    }
+
+    private void evictInactiveTransientSlots() {
+        synchronized (evictLock) {
+            if (slots.size() <= nextEvictThreshold) {
+                return;
+            }
+            OwnerRegistry owners = this.boundOwners;
+            int current = slots.size();
+            boolean evictedAny = false;
+            for (OwnershipDomain domain : slots.keySet()) {
+                if (current <= SLOT_EVICT_TARGET) {
+                    break;
+                }
+                WriteLevel level = domain.level();
+                if (level != WriteLevel.OBJECT && level != WriteLevel.SECTION) {
+                    continue;
+                }
+                if (owners != null && owners.isHeldOrPinnedOrIsolated(domain)) {
+                    continue;
+                }
+                if (slots.remove(domain) != null) {
+                    advanced.incrementAndGet();
+                    reclaimed.incrementAndGet();
+                    current--;
+                    evictedAny = true;
+                }
+            }
+            if (evictedAny) {
+                lastPeek = null;
+            }
+            nextEvictThreshold = Math.max(SLOT_EVICT_THRESHOLD, slots.size() + SLOT_EVICT_TARGET);
+        }
     }
 
     /** Publishes the generations one plan's own grants returned, in one move. */
@@ -186,6 +233,7 @@ public final class WriteVersionSlots {
     public void reset() {
         reclaimed.addAndGet(slots.size());
         slots.clear();
+        nextEvictThreshold = SLOT_EVICT_THRESHOLD;
         lastPeek = null;
         worlds.clear();
         planGrants.reset();

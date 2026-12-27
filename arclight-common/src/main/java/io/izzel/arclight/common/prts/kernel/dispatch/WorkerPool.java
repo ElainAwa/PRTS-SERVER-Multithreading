@@ -193,8 +193,10 @@ public final class WorkerPool {
     private final ConcurrentLinkedQueue<Runnable> fastInbox = new ConcurrentLinkedQueue<>();
     private final AtomicInteger legacyQueued = new AtomicInteger();
     private final AtomicInteger fastQueued = new AtomicInteger();
+    private final AtomicLong parkedMask = new AtomicLong();
     private final AtomicInteger parkedCount = new AtomicInteger();
     private final AtomicInteger wakeCursor = new AtomicInteger();
+    private volatile boolean tickActive;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicInteger running = new AtomicInteger();
     private final ReentrantReadWriteLock drainLock = new ReentrantReadWriteLock();
@@ -860,27 +862,101 @@ public final class WorkerPool {
             && lease.segment().equals(slot.segment());
     }
 
-    private static final long ADAPTIVE_SPIN_NANOS = 45_000L;
-    private static final long WIDE_POOL_SPIN_NANOS = 20_000L;
-    private static final long OVERSUBSCRIBED_SPIN_NANOS = 10_000L;
+    public static final String WORKER_SPIN_MICROS_PROPERTY = "arclight.prts.workerSpinMicros";
+    private static final long DEFAULT_ACTIVE_SPIN_NANOS = 80_000L;
+    private static final long WIDE_POOL_SPIN_NANOS = 40_000L;
+    private static final long TIGHT_HEADROOM_SPIN_NANOS = 25_000L;
+    private static final long OVERSUBSCRIBED_SPIN_NANOS = 15_000L;
 
-    /** Computes worker spin budget in nanoseconds, staying warm across intra-tick wave gaps when
-     * dedicated cores are available while backing off when workers approach the CPU quota. */
+    /** Marks whether the host server is currently executing inside an active tick. */
+    public void setTickActive(boolean active) {
+        this.tickActive = active;
+    }
+
+    /** Returns whether the pool is currently in its active intra-tick spin phase. */
+    public boolean isTickActive() {
+        return this.tickActive;
+    }
+
+    /** Computes active-tick worker spin budget in nanoseconds. */
     public static long spinBudgetNanos(int workerCount, int availableProcessors) {
+        return spinBudgetNanos(workerCount, availableProcessors, true);
+    }
+
+    /** Computes worker spin budget in nanoseconds, yielding immediately between ticks when
+     * {@code tickActive} is false and staying warm across intra-tick wave gaps when active. */
+    public static long spinBudgetNanos(int workerCount, int availableProcessors, boolean tickActive) {
+        if (!tickActive) {
+            return 0L;
+        }
+        String raw = System.getProperty(WORKER_SPIN_MICROS_PROPERTY);
+        if (raw != null && !raw.isBlank()) {
+            try {
+                long micros = Long.parseLong(raw.trim());
+                return micros <= 0L ? 0L : Math.min(2_000_000L, micros * 1_000L);
+            } catch (NumberFormatException ignored) {
+            }
+        }
         int oversubThreshold = Math.max(2, availableProcessors - 1);
         if (workerCount >= oversubThreshold) {
             return OVERSUBSCRIBED_SPIN_NANOS;
         }
-        return workerCount >= 12 ? WIDE_POOL_SPIN_NANOS : ADAPTIVE_SPIN_NANOS;
+        int tightThreshold = Math.max(2, availableProcessors - 2);
+        if (workerCount >= tightThreshold) {
+            return TIGHT_HEADROOM_SPIN_NANOS;
+        }
+        return workerCount >= 12 ? WIDE_POOL_SPIN_NANOS : DEFAULT_ACTIVE_SPIN_NANOS;
     }
 
     private void wakeParked(int maxToWake) {
-        if (parkedCount.get() <= 0 || maxToWake <= 0) {
+        if (maxToWake <= 0) {
             return;
         }
         PrtsWorkerThread[] workers = this.workerArray;
         int n = workers.length;
         if (n == 0) {
+            return;
+        }
+        if (n <= 64) {
+            long mask = parkedMask.get();
+            if (mask == 0L) {
+                return;
+            }
+            int rot = java.util.concurrent.ThreadLocalRandom.current().nextInt(64);
+            while (mask != 0L) {
+                long rotated = Long.rotateRight(mask, rot);
+                long claim = 0L;
+                int picked = 0;
+                long rem = rotated;
+                while (rem != 0L && picked < maxToWake) {
+                    int tz = Long.numberOfTrailingZeros(rem);
+                    rem &= rem - 1L;
+                    int idx = (tz + rot) & 63;
+                    if (idx < n) {
+                        claim |= (1L << idx);
+                        picked++;
+                    }
+                }
+                if (claim == 0L) {
+                    return;
+                }
+                if (parkedMask.compareAndSet(mask, mask & ~claim)) {
+                    long bits = claim;
+                    while (bits != 0L) {
+                        int idx = Long.numberOfTrailingZeros(bits);
+                        bits &= bits - 1L;
+                        PrtsWorkerThread w = workers[idx];
+                        if (w != null) {
+                            LockSupport.unpark(w);
+                        }
+                    }
+                    return;
+                }
+                mask = parkedMask.get();
+            }
+            return;
+        }
+        if (parkedCount.get() <= 0) {
             return;
         }
         int start = (wakeCursor.getAndIncrement() & 0x7FFFFFFF) % n;
@@ -896,11 +972,35 @@ public final class WorkerPool {
     }
 
     private void wakeAllWorkers() {
+        parkedMask.set(0L);
         PrtsWorkerThread[] workers = this.workerArray;
         for (int i = 0; i < workers.length; i++) {
             PrtsWorkerThread w = workers[i];
             w.parked = false;
             LockSupport.unpark(w);
+        }
+    }
+
+    private void setParkedBit(long bit) {
+        long cur;
+        do {
+            cur = parkedMask.get();
+        } while (!parkedMask.compareAndSet(cur, cur | bit));
+    }
+
+    private void clearParkedBit(long bit) {
+        long cur;
+        do {
+            cur = parkedMask.get();
+            if ((cur & bit) == 0L) {
+                return;
+            }
+        } while (!parkedMask.compareAndSet(cur, cur & ~bit));
+    }
+
+    private void handoffWakeOnExit() {
+        if (!shuttingDown.get() && (fastQueued.get() > 0 || legacyQueued.get() > 0)) {
+            wakeParked(1);
         }
     }
 
@@ -949,7 +1049,7 @@ public final class WorkerPool {
     private void work() {
         Thread self = Thread.currentThread();
         PrtsWorkerThread prtsSelf = self instanceof PrtsWorkerThread wt ? wt : null;
-        long spinBudget = spinBudgetNanos(spec.count(), Runtime.getRuntime().availableProcessors());
+        int availCores = Runtime.getRuntime().availableProcessors();
         boolean recentlyActive = false;
         while (!shuttingDown.get()) {
             Runnable fast = pollFastTask(prtsSelf);
@@ -957,6 +1057,7 @@ public final class WorkerPool {
                 runFastTask(fast);
                 recentlyActive = true;
                 if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
+                    handoffWakeOnExit();
                     return;
                 }
                 continue;
@@ -966,33 +1067,53 @@ public final class WorkerPool {
                 runItem(item, true);
                 recentlyActive = true;
                 if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
+                    handoffWakeOnExit();
                     return;
                 }
                 continue;
             }
             if (recentlyActive) {
-                long spinDeadline = System.nanoTime() + spinBudget;
-                int iter = 0;
-                boolean found = false;
-                while (!shuttingDown.get()) {
-                    if (fastQueued.get() > 0 || legacyQueued.get() > 0) {
-                        found = true;
-                        break;
+                long spinBudget = spinBudgetNanos(spec.count(), availCores, this.tickActive);
+                if (spinBudget > 0L) {
+                    long spinDeadline = System.nanoTime() + spinBudget;
+                    int iter = 0;
+                    boolean found = false;
+                    while (!shuttingDown.get()) {
+                        if (fastQueued.get() > 0 || legacyQueued.get() > 0) {
+                            found = true;
+                            break;
+                        }
+                        Thread.onSpinWait();
+                        if ((++iter & 31) == 0 && System.nanoTime() >= spinDeadline) {
+                            break;
+                        }
                     }
-                    Thread.onSpinWait();
-                    if ((++iter & 31) == 0 && System.nanoTime() >= spinDeadline) {
-                        break;
+                    if (found) {
+                        continue;
                     }
-                }
-                if (found) {
-                    continue;
                 }
                 recentlyActive = false;
             }
-            if (shuttingDown.get() || (prtsSelf != null ? prtsSelf.retired : !threads.contains(self))) {
+            if (shuttingDown.get()) {
                 return;
             }
-            if (prtsSelf != null) {
+            if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
+                handoffWakeOnExit();
+                return;
+            }
+            if (prtsSelf != null && prtsSelf.poolIndex < 64 && this.workerArray.length <= 64) {
+                long bit = 1L << prtsSelf.poolIndex;
+                setParkedBit(bit);
+                try {
+                    if (fastQueued.get() > 0 || legacyQueued.get() > 0
+                        || shuttingDown.get() || prtsSelf.retired) {
+                        continue;
+                    }
+                    LockSupport.parkNanos(50_000_000L);
+                } finally {
+                    clearParkedBit(bit);
+                }
+            } else if (prtsSelf != null) {
                 prtsSelf.parked = true;
                 parkedCount.incrementAndGet();
                 try {
@@ -1008,10 +1129,8 @@ public final class WorkerPool {
             } else {
                 LockSupport.parkNanos(50_000_000L);
             }
-            if (self.isInterrupted()) {
-                return;
-            }
-            if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
+            if (self.isInterrupted() || (prtsSelf != null ? prtsSelf.retired : !threads.contains(self))) {
+                handoffWakeOnExit();
                 return;
             }
         }
@@ -1141,6 +1260,9 @@ public final class WorkerPool {
         if (thread instanceof PrtsWorkerThread wt) {
             wt.retired = true;
             wt.parked = false;
+            if (wt.poolIndex < 64) {
+                clearParkedBit(1L << wt.poolIndex);
+            }
             LockSupport.unpark(wt);
         }
         if (threads.remove(thread)) {

@@ -15,6 +15,7 @@ import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkRequestWiring;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.OffThreadChunkReadContext;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.PlayerFlightPredictor;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import it.unimi.dsi.fastutil.longs.Long2ByteMap;
 import it.unimi.dsi.fastutil.longs.Long2ByteMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
@@ -414,11 +415,14 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
 
     @Inject(method = "onFullChunkStatusChange", at = @At("HEAD"), require = 1)
     private void prts$syncEntityTickingLinkage(ChunkPos pos, FullChunkStatus status, CallbackInfo ci) {
+        long packed = pos.toLong();
+        if (status == FullChunkStatus.INACCESSIBLE) {
+            OwnerReadDemand.evictStructureChunk(this.level.getChunkSource(), packed);
+        }
         if (!KernelSettings.chunkParallel()) {
             return;
         }
         String worldId = this.prts$worldId();
-        long packed = pos.toLong();
         long epoch = KernelModule.instance().guard().worldEpochs().epochOf(worldId);
         ChunkHolder holder = this.updatingChunkMap.get(packed);
         if (holder == null) {
@@ -437,6 +441,7 @@ public abstract class PrtsChunkParallelGenerationMixin extends ChunkStorage {
 
     @Inject(method = "scheduleUnload", at = @At("HEAD"), require = 1)
     private void prts$advanceHolderOnUnload(long chunkPos, ChunkHolder holder, CallbackInfo ci) {
+        OwnerReadDemand.evictStructureChunk(this.level.getChunkSource(), chunkPos);
         long newGen = ((ChunkParallelRuntime.HolderGeneration) (Object) holder).prts$advanceHolderGen();
         if (!KernelSettings.chunkParallel()) {
             return;

@@ -6,6 +6,43 @@ import java.util.function.Supplier;
 /** The seam a world write path hands a write to whoever watches write rights; no kernel type crosses it. */
 public final class PrtsWorldWriteTaps {
 
+    /** Marker implemented by controlled kernel flow signals (cross-island / cold-chunk deferral). */
+    public interface ControlledSignal {
+    }
+
+    /** Recursively checks whether {@code thrown} wraps a controlled kernel deferral signal. */
+    public static boolean isControlledSignal(Throwable thrown) {
+        return isControlledSignal(thrown, 0);
+    }
+
+    private static boolean isControlledSignal(Throwable thrown, int depth) {
+        if (thrown == null || depth > 8) {
+            return false;
+        }
+        if (thrown instanceof ControlledSignal) {
+            return true;
+        }
+        if (thrown instanceof net.minecraft.ReportedException re && re.getReport() != null) {
+            Throwable reported = re.getReport().getException();
+            if (reported != null && reported != thrown && isControlledSignal(reported, depth + 1)) {
+                return true;
+            }
+        }
+        Throwable cause = thrown.getCause();
+        if (cause != null && cause != thrown && isControlledSignal(cause, depth + 1)) {
+            return true;
+        }
+        Throwable[] suppressed = thrown.getSuppressed();
+        if (suppressed != null) {
+            for (Throwable s : suppressed) {
+                if (s != null && s != thrown && isControlledSignal(s, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public interface DeferredWrite {
 
         boolean apply();
@@ -44,6 +81,11 @@ public final class PrtsWorldWriteTaps {
 
         /** Reports an admitted write that left by an exception; its effect is unknown and retained. */
         default void abortBlockWrite(Object levelRef) {
+        }
+
+        /** Reports an admitted write interrupted by {@code cause}. */
+        default void abortBlockWrite(Object levelRef, Throwable cause) {
+            abortBlockWrite(levelRef);
         }
 
         default void noteDirectSectionMutation(Object sectionRef, long newRevision) {
@@ -152,6 +194,18 @@ public final class PrtsWorldWriteTaps {
             }
             try {
                 tap.abortBlockWrite(levelRef);
+            } finally {
+                admitted = false;
+            }
+        }
+
+        /** Reports an admitted write interrupted by {@code cause}. */
+        public void abort(Object ignoredLevel, Throwable cause) {
+            if (!admitted || tap == null) {
+                return;
+            }
+            try {
+                tap.abortBlockWrite(levelRef, cause);
             } finally {
                 admitted = false;
             }

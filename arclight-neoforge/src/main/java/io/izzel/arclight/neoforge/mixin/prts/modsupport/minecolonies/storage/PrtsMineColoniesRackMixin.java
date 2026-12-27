@@ -72,6 +72,9 @@ public abstract class PrtsMineColoniesRackMixin implements PrtsWarehouseItemInde
     @Unique
     private volatile Item[] prts$distinctItems = PrtsWarehouseItemIndex.EMPTY_ITEMS;
 
+    @Unique
+    private volatile boolean prts$indexTracked;
+
     @Override
     public long prts$rackVersion() {
         return this.prts$rackVersion;
@@ -83,14 +86,25 @@ public abstract class PrtsMineColoniesRackMixin implements PrtsWarehouseItemInde
     }
 
     @Override
+    public boolean prts$isIndexTracked() {
+        return this.prts$indexTracked;
+    }
+
+    @Override
     public void prts$onLevelAttached(Level level) {
         BlockEntity self = (BlockEntity) (Object) this;
-        PrtsWarehouseItemIndex.onRackContentUpdated(level, self.getBlockPos(), this.prts$rackVersion, this.prts$distinctItems);
+        if (this.prts$indexTracked) {
+            PrtsWarehouseItemIndex.onRackContentUpdated(level, self.getBlockPos(),
+                this.prts$rackVersion, this.prts$distinctItems);
+        } else {
+            PrtsWarehouseItemIndex.onRackUntracked(level, self.getBlockPos(), this.prts$rackVersion);
+        }
     }
 
     @Inject(method = "<init>", at = @At("RETURN"), remap = false)
     private void prts$useCowRackContent(CallbackInfo ci) {
         this.content = PrtsModConcurrency.newCopyOnWriteObject2IntMap(this.content);
+        this.prts$indexTracked = this.content instanceof PrtsModConcurrency.CopyOnWriteObject2IntMap;
     }
 
     @Inject(method = "upgradeRackSize()V", at = @At("RETURN"), remap = false)
@@ -174,6 +188,7 @@ public abstract class PrtsMineColoniesRackMixin implements PrtsWarehouseItemInde
                 publishedVersion = PRTS_RACK_VERSION_SEQ.incrementAndGet();
                 this.prts$distinctItems = publishedItems;
                 this.prts$rackVersion = publishedVersion;
+                this.prts$indexTracked = true;
             }
         }
         if (fallback) {
@@ -188,9 +203,10 @@ public abstract class PrtsMineColoniesRackMixin implements PrtsWarehouseItemInde
     @Unique
     private void prts$publishFallbackVersion() {
         long ver = PRTS_RACK_VERSION_SEQ.incrementAndGet();
+        this.prts$indexTracked = false;
         this.prts$rackVersion = ver;
         BlockEntity self = (BlockEntity) (Object) this;
-        PrtsWarehouseItemIndex.onRackVersionBumped(self.getLevel(), self.getBlockPos(), ver);
+        PrtsWarehouseItemIndex.onRackUntracked(self.getLevel(), self.getBlockPos(), ver);
     }
 
     @Unique

@@ -1454,14 +1454,22 @@ public final class TickParallelRuntime {
         final TickRandomBatchRuntime.ChunkSample[] samples;
         final int count;
         final CompletableFuture<Void> samplingDone;
+        final java.util.function.BooleanSupplier stealer;
 
         PreparedRandomBatch(ServerLevel level, String worldId, TickRandomBatchRuntime.ChunkSample[] samples, int count,
-                            CompletableFuture<Void> samplingDone) {
+                            CompletableFuture<Void> samplingDone,
+                            java.util.function.BooleanSupplier stealer) {
             this.level = level;
             this.worldId = worldId;
             this.samples = samples;
             this.count = count;
             this.samplingDone = samplingDone;
+            this.stealer = stealer;
+        }
+
+        /** Returns a lock-free read-only slice stealer so the host can help sample while awaiting spawn waves. */
+        public java.util.function.BooleanSupplier stealer() {
+            return this.stealer;
         }
     }
 
