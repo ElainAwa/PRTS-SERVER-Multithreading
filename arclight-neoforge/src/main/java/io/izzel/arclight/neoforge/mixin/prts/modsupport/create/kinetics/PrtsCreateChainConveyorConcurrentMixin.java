@@ -4,10 +4,15 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.kinetics;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import io.izzel.arclight.common.prts.support.PrtsModConcurrency.LockCallbackDeferral;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Shadow;
@@ -48,6 +53,9 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
 
     @Shadow(remap = false)
     private Map<BlockPos, List<Object>> travellingPackages;
+
+    @Shadow(remap = false)
+    public boolean checkInvalid;
 
     @Shadow(remap = false)
     public abstract void notifyUpdate();
@@ -190,6 +198,34 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
 
     @WrapMethod(method = "removeInvalidConnections()V", remap = false)
     private void prts$guardedRemoveInvalid(Operation<Void> original) {
+        if (ModWaveScope.active()) {
+            ModWaveScope.deferWorldSyncOnActiveWorkerScope(() -> {
+                if (!((BlockEntity) (Object) this).isRemoved()) {
+                    prts$runRemoveInvalidOnHost(original);
+                }
+            });
+            return;
+        }
+        prts$runRemoveInvalidOnHost(original);
+    }
+
+    @Unique
+    private void prts$runRemoveInvalidOnHost(Operation<Void> original) {
+        if (KernelSettings.entityOrChunkParallelFast() || KernelSettings.modParallel()) {
+            BlockEntity self = (BlockEntity) (Object) this;
+            Level lvl = self.getLevel();
+            if (lvl instanceof ServerLevel sl && !this.connections.isEmpty()) {
+                BlockPos origin = self.getBlockPos();
+                for (BlockPos rel : this.connections) {
+                    BlockPos target = origin.offset(rel);
+                    if (sl.isLoaded(target)
+                            && sl.getChunkSource().getChunkNow(target.getX() >> 4, target.getZ() >> 4) == null) {
+                        this.checkInvalid = true;
+                        return;
+                    }
+                }
+            }
+        }
         this.prts$pkgLock.lock();
         LockCallbackDeferral.enter();
         try {

@@ -215,20 +215,20 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
                 cir.setReturnValue(null);
                 return;
             }
-            if (OwnerHostEventDispatch.active()) {
-                BlockPos immutable = pos.immutable();
-                BlockEntity resolved = OwnerHostEventDispatch.callOnHost(() -> {
-                    BlockEntity be = self.getBlockEntity(immutable);
-                    if (be == null && !hasPendingNbt && self.getBlockState(immutable) == state
-                            && PRTS$EMPTY_BE_STATES.size() < 512) {
-                        PRTS$EMPTY_BE_STATES.add(state);
-                    }
-                    return be;
-                });
-                cir.setReturnValue(resolved);
-            } else {
-                cir.setReturnValue(null);
+            BlockPos immutable = pos.immutable();
+            if (hasPendingNbt) {
+                modScope.deferWorldSyncAction(() -> self.getBlockEntity(immutable));
+                throw io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                    .ColdChunkPendingSignal.INSTANCE;
             }
+            modScope.deferWorldSyncAction(() -> {
+                BlockEntity be = self.getBlockEntity(immutable);
+                if (be == null && self.getBlockState(immutable) == state
+                        && PRTS$EMPTY_BE_STATES.size() < 4096) {
+                    PRTS$EMPTY_BE_STATES.add(state);
+                }
+            });
+            cir.setReturnValue(null);
             return;
         }
         boolean entityWorker = OwnerWorkerSideEffects.active();
@@ -287,7 +287,7 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         Supplier<BlockEntity> hostLookup = () -> {
             BlockEntity be = self.getBlockEntity(immutable);
             if (be == null && !hasPendingNbt && self.getBlockState(immutable) == state
-                    && PRTS$EMPTY_BE_STATES.size() < 512) {
+                    && PRTS$EMPTY_BE_STATES.size() < 4096) {
                 PRTS$EMPTY_BE_STATES.add(state);
             }
             return be;

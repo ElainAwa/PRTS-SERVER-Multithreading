@@ -599,7 +599,10 @@ public final class RegionTickDagRuntime {
             if (hostOverlapWork != null) {
                 hostOverlapWork.run();
             }
-            execution.await(false, true, () -> tryDrainOneDeferredLane(true));
+            execution.await(false, true, () -> {
+                ModTopologyWaveRuntime.pumpCooperativeHostOnce();
+                return tryDrainOneDeferredLane(true);
+            });
             long activeWall = Math.max(System.nanoTime() - finishStart, maxExecutedIslandNanos.get());
             RegionBudgetScheduler.recordWaveWallClock(worldId, RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY, activeWall);
             reclaimUnclaimedIslandsOnHost(true);

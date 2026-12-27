@@ -3,10 +3,17 @@ package io.izzel.arclight.neoforge.mixin.prts.modsupport.create.kinetics;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -15,9 +22,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Backs Create's KineticNetwork maps with ConcurrentHashMap and guards network topology/stress
- * mutations with per-network instance locks so spatially sharded KineticBlockEntities can tick
- * concurrently without CME or stress-calculation races. */
+/** Backs Create's KineticNetwork maps with ConcurrentHashMap, guards network topology/stress
+ * mutations with per-network locks, and prevents cold-chunk worker lookups from evicting live
+ * generators or members during capacity/stress recalculation. */
 @LoadIfMod(modid = "create", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "com.simibubi.create.content.kinetics.KineticNetwork", remap = false)
@@ -29,10 +36,49 @@ public abstract class PrtsCreateKineticNetworkMixin {
     @Shadow(remap = false)
     public Map<Object, Float> members;
 
+    @Shadow(remap = false)
+    public abstract void updateNetwork();
+
     @Inject(method = "<init>", at = @At("RETURN"), remap = false)
     private void prts$useConcurrentKineticMaps(CallbackInfo ci) {
         this.sources = new ConcurrentHashMap<>();
         this.members = new ConcurrentHashMap<>();
+    }
+
+    @WrapOperation(
+        method = {"calculateCapacity()F", "calculateStress()F"},
+        at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/world/level/Level;getBlockEntity(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;"),
+        remap = false)
+    private BlockEntity prts$protectColdChunkKineticMember(Level level, BlockPos pos,
+                                                           Operation<BlockEntity> original) {
+        BlockEntity resolved = original.call(level, pos);
+        if (resolved != null || !ModWaveScope.active() || !(level instanceof ServerLevel sl) || pos == null) {
+            return resolved;
+        }
+        if (sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
+            BlockEntity tracked = prts$findLiveTrackedMemberAt(pos);
+            if (tracked != null) {
+                ModWaveScope.deferWorldSyncOnActiveWorkerScope(this::updateNetwork);
+                return tracked;
+            }
+        }
+        return null;
+    }
+
+    @Unique
+    private BlockEntity prts$findLiveTrackedMemberAt(BlockPos pos) {
+        for (Object key : this.sources.keySet()) {
+            if (key instanceof BlockEntity be && !be.isRemoved() && pos.equals(be.getBlockPos())) {
+                return be;
+            }
+        }
+        for (Object key : this.members.keySet()) {
+            if (key instanceof BlockEntity be && !be.isRemoved() && pos.equals(be.getBlockPos())) {
+                return be;
+            }
+        }
+        return null;
     }
 
     @WrapMethod(method = "initFromTE(FFI)V", remap = false)

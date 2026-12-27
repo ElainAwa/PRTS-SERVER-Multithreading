@@ -287,6 +287,20 @@ public abstract class PrtsChunkDemandMixin {
         return result;
     }
 
+    @WrapMethod(method = "hasChunk(II)Z")
+    private boolean prts$workerStrictHasChunk(int x, int z, Operation<Boolean> original) {
+        Thread current = Thread.currentThread();
+        if (current == this.mainThread
+                || (!KernelSettings.entityOrChunkParallelFast() && !KernelSettings.modParallel())) {
+            return original.call(x, z);
+        }
+        if ((current instanceof PrtsChunkDemand.WorkerChunkCache wt && wt.chunkDemandActive())
+                || io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit.chunkDemand()) {
+            return ((ServerChunkCache) (Object) this).getChunkNow(x, z) != null;
+        }
+        return original.call(x, z);
+    }
+
     @WrapMethod(method = "getChunkNow(II)Lnet/minecraft/world/level/chunk/LevelChunk;")
     @Nullable
     private LevelChunk prts$wrapGetChunkNow(int x, int z, Operation<LevelChunk> original) {
