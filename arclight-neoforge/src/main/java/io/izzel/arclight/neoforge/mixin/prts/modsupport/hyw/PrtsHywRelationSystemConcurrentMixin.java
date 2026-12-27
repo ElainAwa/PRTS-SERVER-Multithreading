@@ -47,9 +47,7 @@ public abstract class PrtsHywRelationSystemConcurrentMixin {
 
     @Unique
     private static void prts$upgradeAllTables() {
-        if (!(npcPoints instanceof ConcurrentHashMap)) {
-            npcPoints = npcPoints == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(npcPoints);
-        }
+        npcPoints = PrtsModConcurrency.newNullSafeConcurrentMap(npcPoints);
         if (!(campaignRewardReceipts instanceof ConcurrentHashMap.KeySetView<?, ?>)) {
             Set<String> next = ConcurrentHashMap.newKeySet();
             if (campaignRewardReceipts != null) {
@@ -57,17 +55,10 @@ public abstract class PrtsHywRelationSystemConcurrentMixin {
             }
             campaignRewardReceipts = next;
         }
-        if (!(nations instanceof ConcurrentHashMap)) {
-            nations = nations == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(nations);
-        }
+        nations = PrtsModConcurrency.newNullSafeConcurrentMap(nations);
         Relations = PrtsModConcurrency.newConcurrentNestedMap(Relations);
-        if (!(RelationDataMap instanceof ConcurrentHashMap)) {
-            RelationDataMap = RelationDataMap == null
-                ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(RelationDataMap);
-        }
-        if (!(TeamDataMap instanceof ConcurrentHashMap)) {
-            TeamDataMap = TeamDataMap == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(TeamDataMap);
-        }
+        RelationDataMap = PrtsModConcurrency.newNullSafeConcurrentMap(RelationDataMap);
+        TeamDataMap = PrtsModConcurrency.newNullSafeConcurrentMap(TeamDataMap);
         damageRecords = PrtsModConcurrency.newConcurrentNestedMap(damageRecords);
         hostileToNeutralSwitchTime = PrtsModConcurrency.newConcurrentNestedMap(hostileToNeutralSwitchTime);
     }

@@ -2,6 +2,7 @@
 package io.izzel.arclight.neoforge.mixin.prts.modsupport.hyw;
 
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.support.PrtsModConcurrency;
 import net.minecraft.world.entity.LivingEntity;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -12,11 +13,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.Collections;
 import java.util.Map;
-import java.util.WeakHashMap;
 
-/** Synchronizes SableLivingEntityLoadAnchorService.ANCHOR_STATES accessed during LivingEntity ticks. */
+/** Upgrades SableLivingEntityLoadAnchorService.ANCHOR_STATES to a lock-free weak-key concurrent map. */
 @LoadIfMod(modid = "hundred_years_war", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "ydmsama.hundred_years_war.main.utils.SableLivingEntityLoadAnchorService", remap = false)
@@ -29,10 +28,6 @@ public abstract class PrtsHywSableAnchorConcurrentMixin {
 
     @Inject(method = "<clinit>", at = @At("RETURN"), remap = false)
     private static void prts$syncAnchorStates(CallbackInfo ci) {
-        WeakHashMap<LivingEntity, Object> next = new WeakHashMap<>();
-        if (ANCHOR_STATES != null && !ANCHOR_STATES.isEmpty()) {
-            next.putAll(ANCHOR_STATES);
-        }
-        ANCHOR_STATES = Collections.synchronizedMap(next);
+        ANCHOR_STATES = PrtsModConcurrency.newWeakKeyNullSafeConcurrentMap(ANCHOR_STATES);
     }
 }

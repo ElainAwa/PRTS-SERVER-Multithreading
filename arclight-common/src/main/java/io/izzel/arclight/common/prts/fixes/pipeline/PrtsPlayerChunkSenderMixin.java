@@ -130,9 +130,9 @@ public abstract class PrtsPlayerChunkSenderMixin {
     private static boolean prts$hasThirdPartyChunkSenderHook() {
         try {
             Class.forName("ydmsama.hundred_years_war.main.settlement.ChunkDisplaySession",
-                false, PrtsPlayerChunkSenderMixin.class.getClassLoader());
+                false, PlayerChunkSender.class.getClassLoader());
             return true;
-        } catch (Throwable ignored) {
+        } catch (ClassNotFoundException ignored) {
             return false;
         }
     }

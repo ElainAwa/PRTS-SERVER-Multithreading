@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.support;
 
+import com.google.common.collect.MapMaker;
 import it.unimi.dsi.fastutil.ints.AbstractInt2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -37,6 +38,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
@@ -2817,7 +2819,119 @@ public final class PrtsModConcurrency {
         }
     }
 
-    /** Creates an idempotent ConcurrentHashMap whose inner Map values are always ConcurrentHashMap. */
+    /** Creates an idempotent null-key-safe ConcurrentHashMap. */
+    @SuppressWarnings("unchecked")
+    public static <K, V> NullSafeConcurrentMap<K, V> newNullSafeConcurrentMap(
+        Map<? extends K, ? extends V> initial) {
+        if (initial instanceof NullSafeConcurrentMap<?, ?> existing) {
+            return (NullSafeConcurrentMap<K, V>) existing;
+        }
+        return new NullSafeConcurrentMap<>(initial);
+    }
+
+    /** ConcurrentHashMap that tolerates null keys/values like HashMap without throwing NPE. */
+    public static class NullSafeConcurrentMap<K, V> extends ConcurrentHashMap<K, V> {
+
+        public NullSafeConcurrentMap() {
+            super();
+        }
+
+        public NullSafeConcurrentMap(Map<? extends K, ? extends V> initial) {
+            super();
+            if (initial != null && !initial.isEmpty()) {
+                for (Map.Entry<? extends K, ? extends V> e : initial.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        super.put(e.getKey(), e.getValue());
+                    }
+                }
+            }
+        }
+
+        @Override
+        public V get(Object key) {
+            return key == null ? null : super.get(key);
+        }
+
+        @Override
+        public V getOrDefault(Object key, V defaultValue) {
+            return key == null ? defaultValue : super.getOrDefault(key, defaultValue);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return key != null && super.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            return value != null && super.containsValue(value);
+        }
+
+        @Override
+        public V remove(Object key) {
+            return key == null ? null : super.remove(key);
+        }
+
+        @Override
+        public boolean remove(Object key, Object value) {
+            return key != null && value != null && super.remove(key, value);
+        }
+
+        @Override
+        public V put(K key, V value) {
+            return (key == null || value == null) ? null : super.put(key, value);
+        }
+
+        @Override
+        public V putIfAbsent(K key, V value) {
+            return (key == null || value == null) ? null : super.putIfAbsent(key, value);
+        }
+
+        @Override
+        public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
+            return (key == null || mappingFunction == null) ? null : super.computeIfAbsent(key, mappingFunction);
+        }
+
+        @Override
+        public V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+            return (key == null || remappingFunction == null) ? null : super.computeIfPresent(key, remappingFunction);
+        }
+
+        @Override
+        public V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+            return (key == null || remappingFunction == null) ? null : super.compute(key, remappingFunction);
+        }
+
+        @Override
+        public V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+            return (key == null || value == null || remappingFunction == null)
+                ? null : super.merge(key, value, remappingFunction);
+        }
+
+        @Override
+        public V replace(K key, V value) {
+            return (key == null || value == null) ? null : super.replace(key, value);
+        }
+
+        @Override
+        public boolean replace(K key, V oldValue, V newValue) {
+            return key != null && oldValue != null && newValue != null && super.replace(key, oldValue, newValue);
+        }
+
+        @Override
+        public void putAll(Map<? extends K, ? extends V> m) {
+            if (m == null) {
+                return;
+            }
+            for (Map.Entry<? extends K, ? extends V> e : m.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    put(e.getKey(), e.getValue());
+                }
+            }
+        }
+    }
+
+    /** Creates an idempotent null-safe nested concurrent map whose inner Map values are NullSafeConcurrentMap. */
     @SuppressWarnings("unchecked")
     public static <K, K2, V2> ConcurrentNestedMap<K, K2, V2> newConcurrentNestedMap(
         Map<? extends K, ? extends Map<K2, V2>> initial) {
@@ -2827,10 +2941,11 @@ public final class PrtsModConcurrency {
         return new ConcurrentNestedMap<>(initial);
     }
 
-    /** ConcurrentHashMap that upgrades any inserted or computed inner Map value to ConcurrentHashMap. */
-    public static final class ConcurrentNestedMap<K, K2, V2> extends ConcurrentHashMap<K, Map<K2, V2>> {
+    /** Null-safe ConcurrentHashMap that upgrades inserted or computed inner Map values to NullSafeConcurrentMap. */
+    public static final class ConcurrentNestedMap<K, K2, V2> extends NullSafeConcurrentMap<K, Map<K2, V2>> {
 
         public ConcurrentNestedMap(Map<? extends K, ? extends Map<K2, V2>> initial) {
+            super();
             if (initial != null && !initial.isEmpty()) {
                 for (Map.Entry<? extends K, ? extends Map<K2, V2>> e : initial.entrySet()) {
                     if (e.getKey() != null && e.getValue() != null) {
@@ -2841,16 +2956,10 @@ public final class PrtsModConcurrency {
         }
 
         private static <K2, V2> Map<K2, V2> wrapInner(Map<K2, V2> value) {
-            if (value == null || value instanceof ConcurrentHashMap<?, ?>) {
+            if (value == null || value instanceof NullSafeConcurrentMap<?, ?>) {
                 return value;
             }
-            ConcurrentHashMap<K2, V2> copy = new ConcurrentHashMap<>();
-            for (Map.Entry<K2, V2> e : value.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
-                    copy.put(e.getKey(), e.getValue());
-                }
-            }
-            return copy;
+            return new NullSafeConcurrentMap<>(value);
         }
 
         @Override
@@ -2878,6 +2987,48 @@ public final class PrtsModConcurrency {
         }
 
         @Override
+        public Map<K2, V2> computeIfPresent(
+            K key, BiFunction<? super K, ? super Map<K2, V2>, ? extends Map<K2, V2>> remappingFunction) {
+            if (key == null || remappingFunction == null) {
+                return null;
+            }
+            return super.computeIfPresent(key, (k, v) -> wrapInner(remappingFunction.apply(k, v)));
+        }
+
+        @Override
+        public Map<K2, V2> compute(
+            K key, BiFunction<? super K, ? super Map<K2, V2>, ? extends Map<K2, V2>> remappingFunction) {
+            if (key == null || remappingFunction == null) {
+                return null;
+            }
+            return super.compute(key, (k, v) -> wrapInner(remappingFunction.apply(k, v)));
+        }
+
+        @Override
+        public Map<K2, V2> merge(
+            K key, Map<K2, V2> value,
+            BiFunction<? super Map<K2, V2>, ? super Map<K2, V2>, ? extends Map<K2, V2>> remappingFunction) {
+            if (key == null || value == null || remappingFunction == null) {
+                return null;
+            }
+            return super.merge(key, wrapInner(value), (a, b) -> wrapInner(remappingFunction.apply(a, b)));
+        }
+
+        @Override
+        public Map<K2, V2> replace(K key, Map<K2, V2> value) {
+            if (key == null || value == null) {
+                return null;
+            }
+            return super.replace(key, wrapInner(value));
+        }
+
+        @Override
+        public boolean replace(K key, Map<K2, V2> oldValue, Map<K2, V2> newValue) {
+            return key != null && oldValue != null && newValue != null
+                && super.replace(key, oldValue, wrapInner(newValue));
+        }
+
+        @Override
         public void putAll(Map<? extends K, ? extends Map<K2, V2>> m) {
             if (m == null) {
                 return;
@@ -2885,6 +3036,266 @@ public final class PrtsModConcurrency {
             for (Map.Entry<? extends K, ? extends Map<K2, V2>> e : m.entrySet()) {
                 if (e.getKey() != null && e.getValue() != null) {
                     super.put(e.getKey(), wrapInner(e.getValue()));
+                }
+            }
+        }
+    }
+
+    /** Creates an idempotent lock-free weak-key concurrent map tolerant of null keys and values. */
+    @SuppressWarnings("unchecked")
+    public static <K, V> Map<K, V> newWeakKeyNullSafeConcurrentMap(Map<? extends K, ? extends V> initial) {
+        if (initial instanceof WeakKeyNullSafeConcurrentMap<?, ?> existing) {
+            return (Map<K, V>) existing;
+        }
+        return new WeakKeyNullSafeConcurrentMap<>(initial);
+    }
+
+    /** Creates a lock-free weak-key map whose level-2 and level-3 inner maps auto-upgrade to concurrent maps. */
+    public static <K, K2, K3, V3> Map<K, Map<K2, Map<K3, V3>>> newWeakKeyDoubleNestedConcurrentMap() {
+        return new WeakKeyDoubleNestedConcurrentMap<>(null);
+    }
+
+    /** Creates an idempotent lock-free weak-key double-nested concurrent map preserving existing entries. */
+    @SuppressWarnings("unchecked")
+    public static <K, K2, K3, V3> Map<K, Map<K2, Map<K3, V3>>> newWeakKeyDoubleNestedConcurrentMap(
+        Map<? extends K, ? extends Map<K2, Map<K3, V3>>> initial) {
+        if ((Object) initial instanceof WeakKeyDoubleNestedConcurrentMap<?, ?, ?, ?> existing) {
+            return (Map<K, Map<K2, Map<K3, V3>>>) existing;
+        }
+        return new WeakKeyDoubleNestedConcurrentMap<>(initial);
+    }
+
+    /** Lock-free weak-key ConcurrentMap backed by Guava MapMaker with null-key/value guards. */
+    public static class WeakKeyNullSafeConcurrentMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V> {
+
+        private final ConcurrentMap<K, V> delegate = new MapMaker().weakKeys().makeMap();
+
+        public WeakKeyNullSafeConcurrentMap(Map<? extends K, ? extends V> initial) {
+            if (initial != null && !initial.isEmpty()) {
+                for (Map.Entry<? extends K, ? extends V> e : initial.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        delegate.put(e.getKey(), e.getValue());
+                    }
+                }
+            }
+        }
+
+        @Override
+        public V get(Object key) {
+            return key == null ? null : delegate.get(key);
+        }
+
+        @Override
+        public V getOrDefault(Object key, V defaultValue) {
+            return key == null ? defaultValue : delegate.getOrDefault(key, defaultValue);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return key != null && delegate.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            return value != null && delegate.containsValue(value);
+        }
+
+        @Override
+        public V put(K key, V value) {
+            return (key == null || value == null) ? null : delegate.put(key, value);
+        }
+
+        @Override
+        public V putIfAbsent(K key, V value) {
+            return (key == null || value == null) ? null : delegate.putIfAbsent(key, value);
+        }
+
+        @Override
+        public V remove(Object key) {
+            return key == null ? null : delegate.remove(key);
+        }
+
+        @Override
+        public boolean remove(Object key, Object value) {
+            return key != null && value != null && delegate.remove(key, value);
+        }
+
+        @Override
+        public V replace(K key, V value) {
+            return (key == null || value == null) ? null : delegate.replace(key, value);
+        }
+
+        @Override
+        public boolean replace(K key, V oldValue, V newValue) {
+            return key != null && oldValue != null && newValue != null && delegate.replace(key, oldValue, newValue);
+        }
+
+        @Override
+        public V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
+            return (key == null || mappingFunction == null) ? null : delegate.computeIfAbsent(key, mappingFunction);
+        }
+
+        @Override
+        public V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+            return (key == null || remappingFunction == null) ? null : delegate.computeIfPresent(key, remappingFunction);
+        }
+
+        @Override
+        public V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+            return (key == null || remappingFunction == null) ? null : delegate.compute(key, remappingFunction);
+        }
+
+        @Override
+        public V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+            return (key == null || value == null || remappingFunction == null)
+                ? null : delegate.merge(key, value, remappingFunction);
+        }
+
+        @Override
+        public void putAll(Map<? extends K, ? extends V> m) {
+            if (m == null) {
+                return;
+            }
+            for (Map.Entry<? extends K, ? extends V> e : m.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    put(e.getKey(), e.getValue());
+                }
+            }
+        }
+
+        @Override
+        public int size() {
+            return delegate.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return delegate.isEmpty();
+        }
+
+        @Override
+        public void clear() {
+            delegate.clear();
+        }
+
+        @Override
+        public Set<K> keySet() {
+            return delegate.keySet();
+        }
+
+        @Override
+        public Collection<V> values() {
+            return delegate.values();
+        }
+
+        @Override
+        public Set<Entry<K, V>> entrySet() {
+            return delegate.entrySet();
+        }
+
+        @Override
+        public void forEach(BiConsumer<? super K, ? super V> action) {
+            delegate.forEach(action);
+        }
+    }
+
+    /** Weak-key concurrent map upgrading level-2 maps to ConcurrentNestedMap and level-3 maps to NullSafeConcurrentMap. */
+    public static final class WeakKeyDoubleNestedConcurrentMap<K, K2, K3, V3>
+        extends WeakKeyNullSafeConcurrentMap<K, Map<K2, Map<K3, V3>>> {
+
+        public WeakKeyDoubleNestedConcurrentMap(Map<? extends K, ? extends Map<K2, Map<K3, V3>>> initial) {
+            super(null);
+            if (initial != null && !initial.isEmpty()) {
+                for (Map.Entry<? extends K, ? extends Map<K2, Map<K3, V3>>> e : initial.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        super.put(e.getKey(), wrapLevel2(e.getValue()));
+                    }
+                }
+            }
+        }
+
+        private static <K2, K3, V3> Map<K2, Map<K3, V3>> wrapLevel2(Map<K2, Map<K3, V3>> value) {
+            if (value == null || value instanceof ConcurrentNestedMap<?, ?, ?>) {
+                return value;
+            }
+            return new ConcurrentNestedMap<>(value);
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> put(K key, Map<K2, Map<K3, V3>> value) {
+            if (key == null || value == null) {
+                return null;
+            }
+            return super.put(key, wrapLevel2(value));
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> putIfAbsent(K key, Map<K2, Map<K3, V3>> value) {
+            if (key == null || value == null) {
+                return null;
+            }
+            return super.putIfAbsent(key, wrapLevel2(value));
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> computeIfAbsent(
+            K key, Function<? super K, ? extends Map<K2, Map<K3, V3>>> mappingFunction) {
+            if (key == null || mappingFunction == null) {
+                return null;
+            }
+            return super.computeIfAbsent(key, k -> wrapLevel2(mappingFunction.apply(k)));
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> computeIfPresent(
+            K key, BiFunction<? super K, ? super Map<K2, Map<K3, V3>>, ? extends Map<K2, Map<K3, V3>>> fn) {
+            if (key == null || fn == null) {
+                return null;
+            }
+            return super.computeIfPresent(key, (k, v) -> wrapLevel2(fn.apply(k, v)));
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> compute(
+            K key, BiFunction<? super K, ? super Map<K2, Map<K3, V3>>, ? extends Map<K2, Map<K3, V3>>> fn) {
+            if (key == null || fn == null) {
+                return null;
+            }
+            return super.compute(key, (k, v) -> wrapLevel2(fn.apply(k, v)));
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> merge(
+            K key, Map<K2, Map<K3, V3>> value,
+            BiFunction<? super Map<K2, Map<K3, V3>>, ? super Map<K2, Map<K3, V3>>, ? extends Map<K2, Map<K3, V3>>> fn) {
+            if (key == null || value == null || fn == null) {
+                return null;
+            }
+            return super.merge(key, wrapLevel2(value), (a, b) -> wrapLevel2(fn.apply(a, b)));
+        }
+
+        @Override
+        public Map<K2, Map<K3, V3>> replace(K key, Map<K2, Map<K3, V3>> value) {
+            if (key == null || value == null) {
+                return null;
+            }
+            return super.replace(key, wrapLevel2(value));
+        }
+
+        @Override
+        public boolean replace(K key, Map<K2, Map<K3, V3>> oldValue, Map<K2, Map<K3, V3>> newValue) {
+            return key != null && oldValue != null && newValue != null
+                && super.replace(key, oldValue, wrapLevel2(newValue));
+        }
+
+        @Override
+        public void putAll(Map<? extends K, ? extends Map<K2, Map<K3, V3>>> m) {
+            if (m == null) {
+                return;
+            }
+            for (Map.Entry<? extends K, ? extends Map<K2, Map<K3, V3>>> e : m.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    super.put(e.getKey(), wrapLevel2(e.getValue()));
                 }
             }
         }
