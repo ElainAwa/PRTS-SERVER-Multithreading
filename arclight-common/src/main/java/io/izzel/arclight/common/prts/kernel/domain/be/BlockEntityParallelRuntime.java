@@ -3045,13 +3045,22 @@ public final class BlockEntityParallelRuntime {
             return 0;
         }
         String worldId = level != null ? level.dimension().location().toString() : null;
+        WorldGraphState state = level != null ? worldState(level) : null;
         boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
         long hostTickSeq = hostBudgetTickSeq(level, beWaveSeq);
         int executed = 0;
         for (int i = 0; i < tickers.length; i++) {
             TickingBlockEntity ticker = tickers[i];
-            if (ticker != null && !ticker.isRemoved()
-                && shouldRunInlineTicker(ticker, beWaveSeq)
+            if (ticker == null) {
+                continue;
+            }
+            if (ticker.isRemoved()) {
+                if (state != null) {
+                    state.tickerRemovalObserved.set(true);
+                }
+                continue;
+            }
+            if (shouldRunInlineTicker(ticker, beWaveSeq)
                 && (fallbackExecutedTickers == null || !fallbackExecutedTickers.contains(ticker))) {
                 if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
                     executed++;
@@ -3213,11 +3222,21 @@ public final class BlockEntityParallelRuntime {
         }
         TickingBlockEntity[] inline = wave.inlineTickers;
         if (inline != null) {
+            WorldGraphState inlineState = level != null ? worldState(level) : null;
             boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
             long hostTickSeq = hostBudgetTickSeq(level, beWaveSeq);
             for (int i = 0; i < inline.length; i++) {
                 TickingBlockEntity ticker = inline[i];
-                if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
+                if (ticker == null) {
+                    continue;
+                }
+                if (ticker.isRemoved()) {
+                    if (inlineState != null) {
+                        inlineState.tickerRemovalObserved.set(true);
+                    }
+                    continue;
+                }
+                if (shouldRunInlineTicker(ticker, beWaveSeq)) {
                     if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
                         executedCount++;
                     }
@@ -3235,7 +3254,11 @@ public final class BlockEntityParallelRuntime {
         Long2LongOpenHashMap deviceComponents = null;
         for (int i = 0, n = deltaNew.size(); i < n; i++) {
             TickingBlockEntity ticker = deltaNew.get(i);
-            if (ticker == null || ticker.isRemoved()) {
+            if (ticker == null) {
+                continue;
+            }
+            if (ticker.isRemoved()) {
+                state.tickerRemovalObserved.set(true);
                 continue;
             }
             if (ticker instanceof TickerBridge tb && beWaveSeq != 0L
@@ -3306,14 +3329,21 @@ public final class BlockEntityParallelRuntime {
     private static int runOverlapInlineTickers(@Nullable ServerLevel level,
                                                TickingBlockEntity[] overlap, long beWaveSeq) {
         String worldId = level != null ? level.dimension().location().toString() : null;
+        WorldGraphState state = level != null ? worldState(level) : null;
         boolean hostBudget = worldId != null && RegionBudgetScheduler.isGlobalPressureLatched(worldId);
         long hostTickSeq = hostBudgetTickSeq(level, beWaveSeq);
         int executed = 0;
         for (int i = 0; i < overlap.length; i++) {
             TickingBlockEntity ticker = overlap[i];
-            if (ticker != null && !ticker.isRemoved() && shouldRunInlineTicker(ticker, beWaveSeq)) {
-                if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
-                    executed++;
+            if (ticker != null) {
+                if (ticker.isRemoved()) {
+                    if (state != null) {
+                        state.tickerRemovalObserved.set(true);
+                    }
+                } else if (shouldRunInlineTicker(ticker, beWaveSeq)) {
+                    if (runHostInlineTickerWithBudget(worldId, hostBudget, ticker, beWaveSeq, hostTickSeq)) {
+                        executed++;
+                    }
                 }
             }
             if ((i & 7) == 7) {
@@ -3341,9 +3371,14 @@ public final class BlockEntityParallelRuntime {
         try {
             for (int i = 0, n = group.size(); i < n; i++) {
                 Entry entry = group.get(i);
-                if (entry.ticker().isRemoved() || entry.blockEntity().isRemoved()
-                    || (state.mutationEpoch.get() != expectedEpoch
-                        && state.currentGeneration(entry.posLong()) != entry.expectedGeneration())) {
+                boolean removed = entry.ticker().isRemoved() || entry.blockEntity().isRemoved();
+                if (removed) {
+                    state.tickerRemovalObserved.set(true);
+                    STALE_IDENTITY_REFUSED.incrementAndGet();
+                    continue;
+                }
+                if (state.mutationEpoch.get() != expectedEpoch
+                        && state.currentGeneration(entry.posLong()) != entry.expectedGeneration()) {
                     STALE_IDENTITY_REFUSED.incrementAndGet();
                     continue;
                 }

@@ -43,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.locks.LockSupport;
@@ -821,6 +822,11 @@ public final class RegionEntityBatchRuntime {
                         serialOverlapWork.run();
                         serialOverlapWork = null;
                     }
+                    // Wait for disjoint vanilla workers BEFORE flushing ModWaveScope side effects on host
+                    // so flushOnHost never mutates entityManager/blocks while vanilla workers are active.
+                    if (disjointHandle != null) {
+                        disjointHandle.await(modActiveRef, preBeDagRef);
+                    }
                     java.util.function.BooleanSupplier preBeStealer =
                         WorkerPool.hostStealParallelWorkEnabled()
                             ? () -> preBeDagRef[0] != null && preBeDagRef[0].tryStealTailOnHost()
@@ -836,9 +842,6 @@ public final class RegionEntityBatchRuntime {
                             ModTopologyWaveRuntime.runPreparedWave(level, ModDomain.Kind.ENTITY,
                                 preparedLaneWave, null, null, entityBudgetTickSeq);
                         }
-                    }
-                    if (disjointHandle != null) {
-                        disjointHandle.await(modActiveRef, preBeDagRef);
                     }
                     if (parTracker != null) {
                         parTracker.onModEntitiesComplete();
@@ -1745,39 +1748,55 @@ public final class RegionEntityBatchRuntime {
     }
 
     private static final class SpatialResolutionCache {
-        private static final int MAX_SIZE = 2048;
-        private volatile int ruleVer = -1;
-        private volatile long circuitVer = -1L;
-        private volatile long adaptiveVer = -1L;
-        private final ConcurrentHashMap<SpatialResKey, ModTopologyRuleRegistry.Resolution> entries =
-            new ConcurrentHashMap<>(128);
+        private static final int MAX_SIZE = 4096;
+
+        private record Snapshot(int ruleVer, long circuitVer, long adaptiveVer,
+                                ConcurrentHashMap<SpatialResKey, ModTopologyRuleRegistry.Resolution> entries) {
+            boolean matches(int rv, long cv, long av) {
+                return ruleVer == rv && circuitVer == cv && adaptiveVer == av;
+            }
+        }
+
+        private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(
+            new Snapshot(-1, -1L, -1L, new ConcurrentHashMap<>(256)));
 
         ModTopologyRuleRegistry.Resolution getOrResolve(Entity entity, Class<?> type, String worldId,
                                                         BlockPos pos) {
             int rv = ModTopologyRuleRegistry.version();
             long cv = io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker.version();
             long av = io.izzel.arclight.common.prts.kernel.domain.modcompat.AdaptiveFootprintRegistry.version();
-            if (rv != ruleVer || cv != circuitVer || av != adaptiveVer) {
-                entries.clear();
-                ruleVer = rv;
-                circuitVer = cv;
-                adaptiveVer = av;
+            Snapshot snap = snapshot.get();
+            if (!snap.matches(rv, cv, av)) {
+                Snapshot next = new Snapshot(rv, cv, av, new ConcurrentHashMap<>(256));
+                snapshot.compareAndSet(snap, next);
+                snap = snapshot.get();
             }
             if (!ModTopologyRuleRegistry.hasZeroAccessorChain(type)) {
                 return ModTopologyRuleRegistry.resolve(entity, worldId, pos, Long.MIN_VALUE, ModDomain.Kind.ENTITY);
             }
             long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
             SpatialResKey key = new SpatialResKey(type, ck, worldId);
-            ModTopologyRuleRegistry.Resolution cached = entries.get(key);
-            if (cached != null) {
-                return cached;
+            if (snap.matches(rv, cv, av)) {
+                ModTopologyRuleRegistry.Resolution cached = snap.entries.get(key);
+                if (cached != null) {
+                    return cached;
+                }
             }
             ModTopologyRuleRegistry.Resolution res = ModTopologyRuleRegistry.resolve(
                 entity, worldId, pos, Long.MIN_VALUE, ModDomain.Kind.ENTITY);
             if (res != null && res.processMutexKey().isEmpty()
                     && (res.topologyKey().isEmpty() || res.topologyKey().startsWith("spatial:"))
-                    && entries.size() < MAX_SIZE) {
-                entries.putIfAbsent(key, res);
+                    && snap.matches(rv, cv, av) && snapshot.get() == snap) {
+                if (snap.entries.size() >= MAX_SIZE) {
+                    Snapshot rotated = new Snapshot(rv, cv, av, new ConcurrentHashMap<>(256));
+                    snapshot.compareAndSet(snap, rotated);
+                    Snapshot cur = snapshot.get();
+                    if (cur.matches(rv, cv, av)) {
+                        cur.entries.putIfAbsent(key, res);
+                    }
+                } else {
+                    snap.entries.putIfAbsent(key, res);
+                }
             }
             return res;
         }
@@ -2339,8 +2358,15 @@ public final class RegionEntityBatchRuntime {
         return new SeparatedEntityWaves(boundedWave, laneWave);
     }
 
-    /** Partitions {@code parallelArr[0..pOut)} in place so entries chunk-disjoint from both
-     * {@code preparedModWave} and {@code preparedLaneWave} occupy {@code [0..disjointCount)}. */
+    private static boolean isChunkDisjointFromModWaves(long chunkKey,
+                                                       ModTopologyWaveRuntime.PreparedWave preparedModWave,
+                                                       ModTopologyWaveRuntime.PreparedWave preparedLaneWave) {
+        return (preparedModWave == null || !preparedModWave.ownsChunkWithinRadius(chunkKey, 1))
+            && (preparedLaneWave == null || !preparedLaneWave.ownsChunkWithinRadius(chunkKey, 1));
+    }
+
+    /** Partitions {@code parallelArr[0..pOut)} in place so entries separated by at least 1 buffer chunk
+     * from both {@code preparedModWave} and {@code preparedLaneWave} occupy {@code [0..disjointCount)}. */
     private static int partitionDisjointVanilla(Entity[] parallelArr, byte[] parallelRegionOf,
                                                 boolean[] resetNoAction,
                                                 boolean[] inactiveTickFlags, int pOut,
@@ -2353,9 +2379,7 @@ public final class RegionEntityBatchRuntime {
         for (int i = 0; i < pOut; i++) {
             Entity e = parallelArr[i];
             long ck = ChunkPos.asLong(e.getBlockX() >> 4, e.getBlockZ() >> 4);
-            boolean overlaps = (preparedModWave != null && preparedModWave.ownsChunkWithinRadius(ck, 0))
-                || (preparedLaneWave != null && preparedLaneWave.ownsChunkWithinRadius(ck, 0));
-            if (!overlaps) {
+            if (isChunkDisjointFromModWaves(ck, preparedModWave, preparedLaneWave)) {
                 if (i != write) {
                     Entity tmpE = parallelArr[write];
                     parallelArr[write] = e;
