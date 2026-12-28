@@ -485,6 +485,11 @@ public final class ModTopologyRuleRegistry {
             minecoloniesCitizenShardingEnabled() ? "minecolonies:citizen-cell" : "minecolonies:colony",
             1, false, "", ModDomain.Tier.L1_5_TOPOLOGY,
             new String[]{"getCitizenColonyHandler()", "getColonyId()"}, "minecolonies:colony"));
+        RULES.add(new Rule(
+            "minecolonies-sitting", "com.minecolonies.core.entity.other.SittingEntity", "",
+            new String[0],
+            minecoloniesCitizenShardingEnabled() ? "minecolonies:citizen-cell" : "minecolonies:colony",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // AE2 networked block entities share an IGrid across chunks and quantum-linked dimensions.
         RULES.add(new Rule(
             "ae2-grid-be", "appeng.blockentity.grid.AENetworkedBlockEntity", "",

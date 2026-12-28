@@ -2985,6 +2985,13 @@ public final class ModTopologyWaveRuntime {
         appendIslandConflictEdges(boundedWave, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
 
         int[] seenBoundedMark = new int[bn];
+        int[] seenPrevLane = ln > 1 ? new int[ln] : null;
+        int[] laneSlotOfIsland = ln > 1 ? new int[ln] : null;
+        if (laneSlotOfIsland != null) {
+            for (int ls = 0; ls < ln; ls++) {
+                laneSlotOfIsland[lOrder[ls]] = ls;
+            }
+        }
         int markEpoch = 0;
         for (int ls = 0; ls < ln; ls++) {
             int li = lOrder[ls];
@@ -3027,10 +3034,29 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
             }
-            for (int prevLs = 0; prevLs < ls; prevLs++) {
-                if (footprintsOverlapWithinOne(lIslands[lOrder[prevLs]].footprintChunks(), lChunks)) {
-                    edgeFrom.add(flatBoundedCount + prevLs);
-                    edgeTo.add(laneNode);
+            if (ls > 0 && seenPrevLane != null) {
+                final int curLs = ls;
+                final int laneBase = flatBoundedCount;
+                final int prevEpoch = ++markEpoch;
+                final int[] prevLaneMarks = seenPrevLane;
+                final int[] slotLookup = laneSlotOfIsland;
+                var llIt = lChunks.iterator();
+                while (llIt.hasNext()) {
+                    long lChunk = llIt.nextLong();
+                    int lcx = ChunkPos.getX(lChunk);
+                    int lcz = ChunkPos.getZ(lChunk);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            laneWave.forEachOwnerIsland(ChunkPos.asLong(lcx + dx, lcz + dz), prevOwner -> {
+                                int prevLs = slotLookup[prevOwner];
+                                if (prevLs >= 0 && prevLs < curLs && prevLaneMarks[prevLs] != prevEpoch) {
+                                    prevLaneMarks[prevLs] = prevEpoch;
+                                    edgeFrom.add(laneBase + prevLs);
+                                    edgeTo.add(laneNode);
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -3379,16 +3405,32 @@ public final class ModTopologyWaveRuntime {
                                     if (plan == null) {
                                         edgeFrom.add(islandNodeBase[bOwner]);
                                         edgeTo.add(nodeV);
-                                    } else if (islandTailNode[bOwner] >= 0) {
-                                        edgeFrom.add(islandTailNode[bOwner]);
-                                        edgeTo.add(nodeV);
                                     } else {
                                         int base = islandNodeBase[bOwner];
                                         int shards = plan.chunkShards.length;
+                                        long[] bKeys = boundedWave.chunkDagKeys(bOwner);
+                                        boolean addedAny = false;
                                         for (int s = 0; s < shards; s++) {
-                                            if (plan.graph.isLeaf(s)) {
+                                            int checkR = boundedWave.chunkDagShardRadius(bOwner, s) + 1;
+                                            if (chunkOverlapsArrayWithinRadius(bKeys[s], chunks, checkR)) {
                                                 edgeFrom.add(base + s);
                                                 edgeTo.add(nodeV);
+                                                addedAny = true;
+                                            }
+                                        }
+                                        int tailNode = islandTailNode[bOwner];
+                                        if (tailNode >= 0
+                                                && (!addedAny || chunkDagTailOverlapsArray(boundedWave, bOwner, chunks))) {
+                                            edgeFrom.add(tailNode);
+                                            edgeTo.add(nodeV);
+                                            addedAny = true;
+                                        }
+                                        if (!addedAny) {
+                                            for (int s = 0; s < shards; s++) {
+                                                if (plan.graph.isLeaf(s)) {
+                                                    edgeFrom.add(base + s);
+                                                    edgeTo.add(nodeV);
+                                                }
                                             }
                                         }
                                     }
@@ -3524,6 +3566,7 @@ public final class ModTopologyWaveRuntime {
         }
 
         int[] seenBoundedForLane = bn > 0 ? new int[bn] : null;
+        int[] seenPrevLane = ln > 1 ? new int[ln] : null;
         int laneMarkEpoch = 0;
         for (int ls = 0; ls < ln; ls++) {
             int li = lOrder[ls];
@@ -3568,10 +3611,28 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
             }
-            for (int prevLs = 0; prevLs < ls; prevLs++) {
-                if (footprintsOverlapWithinOne(lIslands[lOrder[prevLs]].footprintChunks(), lChunks)) {
-                    edgeFrom.add(flatBoundedCount + prevLs);
-                    edgeTo.add(laneNode);
+            if (ls > 0 && seenPrevLane != null) {
+                final int curLs = ls;
+                final int laneBase = flatBoundedCount;
+                final int prevEpoch = ++laneMarkEpoch;
+                final int[] prevLaneMarks = seenPrevLane;
+                var llIt = lChunks.iterator();
+                while (llIt.hasNext()) {
+                    long lChunk = llIt.nextLong();
+                    int lcx = ChunkPos.getX(lChunk);
+                    int lcz = ChunkPos.getZ(lChunk);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            laneWave.forEachOwnerIsland(ChunkPos.asLong(lcx + dx, lcz + dz), prevOwner -> {
+                                int prevLs = laneSlotOfIsland[prevOwner];
+                                if (prevLs >= 0 && prevLs < curLs && prevLaneMarks[prevLs] != prevEpoch) {
+                                    prevLaneMarks[prevLs] = prevEpoch;
+                                    edgeFrom.add(laneBase + prevLs);
+                                    edgeTo.add(laneNode);
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -3849,6 +3910,37 @@ public final class ModTopologyWaveRuntime {
                     if (large.contains(ChunkPos.asLong(cx + dx, cz + dz))) {
                         return true;
                     }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Returns true when any chunk in {@code chunks} is within {@code radius} Chebyshev chunks of {@code chunkKey}. */
+    private static boolean chunkOverlapsArrayWithinRadius(long chunkKey, long[] chunks, int radius) {
+        int cx = ChunkPos.getX(chunkKey);
+        int cz = ChunkPos.getZ(chunkKey);
+        for (int i = 0; i < chunks.length; i++) {
+            long ck = chunks[i];
+            if (Math.abs(ChunkPos.getX(ck) - cx) <= radius && Math.abs(ChunkPos.getZ(ck) - cz) <= radius) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean chunkDagTailOverlapsArray(PreparedWave wave, int islandIdx, long[] chunks) {
+        ChunkDagPlan plan = wave.chunkDagPlan(islandIdx);
+        if (plan == null || plan.tailUnits == null || plan.tailUnits.length == 0) {
+            return false;
+        }
+        for (int i = 0; i < plan.tailUnits.length; i++) {
+            WorkUnit u = plan.tailUnits[i];
+            int checkR = Math.max(1, u.haloRadius() + 1);
+            long[] unitChunks = u.initialChunks();
+            for (int c = 0; c < unitChunks.length; c++) {
+                if (chunkOverlapsArrayWithinRadius(unitChunks[c], chunks, checkR)) {
+                    return true;
                 }
             }
         }

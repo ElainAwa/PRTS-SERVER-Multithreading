@@ -2042,25 +2042,28 @@ public final class RegionEntityBatchRuntime {
         return false;
     }
 
-    private static void tickModEntityBody(Entity entity) {
+    private static void tickModEntityBody(ServerLevel level, Entity entity) {
         entity.tick();
         if (!entity.isRemoved() && entity.isVehicle()) {
-            tickModPassengers(entity);
+            tickModPassengers(level, entity);
         }
     }
 
-    private static void tickModPassengers(Entity vehicle) {
+    private static void tickModPassengers(ServerLevel level, Entity vehicle) {
         List<Entity> passengers = vehicle.getPassengers();
         for (int i = 0, n = passengers.size(); i < n; i++) {
             Entity p = passengers.get(i);
-            if (p.isRemoved() || p.getVehicle() != vehicle) {
+            if (p.isRemoved() || !p.isAlive() || p.getVehicle() != vehicle) {
+                continue;
+            }
+            if (level != null && level.getEntities() != null && level.getEntity(p.getId()) != p) {
                 continue;
             }
             p.setOldPosAndRot();
             p.tickCount++;
             p.rideTick();
             if (!p.isRemoved() && p.isVehicle()) {
-                tickModPassengers(p);
+                tickModPassengers(level, p);
             }
         }
     }
@@ -2384,7 +2387,7 @@ public final class RegionEntityBatchRuntime {
                     return;
                 }
                 state.unitExecuted[unitIdx] = true;
-                tickModEntityBody(entity);
+                tickModEntityBody(level, entity);
                 if (!soloPost && !entity.isRemoved()
                         && ServerThreadOwnerPhase.dispatchWorkerPost(entity)) {
                     state.workerPostRan[unitIdx] = true;
@@ -2429,7 +2432,7 @@ public final class RegionEntityBatchRuntime {
                 return;
             }
             state.unitExecuted[unitIdx] = true;
-            tickModEntityBody(entity);
+            tickModEntityBody(level, entity);
             if (entity.portalProcess != null) {
                 state.anyPortal.set(true);
             }

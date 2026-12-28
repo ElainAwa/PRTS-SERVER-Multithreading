@@ -113,8 +113,8 @@ public final class BlockEntityParallelRuntime {
 
     /** Epoch-gated steady-state snapshot allowing runTickBlockEntities to bypass full O(N) list scan. */
     static final class SteadyStateSnapshot {
-        static final int VERIFY_INTERVAL = 20;
-        static final int MAX_ABSORBABLE_TICKING_DRIFT = 32;
+        static final int VERIFY_INTERVAL = 100;
+        static final int MAX_ABSORBABLE_TICKING_DRIFT = 128;
 
         final int sourceListSize;
         final long tickerListEpoch;
@@ -525,6 +525,7 @@ public final class BlockEntityParallelRuntime {
         final AtomicLong compatRemovedCount = new AtomicLong();
         final AtomicLong compatStructureEpoch = new AtomicLong(1L);
         final AtomicLong tickerListEpoch = new AtomicLong(1L);
+        final AtomicLong worldRebindEpoch = new AtomicLong(1L);
         final java.util.concurrent.atomic.AtomicBoolean tickerRemovalObserved =
             new java.util.concurrent.atomic.AtomicBoolean();
         private final AtomicLong nextBeWaveSeq = new AtomicLong(1L);
@@ -700,9 +701,22 @@ public final class BlockEntityParallelRuntime {
         }
     }
 
+    /** Records an in-place RebindableTickingBlockEntityWrapper.rebind() scoped to one world. */
+    public static void notifyTickerRebound(ServerLevel level) {
+        if (level != null) {
+            worldState(level).worldRebindEpoch.incrementAndGet();
+        } else {
+            GLOBAL_REBIND_EPOCH.incrementAndGet();
+        }
+    }
+
     /** Records an in-place RebindableTickingBlockEntityWrapper.rebind() to invalidate steady-state scan skip. */
     public static void notifyGlobalTickerRebound() {
         GLOBAL_REBIND_EPOCH.incrementAndGet();
+    }
+
+    private static long combinedRebindEpoch(WorldGraphState state) {
+        return GLOBAL_REBIND_EPOCH.get() + state.worldRebindEpoch.get();
     }
 
     /** Returns the monotonic global rebind epoch for diagnostics and regression tests. */
@@ -1270,7 +1284,7 @@ public final class BlockEntityParallelRuntime {
         state.tickerRemovalObserved.set(false);
         long scanTickerListEpoch = state.tickerListEpoch.get();
         long scanTickingRangeEpoch = currentTickingRangeEpoch(level);
-        long scanRebindEpoch = GLOBAL_REBIND_EPOCH.get();
+        long scanRebindEpoch = combinedRebindEpoch(state);
         long scanCompatAddedEpoch = state.compatAddedEpoch.get();
         long scanCompatStructureEpoch = state.compatStructureEpoch.get();
         long scanMutationEpoch = state.mutationEpoch.get();
@@ -1279,13 +1293,16 @@ public final class BlockEntityParallelRuntime {
         long scanAdaptiveVer = AdaptiveFootprintRegistry.version();
         Long2LongOpenHashMap deviceComponents = null;
 
-        List<Entry> parallelEntries = new ArrayList<>(total);
-        List<TickingBlockEntity> compatTickers = new ArrayList<>(16);
-        List<TrackedSpawner> trackedSpawners = null;
-        LongOpenHashSet allTrackedBeChunks = total >= 256 ? new LongOpenHashSet(64) : null;
         CachedModWave preCached = state.cachedModWave;
+        List<Entry> parallelEntries = new ArrayList<>(Math.min(total, 64));
+        int compatInitCap = preCached != null ? Math.max(16, preCached.liveCount + 16) : Math.min(total, 256);
+        List<TickingBlockEntity> compatTickers = new ArrayList<>(compatInitCap);
+        List<TrackedSpawner> trackedSpawners = null;
+        LongOpenHashSet allTrackedBeChunks = total >= 256 ? new LongOpenHashSet(256) : null;
+        String worldId = level.dimension().location().toString();
         boolean checkCachedMatch = total >= 256 && preCached != null
-            && !preCached.forceRebuild && preCached.deltaStreak == 0
+            && KernelSettings.modParallel()
+            && !preCached.forceRebuild
             && preCached.ruleVersion == scanRuleVer
             && preCached.circuitVersion == scanCircuitVer
             && preCached.adaptiveVersion == scanAdaptiveVer
@@ -1293,233 +1310,346 @@ public final class BlockEntityParallelRuntime {
         long expectedCachedWaveId = checkCachedMatch ? preCached.waveId : -1L;
         java.util.IdentityHashMap<TickingBlockEntity, ResolvedEntry> preFallbackCache =
             checkCachedMatch ? preCached.fallbackResolvedCache : null;
-        java.util.concurrent.atomic.AtomicBoolean allCompatMatchedCached =
-            new java.util.concurrent.atomic.AtomicBoolean(checkCachedMatch);
-        AtomicInteger matchedFallbackCount = new AtomicInteger();
+        boolean allowParallelDelta = false;
+        int maxParallelDelta = 0;
+        long parallelBeWaveSeq = 0L;
+        if (checkCachedMatch) {
+            RegionTickDagRuntime.PreLaunchedBeDag peekedDag = RegionTickDagRuntime.peekActiveBeDag(worldId);
+            boolean hasMatchingActiveDag = peekedDag != null && peekedDag.matchesToken(preCached);
+            allowParallelDelta = scanCompatAddedEpoch == preCached.compatAddedEpoch
+                || hasMatchingActiveDag
+                || preCached.deltaStreak < CachedModWave.MAX_DELTA_STREAK;
+            maxParallelDelta = allowParallelDelta ? Math.max(64, preCached.liveCount / 10) : 0;
+            parallelBeWaveSeq = state.beginOrGetBeWaveSeq();
+        }
+        final boolean parallelCheckActive = checkCachedMatch;
+        final boolean parallelAllowDelta = allowParallelDelta;
+        final int parallelMaxDelta = maxParallelDelta;
+        final long parallelSeq = parallelBeWaveSeq;
+        java.util.concurrent.atomic.AtomicBoolean parallelMatchAborted =
+            new java.util.concurrent.atomic.AtomicBoolean(!checkCachedMatch);
+        List<TickingBlockEntity> preMatchedDelta = null;
 
-        // Classify tickers in parallel when large (>=256) so DistanceManager/EntityManager
-        // ticking-range checks scale across WorkerPool instead of blocking Server thread.
+        // Classify tickers, deduplicate tracked chunk keys, and pre-match CachedModWave in parallel
+        // so Server thread avoids O(N) virtual getPos()/isRemoved() scans.
         int writeIdx = 0;
-        if (total >= 256) {
-            TickScratch scratch = TICK_SCRATCH.get();
-            scratch.ensureCapacity(total);
-            TickingBlockEntity[] snap = scratch.snap;
-            for (int i = 0; i < total; i++) {
-                snap[i] = blockEntityTickers.get(i);
-            }
-            var players = level.players();
-            int rawPlayers = players.size();
-            double[] playerX = new double[rawPlayers];
-            double[] playerY = new double[rawPlayers];
-            double[] playerZ = new double[rawPlayers];
-            int alivePlayers = 0;
-            for (int p = 0; p < rawPlayers; p++) {
-                var sp = players.get(p);
-                if (!sp.isSpectator() && sp.isAlive()) {
-                    playerX[alivePlayers] = sp.getX();
-                    playerY[alivePlayers] = sp.getY();
-                    playerZ[alivePlayers] = sp.getZ();
-                    alivePlayers++;
+        boolean handoffToCompat = false;
+        try {
+            if (total >= 256) {
+                TickScratch scratch = TICK_SCRATCH.get();
+                scratch.ensureCapacity(total);
+                TickingBlockEntity[] snap = scratch.snap;
+                if (blockEntityTickers instanceof ArrayList<TickingBlockEntity> al) {
+                    al.toArray(snap);
+                } else {
+                    for (int i = 0; i < total; i++) {
+                        snap[i] = blockEntityTickers.get(i);
+                    }
                 }
-            }
-            final int finalAlivePlayers = alivePlayers;
-            // 0 = removed, 1 = keep non-ticking/idle, 2 = compat ticking, 3 = parallel ticking,
-            // 4 = inactive vanilla spawner, 5 = active vanilla spawner
-            byte[] flags = scratch.flags;
-            BlockEntity[] resolvedBes = scratch.resolvedBes;
-            int gen = BE_CLASSIFY_GEN.incrementAndGet();
-            if (gen == 0) {
-                gen = BE_CLASSIFY_GEN.incrementAndGet();
-            }
-            final int waveGen = gen;
-            try {
-                pool.parallelFor(total, 64, (from, to) -> {
-                    ClassifyCache cc = BE_CLASSIFY_CACHE.get();
-                    long[] cacheKeys = cc.keys;
-                    int[] cacheGens = cc.gens;
-                    byte[] cacheState = cc.states;
-                    for (int i = from; i < to; i++) {
-                        TickingBlockEntity ticker = snap[i];
-                        if (ticker == null || ticker.isRemoved()) {
-                            continue;
+                var players = level.players();
+                int rawPlayers = players.size();
+                double[] playerX = new double[rawPlayers];
+                double[] playerY = new double[rawPlayers];
+                double[] playerZ = new double[rawPlayers];
+                int alivePlayers = 0;
+                for (int p = 0; p < rawPlayers; p++) {
+                    var sp = players.get(p);
+                    if (!sp.isSpectator() && sp.isAlive()) {
+                        playerX[alivePlayers] = sp.getX();
+                        playerY[alivePlayers] = sp.getY();
+                        playerZ[alivePlayers] = sp.getZ();
+                        alivePlayers++;
+                    }
+                }
+                final int finalAlivePlayers = alivePlayers;
+                // 0 = removed, 1 = keep non-ticking/idle, 2 = compat ticking, 3 = parallel ticking,
+                // 4 = inactive vanilla spawner, 5 = active vanilla spawner
+                byte[] flags = scratch.flags;
+                BlockEntity[] resolvedBes = scratch.resolvedBes;
+                int gen = BE_CLASSIFY_GEN.incrementAndGet();
+                if (gen == 0) {
+                    gen = BE_CLASSIFY_GEN.incrementAndGet();
+                }
+                final int waveGen = gen;
+                int workerSlots = Math.max(1, Math.min(8, pool.count()));
+                LongOpenHashSet[] slotChunks = new LongOpenHashSet[workerSlots];
+                int[] slotMatched = parallelCheckActive ? new int[workerSlots] : null;
+                int[] slotFallback = parallelCheckActive ? new int[workerSlots] : null;
+                @SuppressWarnings("unchecked")
+                List<TickingBlockEntity>[] slotDelta = parallelCheckActive && parallelAllowDelta
+                    ? (List<TickingBlockEntity>[]) new List<?>[workerSlots] : null;
+                AtomicInteger totalDeltaCount = parallelCheckActive && parallelAllowDelta ? new AtomicInteger() : null;
+                try {
+                    pool.parallelForIndexed(total, 64, workerSlots, (slotIdx, from, to) -> {
+                        ClassifyCache cc = BE_CLASSIFY_CACHE.get();
+                        long[] cacheKeys = cc.keys;
+                        int[] cacheGens = cc.gens;
+                        byte[] cacheState = cc.states;
+                        LongOpenHashSet localChunks = slotChunks[slotIdx];
+                        if (localChunks == null) {
+                            localChunks = new LongOpenHashSet(64);
+                            slotChunks[slotIdx] = localChunks;
                         }
-                        BlockPos pos = ticker.getPos();
-                        long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                        int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 2047;
-                        boolean ticking;
-                        if (cacheGens[slot] == waveGen && cacheKeys[slot] == chunkKey) {
-                            ticking = cacheState[slot] == 1;
-                        } else {
-                            ticking = level.shouldTickBlocksAt(pos);
-                            cacheKeys[slot] = chunkKey;
-                            cacheGens[slot] = waveGen;
-                            cacheState[slot] = (byte) (ticking ? 1 : 2);
-                        }
-                        if (!ticking) {
-                            flags[i] = 1;
-                            continue;
-                        }
-                        BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-                        byte classified;
-                        if (be == null || be.isRemoved()) {
-                            classified = 2;
-                        } else if (be.getClass() == net.minecraft.world.level.block.entity.SpawnerBlockEntity.class) {
-                            var spawner = ((net.minecraft.world.level.block.entity.SpawnerBlockEntity) be).getSpawner();
-                            if (spawner.getClass().getName().startsWith("net.minecraft.")
-                                && (Object) spawner instanceof io.izzel.arclight.common.bridge.core.world.level.BaseSpawnerBridge sb) {
-                                int range = sb.bridge$requiredPlayerRange();
-                                resolvedBes[i] = be;
-                                if (!hasNearbyAlivePlayerFast(pos, range, playerX, playerY, playerZ, finalAlivePlayers)) {
-                                    flags[i] = 4;
-                                    continue;
-                                }
-                                classified = 5;
-                            } else {
-                                classified = 2;
-                            }
-                        } else {
-                            Tier tier = tierOf(be.getClass());
-                            if (tier == Tier.COMPAT_MAIN
-                                || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
-                                classified = 2;
-                            } else {
-                                resolvedBes[i] = be;
-                                flags[i] = 3;
+                        int localMatched = 0;
+                        int localFallback = 0;
+                        List<TickingBlockEntity> localDelta = null;
+                        for (int i = from; i < to; i++) {
+                            TickingBlockEntity ticker = snap[i];
+                            if (ticker == null || ticker.isRemoved()) {
                                 continue;
                             }
-                        }
-                        flags[i] = classified;
-                        if ((classified == 2 || classified == 5) && allCompatMatchedCached.get()) {
-                            if (ticker instanceof TickerBridge tb) {
-                                if (tb.prts$cachedWaveId() != expectedCachedWaveId) {
-                                    allCompatMatchedCached.set(false);
-                                }
-                            } else if (preFallbackCache != null && preFallbackCache.containsKey(ticker)) {
-                                matchedFallbackCount.incrementAndGet();
+                            BlockPos pos = ticker.getPos();
+                            long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                            localChunks.add(chunkKey);
+                            int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 2047;
+                            boolean ticking;
+                            if (cacheGens[slot] == waveGen && cacheKeys[slot] == chunkKey) {
+                                ticking = cacheState[slot] == 1;
                             } else {
-                                allCompatMatchedCached.set(false);
+                                ticking = level.shouldTickBlocksAt(pos);
+                                cacheKeys[slot] = chunkKey;
+                                cacheGens[slot] = waveGen;
+                                cacheState[slot] = (byte) (ticking ? 1 : 2);
+                            }
+                            if (!ticking) {
+                                flags[i] = 1;
+                                continue;
+                            }
+                            BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+                            byte classified;
+                            if (be == null || be.isRemoved()) {
+                                classified = 2;
+                            } else if (be.getClass() == net.minecraft.world.level.block.entity.SpawnerBlockEntity.class) {
+                                var spawner = ((net.minecraft.world.level.block.entity.SpawnerBlockEntity) be).getSpawner();
+                                if (spawner.getClass().getName().startsWith("net.minecraft.")
+                                    && (Object) spawner instanceof io.izzel.arclight.common.bridge.core.world.level.BaseSpawnerBridge sb) {
+                                    int range = sb.bridge$requiredPlayerRange();
+                                    resolvedBes[i] = be;
+                                    if (!hasNearbyAlivePlayerFast(pos, range, playerX, playerY, playerZ, finalAlivePlayers)) {
+                                        flags[i] = 4;
+                                        continue;
+                                    }
+                                    classified = 5;
+                                } else {
+                                    classified = 2;
+                                }
+                            } else {
+                                Tier tier = tierOf(be.getClass());
+                                if (tier == Tier.COMPAT_MAIN
+                                    || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                                    classified = 2;
+                                } else {
+                                    resolvedBes[i] = be;
+                                    flags[i] = 3;
+                                    continue;
+                                }
+                            }
+                            flags[i] = classified;
+                            if (parallelCheckActive && (classified == 2 || classified == 5)
+                                    && !parallelMatchAborted.get()) {
+                                if (ticker instanceof TickerBridge tb) {
+                                    tb.prts$setLiveCompatSeq(parallelSeq);
+                                    if (tb.prts$cachedWaveId() == expectedCachedWaveId) {
+                                        localMatched++;
+                                    } else if (parallelAllowDelta) {
+                                        if (totalDeltaCount.incrementAndGet() > parallelMaxDelta) {
+                                            parallelMatchAborted.set(true);
+                                        } else {
+                                            if (localDelta == null) {
+                                                localDelta = new ArrayList<>(Math.min(parallelMaxDelta, 16));
+                                            }
+                                            localDelta.add(ticker);
+                                        }
+                                    } else {
+                                        parallelMatchAborted.set(true);
+                                    }
+                                } else if (preFallbackCache != null && preFallbackCache.containsKey(ticker)) {
+                                    localFallback++;
+                                    localMatched++;
+                                } else if (parallelAllowDelta) {
+                                    if (totalDeltaCount.incrementAndGet() > parallelMaxDelta) {
+                                        parallelMatchAborted.set(true);
+                                    } else {
+                                        if (localDelta == null) {
+                                            localDelta = new ArrayList<>(Math.min(parallelMaxDelta, 16));
+                                        }
+                                        localDelta.add(ticker);
+                                    }
+                                } else {
+                                    parallelMatchAborted.set(true);
+                                }
                             }
                         }
+                        if (parallelCheckActive) {
+                            slotMatched[slotIdx] += localMatched;
+                            slotFallback[slotIdx] += localFallback;
+                            if (localDelta != null) {
+                                List<TickingBlockEntity> existing = slotDelta[slotIdx];
+                                if (existing == null) {
+                                    slotDelta[slotIdx] = localDelta;
+                                } else {
+                                    existing.addAll(localDelta);
+                                }
+                            }
+                        }
+                    });
+                    for (int s = 0; s < workerSlots; s++) {
+                        LongOpenHashSet sc = slotChunks[s];
+                        if (sc != null && !sc.isEmpty()) {
+                            allTrackedBeChunks.addAll(sc);
+                        }
                     }
-                });
+                    for (int i = 0; i < total; i++) {
+                        byte f = flags[i];
+                        if (f == 0) {
+                            continue;
+                        }
+                        TickingBlockEntity ticker = snap[i];
+                        if (writeIdx != i) {
+                            blockEntityTickers.set(writeIdx, ticker);
+                        }
+                        writeIdx++;
+                        if (f == 2) {
+                            compatTickers.add(ticker);
+                        } else if (f == 4 || f == 5) {
+                            if (resolvedBes[i] instanceof net.minecraft.world.level.block.entity.SpawnerBlockEntity sbe
+                                    && (Object) sbe.getSpawner() instanceof io.izzel.arclight.common.bridge.core.world.level.BaseSpawnerBridge sb) {
+                                if (trackedSpawners == null) {
+                                    trackedSpawners = new ArrayList<>(4);
+                                }
+                                trackedSpawners.add(new TrackedSpawner(sbe.getBlockPos().immutable(),
+                                    sb.bridge$requiredPlayerRange(), f == 5));
+                            }
+                            if (f == 5) {
+                                compatTickers.add(ticker);
+                            }
+                        } else if (f == 3) {
+                            if (deviceComponents == null) {
+                                deviceComponents = state.components();
+                            }
+                            BlockPos pos = resolvedBes[i].getBlockPos();
+                            long posLong = pos.asLong();
+                            long netId = deviceComponents.get(posLong);
+                            parallelEntries.add(new Entry(ticker, resolvedBes[i], pos, posLong,
+                                state.currentGeneration(posLong), netId));
+                        }
+                    }
+                    if (parallelCheckActive && !parallelMatchAborted.get()) {
+                        int totalMatched = 0;
+                        int totalFallback = 0;
+                        List<TickingBlockEntity> mergedDelta = null;
+                        for (int s = 0; s < workerSlots; s++) {
+                            totalMatched += slotMatched[s];
+                            totalFallback += slotFallback[s];
+                            if (slotDelta != null && slotDelta[s] != null) {
+                                if (mergedDelta == null) {
+                                    mergedDelta = slotDelta[s];
+                                } else {
+                                    mergedDelta.addAll(slotDelta[s]);
+                                }
+                            }
+                        }
+                        int deltaSize = mergedDelta != null ? mergedDelta.size() : 0;
+                        int compatSize = compatTickers.size();
+                        boolean sizeOk = compatSize <= preCached.liveCount + parallelMaxDelta
+                            && (compatSize >= preCached.liveCount
+                                || (preCached.liveCount - compatSize) * 5 < preCached.liveCount);
+                        boolean fallbackOk = preFallbackCache == null
+                            ? totalFallback == 0 : totalFallback == preFallbackCache.size();
+                        boolean matchedOk = totalMatched >= preCached.liveCount
+                            || (preCached.liveCount - totalMatched) * 5 < preCached.liveCount;
+                        if (sizeOk && fallbackOk && matchedOk && deltaSize <= parallelMaxDelta) {
+                            preMatchedDelta = mergedDelta != null ? mergedDelta : java.util.Collections.emptyList();
+                        }
+                    }
+                } finally {
+                    scratch.clearRefs(total);
+                }
+            } else {
+                long[] chunkCacheKeys = new long[256];
+                byte[] chunkCacheState = new byte[256];
                 for (int i = 0; i < total; i++) {
-                    byte f = flags[i];
-                    if (f == 0) {
+                    TickingBlockEntity ticker = blockEntityTickers.get(i);
+                    if (ticker.isRemoved()) {
                         continue;
                     }
-                    TickingBlockEntity ticker = snap[i];
-                    blockEntityTickers.set(writeIdx++, ticker);
+                    if (writeIdx != i) {
+                        blockEntityTickers.set(writeIdx, ticker);
+                    }
+                    writeIdx++;
                     BlockPos pos = ticker.getPos();
-                    allTrackedBeChunks.add(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
-                    if (f == 2) {
+                    long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                    int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 255;
+                    boolean ticking;
+                    if (chunkCacheKeys[slot] == chunkKey && chunkCacheState[slot] != 0) {
+                        ticking = chunkCacheState[slot] == 1;
+                    } else {
+                        ticking = level.shouldTickBlocksAt(pos);
+                        chunkCacheKeys[slot] = chunkKey;
+                        chunkCacheState[slot] = (byte) (ticking ? 1 : 2);
+                    }
+                    if (!ticking) {
+                        continue;
+                    }
+                    BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
+                    if (be == null || be.isRemoved()) {
                         compatTickers.add(ticker);
-                    } else if (f == 4 || f == 5) {
-                        if (resolvedBes[i] instanceof net.minecraft.world.level.block.entity.SpawnerBlockEntity sbe
-                                && (Object) sbe.getSpawner() instanceof io.izzel.arclight.common.bridge.core.world.level.BaseSpawnerBridge sb) {
-                            if (trackedSpawners == null) {
-                                trackedSpawners = new ArrayList<>(4);
-                            }
-                            trackedSpawners.add(new TrackedSpawner(pos.immutable(),
-                                sb.bridge$requiredPlayerRange(), f == 5));
-                        }
-                        if (f == 5) {
-                            compatTickers.add(ticker);
-                        }
-                    } else if (f == 3) {
+                        continue;
+                    }
+                    Tier tier = tierOf(be.getClass());
+                    if (tier == Tier.COMPAT_MAIN
+                        || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                        compatTickers.add(ticker);
+                    } else {
                         if (deviceComponents == null) {
                             deviceComponents = state.components();
                         }
                         long posLong = pos.asLong();
                         long netId = deviceComponents.get(posLong);
-                        parallelEntries.add(new Entry(ticker, resolvedBes[i], pos, posLong,
+                        parallelEntries.add(new Entry(ticker, be, pos, posLong,
                             state.currentGeneration(posLong), netId));
                     }
                 }
-            } finally {
-                scratch.clearRefs(total);
             }
-        } else {
-            long[] chunkCacheKeys = new long[256];
-            byte[] chunkCacheState = new byte[256];
-            for (int i = 0; i < total; i++) {
-                TickingBlockEntity ticker = blockEntityTickers.get(i);
-                if (ticker.isRemoved()) {
-                    continue;
-                }
-                blockEntityTickers.set(writeIdx++, ticker);
-                BlockPos pos = ticker.getPos();
-                long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                int slot = (((int) chunkKey) ^ (((int) (chunkKey >>> 32)) * 31)) & 255;
-                boolean ticking;
-                if (chunkCacheKeys[slot] == chunkKey && chunkCacheState[slot] != 0) {
-                    ticking = chunkCacheState[slot] == 1;
-                } else {
-                    ticking = level.shouldTickBlocksAt(pos);
-                    chunkCacheKeys[slot] = chunkKey;
-                    chunkCacheState[slot] = (byte) (ticking ? 1 : 2);
-                }
-                if (!ticking) {
-                    continue;
-                }
-                BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
-                if (be == null || be.isRemoved()) {
-                    compatTickers.add(ticker);
-                    continue;
-                }
-                Tier tier = tierOf(be.getClass());
-                if (tier == Tier.COMPAT_MAIN
-                    || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
-                    compatTickers.add(ticker);
-                } else {
-                    if (deviceComponents == null) {
-                        deviceComponents = state.components();
-                    }
-                    long posLong = pos.asLong();
-                    long netId = deviceComponents.get(posLong);
-                    parallelEntries.add(new Entry(ticker, be, pos, posLong,
-                        state.currentGeneration(posLong), netId));
-                }
+            if (writeIdx < total) {
+                blockEntityTickers.subList(writeIdx, total).clear();
             }
-        }
-        if (writeIdx < total) {
-            blockEntityTickers.subList(writeIdx, total).clear();
-        }
 
-        String worldId = level.dimension().location().toString();
-        LongOpenHashSet vanillaBeChunks = collectVanillaBeChunks(parallelEntries);
-        executeVanillaEntries(level, worldId, state, pool, parallelEntries);
-        RegionTickDagRuntime.releaseAllVanillaGates(worldId);
-        boolean fastMatchedCached = checkCachedMatch
-            && allCompatMatchedCached.get()
-            && compatTickers.size() == preCached.liveCount
-            && (preFallbackCache == null
-                ? matchedFallbackCount.get() == 0
-                : matchedFallbackCount.get() == preFallbackCache.size());
-        List<TickingBlockEntity> steadyDeltaNew = runCompatOrModWave(
-            level, state, compatTickers, vanillaBeChunks, fastMatchedCached ? preCached : null);
-        if (writeIdx >= 256 && scanTickingRangeEpoch >= 0L
-                && state.cachedModWave != null
-                && !state.cachedModWave.forceRebuild
-                && state.cachedModWave.deltaStreak < CachedModWave.MAX_DELTA_STREAK
-                && !state.tickerRemovalObserved.get()
-                && state.tickerListEpoch.get() == scanTickerListEpoch
-                && GLOBAL_REBIND_EPOCH.get() == scanRebindEpoch
-                && currentTickingRangeEpoch(level) == scanTickingRangeEpoch
-                && state.compatAddedEpoch.get() == scanCompatAddedEpoch
-                && state.compatStructureEpoch.get() == scanCompatStructureEpoch
-                && state.mutationEpoch.get() == scanMutationEpoch
-                && ModTopologyRuleRegistry.version() == scanRuleVer
-                && ModCircuitBreaker.version() == scanCircuitVer
-                && AdaptiveFootprintRegistry.version() == scanAdaptiveVer) {
-            TrackedSpawner[] spawnersArr = trackedSpawners != null
-                ? trackedSpawners.toArray(new TrackedSpawner[0]) : null;
-            List<Entry> savedParallel = parallelEntries.isEmpty() ? null : parallelEntries;
-            List<TickingBlockEntity> savedDelta = (steadyDeltaNew != null && !steadyDeltaNew.isEmpty())
-                ? steadyDeltaNew : null;
-            state.steadySnapshot = new SteadyStateSnapshot(writeIdx, scanTickerListEpoch,
-                scanTickingRangeEpoch, scanRebindEpoch, scanCompatAddedEpoch, scanCompatStructureEpoch,
-                scanMutationEpoch, scanRuleVer, scanCircuitVer, scanAdaptiveVer,
-                savedParallel, spawnersArr, vanillaBeChunks, allTrackedBeChunks, savedDelta);
+            LongOpenHashSet vanillaBeChunks = collectVanillaBeChunks(parallelEntries);
+            executeVanillaEntries(level, worldId, state, pool, parallelEntries);
+            RegionTickDagRuntime.releaseAllVanillaGates(worldId);
+            handoffToCompat = true;
+            List<TickingBlockEntity> steadyDeltaNew = runCompatOrModWave(
+                level, state, compatTickers, vanillaBeChunks,
+                preMatchedDelta != null ? preCached : null, preMatchedDelta);
+            if (writeIdx >= 256 && scanTickingRangeEpoch >= 0L
+                    && state.cachedModWave != null
+                    && !state.cachedModWave.forceRebuild
+                    && state.cachedModWave.deltaStreak < CachedModWave.MAX_DELTA_STREAK
+                    && !state.tickerRemovalObserved.get()
+                    && state.tickerListEpoch.get() == scanTickerListEpoch
+                    && combinedRebindEpoch(state) == scanRebindEpoch
+                    && currentTickingRangeEpoch(level) == scanTickingRangeEpoch
+                    && state.compatAddedEpoch.get() == scanCompatAddedEpoch
+                    && state.compatStructureEpoch.get() == scanCompatStructureEpoch
+                    && state.mutationEpoch.get() == scanMutationEpoch
+                    && ModTopologyRuleRegistry.version() == scanRuleVer
+                    && ModCircuitBreaker.version() == scanCircuitVer
+                    && AdaptiveFootprintRegistry.version() == scanAdaptiveVer) {
+                TrackedSpawner[] spawnersArr = trackedSpawners != null
+                    ? trackedSpawners.toArray(new TrackedSpawner[0]) : null;
+                List<Entry> savedParallel = parallelEntries.isEmpty() ? null : parallelEntries;
+                List<TickingBlockEntity> savedDelta = (steadyDeltaNew != null && !steadyDeltaNew.isEmpty())
+                    ? steadyDeltaNew : null;
+                state.steadySnapshot = new SteadyStateSnapshot(writeIdx, scanTickerListEpoch,
+                    scanTickingRangeEpoch, scanRebindEpoch, scanCompatAddedEpoch, scanCompatStructureEpoch,
+                    scanMutationEpoch, scanRuleVer, scanCircuitVer, scanAdaptiveVer,
+                    savedParallel, spawnersArr, vanillaBeChunks, allTrackedBeChunks, savedDelta);
+            }
+        } finally {
+            if (parallelCheckActive && !handoffToCompat) {
+                state.finishBeWaveSeq();
+            }
         }
         return true;
     }
@@ -1553,7 +1683,7 @@ public final class BlockEntityParallelRuntime {
             }
         }
         if (state.tickerListEpoch.get() != steady.tickerListEpoch
-                || GLOBAL_REBIND_EPOCH.get() != steady.rebindEpoch
+                || combinedRebindEpoch(state) != steady.rebindEpoch
                 || state.compatAddedEpoch.get() != steady.compatAddedEpoch
                 || state.compatStructureEpoch.get() != steady.compatStructureEpoch
                 || state.mutationEpoch.get() != steady.mutationEpoch
@@ -1932,7 +2062,8 @@ public final class BlockEntityParallelRuntime {
             ServerLevel level, WorldGraphState state,
             List<TickingBlockEntity> compatTickers,
             it.unimi.dsi.fastutil.longs.LongOpenHashSet vanillaBeChunks,
-            @Nullable CachedModWave fastMatchedCached) {
+            @Nullable CachedModWave fastMatchedCached,
+            @Nullable List<TickingBlockEntity> preMatchedDelta) {
         String worldIdEarly = level.dimension().location().toString();
         int count = compatTickers.size();
         if (count == 0) {
@@ -1955,7 +2086,7 @@ public final class BlockEntityParallelRuntime {
         long beWaveSeq = state.beginOrGetBeWaveSeq();
         try {
             return runCompatOrModWaveWithSeq(level, state, worldIdEarly, compatTickers,
-                vanillaBeChunks, beWaveSeq, fastMatchedCached);
+                vanillaBeChunks, beWaveSeq, fastMatchedCached, preMatchedDelta);
         } finally {
             state.finishBeWaveSeq();
         }
@@ -1968,7 +2099,8 @@ public final class BlockEntityParallelRuntime {
             List<TickingBlockEntity> compatTickers,
             it.unimi.dsi.fastutil.longs.LongOpenHashSet vanillaBeChunks,
             long beWaveSeq,
-            @Nullable CachedModWave fastMatchedCached) {
+            @Nullable CachedModWave fastMatchedCached,
+            @Nullable List<TickingBlockEntity> preMatchedDelta) {
         int count = compatTickers.size();
         long gameTime = level.getGameTime();
         long epoch = state.mutationEpoch.get();
@@ -1980,17 +2112,13 @@ public final class BlockEntityParallelRuntime {
 
         CachedModWave cached = state.cachedModWave;
         List<TickingBlockEntity> deltaNew;
-        if (fastMatchedCached != null && fastMatchedCached == cached
+        if (fastMatchedCached != null && fastMatchedCached == cached && preMatchedDelta != null
                 && !cached.forceRebuild && cached.withinRefreshWindow(gameTime)
                 && cached.ruleVersion == ruleVer && cached.circuitVersion == circuitVer
                 && cached.adaptiveVersion == adaptiveVer) {
-            // Parallel classification already proved 100% of compatTickers belong to cached.waveId
-            // (including active spawners and non-TickerBridge fallback cache); stamp liveCompatSeq
-            // on all host inline arrays so shouldRunInlineTicker admits every L0_MAIN BE.
-            markInlineTickersLiveSeq(cached.overlapInlineTickers, beWaveSeq);
-            markInlineTickersLiveSeq(cached.laneOverlapInlineTickers, beWaveSeq);
-            markInlineTickersLiveSeq(cached.inlineTickers, beWaveSeq);
-            deltaNew = java.util.Collections.emptyList();
+            // Parallel classification already proved matchWithDelta invariants and stamped
+            // liveCompatSeq on every live TickerBridge compat ticker.
+            deltaNew = preMatchedDelta;
         } else {
             RegionTickDagRuntime.PreLaunchedBeDag peekedDag =
                 cached != null ? RegionTickDagRuntime.peekActiveBeDag(worldIdEarly) : null;
@@ -2533,59 +2661,83 @@ public final class BlockEntityParallelRuntime {
         }
 
         // Identify brand-new and removed tickers via wave metadata without IdentityHashMap churn.
+        WorkerPool pool = SharedRuntime.shared().pool();
+        boolean useParallelScan = count >= 512 && pool != null && pool.accepting() && pool.count() >= 2;
+        TickingBlockEntity[] snapshot = compatTickers.toArray(new TickingBlockEntity[count]);
         int seenFromPrev = 0;
         boolean prevHasFallback = prev.fallbackResolvedCache != null;
-        for (int i = 0; i < count; i++) {
-            TickingBlockEntity ticker = compatTickers.get(i);
-            if (ticker == null || ticker.isRemoved()) {
-                continue;
-            }
-            boolean inPrev;
-            if (ticker instanceof TickerBridge tb) {
-                tb.prts$setLiveCompatSeq(beWaveSeq);
-                inPrev = tb.prts$cachedWaveId() == prev.waveId && tb.prts$cachedResolvedEntry() != null;
-            } else {
-                inPrev = prevHasFallback && prev.fallbackResolvedCache.containsKey(ticker);
-            }
-            if (inPrev) {
-                seenFromPrev++;
-            } else {
-                BlockPos pos = ticker.getPos();
-                long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-                int r = topoSnap.macroRegionOfChunkPos(ck);
-                if (r >= 0 && r < macroCount) {
-                    dirtyRegionMask |= (1L << r);
-                } else {
-                    if (dirtyUnknownChunks == null) {
-                        dirtyUnknownChunks = new LongOpenHashSet(8);
+        if (useParallelScan) {
+            int slots = Math.min(8, pool.count());
+            int[] slotSeen = new int[slots];
+            long[] slotDirtyMask = new long[slots];
+            LongOpenHashSet[] slotUnknown = new LongOpenHashSet[slots];
+            final java.util.IdentityHashMap<TickingBlockEntity, ResolvedEntry> prevFb = prev.fallbackResolvedCache;
+            final long prevWaveId = prev.waveId;
+            pool.parallelForIndexed(count, 64, slots, (slot, from, to) -> {
+                int localSeen = 0;
+                long localMask = 0L;
+                LongOpenHashSet localUnknown = slotUnknown[slot];
+                for (int i = from; i < to; i++) {
+                    TickingBlockEntity ticker = snapshot[i];
+                    if (ticker == null || ticker.isRemoved()) {
+                        continue;
                     }
-                    dirtyUnknownChunks.add(ck);
+                    boolean inPrev;
+                    if (ticker instanceof TickerBridge tb) {
+                        tb.prts$setLiveCompatSeq(beWaveSeq);
+                        inPrev = tb.prts$cachedWaveId() == prevWaveId && tb.prts$cachedResolvedEntry() != null;
+                    } else {
+                        inPrev = prevHasFallback && prevFb.containsKey(ticker);
+                    }
+                    if (inPrev) {
+                        localSeen++;
+                    } else {
+                        BlockPos pos = ticker.getPos();
+                        long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+                        int r = topoSnap.macroRegionOfChunkPos(ck);
+                        if (r >= 0 && r < macroCount) {
+                            localMask |= (1L << r);
+                        } else {
+                            if (localUnknown == null) {
+                                localUnknown = new LongOpenHashSet(8);
+                                slotUnknown[slot] = localUnknown;
+                            }
+                            localUnknown.add(ck);
+                        }
+                    }
+                }
+                slotSeen[slot] += localSeen;
+                slotDirtyMask[slot] |= localMask;
+            });
+            for (int s = 0; s < slots; s++) {
+                seenFromPrev += slotSeen[s];
+                dirtyRegionMask |= slotDirtyMask[s];
+                if (slotUnknown[s] != null) {
+                    if (dirtyUnknownChunks == null) {
+                        dirtyUnknownChunks = slotUnknown[s];
+                    } else {
+                        dirtyUnknownChunks.addAll(slotUnknown[s]);
+                    }
                 }
             }
-        }
-        if (seenFromPrev != prev.liveCount) {
-            java.util.Set<TickingBlockEntity> fallbackLive = null;
-            TickingBlockEntity[] prevTickers = prev.tickers;
-            for (int i = 0; i < prevTickers.length; i++) {
-                TickingBlockEntity prevTicker = prevTickers[i];
-                if (prevTicker == null) {
+        } else {
+            for (int i = 0; i < count; i++) {
+                TickingBlockEntity ticker = snapshot[i];
+                if (ticker == null || ticker.isRemoved()) {
                     continue;
                 }
-                boolean stillLive;
-                ResolvedEntry prevEntry;
-                if (prevTicker instanceof TickerBridge tb) {
-                    stillLive = tb.prts$liveCompatSeq() == beWaveSeq;
-                    prevEntry = tb.prts$cachedWaveId() == prev.waveId
-                        ? (ResolvedEntry) tb.prts$cachedResolvedEntry() : null;
+                boolean inPrev;
+                if (ticker instanceof TickerBridge tb) {
+                    tb.prts$setLiveCompatSeq(beWaveSeq);
+                    inPrev = tb.prts$cachedWaveId() == prev.waveId && tb.prts$cachedResolvedEntry() != null;
                 } else {
-                    if (fallbackLive == null) {
-                        fallbackLive = collectNonBridgeLive(compatTickers);
-                    }
-                    stillLive = fallbackLive.contains(prevTicker);
-                    prevEntry = prevHasFallback ? prev.fallbackResolvedCache.get(prevTicker) : null;
+                    inPrev = prevHasFallback && prev.fallbackResolvedCache.containsKey(ticker);
                 }
-                if (!stillLive && prevEntry != null) {
-                    long ck = prevEntry.chunkKey;
+                if (inPrev) {
+                    seenFromPrev++;
+                } else {
+                    BlockPos pos = ticker.getPos();
+                    long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
                     int r = topoSnap.macroRegionOfChunkPos(ck);
                     if (r >= 0 && r < macroCount) {
                         dirtyRegionMask |= (1L << r);
@@ -2598,13 +2750,90 @@ public final class BlockEntityParallelRuntime {
                 }
             }
         }
+        if (seenFromPrev != prev.liveCount) {
+            TickingBlockEntity[] prevTickers = prev.tickers;
+            if (useParallelScan && !prevHasFallback && prevTickers.length >= 512) {
+                int slots = Math.min(8, pool.count());
+                long[] slotDirtyMask = new long[slots];
+                LongOpenHashSet[] slotUnknown = new LongOpenHashSet[slots];
+                final long prevWaveId = prev.waveId;
+                pool.parallelForIndexed(prevTickers.length, 64, slots, (slot, from, to) -> {
+                    long localMask = 0L;
+                    LongOpenHashSet localUnknown = slotUnknown[slot];
+                    for (int i = from; i < to; i++) {
+                        TickingBlockEntity prevTicker = prevTickers[i];
+                        if (prevTicker instanceof TickerBridge tb
+                                && tb.prts$liveCompatSeq() != beWaveSeq
+                                && tb.prts$cachedWaveId() == prevWaveId) {
+                            ResolvedEntry prevEntry = (ResolvedEntry) tb.prts$cachedResolvedEntry();
+                            if (prevEntry != null) {
+                                long ck = prevEntry.chunkKey;
+                                int r = topoSnap.macroRegionOfChunkPos(ck);
+                                if (r >= 0 && r < macroCount) {
+                                    localMask |= (1L << r);
+                                } else {
+                                    if (localUnknown == null) {
+                                        localUnknown = new LongOpenHashSet(8);
+                                        slotUnknown[slot] = localUnknown;
+                                    }
+                                    localUnknown.add(ck);
+                                }
+                            }
+                        }
+                    }
+                    slotDirtyMask[slot] |= localMask;
+                });
+                for (int s = 0; s < slots; s++) {
+                    dirtyRegionMask |= slotDirtyMask[s];
+                    if (slotUnknown[s] != null) {
+                        if (dirtyUnknownChunks == null) {
+                            dirtyUnknownChunks = slotUnknown[s];
+                        } else {
+                            dirtyUnknownChunks.addAll(slotUnknown[s]);
+                        }
+                    }
+                }
+            } else {
+                java.util.Set<TickingBlockEntity> fallbackLive = null;
+                for (int i = 0; i < prevTickers.length; i++) {
+                    TickingBlockEntity prevTicker = prevTickers[i];
+                    if (prevTicker == null) {
+                        continue;
+                    }
+                    boolean stillLive;
+                    ResolvedEntry prevEntry;
+                    if (prevTicker instanceof TickerBridge tb) {
+                        stillLive = tb.prts$liveCompatSeq() == beWaveSeq;
+                        prevEntry = tb.prts$cachedWaveId() == prev.waveId
+                            ? (ResolvedEntry) tb.prts$cachedResolvedEntry() : null;
+                    } else {
+                        if (fallbackLive == null) {
+                            fallbackLive = collectNonBridgeLive(compatTickers);
+                        }
+                        stillLive = fallbackLive.contains(prevTicker);
+                        prevEntry = prevHasFallback ? prev.fallbackResolvedCache.get(prevTicker) : null;
+                    }
+                    if (!stillLive && prevEntry != null) {
+                        long ck = prevEntry.chunkKey;
+                        int r = topoSnap.macroRegionOfChunkPos(ck);
+                        if (r >= 0 && r < macroCount) {
+                            dirtyRegionMask |= (1L << r);
+                        } else {
+                            if (dirtyUnknownChunks == null) {
+                                dirtyUnknownChunks = new LongOpenHashSet(8);
+                            }
+                            dirtyUnknownChunks.add(ck);
+                        }
+                    }
+                }
+            }
+        }
         long allRegionsMask = macroCount == 64 ? -1L : ((1L << macroCount) - 1L);
         if ((dirtyRegionMask & allRegionsMask) == allRegionsMask) {
             return null;
         }
 
         long nextWaveId = NEXT_CACHED_WAVE_ID.incrementAndGet();
-        TickingBlockEntity[] snapshot = new TickingBlockEntity[count];
         java.util.IdentityHashMap<TickingBlockEntity, ResolvedEntry> nextFallbackCache = null;
         List<ModTopologyWaveRuntime.WorkUnit> dirtyBounded = new ArrayList<>(32);
         List<ModTopologyWaveRuntime.WorkUnit> dirtyLane = null;
@@ -2616,48 +2845,118 @@ public final class BlockEntityParallelRuntime {
         int reusedCount = 0;
         int liveCount = 0;
 
-        for (int i = 0; i < count; i++) {
-            TickingBlockEntity ticker = compatTickers.get(i);
-            snapshot[i] = ticker;
-            if (ticker == null || ticker.isRemoved()) {
-                continue;
-            }
-            ResolvedEntry old = lookupResolvedEntry(ticker, prev.waveId, prev.fallbackResolvedCache);
-            boolean clean = false;
-            if (old != null) {
-                int r = topoSnap.macroRegionOfChunkPos(old.chunkKey);
-                if (r >= 0 && r < macroCount) {
-                    clean = (dirtyRegionMask & (1L << r)) == 0L;
-                } else {
-                    clean = dirtyUnknownChunks == null || !dirtyUnknownChunks.contains(old.chunkKey);
-                }
-            }
-            liveCount++;
-            if (clean) {
-                if (ticker instanceof TickerBridge tb) {
-                    tb.prts$setCachedWave(nextWaveId, old);
-                } else {
-                    if (nextFallbackCache == null) {
-                        nextFallbackCache = new java.util.IdentityHashMap<>(16);
+        if (useParallelScan && !prevHasFallback) {
+            int slots = Math.min(8, pool.count());
+            int[] slotReused = new int[slots];
+            int[] slotLive = new int[slots];
+            @SuppressWarnings("unchecked")
+            List<TickingBlockEntity>[] slotInline = (List<TickingBlockEntity>[]) new List<?>[slots];
+            @SuppressWarnings("unchecked")
+            List<TickingBlockEntity>[] slotDirty = (List<TickingBlockEntity>[]) new List<?>[slots];
+            final long finalDirtyMask = dirtyRegionMask;
+            final LongOpenHashSet finalDirtyUnknown = dirtyUnknownChunks;
+            final long prevWaveId = prev.waveId;
+            pool.parallelForIndexed(count, 64, slots, (slot, from, to) -> {
+                int localReused = 0;
+                int localLive = 0;
+                List<TickingBlockEntity> localInline = slotInline[slot];
+                List<TickingBlockEntity> localDirty = slotDirty[slot];
+                for (int i = from; i < to; i++) {
+                    TickingBlockEntity ticker = snapshot[i];
+                    if (ticker == null || ticker.isRemoved()) {
+                        continue;
                     }
-                    nextFallbackCache.put(ticker, old);
+                    ResolvedEntry old = (ticker instanceof TickerBridge tb && tb.prts$cachedWaveId() == prevWaveId)
+                        ? (ResolvedEntry) tb.prts$cachedResolvedEntry() : null;
+                    boolean clean = false;
+                    if (old != null) {
+                        int r = topoSnap.macroRegionOfChunkPos(old.chunkKey);
+                        if (r >= 0 && r < macroCount) {
+                            clean = (finalDirtyMask & (1L << r)) == 0L;
+                        } else {
+                            clean = finalDirtyUnknown == null || !finalDirtyUnknown.contains(old.chunkKey);
+                        }
+                    }
+                    localLive++;
+                    if (clean) {
+                        if (ticker instanceof TickerBridge tb) {
+                            tb.prts$setCachedWave(nextWaveId, old);
+                        }
+                        localReused++;
+                        if (old.kind == 1) {
+                            if (localInline == null) {
+                                localInline = new ArrayList<>(8);
+                                slotInline[slot] = localInline;
+                            }
+                            localInline.add(ticker);
+                        }
+                    } else {
+                        if (localDirty == null) {
+                            localDirty = new ArrayList<>(16);
+                            slotDirty[slot] = localDirty;
+                        }
+                        localDirty.add(ticker);
+                    }
                 }
-                reusedCount++;
-                if (old.kind == 1) {
+                slotReused[slot] += localReused;
+                slotLive[slot] += localLive;
+            });
+            for (int s = 0; s < slots; s++) {
+                reusedCount += slotReused[s];
+                liveCount += slotLive[s];
+                if (slotInline[s] != null) {
                     if (inlineTickers == null) {
-                        inlineTickers = new ArrayList<>(8);
+                        inlineTickers = slotInline[s];
+                    } else {
+                        inlineTickers.addAll(slotInline[s]);
                     }
-                    inlineTickers.add(ticker);
                 }
-                continue;
+                if (slotDirty[s] != null) {
+                    dirtyTickers.addAll(slotDirty[s]);
+                }
             }
-            dirtyTickers.add(ticker);
+        } else {
+            for (int i = 0; i < count; i++) {
+                TickingBlockEntity ticker = snapshot[i];
+                if (ticker == null || ticker.isRemoved()) {
+                    continue;
+                }
+                ResolvedEntry old = lookupResolvedEntry(ticker, prev.waveId, prev.fallbackResolvedCache);
+                boolean clean = false;
+                if (old != null) {
+                    int r = topoSnap.macroRegionOfChunkPos(old.chunkKey);
+                    if (r >= 0 && r < macroCount) {
+                        clean = (dirtyRegionMask & (1L << r)) == 0L;
+                    } else {
+                        clean = dirtyUnknownChunks == null || !dirtyUnknownChunks.contains(old.chunkKey);
+                    }
+                }
+                liveCount++;
+                if (clean) {
+                    if (ticker instanceof TickerBridge tb) {
+                        tb.prts$setCachedWave(nextWaveId, old);
+                    } else {
+                        if (nextFallbackCache == null) {
+                            nextFallbackCache = new java.util.IdentityHashMap<>(16);
+                        }
+                        nextFallbackCache.put(ticker, old);
+                    }
+                    reusedCount++;
+                    if (old.kind == 1) {
+                        if (inlineTickers == null) {
+                            inlineTickers = new ArrayList<>(8);
+                        }
+                        inlineTickers.add(ticker);
+                    }
+                    continue;
+                }
+                dirtyTickers.add(ticker);
+            }
         }
         if (reusedCount == 0) {
             return null;
         }
         int dirtyCount = dirtyTickers.size();
-        WorkerPool pool = SharedRuntime.shared().pool();
         if (dirtyCount >= 64 && pool != null && pool.accepting() && pool.count() >= 2) {
             final Long2LongOpenHashMap precomputedComponents = state.deviceNodesSnapshot.isEmpty()
                 ? EMPTY_COMPONENTS : state.components();
