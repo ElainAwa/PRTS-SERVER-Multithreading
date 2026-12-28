@@ -46,6 +46,11 @@ public final class OwnerReadDemand {
      * epoch bumped strictly when a chunk enters or leaves BLOCK_TICKING (< 33) range. */
     public interface TickingRangeEpochBridge {
         long prts$tickingRangeEpoch();
+
+        default boolean prts$copyChangedTickingChunksSince(
+                long sinceEpoch, it.unimi.dsi.fastutil.longs.LongOpenHashSet out) {
+            return false;
+        }
     }
 
     /** Recursively unwraps a {@link ColdChunkPendingSignal} from {@link net.minecraft.ReportedException},

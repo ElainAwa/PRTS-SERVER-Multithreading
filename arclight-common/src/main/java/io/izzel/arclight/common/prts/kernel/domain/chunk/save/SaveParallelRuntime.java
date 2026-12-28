@@ -21,6 +21,121 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class SaveParallelRuntime {
 
+    public static final String INCREMENTAL_AUTO_SAVE_PROPERTY = "arclight.prts.incrementalAutoSave";
+
+    /** Returns true unless incremental periodic autosave is explicitly disabled via system property. */
+    public static boolean incrementalAutoSaveEnabled() {
+        String raw = System.getProperty(INCREMENTAL_AUTO_SAVE_PROPERTY);
+        return raw == null || !raw.equalsIgnoreCase("false");
+    }
+
+    /** Bridge implemented by PlayerList mixin to persist one connected player per cadence slot. */
+    public interface SinglePlayerSaveBridge {
+        void prts$saveSinglePlayer(Object serverPlayer);
+    }
+
+    /** Bridge implemented by ChunkMap mixin to step bounded dirty-chunk + POI incremental saves. */
+    public interface ChunkMapIncrementalSaveBridge {
+        long[] prts$snapshotChunkKeysForIncrementalSave();
+
+        int prts$stepIncrementalAutoSave(long[] chunkKeys, int startIndex, int maxScan, int maxDirtyEncode);
+    }
+
+    /** Pure-Java incremental periodic autosave cadence & preemption state machine. */
+    public static final class IncrementalAutoSaveSession {
+        public static final int PLAYER_SAVE_CADENCE_TICKS = 4;
+        public static final int CHUNK_SCAN_PER_TICK = 256;
+        public static final int CHUNK_DIRTY_ENCODE_PER_TICK = 24;
+
+        private final java.util.ArrayDeque<Object> players;
+        private final java.util.ArrayDeque<LevelEntry> levels;
+        private int playerCooldown;
+        private boolean cancelled;
+        private boolean completed;
+
+        public static final class LevelEntry {
+            public final String worldId;
+            public final Object level;
+            public final long[] chunkKeys;
+            public int chunkCursor;
+
+            public LevelEntry(String worldId, Object level, long[] chunkKeys) {
+                this.worldId = worldId;
+                this.level = level;
+                this.chunkKeys = chunkKeys == null ? new long[0] : chunkKeys;
+            }
+        }
+
+        public IncrementalAutoSaveSession(java.util.List<Object> players,
+                                          java.util.List<LevelEntry> levels) {
+            this.players = new java.util.ArrayDeque<>(players);
+            this.levels = new java.util.ArrayDeque<>(levels);
+        }
+
+        public boolean isFinished() {
+            return cancelled || completed || (players.isEmpty() && levels.isEmpty());
+        }
+
+        public void cancel() {
+            cancelled = true;
+            players.clear();
+            levels.clear();
+        }
+
+        public void cancelWorld(String worldId) {
+            if (worldId == null) {
+                return;
+            }
+            levels.removeIf(e -> worldId.equals(e.worldId));
+        }
+
+        /** Advances one server tick of incremental periodic autosave. Returns true when session finishes. */
+        public boolean step(java.util.function.Predicate<Object> saveOnePlayer,
+                            java.util.function.Function<LevelEntry, Boolean> stepLevelChunks,
+                            java.util.function.Consumer<LevelEntry> finalizeLevel) {
+            if (isFinished()) {
+                completed = true;
+                return true;
+            }
+            if (!players.isEmpty()) {
+                if (playerCooldown <= 0) {
+                    while (!players.isEmpty()) {
+                        Object p = players.pollFirst();
+                        if (saveOnePlayer.test(p)) {
+                            playerCooldown = PLAYER_SAVE_CADENCE_TICKS - 1;
+                            return false;
+                        }
+                    }
+                } else {
+                    playerCooldown--;
+                }
+            }
+            while (!levels.isEmpty()) {
+                LevelEntry cur = levels.peekFirst();
+                if (cur.chunkCursor < cur.chunkKeys.length) {
+                    boolean alive = Boolean.TRUE.equals(stepLevelChunks.apply(cur));
+                    if (!alive) {
+                        levels.pollFirst();
+                        continue;
+                    }
+                    return false;
+                }
+                levels.pollFirst();
+                finalizeLevel.accept(cur);
+                if (players.isEmpty() && levels.isEmpty()) {
+                    completed = true;
+                    return true;
+                }
+                return false;
+            }
+            if (players.isEmpty()) {
+                completed = true;
+                return true;
+            }
+            return false;
+        }
+    }
+
     /** Monotonic dirty-revision bridge implemented by {@code ChunkAccess} mixins. */
     public interface DirtyRevision {
         long prts$dirtyRevision();
@@ -83,6 +198,8 @@ public final class SaveParallelRuntime {
     private final AtomicLong concurrentRegionWrites = new AtomicLong();
     private final AtomicLong manifestsFrozen = new AtomicLong();
     private final AtomicLong unloadConsistencyPoints = new AtomicLong();
+    private final AtomicLong incrementalAutoSavesCompleted = new AtomicLong();
+    private final Set<String> closingWorlds = ConcurrentHashMap.newKeySet();
 
     public static SaveParallelRuntime instance() {
         return INSTANCE;
@@ -246,9 +363,40 @@ public final class SaveParallelRuntime {
         return state == null ? null : state.lastManifest;
     }
 
+    /** Marks a world as closing so any active incremental autosave skips it immediately. */
+    public void noteWorldClosing(String worldId) {
+        if (worldId != null) {
+            closingWorlds.add(worldId);
+        }
+    }
+
+    /** Clears closing state when a world finishes unload or reloads. */
+    public void clearWorldClosing(String worldId) {
+        if (worldId != null) {
+            closingWorlds.remove(worldId);
+        }
+    }
+
+    /** Returns true if {@code worldId} is currently closing or unloading. */
+    public boolean isWorldClosing(String worldId) {
+        return worldId != null && closingWorlds.contains(worldId);
+    }
+
+    /** Records completion of one incremental periodic autosave session. */
+    public void noteIncrementalAutoSaveCompleted() {
+        incrementalAutoSavesCompleted.incrementAndGet();
+    }
+
+    public long incrementalAutoSavesCompleted() {
+        return incrementalAutoSavesCompleted.get();
+    }
+
     /** Drops per-world save state after Step 4 of the world unload consistency point completes. */
     public void unloadWorld(String worldId) {
-        worlds.remove(worldId == null ? "" : worldId);
+        if (worldId != null) {
+            worlds.remove(worldId);
+            closingWorlds.remove(worldId);
+        }
     }
 
     public long savesStarted() {
@@ -294,5 +442,7 @@ public final class SaveParallelRuntime {
         concurrentRegionWrites.set(0L);
         manifestsFrozen.set(0L);
         unloadConsistencyPoints.set(0L);
+        incrementalAutoSavesCompleted.set(0L);
+        closingWorlds.clear();
     }
 }

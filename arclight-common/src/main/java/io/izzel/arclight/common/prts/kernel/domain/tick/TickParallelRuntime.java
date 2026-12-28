@@ -376,18 +376,56 @@ public final class TickParallelRuntime {
         }
     }
 
-    /** Constructs block-update packets for a batch of dirty chunk snapshots in parallel via
-     * lock-free {@link WorkerPool#submitFastFanout}. */
-    public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
+    /** Asynchronous handle for pre-launched broadcast packet construction. */
+    public static final class BroadcastAsyncHandle {
+        private static final BroadcastAsyncHandle COMPLETED = new BroadcastAsyncHandle(
+            CompletableFuture.completedFuture(null), null);
+
+        private final CompletableFuture<Void> done;
+        private final java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure;
+
+        private BroadcastAsyncHandle(CompletableFuture<Void> done,
+                                     java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure) {
+            this.done = done;
+            this.firstFailure = firstFailure;
+        }
+
+        /** Awaits completion of all packet-encoding workers and rethrows any worker fault. */
+        public void await() {
+            if (done != null && !done.isDone()) {
+                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                    done, false, false, null);
+            }
+            Throwable failure = firstFailure != null ? firstFailure.get() : null;
+            if (failure != null) {
+                if (failure instanceof RuntimeException re) {
+                    throw re;
+                }
+                if (failure instanceof Error err) {
+                    throw err;
+                }
+                throw new RuntimeException(failure);
+            }
+        }
+
+        public boolean isDone() {
+            return done == null || done.isDone();
+        }
+    }
+
+    /** Launches block-update packet construction asynchronously on {@link WorkerPool} so it can
+     * overlap read-only random-tick/spawner sampling without waiting behind FIFO queues. */
+    public static BroadcastAsyncHandle startBroadcastPacketsAsync(WorkerPool pool,
+                                                                  List<BroadcastSnapshot> snapshots) {
         int n = snapshots == null ? 0 : snapshots.size();
         if (n == 0) {
-            return;
+            return BroadcastAsyncHandle.COMPLETED;
         }
         if (n < 4 || pool == null || !pool.accepting() || pool.count() < 2) {
             for (int i = 0; i < n; i++) {
                 snapshots.get(i).buildBlockPackets();
             }
-            return;
+            return BroadcastAsyncHandle.COMPLETED;
         }
         int grain = Math.max(2, (n + pool.count() * 2 - 1) / (pool.count() * 2));
         int slices = (n + grain - 1) / grain;
@@ -421,19 +459,13 @@ public final class TickParallelRuntime {
         if (!workerOnly || submitted == 0) {
             drain.run();
         }
-        if (submitted > 0 && !done.isDone()) {
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(done, false, false, null);
-        }
-        Throwable failure = firstFailure.get();
-        if (failure != null) {
-            if (failure instanceof RuntimeException re) {
-                throw re;
-            }
-            if (failure instanceof Error err) {
-                throw err;
-            }
-            throw new RuntimeException(failure);
-        }
+        return new BroadcastAsyncHandle(done, firstFailure);
+    }
+
+    /** Constructs block-update packets for a batch of dirty chunk snapshots in parallel via
+     * lock-free {@link WorkerPool#submitFastFanout}. */
+    public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
+        startBroadcastPacketsAsync(pool, snapshots).await();
     }
 
     /** Bridge on ChunkHolder exposing dirty-broadcast state, enqueue latch, and live broadcast chunk. */

@@ -123,6 +123,7 @@
     "pipeline.PrtsChunkDemandMixin",
     "pipeline.PrtsChunkDirtyRevisionMixin",
     "pipeline.PrtsChunkDurableSaveMixin",
+    "pipeline.PrtsIncrementalAutoSaveMixin",
     "pipeline.PrtsChunkFlowMailboxMixin",
     "pipeline.PrtsChunkMapAccessor",
     "pipeline.PrtsChunkMaterializationMixin",

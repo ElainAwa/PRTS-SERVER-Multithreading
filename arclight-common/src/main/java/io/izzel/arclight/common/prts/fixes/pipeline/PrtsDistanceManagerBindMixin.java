@@ -47,6 +47,14 @@ public abstract class PrtsDistanceManagerBindMixin
     }
 
     @Override
+    public boolean prts$copyChangedTickingChunksSince(
+            long sinceEpoch, it.unimi.dsi.fastutil.longs.LongOpenHashSet out) {
+        TickingTracker tracker = this.tickingTracker();
+        return (Object) tracker instanceof OwnerReadDemand.TickingRangeEpochBridge bridge
+            && bridge.prts$copyChangedTickingChunksSince(sinceEpoch, out);
+    }
+
+    @Override
     public void prts$bindWorldId(String worldId) {
         if ((Object) this.ticketThrottler instanceof ChunkParallelRuntime.WorldScopedQueue scoped) {
             scoped.prts$bindWorldId(worldId);
