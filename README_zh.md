@@ -2,142 +2,156 @@
 
 > English: [README.md](README.md)
 
-基于 Arclight 改造的 **Minecraft 1.21.1** 多线程服务端，运行在 **NeoForge 21.1.268** 上，同时加载 NeoForge 模组与 Bukkit / Spigot / Paper 插件。PRTS 将服务端各核心子系统的真实逻辑按域迁移至多核并行内核，在大幅抬高并发吞吐的同时保持低内存分配与低常驻堆：
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#平台与许可) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.268-D97736.svg)](#平台与许可) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#快速上手) [![Status](https://img.shields.io/badge/Status-实验阶段-E05D44.svg)](#稳定性说明与问题反馈) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-- **450 名分散活跃玩家（三维度）**：稳态 MSPT 均值 **`40.08 ms`**、P50 **`36.10 ms`**，CPU **`51.7%`**，零 Full GC。
-- **204 模组 9.0 GB 生产存档（15 殖民地 + 5 机械动力工业区）**：全并行 **`29.07 ms`**（**`20.00 TPS`**，主线程 **`29.8%`** vs `95.3%` 基线）；叠加 **28 款插件** 仍稳定 **`35.2 ms` / `20.00 TPS`**。
-- **Paper 1.21.1 插件兼容**：基于官方 `paper-api:1.21.1`，支持纯 `paper-plugin.yml`（`PluginLoader` / `PluginBootstrap` / Mojang 映射插件）。
-- **8,000 正常 AI 实体（10 分钟长稳）**：稳定 **`20.00 TPS`**，常驻堆约 1.1–1.6 GB，零 Full GC。
-- **多核区块生成与落盘**：纯净 NeoForge **`430.9 chunks/s`**（`5.2×–5.7×`），204 模组整合包稳态 **`182.5 chunks/s`**（`7.19×`），地形与生物群系逐位一致。
+**PRTS** 是基于 **Arclight** 与 **NeoForge 21.1.268** 构建的实验性 **Minecraft 1.21.1** 多线程混合服务端，面向 NeoForge 模组与 Bukkit / Spigot / **Paper 1.21.1** 插件并存的多核运行场景。
 
-当前版本 `0.1.0-SNAPSHOT`——核心并行域、模组并行层与 Paper 1.21.1 插件兼容均已落地，现进入**长期稳定性验证**阶段。
+PRTS 不采用有损近似计算，也不采用强行割裂世界导致模组大面积失效的硬分区模式，而是将真实服务端 tick 工作迁移到按依赖划分的多核并行内核，同时保留模组与插件语义。**所有并行开关默认均为 `false`**，未显式开启时行为与上游 Arclight 保持一致。
+
+> **实验阶段提示：** PRTS（`0.1.0-SNAPSHOT`）仍处于活跃开发期，受限于维护者精力与测试资源，无法覆盖庞大的 NeoForge 模组生态。**当前不保证生产稳定性**——开启多线程前请务必做好存档备份；如遇 Bug、模组冲突或卡顿，欢迎通过 [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose) 附上日志或 Spark 报告反馈。
+
+---
 
 ## 架构概览
 
-### 并行内核
-原版服务端将实体、AI、区块、光照、方块实体、计划刻和网络处理全部压在单条主线程上，往往在多核 CPU 远未跑满前就跌穿 20 TPS。PRTS 不做外围近似模拟，而是让统一并行内核直接接管真实游戏逻辑的执行与提交。
+PRTS 将服务端 tick 计算卸载至独立工作线程池，主线程专注于调度协调、网络与事件边界以及确定性收敛：
 
-每帧由主线程冻结到期工作，按真实依赖（交互、战斗、POI 目标、区块/红石装置岛屿）做确定性分片：无冲突的原版实体、模组实体与互不相交的方块实体岛通过统一区域 DAG 与 64-bit CAS 主线程尾窃取并发执行，存在依赖的集合归入极小有序分量推进。世界状态变更按确定性顺序收敛，并具备按实体/域生效的故障隔离、等待点边界和域预算控制。
+```text
+主线程（帧调度协调 · 网络与事件边界 · 确定性收敛）
+ ├──► 统一区域 DAG 与独立工作线程池
+ │      ├── 实体与 AI ───────── 冲突分片并发波次 + 并发 POI / Brain 结构
+ │      ├── 方块实体与模组 ──── 有界互不相交的拓扑岛屿
+ │      ├── 世界刻与爆炸 ────── 计划刻 / 随机刻、自然刷怪、并行爆炸
+ │      └── 多世界与玩家区域 ── 多维度并发 + 32×32 玩家区域批处理
+ │
+ ├──► 过载区域预算隔离
+ │      └── 按扇区公平切片，仅限流超载基地，健康区域保持流畅
+ │          （玩家、村民与 Create 列车 / 动态结构全程豁免）
+ │
+ └──► 并发区块生成、光照与区域 I/O 管线
+        └── 逐位一致的多核地形生成、去重光照求解、后台并发存档
+            与工作线程冷区块非阻塞读取
+```
 
-### 底座深度融合与兼容性
-仅在单线程宿主外围套锁会带来严重锁竞争、重复拷贝和内存膨胀。PRTS 将宿主热路径结构——实体索引与区段、区块可见性缓存、POI 存储、Brain/AI 表、光照与追踪网格——原地重构为无锁快照和并发原始结构，尽量压缩 GC 停顿。
+- **主线程卸载执行**：每帧按真实交互与区块边界划分为有界互不相交的岛屿交由工作线程池并发执行；主线程不再代工工作线程任务，专注于调度协调与帧末收敛。
+- **过载区域隔离**：统计各扇区 tick 开销，仅对超载基地或工业区执行轮转限流，在不破坏跨区域模组机制的前提下避免单点拖垮全服；玩家、村民与 Create 列车/动态结构全程豁免。
+- **非阻塞区块与 I/O 管线**：区块生成、去重光照求解、并发区域文件 I/O 与后台存档均在工作线程并发完成，地形与生物群系逐位一致；工作线程访问冷区块时不阻塞等待磁盘 I/O。
+- **基座深度重构与低侵入 Mixin**：实体分区、POI 存储、Brain/AI 表、区块缓存与追踪网格均重构为无锁读或并发结构；核心热路径优先采用可组合的 `MixinExtras` 包装器，避免高冲突 `@Redirect` 与破坏性 `@Overwrite`。
 
-针对模组实体、方块实体、计划刻与自定义 AI，内核提供可选的**模组/插件并行兼容层**（`mod-parallel: false` 默认关闭）：只读方法级 ASM 字节码安全分析器自动证明无静态可变状态的模组类与四通道事件监听器（`EntityTickEvent` / `PlayerTickEvent` Pre & Post）下沉至 Worker 并行执行（`L1_5_TOPOLOGY`），内置声明式规则与精细分片覆盖主流网络模组（Create、AE2、MineColonies、Mekanism、Refined Storage、FunctionalStorage，支持 `prts-config/mod-topology.yml` 热配），并配以按类生效的运行时熔断器与自适应区块足迹自动隔离并发异常、不拖累同模组健康类。NeoForge 与 Bukkit/Spigot 事件语义保持不变，并行内核默认关闭（`enabled: false`），未显式开启时行为与上游一致。
+---
 
-### 可选远期扩展
-- **C++20 原生加速**：对边界清晰、计算密集的原版底层热点提供可选 C++20 原生实现，按实测净收益启用，纯 JVM 路径始终保持完整自包含。
-- **多实例逻辑服**：由多个服务端实例协同组成单个统一逻辑服，突破单机算力与内存上限，面向千人级在线规模。
+## 模组与插件兼容
 
-## 里程碑
+### 当前模组适配范围
+受限于精力与测试条件，**目前仅对以下模组做过深入的字节码审计与实服并发加固**：
 
-| 时间 | 里程碑 | 状态 | 概述 |
-|---|---|---|---|
-| 2026-07 ~ 09 | **旧框架探索**（`legacy/old-framework`） | 已归档 | 上一代多线程原型，封存留档 |
-| 2026-11 | **新内核底座重建**（`base/new-kernel`） | 已完成 | 基于 Arclight + NeoForge 21.1.250 重建逐 tick 计划、作业图、提交账本、等待点与预算控制、写守卫 |
-| 2026-11 ~ 12 | **全实体与 AI 域接管** | 已完成 | 冲突分片并行实体/AI 写波、实体/POI/Brain 并发重构、模组保守准入与运行时熔断；通过 8,000 实体 10 分钟长稳与连锁 TNT 压测 |
-| 2026-12 | **区块、光照、存档与爆炸并行化** | 已完成 | 多核区块生成流水线、并发区文件 I/O、去重并行光照、后台存档编码、逐位一致世界生成优化与并行爆炸计算 |
-| 2026-12 | **方块实体、计划刻、多世界与玩家区并行** | 已完成 | 岛屿并查集并行方块/流体计划刻与随机刻、装置图并行方块实体、多维度并发 tick、32×32 玩家区并行移动与 tick |
-| 2026-12 | **吞吐深优与重型整合包稳定加固** | 已完成 | 无锁原始表、世界生成与流体零分配关键路径、全速高速跑图区块加载、原版 `minecraft:` 命令别名、分组化 `prts-config/` 与 200+ 模组重型整合包稳定性加固；450 人三维度 MSPT 压至 `40.08 ms` |
-| 2026-12 | **模组/插件并行兼容层** | 已完成 | 可选 `mod-parallel` 分级并行波（`L0`–`L2`）、ASM 安全证明、单类熔断、自适应足迹，内置 Create / AE2 / MineColonies / Mekanism / RS / FunctionalStorage 规则 |
-| 2026-12 | **Paper 1.21.1 与插件兼容** | 已完成 | 官方 `paper-api:1.21.1`、纯 `paper-plugin.yml` / Mojang 映射插件加载与 CraftBukkit ABI 桥接，通过 28 款主流插件实测 |
-| 2026-12 | **统一区域 DAG 与 NeoForge 21.1.268** | 已完成 | 运行基座升级至 NeoForge `21.1.268`；落地 Entity–BE 区域 DAG 重叠调度、主线程尾窃取、Create/MineColonies 精细分片、四通道无状态事件并发、登录成就异步预加载与 `ChunkHolder` 广播并发保护 |
-| 当前阶段 | **长期稳定性验证** | 进行中 | 真实生产服长稳、整合包与插件边界问题修复，以及默认启用资格评估 |
-| 远期可选 | **C++20 原生加速与多实例逻辑服** | 可选 | 按需下沉计算热点至 C++20，并探索多实例协同冲击千人服 |
+- **机械动力（Create 6.0.x）**（动力学、物流、动态结构，以及 Factory Controller / Deployer / Connected 等常见附属）
+- **模拟殖民地（MineColonies）**
+- 实服整合包中遇到的若干针对性兼容修复（如 SophisticatedCore / Backpacks、FunctionalStorage、Hundred Years War）
 
-## 压测数据
+**其余模组（如 AE2、Mekanism、Refined Storage 以及更广泛的 NeoForge 生态）尚未进行专门的深度适配。** 在 `mod-parallel: true` 下，它们依赖 PRTS 的通用兼容层运行，仍需社区实测与反馈逐步完善：
 
-测试环境：**i9-14900KF（32 逻辑核）**、**真实主世界 / 下界 / 末地（非超平坦）**、**正常 AI（非 NoAI / Marker）**。
+- **加载期自动安全分析**：通过字节码 ASM 分析识别可安全并行的无状态模组类与 NeoForge tick 监听器（`EntityTickEvent` / `PlayerTickEvent`），并在开服时扫描提示潜在的第三方静态状态钩子风险；工作线程触发的世界与广播回调确定性延后回主线程，保留事件取消语义。
+- **按类渐进式故障隔离**：跨岛冲突按「足迹吸收 → 邻域扩展 → 局部回退 → 带冷却探活的通道隔离」逐级收紧；运行时异常仅隔离问题类本身，不影响同模组内其余健康类的并行执行。
+- **零代码运维覆盖**：遇到不兼容模组，无需改代码，在 `prts-config/mod-topology.yml` 中按模组 ID 或 Java 包前缀将其固定回主线程，执行 `/prts reload` 即可热生效。
 
-### 450 名分散活跃玩家跨三维度压测（真协议假人，G1GC）
+### Paper 1.21.1 与 Bukkit / Spigot 插件
+- 集成官方 **`paper-api:1.21.1`**，支持纯 **`paper-plugin.yml`** 生命周期（`PluginLoader`、`PluginBootstrap` 与 Mojang 映射插件），同时兼容标准 Bukkit 与 Spigot 插件。
 
-主世界 270 / 下界 100 / 末地 80（`view-distance=4`，`simulation-distance=4`，2.4 万–2.5 万实时实体，全程超 106 万次移动、67.8 万次挖掘、71.4 万次挥臂、8.5 万次传送与 180 次重生）：
+---
 
-| 配置 | 稳态 MSPT 均值（最低窗口） | 稳态 P50（最低 P50） | 服务端 CPU | GC 与内存 | Full GC / 断线 / 异常 |
-|---|---|---|---|---|---|
-| 单世界串行基线 | `~289.6 ms` | `218.4 ms` | — | `save-all 34.1 s` | 0 / 0 / 0 |
-| 多世界 + 玩家区初版 | `~73.6 ms` | `66.9 ms` | ~55% | — | 0 / 0 / 0 |
-| **当前（24w）** | **`40.08 ms`**（**`37.30 ms`**） | **`36.10 ms`**（**`32.70 ms`**） | **`51.7%`**（16.5 核） | **G1GC `8.57 s` · RSS `16.0 GB`** | **0 / 0 / 0**（`Exit code: 0`） |
+## 快速上手
 
-- **扩核曲线（同版本，三维度，G1GC）**：`4w = 75.00 ms` → `8w = 51.97 ms`（`1.44×`）→ `16w = 43.07 ms`（`1.74×`）→ **`24w = 40.08 ms`**（**`1.87×`**，预生成世界对照 `39.53 ms` 均值 / `35.37 ms` P50）。
-- **功能与兼容验证**：实机验证刷石机、活塞、漏斗-熔炉物品守恒、`/reload` 安全点恢复、204 模组重型整合包稳定运行，以及 `-Dmixin.debug.countInjections=true` 下默认关/并行开双态零注入错误。
-
-### 重型整合包真实生产存档 · 模组与插件联合压测（分代 ZGC）
-
-真实 **9.0 GB、204 模组** 生产存档，同时强加载全部 **15 座 MineColonies 殖民地与 5 座机械动力巨型工业区**（`-XX:+UseZGC -XX:+ZGenerational`）：
-
-| 配置 | 稳态 MSPT 均值 | 稳态 TPS | 主线程 CPU | PRTS 工作线程 CPU | 崩溃 / 异常 |
-|---|---|---|---|---|---|
-| 单线程基线（`enabled: false`） | `44.97 ms` | 20.00 | `95.3%` | — | 0 / 0 |
-| **PRTS 全并行**（`mod-parallel: true`） | **`29.07 ms`**（`-35.4%`） | **20.00** | **`29.8%`**（`-68.7%`） | 活跃（24w） | **0 / 0** |
-| **PRTS 全并行 + 28 款插件同载** | **`35.2 ms`** | **20.00** | **`37.1%–38.2%`** | **`100%–109%`**（24w） | **0 / 0** |
-
-### 全实体域 · 10 分钟长稳与爆炸加速
-
-实体长稳采用分代 ZGC（`-Xms8G -Xmx14G -XX:+UseZGC -XX:+ZGenerational`）：
-
-| 场景 | 负载与加载区块 | 时长 | 稳态 TPS | 平均 Tick（P50 / P95 / P99） | 整机 CPU | 最大 GC 停顿 / Full GC | 异常 |
-|---|---|---|---|---|---|---|---|
-| 4,000 混合实体 | 全实体类型 / 1,296 区块（24w） | 45s | **20.02** | **17.5 ms**（14.1 / — / —） | 12.4% | **0.03 ms** / 0 | 0 |
-| 8,000 混合实体 | 全实体类型 / 1,444 区块（28w） | **10 分钟**（1.02 亿次更新） | **20.00** | **29.6 ms**（29.1 / 38.2 / 45.0） | 24.3% | **1.85 ms** / 0 | 0 |
-| 8,000 村民（分散） | 8 格 / 2,376 区块（28w） | **10 分钟**（1.03 亿次更新） | **20.00** | **39.1 ms**（38.3 / 49.0 / —） | 35.6% | **0.06 ms** / 0 | 0 |
-
-- **大规模 TNT 爆炸加速（ON vs OFF，G1GC，`maxTntTicksPerTick=10000`）**：
-  - **500 颗同步起爆**：单帧峰值 `2,014.2 ms` → **`363.3 ms`**（**`5.54×`**），累计耗时 `2,038.0 ms` → **`444.1 ms`**（**`4.59×`**），0 异常。
-  - **1,000 颗（`10×10×10`）封闭连锁**：平均 MSPT `83.69 ms`（`11.95 TPS`）→ **`31.05 ms`（`20.00 TPS`）**（**`2.70×`**），峰值 `441.68 ms` → **`99.94 ms`**（**`4.42×`**），0 异常。
-
-### 区块 / 光照 / 存档域 · 世界生成与 I/O 吞吐（G1GC）
-
-相同主世界种子（`42424242`）、异步并发连续区块请求、不跳过任何原版或模组特性；纯净地形与生物群系与原版 **100% 逐位一致**（已审计 `4,096/4,096` 生物群系）：
-
-| 场景 | 规模与堆配置 | 原版（`chunk-parallel: false`） | PRTS（`chunk-parallel: true`） | 加速比与完整性 |
-|---|---|---|---|---|
-| **纯净 NeoForge · 冷生成** | `4,096` 区块（`64×64`） | `49.62s`（`82.5 chunks/s`）· `save-all 5.71s` | **`12.78s`**（**`320.4` 均速 / `385–391` 稳态 `chunks/s`**）· `save-all 2.71s` | **`3.88×`** 生成 · **`2.11×`** 落盘 · 逐位一致 |
-| **纯净 NeoForge · 持续生成** | `24,576` 区块（`192×128`，18G） | `75.8` 均速 / `79.5` 稳态 `chunks/s` | **`57.03s`**（**`430.9` 均速 / `523–567` 稳态 `chunks/s`**）· **`save-all 0.16s`** | **`5.22×`–`5.68×`** · `24,576/24,576` 完成 · 0 报错 |
-| **204 模组整合包 · 冷生成** | `6,144` 区块（`96×64`，18G；含 Tectonic、Create、MineColonies、Quark、ModernFix 等） | `25.4 chunks/s` | **`42.07s`**（**`146.0` 均速 / `182.5` 稳态 / `244.0` 峰值 `chunks/s`**）· **`save-all 0.44s`** | **`5.75×` 均速 / `7.19×` 稳态** · `6,144/6,144` 完成 · 0 报错 |
-| **204 模组整合包 · 重启重载** | 重启后重载 `6,144` 区块 | — | **`13.22s`**（**`464.7` 均速 / `626.2` 稳态 / `1,233.6` 峰值 `chunks/s`**） | 多区文件并发 I/O · 0 报错 |
-
-### 正常 AI 村民扩展基线（60s 稳态，G1GC）
-
-8,000 及分散组均配置 `-Xms8G -Xmx14G`，全程维持 `8G` 堆不扩容且 **0 Full GC**：
-
-| 场景 | 布局与加载区块 | 稳态 TPS | 平均 Tick（P50 / P95） | 整机 CPU | GC 后常驻堆 | 异常 |
-|---|---|---|---|---|---|---|
-| 原版 · 4,096 村民 | 密集 3 格 / 144 区块 | 3.80 | 246.6 ms | 单核打满 | — | 0 |
-| PRTS · 4,096 村民（密集） | 3 格 / 144 区块（24w） | **20.00** | **27.8 ms**（27.6 / 36.8） | ~16.6% | — | 0 |
-| PRTS · 4,096 村民（分散） | 12 格 / 2,704 区块（24w） | **19.99** | **25.2 ms**（24.8 / 33.1） | 17.1% | **~1.39 GB** | 0 |
-| PRTS · 8,000 村民（密集） | 3 格 / 285 区块（28w） | **20.01** | **34.9 ms**（34.2 / 42.8） | 35.5% | **~1.18 GB** | 0 |
-| PRTS · 8,000 村民（分散） | 8 格 / 2,376 区块（28w） | **19.99** | **39.7 ms**（39.5 / 49.7） | 35.9% | **~1.59 GB** | 0 |
-
-> 表格中 `—` 表示该组运行未采集对应指标；混合实体负载同时包含正常 AI 村民、被动/敌对生物、掉落物、经验球、投射物与载具。
-
-## 平台与分支
-
-- **仅支持 NeoForge 21.1.268**（Minecraft 1.21.1）。仓库保留了上游的 `arclight-fabric` 模块，但现阶段不做 Fabric 适配，也不支持 Forge。
-- `base/new-kernel`：当前主开发分支。
-- `legacy/old-framework`：旧多线程原型存档分支。
-
-## 构建与运行
-
-环境要求：**Java 21**。
+### 环境要求与构建
+环境要求：**Java 21**（Minecraft `1.21.1` / NeoForge `21.1.268`）。
 
 ```bash
-# 构建 NeoForge 服务端核心（产物位于 bootstrap/build/artifacts/）
+# 构建 NeoForge 服务端核心
+# 快照产物位于 bootstrap/build/libs/，带提交哈希与校验记录的归档产物位于 bootstrap/build/artifacts/
 ./gradlew :bootstrap:neoforgeJar
 ```
 
-启动服务端：
+### 启动服务端
+200+ 重型整合包建议使用 **分代 ZGC**，以降低停顿时间并压缩常驻内存：
 
 ```bash
-java -Xms2G -Xmx6G -jar PRTS-neoforge-1.21.1-*.jar nogui
+java -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational \
+  -jar PRTS-neoforge-1.21.1-*.jar nogui
 ```
 
-- Bukkit / Spigot / Paper 插件（`plugin.yml` 或纯 `paper-plugin.yml`）放入 `plugins/`
-- NeoForge 模组放入 `mods/`
-- 配置文件位于 `prts-config/`（`fixes.yml`、`modsupport.yml`、`kernel.yml`，以及可选的自定义模组网络规则 `mod-topology.yml`）；`kernel.yml` 中的全部并行开关（`enabled`、`entity-parallel`、`chunk-parallel`、`mod-parallel`）默认均为 `false`，开启前行为与上游一致。可通过 `/prts status`、`/prts kernel`、`/prts kernel modcompat` 与 `/prts reload` 实时查看状态并热重载配置。
-- 运行 200+ 重型整合包时，建议使用 **分代 ZGC**（`-XX:+UseZGC -XX:+ZGenerational -XX:SoftMaxHeapSize=...`）以降低停顿并控制常驻内存占用。
+目录结构：
+- `mods/` — NeoForge 1.21.1 模组
+- `plugins/` — Bukkit / Spigot / Paper 1.21.1 插件（支持 `plugin.yml` 与纯 `paper-plugin.yml`）
+- `prts-config/` — 首次启动自动生成（`kernel.yml`、`fixes.yml`、`modsupport.yml`，以及可选的 `mod-topology.yml`）
 
-## 链接与许可
+### 开启多线程模式
+编辑 `prts-config/kernel.yml`（所有并行开关默认均为 `false`）：
 
-- 仓库：https://github.com/ElainAwa/PRTS-SERVER-Multithreading
-- 发布页：https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases
-- 许可协议：**GPL-3.0**，见 `LICENSE`；归属与第三方声明见 `NOTICE`、`THIRD-PARTY.md`、`UPSTREAM.md`。
+```yaml
+enabled: true
+
+features:
+  # 实体、AI、方块实体、计划刻/随机刻与多世界并行执行
+  entity-parallel: true
+  # 区块生成、光照计算与并发区域 I/O / 存档
+  chunk-parallel: true
+  # 模组与插件并行执行（需先开启 entity-parallel）
+  mod-parallel: true
+  # 工作线程数（0 = 按 CPU 核数自动配置，范围 0..32）
+  worker-count: 0
+  # 可选：周期性内核诊断与卡顿归因日志
+  diagnostics-logging: false
+```
+
+### 零代码固定不兼容模组
+若某模组在 `mod-parallel: true` 下出现报错或行为异常，可创建或编辑 `prts-config/mod-topology.yml` 并执行 `/prts reload` 热生效（无需重启）：
+
+```yaml
+l0-pinned-mods:
+  - example_mod_id
+
+l0-pinned-packages:
+  - com.example.mod.unsafe
+```
+
+### 常用命令
+
+| 命令 | 说明 |
+|---|---|
+| `/prts status` | 查看实时 TPS、MSPT、堆内存、CPU 与各线程组占用 |
+| `/prts status workers` | 查看各工作线程 CPU 占用 |
+| `/prts status cores` | 查看 CPU 分核利用率 |
+| `/prts kernel` | 查看内核概览、已启用并行域与区域预算状态 |
+| `/prts kernel modcompat` | 查看模组调度分级、熔断状态与已加载拓扑规则 |
+| `/prts reload` | 热重载 `prts-config/` 配置与 `mod-topology.yml`（无需重启） |
+
+---
+
+## 稳定性说明与问题反馈
+
+PRTS 目前仍处于实验阶段，**不保证生产环境稳定性**。完善更多模组适配与消除边缘卡顿非常依赖社区的实际反馈：
+
+- **遇到崩溃、并发 Bug 或模组机制异常**：请提交 [错误报告](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new?template=bug-report-cn.yml) 或 [模组兼容反馈](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new?template=mod-compat-cn.yml)，并附上完整 `logs/latest.log`、崩溃报告、`prts-config/kernel.yml` 与 `/prts kernel modcompat` 输出。
+- **遇到卡顿或 TPS 下降**：请在卡顿期间抓取**全线程 Spark 剖析报告**：
+  ```text
+  /spark profiler start --thread *
+  # 等待卡顿持续 1–2 分钟后执行：
+  /spark profiler stop
+  ```
+  将生成的 Spark 链接连同 `/prts status` 和 `/prts kernel modcompat` 输出一并提交至 [性能与卡顿反馈](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new?template=performance-report-cn.yml)。
+
+### 早期受控测试参考
+> *注：早期在 i9-14900KF 上的受控测试（以合成载荷或无真实玩家强加载存档为主，非最新构建的真实在线基准）曾测得 8,000 正常 AI 实体 20.00 TPS、三维度 450 模拟玩家 ~40.1 ms MSPT、以及 5×–7× 逐位一致区块生成提速。重型整合包实服表现因模组组合与基地形态差异很大，请以自身环境的 Spark 实测为准。*
+
+### 验证工具与路线图
+- **动态审计工具链**：[tools/mixin-dynamic-test/](tools/mixin-dynamic-test/README.md) 提供独立于生产制品的 Mixin 清单提取、导出字节码 ASM 校验、多配置矩阵检查与真实 tick 行为冒烟测试（生产 jar 不含任何测试探针）。
+- **后续方向**：持续修复实服稳定性问题并联合社区逐步扩展模组适配 → 评估默认开启资格 → 面向计算密集型热路径探索可选 C++20 原生加速 → 探索多实例逻辑服务端扩展。
+
+---
+
+## 平台与许可
+
+- **支持平台**：**仅支持 NeoForge 21.1.268（Minecraft 1.21.1）**。仓库保留上游 `arclight-fabric` 目录但不做维护与适配，不支持 Forge。
+- **分支说明**：`base/new-kernel`（活跃开发主线）· `legacy/old-framework`（历史原型归档）。
+- **相关链接**：[GitHub 仓库](https://github.com/ElainAwa/PRTS-SERVER-Multithreading) · [问题反馈](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues) · [发布页](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
+- **许可协议**：**GPL-3.0**（[LICENSE](LICENSE)），归属与上游声明见 [NOTICE.zh.md](NOTICE.zh.md)、[THIRD-PARTY.md](THIRD-PARTY.md)、[UPSTREAM.zh.md](UPSTREAM.zh.md)。

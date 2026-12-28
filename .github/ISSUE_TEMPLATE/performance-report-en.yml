@@ -1,0 +1,64 @@
+name: ⚡ Performance / Lag Report (Spark)
+description: Report TPS drops, high MSPT, or thread contention with a Spark profile
+labels: [ "Status: Triage", "Type: Performance" ]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        To diagnose multithreaded lag accurately, please capture a **full-thread Spark profile** while the lag is occurring:
+        1. Run `/spark profiler start --thread *`
+        2. Wait **1–2 minutes** during the lag spike
+        3. Run `/spark profiler stop` and paste the URL below
+
+  - type: input
+    id: prts-version
+    attributes:
+      label: PRTS Server Version / Commit SHA
+      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+    validations:
+      required: true
+
+  - type: input
+    id: spark-url
+    attributes:
+      label: Spark Profile URL
+      description: Must include all threads (`--thread *`) so both the main thread and PRTS worker threads are visible
+      placeholder: https://spark.lucko.me/xxxxxxxxxx
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Hardware, Players & Modpack Scale
+      description: CPU model/cores, allocated RAM, online player count, approximate mod & plugin count
+      placeholder: e.g. Ryzen 9 7950X (16c/32t), 16G ZGC, 15 players, ~200 mods + 12 plugins
+    validations:
+      required: true
+
+  - type: textarea
+    id: prts-config
+    attributes:
+      label: PRTS Configuration (`prts-config/kernel.yml`)
+      render: yaml
+    validations:
+      required: true
+
+  - type: textarea
+    id: prts-status
+    attributes:
+      label: Output of `/prts status` and `/prts kernel modcompat`
+      description: Run both commands during the lag window and paste the output here
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: What Was Happening In-Game?
+      description: Describe the workload (e.g. dense Create factory, MineColonies raid, rapid world exploration, chunk loading, login spikes)
+      placeholder: TPS dropped from 20 to 12 when players were ...
+    validations:
+      required: true

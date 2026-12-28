@@ -1,12 +1,12 @@
-name: 🐞 错误报告表格
-description: 反馈 PRTS Server 遇到的问题或崩溃
-labels: [ "Status: Triage" ]
+name: 🐞 错误报告（Bug Report）
+description: 反馈 PRTS Server 遇到的 Bug、并发异常或崩溃
+labels: [ "Status: Triage", "Type: Bug" ]
 
 body:
   - type: markdown
     attributes:
       value: |
-        PRTS Server 是基于 NeoForge + Bukkit/Paper API 的多线程混合服务端。遇到问题请先在此仓库反馈，避免在未确认根因前打扰模组或插件作者。
+        PRTS Server 是处于实验阶段的 NeoForge + Bukkit/Paper 多线程混合服务端。遇到问题请先在此仓库反馈，避免在未确认根因前打扰模组或插件作者。
 
   - type: checkboxes
     id: pre-requirements
@@ -22,16 +22,24 @@ body:
           required: true
         - label: 我已为所有模组和（或）插件安装所需前置依赖
           required: true
-        - label: |
-            此问题无法在原版 NeoForge（不带插件）或纯 Paper/Spigot（不带模组）服务端复现
-          required: true
 
   - type: input
     id: prts-version
     attributes:
       label: PRTS Server 版本 / 提交哈希
-      description: 服务端启动日志首部输出的 PRTS 版本号（例如 `PRTS-1.21.1-0.1.0-SNAPSHOT-db4c8b3b`）
+      description: 服务端启动日志首部输出的 PRTS 版本号（例如 `PRTS-1.21.1-0.1.0-SNAPSHOT-c1bc19a1`）
       placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+    validations:
+      required: true
+
+  - type: dropdown
+    id: parallel-comparison
+    attributes:
+      label: "在 `prts-config/kernel.yml` 中设置 `enabled: false` 后是否仍会复现？"
+      options:
+        - 仅开启多线程时复现
+        - 关闭多线程（enabled=false）也会复现
+        - 暂未测试
     validations:
       required: true
 
@@ -50,9 +58,18 @@ body:
       description: 请附上 `java --version` 输出及主要 JVM 参数
       placeholder: |
         openjdk 21.0.12 LTS
-        -Xms8G -Xmx16G
+        -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational
     validations:
       required: true
+
+  - type: textarea
+    id: prts-config
+    attributes:
+      label: PRTS 配置（`kernel.yml` / `mod-topology.yml`）
+      description: 请粘贴 `prts-config/kernel.yml` 及自定义 `mod-topology.yml`（如有）
+      render: yaml
+    validations:
+      required: false
 
   - type: textarea
     id: related-mods
@@ -89,8 +106,8 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 完整日志 / 崩溃报告 / Spark 链接
-      description: 请上传或粘贴 `logs/latest.log`、`crash-reports/` 或 Spark 剖析链接（请勿截断异常堆栈）
+      label: 完整日志 / 崩溃报告 / `/prts kernel modcompat`
+      description: 请上传或粘贴 `logs/latest.log`、`crash-reports/` 或 `/prts kernel modcompat` 输出（请勿截断异常堆栈）
       render: text
     validations:
       required: true

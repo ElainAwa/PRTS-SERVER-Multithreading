@@ -1,0 +1,64 @@
+name: ⚡ 性能与卡顿反馈（Spark 报告）
+description: 反馈 TPS 下降、MSPT 过高或线程争用问题，请附上 Spark 全线程剖析报告
+labels: [ "Status: Triage", "Type: Performance" ]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        为了准确定位多线程卡顿根因，请在卡顿发生时抓取**全线程 Spark 报告**：
+        1. 执行 `/spark profiler start --thread *`
+        2. 保持采样 **1–2 分钟**
+        3. 执行 `/spark profiler stop` 并将生成的链接粘贴到下方
+
+  - type: input
+    id: prts-version
+    attributes:
+      label: PRTS Server 版本 / 提交哈希
+      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+    validations:
+      required: true
+
+  - type: input
+    id: spark-url
+    attributes:
+      label: Spark 剖析报告链接
+      description: 请务必带 `--thread *` 采样全部线程，以便同时查看主线程与 PRTS 工作线程
+      placeholder: https://spark.lucko.me/xxxxxxxxxx
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 硬件配置、在线人数与整合包规模
+      description: CPU 型号与核数、分配内存与 GC、在线人数、大致模组与插件数量
+      placeholder: 例如 Ryzen 9 7950X (16c/32t)、16G 分代 ZGC、15 人在线、约 200 模组 + 12 插件
+    validations:
+      required: true
+
+  - type: textarea
+    id: prts-config
+    attributes:
+      label: PRTS 配置（`prts-config/kernel.yml`）
+      render: yaml
+    validations:
+      required: true
+
+  - type: textarea
+    id: prts-status
+    attributes:
+      label: "`/prts status` 与 `/prts kernel modcompat` 输出"
+      description: 建议在卡顿期间执行上述两条命令并粘贴结果
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 游戏内触发场景
+      description: 描述当时服务器内发生了什么（如大型机械动力基地、殖民地袭击、高速跑图、玩家上线高峰等）
+      placeholder: 当多名玩家同时在……时，TPS 从 20 掉到 12……
+    validations:
+      required: true

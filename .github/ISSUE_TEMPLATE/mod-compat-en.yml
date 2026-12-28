@@ -1,0 +1,67 @@
+name: 🧩 Mod Compatibility / Adaptation
+description: Report a mod conflict or request deeper concurrency adaptation for a specific NeoForge mod
+labels: [ "Status: Triage", "Type: Mod Compat" ]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Deep mod adaptation currently focuses on **Create 6.0.x** and **MineColonies**. Other mods rely on PRTS's generic compatibility layer and community reports.
+        If a mod misbehaves under `mod-parallel: true`, you can immediately work around it by pinning the mod ID in `prts-config/mod-topology.yml` (`l0-pinned-mods`) and running `/prts reload`.
+
+  - type: input
+    id: prts-version
+    attributes:
+      label: PRTS Server Version / Commit SHA
+      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+    validations:
+      required: true
+
+  - type: input
+    id: mod-info
+    attributes:
+      label: Mod Name, Version & Download Link
+      placeholder: e.g. Applied Energistics 2 (19.2.x) - https://modrinth.com/mod/ae2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue-kind
+    attributes:
+      label: Compatibility Issue Type
+      options:
+        - Crash / exception under mod-parallel
+        - Broken mechanic / desync / item loss
+        - Frequent circuit-breaker downgrades / falling back to main thread
+        - Performance bottleneck (Spark profile attached)
+        - General adaptation request
+    validations:
+      required: true
+
+  - type: dropdown
+    id: pin-workaround
+    attributes:
+      label: Does pinning it in `prts-config/mod-topology.yml` (`l0-pinned-mods`) resolve the issue?
+      options:
+        - Yes, pinning to L0 fixes it
+        - No, issue persists even when pinned
+        - Not tested yet
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Symptoms & Reproduction Details
+      description: Describe the affected block/entity/mechanic and how to reproduce it
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs / `/prts kernel modcompat` / Spark Link
+      description: Attach relevant logs, circuit-breaker warnings, `/prts kernel modcompat` output, or Spark profile link
+      render: text
+    validations:
+      required: false

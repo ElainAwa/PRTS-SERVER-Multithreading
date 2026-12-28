@@ -1,12 +1,12 @@
 name: 🐞 Bug Report
 description: Report a bug, concurrency issue, or crash on PRTS Server
-labels: [ "Status: Triage" ]
+labels: [ "Status: Triage", "Type: Bug" ]
 
 body:
   - type: markdown
     attributes:
       value: |
-        PRTS Server is a multithreaded NeoForge + Bukkit/Paper hybrid server. Please report issues here first before contacting mod or plugin authors.
+        PRTS Server is an experimental multithreaded NeoForge + Bukkit/Paper hybrid server. Please report issues here first before contacting mod or plugin authors.
 
   - type: checkboxes
     id: pre-requirements
@@ -22,15 +22,24 @@ body:
           required: true
         - label: All required mod and plugin dependencies are installed
           required: true
-        - label: This issue cannot be reproduced on plain NeoForge or plain Paper/Spigot
-          required: true
 
   - type: input
     id: prts-version
     attributes:
       label: PRTS Server Version / Commit SHA
-      description: Printed in the startup banner (e.g. `PRTS-1.21.1-0.1.0-SNAPSHOT-db4c8b3b`)
+      description: Printed in the startup banner (e.g. `PRTS-1.21.1-0.1.0-SNAPSHOT-c1bc19a1`)
       placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+    validations:
+      required: true
+
+  - type: dropdown
+    id: parallel-comparison
+    attributes:
+      label: "Does this still happen with `enabled: false` in `prts-config/kernel.yml`?"
+      options:
+        - Only happens when parallel kernel is enabled
+        - Happens even with enabled=false (serial mode)
+        - Not tested yet
     validations:
       required: true
 
@@ -49,9 +58,18 @@ body:
       description: Output of `java --version` and relevant JVM arguments
       placeholder: |
         openjdk 21.0.12 LTS
-        -Xms8G -Xmx16G
+        -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational
     validations:
       required: true
+
+  - type: textarea
+    id: prts-config
+    attributes:
+      label: PRTS Configuration (`kernel.yml` / `mod-topology.yml`)
+      description: Paste `prts-config/kernel.yml` and any custom `mod-topology.yml` rules
+      render: yaml
+    validations:
+      required: false
 
   - type: textarea
     id: related-mods
@@ -88,8 +106,8 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Full Logs / Crash Report / Spark Profile
-      description: Attach or paste `logs/latest.log`, crash report, or Spark profile link without truncating stack traces
+      label: Full Logs / Crash Report / `/prts kernel modcompat`
+      description: Attach or paste `logs/latest.log`, crash report, or `/prts kernel modcompat` output without truncating stack traces
       render: text
     validations:
       required: true

@@ -1,0 +1,67 @@
+name: 🧩 模组兼容与适配反馈（Mod Compat）
+description: 反馈特定 NeoForge 模组的兼容问题，或提交深度并发适配需求
+labels: [ "Status: Triage", "Type: Mod Compat" ]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        目前深度适配主要集中在 **机械动力（Create 6.0.x）** 与 **模拟殖民地（MineColonies）**，其余模组依赖通用兼容层运行，需要社区反馈逐步完善。
+        若某模组在 `mod-parallel: true` 下出现异常，可先在 `prts-config/mod-topology.yml` 的 `l0-pinned-mods` 中将其固定回主线程并执行 `/prts reload` 临时规避。
+
+  - type: input
+    id: prts-version
+    attributes:
+      label: PRTS Server 版本 / 提交哈希
+      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+    validations:
+      required: true
+
+  - type: input
+    id: mod-info
+    attributes:
+      label: 模组名称、版本与下载链接
+      placeholder: 例如 Applied Energistics 2 (19.2.x) - https://modrinth.com/mod/ae2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: issue-kind
+    attributes:
+      label: 兼容问题类型
+      options:
+        - 开启 mod-parallel 后崩溃或抛出并发异常
+        - 机制失效 / 不同步 / 物品异常
+        - 频繁触发熔断降级或回退到主线程
+        - 性能瓶颈（附 Spark 报告）
+        - 请求深度适配支持
+    validations:
+      required: true
+
+  - type: dropdown
+    id: pin-workaround
+    attributes:
+      label: 在 `prts-config/mod-topology.yml` 中用 `l0-pinned-mods` 固定回主线程后是否恢复正常？
+      options:
+        - 是，固定到 L0 后恢复正常
+        - 否，固定后依然复现
+        - 暂未测试
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: 具体现象与复现方式
+      description: 请说明涉及的方块、实体或机制，以及如何复现
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 相关日志 / `/prts kernel modcompat` / Spark 链接
+      description: 请附上相关报错日志、熔断警告、`/prts kernel modcompat` 输出或 Spark 链接
+      render: text
+    validations:
+      required: false
