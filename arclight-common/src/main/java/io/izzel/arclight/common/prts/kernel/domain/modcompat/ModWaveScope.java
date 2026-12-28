@@ -195,6 +195,7 @@ public final class ModWaveScope {
     private String activeFootprintKey;
     private final String circuitGroup;
     private String activeCircuitGroup;
+    private ModTopologyWaveRuntime.WorkUnit activeUnit;
     private final ModDomain.Kind domain;
     private final ModDomain.Tier tier;
     private final long gameTime;
@@ -285,6 +286,11 @@ public final class ModWaveScope {
         }
     }
 
+    /** Sets the currently executing work unit so footprint and circuit keys resolve lazily on conflict. */
+    public void setActiveUnit(ModTopologyWaveRuntime.WorkUnit unit) {
+        this.activeUnit = unit;
+    }
+
     /** Sets the per-unit topology key currently executing inside this scope so adaptive
      * footprint expansion attributes remote writes to the exact colliding unit. */
     public void setActiveFootprintKey(String key) {
@@ -298,13 +304,29 @@ public final class ModWaveScope {
     }
 
     private String effectiveFootprintKey() {
-        return activeFootprintKey != null && !activeFootprintKey.isEmpty()
-            ? activeFootprintKey : footprintKey;
+        if (activeFootprintKey != null && !activeFootprintKey.isEmpty()) {
+            return activeFootprintKey;
+        }
+        if (activeUnit != null) {
+            String key = ModTopologyWaveRuntime.adaptiveKeyOf(activeUnit);
+            if (key != null && !key.isEmpty()) {
+                return key;
+            }
+        }
+        return footprintKey;
     }
 
     private String effectiveCircuitGroup() {
-        return activeCircuitGroup != null && !activeCircuitGroup.isEmpty()
-            ? activeCircuitGroup : circuitGroup;
+        if (activeCircuitGroup != null && !activeCircuitGroup.isEmpty()) {
+            return activeCircuitGroup;
+        }
+        if (activeUnit != null) {
+            String cg = activeUnit.circuitGroup();
+            if (cg != null && !cg.isEmpty()) {
+                return cg;
+            }
+        }
+        return circuitGroup;
     }
 
     private boolean isIntraIslandSubShardChunk(long chunkKey) {

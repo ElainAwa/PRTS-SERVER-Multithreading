@@ -121,8 +121,7 @@ public final class BlockEntityParallelRuntime {
         long tickingRangeEpoch;
         final long rebindEpoch;
         final long compatAddedEpoch;
-        final long compatStructureEpoch;
-        final long mutationEpoch;
+        final long deviceMutationEpoch;
         final int ruleVersion;
         final long circuitVersion;
         final long adaptiveVersion;
@@ -138,8 +137,8 @@ public final class BlockEntityParallelRuntime {
         int steadyStreak;
 
         SteadyStateSnapshot(int sourceListSize, long tickerListEpoch, long tickingRangeEpoch,
-                            long rebindEpoch, long compatAddedEpoch, long compatStructureEpoch,
-                            long mutationEpoch, int ruleVersion, long circuitVersion,
+                            long rebindEpoch, long compatAddedEpoch, long deviceMutationEpoch,
+                            int ruleVersion, long circuitVersion,
                             long adaptiveVersion, @Nullable List<Entry> cachedParallelEntries,
                             @Nullable TrackedSpawner[] trackedSpawners,
                             @Nullable LongOpenHashSet vanillaBeChunks,
@@ -150,8 +149,7 @@ public final class BlockEntityParallelRuntime {
             this.tickingRangeEpoch = tickingRangeEpoch;
             this.rebindEpoch = rebindEpoch;
             this.compatAddedEpoch = compatAddedEpoch;
-            this.compatStructureEpoch = compatStructureEpoch;
-            this.mutationEpoch = mutationEpoch;
+            this.deviceMutationEpoch = deviceMutationEpoch;
             this.ruleVersion = ruleVersion;
             this.circuitVersion = circuitVersion;
             this.adaptiveVersion = adaptiveVersion;
@@ -521,11 +519,13 @@ public final class BlockEntityParallelRuntime {
         final LongOpenHashSet dirtyCompatChunks = new LongOpenHashSet(16);
         volatile LongOpenHashSet deviceNodesSnapshot = EMPTY_LONG_SET;
         final AtomicLong mutationEpoch = new AtomicLong(1L);
+        final AtomicLong deviceMutationEpoch = new AtomicLong(1L);
         final AtomicLong compatAddedEpoch = new AtomicLong(1L);
         final AtomicLong compatRemovedCount = new AtomicLong();
         final AtomicLong compatStructureEpoch = new AtomicLong(1L);
         final AtomicLong tickerListEpoch = new AtomicLong(1L);
         final AtomicLong worldRebindEpoch = new AtomicLong(1L);
+        final ConcurrentHashMap<Long, AtomicLong> chunkGenCounters = new ConcurrentHashMap<>(256);
         final java.util.concurrent.atomic.AtomicBoolean tickerRemovalObserved =
             new java.util.concurrent.atomic.AtomicBoolean();
         private final AtomicLong nextBeWaveSeq = new AtomicLong(1L);
@@ -554,9 +554,19 @@ public final class BlockEntityParallelRuntime {
             this.activeBeWaveSeq = 0L;
         }
 
+        AtomicLong chunkGenerationCounter(long chunkKey) {
+            return chunkGenCounters.computeIfAbsent(chunkKey, ignored -> new AtomicLong(1L));
+        }
+
         long bumpGeneration(long posLong) {
+            long next = generations.increment(posLong);
             mutationEpoch.incrementAndGet();
-            return generations.increment(posLong);
+            long ck = ChunkPos.asLong(BlockPos.getX(posLong) >> 4, BlockPos.getZ(posLong) >> 4);
+            AtomicLong chunkCounter = chunkGenCounters.get(ck);
+            if (chunkCounter != null) {
+                chunkCounter.incrementAndGet();
+            }
+            return next;
         }
 
         void trackCompatAdded(long posLong) {
@@ -643,6 +653,7 @@ public final class BlockEntityParallelRuntime {
                     return;
                 }
                 mutationEpoch.incrementAndGet();
+                deviceMutationEpoch.incrementAndGet();
                 graph.addNode(posLong);
                 for (Direction dir : Direction.values()) {
                     long neighbor = pos.relative(dir).asLong();
@@ -658,6 +669,7 @@ public final class BlockEntityParallelRuntime {
             synchronized (deviceNodes) {
                 if (deviceNodes.remove(posLong)) {
                     mutationEpoch.incrementAndGet();
+                    deviceMutationEpoch.incrementAndGet();
                     graph.removeNode(posLong);
                     deviceNodesSnapshot = deviceNodes.isEmpty() ? EMPTY_LONG_SET : new LongOpenHashSet(deviceNodes);
                 }
@@ -1111,6 +1123,8 @@ public final class BlockEntityParallelRuntime {
             boolean bumpAddedEpoch = shouldBumpCompatAddedEpoch(serverLevel, state, pos, chunkKey);
             state.trackCompatAdded(pos.asLong(), bumpAddedEpoch);
             state.markCompatChunkDirty(chunkKey);
+        } else if (tierOf(be.getClass()) != Tier.COMPAT_MAIN) {
+            state.deviceMutationEpoch.incrementAndGet();
         }
         if (isTransferDevice(be)) {
             state.addDeviceNode(pos);
@@ -1286,8 +1300,7 @@ public final class BlockEntityParallelRuntime {
         long scanTickingRangeEpoch = currentTickingRangeEpoch(level);
         long scanRebindEpoch = combinedRebindEpoch(state);
         long scanCompatAddedEpoch = state.compatAddedEpoch.get();
-        long scanCompatStructureEpoch = state.compatStructureEpoch.get();
-        long scanMutationEpoch = state.mutationEpoch.get();
+        long scanDeviceMutationEpoch = state.deviceMutationEpoch.get();
         int scanRuleVer = ModTopologyRuleRegistry.version();
         long scanCircuitVer = ModCircuitBreaker.version();
         long scanAdaptiveVer = AdaptiveFootprintRegistry.version();
@@ -1631,8 +1644,7 @@ public final class BlockEntityParallelRuntime {
                     && combinedRebindEpoch(state) == scanRebindEpoch
                     && currentTickingRangeEpoch(level) == scanTickingRangeEpoch
                     && state.compatAddedEpoch.get() == scanCompatAddedEpoch
-                    && state.compatStructureEpoch.get() == scanCompatStructureEpoch
-                    && state.mutationEpoch.get() == scanMutationEpoch
+                    && state.deviceMutationEpoch.get() == scanDeviceMutationEpoch
                     && ModTopologyRuleRegistry.version() == scanRuleVer
                     && ModCircuitBreaker.version() == scanCircuitVer
                     && AdaptiveFootprintRegistry.version() == scanAdaptiveVer) {
@@ -1642,8 +1654,8 @@ public final class BlockEntityParallelRuntime {
                 List<TickingBlockEntity> savedDelta = (steadyDeltaNew != null && !steadyDeltaNew.isEmpty())
                     ? steadyDeltaNew : null;
                 state.steadySnapshot = new SteadyStateSnapshot(writeIdx, scanTickerListEpoch,
-                    scanTickingRangeEpoch, scanRebindEpoch, scanCompatAddedEpoch, scanCompatStructureEpoch,
-                    scanMutationEpoch, scanRuleVer, scanCircuitVer, scanAdaptiveVer,
+                    scanTickingRangeEpoch, scanRebindEpoch, scanCompatAddedEpoch, scanDeviceMutationEpoch,
+                    scanRuleVer, scanCircuitVer, scanAdaptiveVer,
                     savedParallel, spawnersArr, vanillaBeChunks, allTrackedBeChunks, savedDelta);
             }
         } finally {
@@ -1685,8 +1697,7 @@ public final class BlockEntityParallelRuntime {
         if (state.tickerListEpoch.get() != steady.tickerListEpoch
                 || combinedRebindEpoch(state) != steady.rebindEpoch
                 || state.compatAddedEpoch.get() != steady.compatAddedEpoch
-                || state.compatStructureEpoch.get() != steady.compatStructureEpoch
-                || state.mutationEpoch.get() != steady.mutationEpoch
+                || state.deviceMutationEpoch.get() != steady.deviceMutationEpoch
                 || ModTopologyRuleRegistry.version() != steady.ruleVersion
                 || ModCircuitBreaker.version() != steady.circuitVersion
                 || AdaptiveFootprintRegistry.version() != steady.adaptiveVersion) {
@@ -1710,7 +1721,7 @@ public final class BlockEntityParallelRuntime {
             int executed = executeCachedModWave(level, cached, dag, beWaveSeq, false);
             if (steady.savedDeltaNew != null && !steady.savedDeltaNew.isEmpty()) {
                 executeDeltaNewTickers(level, state, worldId, steady.savedDeltaNew,
-                    steady.mutationEpoch, beWaveSeq);
+                    state.mutationEpoch.get(), beWaveSeq);
                 executed += steady.savedDeltaNew.size();
                 cached.deltaStreak++;
                 if (cached.deltaStreak >= CachedModWave.MAX_DELTA_STREAK) {
@@ -3340,26 +3351,34 @@ public final class BlockEntityParallelRuntime {
 
     static final class TickerAction implements Runnable {
         final TickingBlockEntity ticker;
+        private final TickerBridge bridge;
         private final BlockEntity be;
+        private final boolean isVanillaHopper;
         private final WorldGraphState state;
         private final long posLong;
-        private final long expectedEpoch;
         private final long expectedGen;
+        private final AtomicLong chunkGenCounter;
+        private volatile long verifiedChunkGen;
 
         TickerAction(TickingBlockEntity ticker, BlockEntity be, WorldGraphState state,
                      long posLong, long expectedEpoch, long expectedGen) {
             this.ticker = ticker;
+            this.bridge = ticker instanceof TickerBridge tb ? tb : null;
             this.be = be;
+            this.isVanillaHopper = be != null && be.getClass() == HopperBlockEntity.class;
             this.state = state;
             this.posLong = posLong;
-            this.expectedEpoch = expectedEpoch;
             this.expectedGen = expectedGen;
+            long ck = ChunkPos.asLong(BlockPos.getX(posLong) >> 4, BlockPos.getZ(posLong) >> 4);
+            this.chunkGenCounter = state.chunkGenerationCounter(ck);
+            long preChunkGen = this.chunkGenCounter.get();
+            this.verifiedChunkGen = state.currentGeneration(posLong) == expectedGen
+                ? preChunkGen : Long.MIN_VALUE;
         }
 
         @Override
         public void run() {
             long seq = state.activeBeWaveSeq;
-            TickerBridge bridge = ticker instanceof TickerBridge tb ? tb : null;
             if (bridge != null && seq != 0L && bridge.prts$lastExecutedSeq() == seq) {
                 return;
             }
@@ -3367,29 +3386,33 @@ public final class BlockEntityParallelRuntime {
                 state.tickerRemovalObserved.set(true);
                 return;
             }
-            if (state.mutationEpoch.get() == expectedEpoch
-                    || state.currentGeneration(posLong) == expectedGen) {
-                if (be != null && be.getClass() == HopperBlockEntity.class && ModWaveScope.active()) {
-                    ServerLevel lvl = be.getLevel() instanceof ServerLevel sl ? sl : null;
-                    if (!canRunVanillaCompatBeInTopologyWave(lvl, be.getBlockPos(), be)) {
-                        boolean deferred = ModWaveScope.deferOnActiveWorkerScope(() -> {
-                            if (!ticker.isRemoved() && !be.isRemoved()
-                                    && (bridge == null || seq == 0L || bridge.prts$lastExecutedSeq() != seq)) {
-                                ticker.tick();
-                                if (bridge != null && seq != 0L) {
-                                    bridge.prts$setLastExecutedSeq(seq);
-                                }
+            long curChunkGen = chunkGenCounter.get();
+            if (curChunkGen != verifiedChunkGen) {
+                if (state.currentGeneration(posLong) != expectedGen) {
+                    return;
+                }
+                verifiedChunkGen = curChunkGen;
+            }
+            if (isVanillaHopper && ModWaveScope.active()) {
+                ServerLevel lvl = be.getLevel() instanceof ServerLevel sl ? sl : null;
+                if (!canRunVanillaCompatBeInTopologyWave(lvl, be.getBlockPos(), be)) {
+                    boolean deferred = ModWaveScope.deferOnActiveWorkerScope(() -> {
+                        if (!ticker.isRemoved() && !be.isRemoved()
+                                && (bridge == null || seq == 0L || bridge.prts$lastExecutedSeq() != seq)) {
+                            ticker.tick();
+                            if (bridge != null && seq != 0L) {
+                                bridge.prts$setLastExecutedSeq(seq);
                             }
-                        });
-                        if (deferred) {
-                            return;
                         }
+                    });
+                    if (deferred) {
+                        return;
                     }
                 }
-                ticker.tick();
-                if (bridge != null && seq != 0L) {
-                    bridge.prts$setLastExecutedSeq(seq);
-                }
+            }
+            ticker.tick();
+            if (bridge != null && seq != 0L) {
+                bridge.prts$setLastExecutedSeq(seq);
             }
         }
     }

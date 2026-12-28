@@ -4318,8 +4318,7 @@ public final class ModTopologyWaveRuntime {
             List<WorkUnit> units = island.units();
             for (int i = 0, n = units.size(); i < n; i++) {
                 WorkUnit u = units.get(i);
-                scope.setActiveFootprintKey(adaptiveKeyOf(u));
-                scope.setActiveCircuitGroup(u.circuitGroup());
+                scope.setActiveUnit(u);
                 try {
                     u.action().run();
                     scope.markUnitCommitted();
@@ -4342,6 +4341,7 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         } finally {
+            scope.setActiveUnit(null);
             scope.setActiveFootprintKey(null);
             scope.setActiveCircuitGroup(null);
             io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
@@ -4407,8 +4407,7 @@ public final class ModTopologyWaveRuntime {
         try {
             for (int i = 0; i < units.length; i++) {
                 WorkUnit u = units[i];
-                scope.setActiveFootprintKey(adaptiveKeyOf(u));
-                scope.setActiveCircuitGroup(u.circuitGroup());
+                scope.setActiveUnit(u);
                 try {
                     u.action().run();
                     scope.markUnitCommitted();
@@ -4431,6 +4430,7 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         } finally {
+            scope.setActiveUnit(null);
             scope.setActiveFootprintKey(null);
             scope.setActiveCircuitGroup(null);
             io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
@@ -4445,7 +4445,7 @@ public final class ModTopologyWaveRuntime {
         }
     }
 
-    private static String adaptiveKeyOf(WorkUnit u) {
+    static String adaptiveKeyOf(WorkUnit u) {
         if (u == null) {
             return null;
         }
