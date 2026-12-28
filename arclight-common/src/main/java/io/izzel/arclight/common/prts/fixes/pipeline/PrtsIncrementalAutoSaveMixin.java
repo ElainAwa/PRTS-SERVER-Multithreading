@@ -36,6 +36,9 @@ public abstract class PrtsIncrementalAutoSaveMixin {
     private volatile boolean isSaving;
 
     @Shadow
+    private int tickCount;
+
+    @Shadow
     public abstract PlayerList getPlayerList();
 
     @Shadow
@@ -43,6 +46,9 @@ public abstract class PrtsIncrementalAutoSaveMixin {
 
     @Unique
     private SaveParallelRuntime.IncrementalAutoSaveSession prts$autoSaveSession;
+
+    @Unique
+    private int prts$lastAutoSaveStepTick = Integer.MIN_VALUE;
 
     @WrapMethod(method = "saveEverything(ZZZ)Z")
     private boolean prts$smoothPeriodicAutoSave(boolean suppressLog, boolean flush, boolean forced,
@@ -117,6 +123,10 @@ public abstract class PrtsIncrementalAutoSaveMixin {
             this.prts$autoSaveSession = null;
             return;
         }
+        if (this.prts$lastAutoSaveStepTick == this.tickCount) {
+            return;
+        }
+        this.prts$lastAutoSaveStepTick = this.tickCount;
         PlayerList pl = this.getPlayerList();
         SaveParallelRuntime saveRt = SaveParallelRuntime.instance();
         this.isSaving = true;
@@ -155,11 +165,23 @@ public abstract class PrtsIncrementalAutoSaveMixin {
                         return;
                     }
                     ServerThreadOwnerPhase.awaitInFlightOnStop(5_000L);
-                    // Finalize level via ServerLevel.save(null, false, false): preserves WorldSaveEvent,
-                    // DimensionDataStorage, entityManager.autoSave(), NeoForge LevelEvent.Save, and
-                    // Arclight's multiworld PrimaryLevelData / EndDragonFight persistence while 99%+
-                    // of dirty chunks are already clean from incremental chunk batches.
-                    lvl.save(null, false, false);
+                    SaveParallelRuntime.ChunkMapIncrementalSaveBridge cmBridge =
+                        (Object) lvl.getChunkSource().chunkMap
+                            instanceof SaveParallelRuntime.ChunkMapIncrementalSaveBridge b
+                            ? b : null;
+                    if (cmBridge != null) {
+                        cmBridge.prts$setSkipChunkPassInIncrementalFinalize(true);
+                    }
+                    try {
+                        // Finalize level via ServerLevel.save(null, false, false) while skipping the
+                        // redundant saveAllChunks(false) pass; preserves WorldSaveEvent, saveLevelData,
+                        // entityManager.autoSave(), LevelEvent.Save, and multiworld level.dat writes.
+                        lvl.save(null, false, false);
+                    } finally {
+                        if (cmBridge != null) {
+                            cmBridge.prts$setSkipChunkPassInIncrementalFinalize(false);
+                        }
+                    }
                 });
             if (done) {
                 this.prts$autoSaveSession = null;

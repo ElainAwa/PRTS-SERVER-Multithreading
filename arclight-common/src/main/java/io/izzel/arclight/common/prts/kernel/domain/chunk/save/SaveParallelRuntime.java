@@ -39,6 +39,9 @@ public final class SaveParallelRuntime {
         long[] prts$snapshotChunkKeysForIncrementalSave();
 
         int prts$stepIncrementalAutoSave(long[] chunkKeys, int startIndex, int maxScan, int maxDirtyEncode);
+
+        default void prts$setSkipChunkPassInIncrementalFinalize(boolean skip) {
+        }
     }
 
     /** Pure-Java incremental periodic autosave cadence & preemption state machine. */

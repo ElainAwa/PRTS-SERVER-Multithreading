@@ -2157,7 +2157,7 @@ public final class ModTopologyWaveRuntime {
             return waveDone;
         }
 
-        private boolean tryDrainOneDeferredLane() {
+        private boolean tryDrainOneDeferredLane(boolean workersQuiescent) {
             if (laneRejected == null) {
                 return false;
             }
@@ -2168,7 +2168,9 @@ public final class ModTopologyWaveRuntime {
             long t0 = System.nanoTime();
             try {
                 executeIslandOnWorker(worldId, task.island(), task.scope());
-                task.scope().flushOnHost();
+                if (workersQuiescent) {
+                    task.scope().flushOnHost();
+                }
             } finally {
                 long elapsed = System.nanoTime() - t0;
                 if (task.costWave() != null) {
@@ -2184,7 +2186,7 @@ public final class ModTopologyWaveRuntime {
         /** Steals at most one ready node or lightest mutex-free island on the calling host thread. */
         public boolean tryStealTailOnHost() {
             if (flatExecution != null) {
-                return flatExecution.tryStealOne() || tryDrainOneDeferredLane();
+                return flatExecution.tryStealOne() || tryDrainOneDeferredLane(false);
             }
             if (waveDone.isDone()) {
                 return false;
@@ -2243,7 +2245,7 @@ public final class ModTopologyWaveRuntime {
                 if (flatExecution != null) {
                     java.util.function.BooleanSupplier awaitStealer = laneRejected == null
                         ? secondaryStealer
-                        : () -> tryDrainOneDeferredLane()
+                        : () -> tryDrainOneDeferredLane(false)
                             || (secondaryStealer != null && secondaryStealer.getAsBoolean());
                     flatExecution.await(false, true, awaitStealer);
                     reportDequeuedWaveWallClock();
@@ -2378,7 +2380,7 @@ public final class ModTopologyWaveRuntime {
             }
             boolean drainedAnyLane = false;
             if (laneRejected != null && !laneRejected.isEmpty()) {
-                while (tryDrainOneDeferredLane()) {
+                while (tryDrainOneDeferredLane(true)) {
                     drainedAnyLane = true;
                 }
             }
@@ -3235,7 +3237,11 @@ public final class ModTopologyWaveRuntime {
                     int shard = nodeShard[nodeId];
                     if (shard == -1 && boundedRejectedFlags[idx]) {
                         if (islandRemainingNodes[idx].decrementAndGet() == 0) {
-                            islandReclaimed[idx].set(true);
+                            if (islandReclaimed[idx].compareAndSet(false, true)
+                                    && bScopes[idx].hasPendingHostFlush()) {
+                                nonEmptyBoundedScopes.set(idx, bScopes[idx]);
+                                anyNonEmptyBoundedScope.set(true);
+                            }
                         }
                         return;
                     }
@@ -3721,8 +3727,15 @@ public final class ModTopologyWaveRuntime {
                     int shard = nodeShard[nodeId];
                     if (shard == -1 && boundedRejectedFlags[idx]) {
                         if (islandRemainingNodes[idx].decrementAndGet() == 0) {
-                            islandReclaimed[idx].set(true);
-                            callbacks.onModIslandComplete(false, idx, true);
+                            boolean pendingFlush = false;
+                            if (islandReclaimed[idx].compareAndSet(false, true)) {
+                                pendingFlush = bScopes[idx].hasPendingHostFlush();
+                                if (pendingFlush) {
+                                    nonEmptyBoundedScopes.set(idx, bScopes[idx]);
+                                    anyNonEmptyBoundedScope.set(true);
+                                }
+                            }
+                            callbacks.onModIslandComplete(false, idx, pendingFlush);
                         }
                         return;
                     }

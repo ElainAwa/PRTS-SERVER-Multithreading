@@ -2369,6 +2369,8 @@ public final class RegionEntityBatchRuntime {
             return;
         }
         if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread || ModWaveScope.active()) {
+            final int preChunkX = entity.getBlockX() >> 4;
+            final int preChunkZ = entity.getBlockZ() >> 4;
             boolean enteredBody = !OwnerBodyMarker.active();
             if (enteredBody) {
                 OwnerBodyMarker.enter();
@@ -2402,10 +2404,17 @@ public final class RegionEntityBatchRuntime {
                 if (entity.portalProcess != null) {
                     state.anyPortal.set(true);
                 }
-                if (fx != null || entity.portalProcess != null) {
+                boolean needsHostPost = !soloPost && !entity.isRemoved()
+                    && (!state.workerPostRan[unitIdx] || ServerThreadOwnerPhase.hasHostPostListeners());
+                if (fx != null || entity.portalProcess != null || needsHostPost) {
                     MacroRegionParTracker pt = state.parTracker;
                     if (pt != null) {
-                        pt.markChunkDirty(entity.getBlockX() >> 4, entity.getBlockZ() >> 4);
+                        pt.markChunkDirty(preChunkX, preChunkZ);
+                        int postChunkX = entity.getBlockX() >> 4;
+                        int postChunkZ = entity.getBlockZ() >> 4;
+                        if (postChunkX != preChunkX || postChunkZ != preChunkZ) {
+                            pt.markChunkDirty(postChunkX, postChunkZ);
+                        }
                     }
                 }
                 OwnerRandomContext.exit();
@@ -3071,6 +3080,8 @@ public final class RegionEntityBatchRuntime {
             for (int k = 0; k < seats.length; k++) {
                 int cur = seats[k];
                 Entity entity = entities[cur];
+                int preChunkX = entity.getBlockX() >> 4;
+                int preChunkZ = entity.getBlockZ() >> 4;
                 boolean hadDirtySettlement = false;
                 if ((!cluster.isConflictComponent || !compFailed) && !entity.isRemoved()) {
                     OwnerRandomContext.enter(level, entity, "entity");
@@ -3097,9 +3108,12 @@ public final class RegionEntityBatchRuntime {
                                 workerPreCanceled[cur] = true;
                             } else {
                                 entity.tick();
-                                if (!soloPost && !entity.isRemoved()
-                                        && ServerThreadOwnerPhase.dispatchWorkerPost(entity)) {
-                                    workerPostRan[cur] = true;
+                                if (!soloPost && !entity.isRemoved()) {
+                                    if (ServerThreadOwnerPhase.dispatchWorkerPost(entity)) {
+                                        workerPostRan[cur] = true;
+                                    } else {
+                                        hadDirtySettlement = true;
+                                    }
                                 }
                             }
                         }
@@ -3134,6 +3148,13 @@ public final class RegionEntityBatchRuntime {
                     }
                 }
                 if (parTracker != null) {
+                    if (hadDirtySettlement) {
+                        int postChunkX = entity.getBlockX() >> 4;
+                        int postChunkZ = entity.getBlockZ() >> 4;
+                        if (postChunkX != preChunkX || postChunkZ != preChunkZ) {
+                            parTracker.markChunkDirty(postChunkX, postChunkZ);
+                        }
+                    }
                     parTracker.onEntityComplete(cur, hadDirtySettlement);
                 }
             }

@@ -87,6 +87,14 @@ public abstract class PrtsChunkDurableSaveMixin
     @Shadow
     protected abstract boolean saveChunkIfNeeded(ChunkHolder holder);
 
+    @Unique
+    private boolean prts$skipChunkPassInIncrementalFinalize;
+
+    @Override
+    public void prts$setSkipChunkPassInIncrementalFinalize(boolean skip) {
+        this.prts$skipChunkPassInIncrementalFinalize = skip;
+    }
+
     @Override
     public long[] prts$snapshotChunkKeysForIncrementalSave() {
         return this.visibleChunkMap.keySet().toLongArray();
@@ -335,17 +343,26 @@ public abstract class PrtsChunkDurableSaveMixin
         SaveParallelRuntime.instance().noteParallelSerializeBatch();
     }
 
-    @Inject(method = "saveAllChunks", at = @At("HEAD"), require = 1)
+    @Inject(method = "saveAllChunks", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$parallelEncodeDirtyChunks(boolean flush, CallbackInfo ci) {
         this.prts$nextIncScanGameTime = 0L;
         this.prts$skipVanillaIncLoop = false;
         this.prts$incRemainingSaves = -1;
+        if (!flush && this.prts$skipChunkPassInIncrementalFinalize) {
+            ci.cancel();
+            return;
+        }
         if (!KernelSettings.chunkParallelFast()) {
             return;
         }
+        long now = flush ? 0L : System.currentTimeMillis();
         List<ChunkAccess> dirty = new ArrayList<>();
         for (ChunkHolder holder : this.visibleChunkMap.values()) {
             if (!holder.wasAccessibleSinceLastSave()) {
+                continue;
+            }
+            if (!flush && (!holder.isReadyForSaving()
+                    || now < this.chunkSaveCooldowns.getOrDefault(holder.getPos().toLong(), -1L))) {
                 continue;
             }
             ChunkAccess chunk = holder.getLatestChunk();
