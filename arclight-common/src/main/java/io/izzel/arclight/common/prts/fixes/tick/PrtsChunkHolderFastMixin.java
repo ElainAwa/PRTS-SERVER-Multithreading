@@ -294,8 +294,19 @@ public abstract class PrtsChunkHolderFastMixin
             }
             if (snap.bePositions != null) {
                 Level level = snap.chunk.getLevel();
+                net.minecraft.network.protocol.Packet<?>[] prepared = snap.preparedBePackets;
+                boolean[] defer = snap.deferBeToHost;
                 for (int i = 0, n = snap.bePositions.size(); i < n; i++) {
-                    this.broadcastBlockEntityIfNeeded(bp, level, snap.bePositions.get(i), snap.beStates.get(i));
+                    if (prepared != null && defer != null && i < prepared.length && i < defer.length) {
+                        net.minecraft.network.protocol.Packet<?> pkt = prepared[i];
+                        if (pkt != null) {
+                            this.broadcast(bp, pkt);
+                        } else if (defer[i]) {
+                            this.broadcastBlockEntityIfNeeded(bp, level, snap.bePositions.get(i), snap.beStates.get(i));
+                        }
+                    } else {
+                        this.broadcastBlockEntityIfNeeded(bp, level, snap.bePositions.get(i), snap.beStates.get(i));
+                    }
                 }
             }
         }

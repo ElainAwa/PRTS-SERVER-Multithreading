@@ -217,6 +217,8 @@ public final class TickParallelRuntime {
         public List<net.minecraft.network.protocol.Packet<?>> blockPackets;
         public List<BlockPos> bePositions;
         public List<BlockState> beStates;
+        public net.minecraft.network.protocol.Packet<?>[] preparedBePackets;
+        public boolean[] deferBeToHost;
 
         public BroadcastSnapshot(net.minecraft.server.level.ChunkHolder holder,
                                  LevelChunk chunk,
@@ -314,6 +316,63 @@ public final class TickParallelRuntime {
             this.blockPackets = packets;
             this.bePositions = bePos;
             this.beStates = beSt;
+            if (bePos != null && !bePos.isEmpty()) {
+                prebuildBlockEntityUpdatePackets(bePos);
+            }
+        }
+
+        private void prebuildBlockEntityUpdatePackets(List<BlockPos> bePos) {
+            int count = bePos.size();
+            net.minecraft.network.protocol.Packet<?>[] pkts = new net.minecraft.network.protocol.Packet<?>[count];
+            boolean[] defer = new boolean[count];
+            prebuildBlockEntityUpdatePackets(this.chunk.getLevel(), this.chunk.getBlockEntities(),
+                bePos, pkts, defer);
+            this.preparedBePackets = pkts;
+            this.deferBeToHost = defer;
+        }
+
+        /** Pre-builds BE update packets from a loaded BE map without triggering chunk materialization. */
+        public static void prebuildBlockEntityUpdatePackets(
+                Level level, java.util.Map<BlockPos, BlockEntity> loadedBes,
+                List<BlockPos> bePos, net.minecraft.network.protocol.Packet<?>[] pkts, boolean[] defer) {
+            int count = bePos.size();
+            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread w ? w : null;
+            boolean prevDemand = wt != null && wt.chunkDemandActive;
+            Scope prevScope = null;
+            boolean enteredScope = false;
+            try {
+                if (wt != null) {
+                    wt.chunkDemandActive = true;
+                }
+                if (level instanceof ServerLevel sl) {
+                    prevScope = bind(new Scope(sl, null, null, null, null));
+                    enteredScope = true;
+                }
+                for (int i = 0; i < count; i++) {
+                    BlockEntity be = loadedBes != null ? loadedBes.get(bePos.get(i)) : null;
+                    if (be == null) {
+                        defer[i] = true;
+                        continue;
+                    }
+                    if (be.isRemoved()) {
+                        continue;
+                    }
+                    try {
+                        pkts[i] = be.getUpdatePacket();
+                    } catch (Throwable ignored) {
+                        pkts[i] = null;
+                        defer[i] = true;
+                    }
+                }
+            } finally {
+                if (enteredScope) {
+                    unbind(prevScope);
+                }
+                if (wt != null) {
+                    wt.chunkDemandActive = prevDemand;
+                    wt.clearChunkCache();
+                }
+            }
         }
     }
 

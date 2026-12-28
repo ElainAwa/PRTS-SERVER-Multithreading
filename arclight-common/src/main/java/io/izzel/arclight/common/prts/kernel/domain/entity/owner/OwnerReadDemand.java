@@ -42,6 +42,12 @@ public final class OwnerReadDemand {
         }
     }
 
+    /** Bridge implemented by TickingTracker and DistanceManager mixins to expose a monotonic
+     * epoch bumped strictly when a chunk enters or leaves BLOCK_TICKING (< 33) range. */
+    public interface TickingRangeEpochBridge {
+        long prts$tickingRangeEpoch();
+    }
+
     /** Recursively unwraps a {@link ColdChunkPendingSignal} from {@link net.minecraft.ReportedException},
      * cause chains, and suppressed exceptions with a bounded depth limit. */
     public static ColdChunkPendingSignal unwrapColdChunkPending(Throwable thrown) {

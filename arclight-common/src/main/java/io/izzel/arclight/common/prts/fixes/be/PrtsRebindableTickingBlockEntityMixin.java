@@ -36,6 +36,7 @@ public abstract class PrtsRebindableTickingBlockEntityMixin implements BlockEnti
     private void prts$invalidateWaveCacheOnRebind(TickingBlockEntity newTicker, CallbackInfo ci) {
         this.prts$cachedWaveId = 0L;
         this.prts$cachedResolvedEntry = null;
+        BlockEntityParallelRuntime.notifyGlobalTickerRebound();
     }
 
     @Override

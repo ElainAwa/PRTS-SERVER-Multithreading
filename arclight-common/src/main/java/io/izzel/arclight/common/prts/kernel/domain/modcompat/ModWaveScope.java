@@ -194,6 +194,7 @@ public final class ModWaveScope {
     private final String footprintKey;
     private String activeFootprintKey;
     private final String circuitGroup;
+    private String activeCircuitGroup;
     private final ModDomain.Kind domain;
     private final ModDomain.Tier tier;
     private final long gameTime;
@@ -290,9 +291,20 @@ public final class ModWaveScope {
         this.activeFootprintKey = key;
     }
 
+    /** Sets the per-unit circuit group currently executing inside this scope so cross-island
+     * conflicts in coalesced micro-islands blame only the offending unit's class. */
+    public void setActiveCircuitGroup(String group) {
+        this.activeCircuitGroup = group;
+    }
+
     private String effectiveFootprintKey() {
         return activeFootprintKey != null && !activeFootprintKey.isEmpty()
             ? activeFootprintKey : footprintKey;
+    }
+
+    private String effectiveCircuitGroup() {
+        return activeCircuitGroup != null && !activeCircuitGroup.isEmpty()
+            ? activeCircuitGroup : circuitGroup;
     }
 
     private boolean isIntraIslandSubShardChunk(long chunkKey) {
@@ -346,7 +358,7 @@ public final class ModWaveScope {
         int owner = intraIslandSubShard ? islandId
             : (claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1);
         if (!intraIslandSubShard) {
-            ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+            ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
         }
         rollbackUncommittedDeferredActions();
         return new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
@@ -424,7 +436,7 @@ public final class ModWaveScope {
             return true;
         }
         AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
-        ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+        ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
         throw new CrossIslandWriteException(worldId, chunkKey, islandId, winner);
     }
 

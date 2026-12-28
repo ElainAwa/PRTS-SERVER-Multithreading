@@ -691,7 +691,7 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
         }
         io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool pool =
             io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool();
-        if (n < 8 || pool == null || !pool.accepting() || pool.count() < 2) {
+        if (n < 4 || pool == null || !pool.accepting() || pool.count() < 2) {
             for (int i = 0; i < n; i++) {
                 dirtyHolders.get(i).broadcastChanges(dirtyChunks.get(i));
             }

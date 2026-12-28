@@ -7,10 +7,12 @@ import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkParallelRuntime;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ChunkTaskPriorityQueueSorter;
 import net.minecraft.server.level.DistanceManager;
+import net.minecraft.server.level.TickingTracker;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,11 +28,23 @@ import java.util.concurrent.CompletableFuture;
  */
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(DistanceManager.class)
-public abstract class PrtsDistanceManagerBindMixin implements ChunkParallelRuntime.WorldScopedQueue {
+public abstract class PrtsDistanceManagerBindMixin
+        implements ChunkParallelRuntime.WorldScopedQueue,
+        OwnerReadDemand.TickingRangeEpochBridge {
 
     @Shadow
     @Final
     ChunkTaskPriorityQueueSorter ticketThrottler;
+
+    @Shadow
+    abstract TickingTracker tickingTracker();
+
+    @Override
+    public long prts$tickingRangeEpoch() {
+        TickingTracker tracker = this.tickingTracker();
+        return (Object) tracker instanceof OwnerReadDemand.TickingRangeEpochBridge bridge
+            ? bridge.prts$tickingRangeEpoch() : -1L;
+    }
 
     @Override
     public void prts$bindWorldId(String worldId) {

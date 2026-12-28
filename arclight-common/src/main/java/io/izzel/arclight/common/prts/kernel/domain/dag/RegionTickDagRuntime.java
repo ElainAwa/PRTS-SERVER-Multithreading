@@ -205,6 +205,7 @@ public final class RegionTickDagRuntime {
         private final FlatDagScheduler.Execution execution;
         private volatile boolean tierBLaunched;
         private volatile boolean hostEntitiesReleased;
+        private volatile boolean vanillaGatesReleased;
         private volatile boolean laneWaveActive;
         private boolean consumed;
 
@@ -534,6 +535,23 @@ public final class RegionTickDagRuntime {
                 return;
             }
             execution.releaseGate(gateVanillaByRegion[regionId]);
+        }
+
+        /** Releases the global and all per-macro-region vanilla-BE gates once vanilla BEs finish. */
+        public void releaseAllVanillaGates() {
+            if (vanillaGatesReleased) {
+                return;
+            }
+            vanillaGatesReleased = true;
+            if (!withinAllowedEpochDelta(epochSupplier.getAsLong(), expectedEpoch) || !pool.accepting()) {
+                return;
+            }
+            execution.releaseGate(gateVanillaBe);
+            if (gateVanillaByRegion != null) {
+                for (int r = 0; r < macroRegionCount; r++) {
+                    execution.releaseGate(gateVanillaByRegion[r]);
+                }
+            }
         }
 
         /** Releases Tier-B BE islands and parallel-entity-blocked lanes once parallel entities complete. */
@@ -1143,6 +1161,14 @@ public final class RegionTickDagRuntime {
     /** Returns the currently active pre-launched BE DAG for {@code worldId} without consuming it. */
     public static PreLaunchedBeDag peekActiveBeDag(String worldId) {
         return worldId != null ? ACTIVE_DAGS.get(worldId) : null;
+    }
+
+    /** Releases all vanilla-BE gates on {@code worldId}'s active pre-launched DAG if present. */
+    public static void releaseAllVanillaGates(String worldId) {
+        PreLaunchedBeDag dag = peekActiveBeDag(worldId);
+        if (dag != null) {
+            dag.releaseAllVanillaGates();
+        }
     }
 
     /** Consumes the active pre-launched BE DAG for {@code worldId} if its token matches {@code cacheToken}. */

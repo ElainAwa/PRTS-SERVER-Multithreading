@@ -206,6 +206,12 @@ public final class ModTopologyWaveRuntime {
     static final int MAX_ENTITY_ISLAND_UNITS = 24;
     static final int MAX_BE_ISLAND_CHUNKS = 16;
     static final int MAX_BE_ISLAND_UNITS = 64;
+    /** Micro-island coalescing caps kept strictly below buildChunkDagPlan thresholds (32 BE / 12 ENT)
+     * so coalesced same-sector bins never trigger secondary ChunkDagPlan re-splitting. */
+    static final int MICRO_COALESCE_MAX_BE_UNITS = 31;
+    static final int MICRO_COALESCE_MAX_BE_CHUNKS = 12;
+    static final int MICRO_COALESCE_MAX_ENTITY_UNITS = 11;
+    static final int MICRO_COALESCE_MAX_ENTITY_CHUNKS = 8;
 
     /** Precomputed radius-aware heterogeneous chunk conflict DAG plan for oversized islands.
      * Two shards u != v receive an edge iff max(|dx|,|dz|) <= shardRadii[u] + shardRadii[v],
@@ -1439,6 +1445,77 @@ public final class ModTopologyWaveRuntime {
             }
         }
 
+        // Phase 2b: same-sector micro-island coalescing for lock-free spatial atoms, strictly below
+        // buildChunkDagPlan thresholds (31 BE / 11 ENT) so coalesced bins stay flat single-DAG nodes.
+        if (hasSpatialAtom && atomCount >= 2) {
+            int microMaxUnits = isEntity ? MICRO_COALESCE_MAX_ENTITY_UNITS : MICRO_COALESCE_MAX_BE_UNITS;
+            int microMaxChunks = isEntity ? MICRO_COALESCE_MAX_ENTITY_CHUNKS : MICRO_COALESCE_MAX_BE_CHUNKS;
+            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.ints.IntArrayList> sectorBins =
+                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(Math.min(atomCount, 64));
+            for (int i = 0; i < atomCount; i++) {
+                if ((absorbed != null && absorbed[i]) || !spatialChunkAtom[i] || atomMutexes.get(i) != null) {
+                    continue;
+                }
+                List<WorkUnit> uList = atomUnits.get(i);
+                LongOpenHashSet fp = atomFootprints.get(i);
+                if (uList.size() >= microMaxUnits || fp.size() >= microMaxChunks) {
+                    continue;
+                }
+                WorkUnit head = uList.get(0);
+                long[] seeds = head.initialChunks();
+                if (seeds == null || seeds.length == 0) {
+                    continue;
+                }
+                long sectorKey = RegionBudgetScheduler.sectorKeyOfChunk(seeds[0]);
+                long binKey = sectorKey ^ (((long) head.tier().ordinal()) * 0x9E3779B97F4A7C15L);
+                it.unimi.dsi.fastutil.ints.IntArrayList list = sectorBins.get(binKey);
+                if (list == null) {
+                    list = new it.unimi.dsi.fastutil.ints.IntArrayList(8);
+                    sectorBins.put(binKey, list);
+                }
+                list.add(i);
+            }
+            var sit = sectorBins.long2ObjectEntrySet().fastIterator();
+            while (sit.hasNext()) {
+                it.unimi.dsi.fastutil.ints.IntArrayList grp = sit.next().getValue();
+                int gCount = grp.size();
+                if (gCount < 2) {
+                    continue;
+                }
+                Integer[] order = new Integer[gCount];
+                for (int k = 0; k < gCount; k++) {
+                    order[k] = grp.getInt(k);
+                }
+                Arrays.sort(order, (a, b) -> {
+                    long ca = atomUnits.get(a).get(0).initialChunks()[0];
+                    long cb = atomUnits.get(b).get(0).initialChunks()[0];
+                    int cxCmp = Integer.compare(ChunkPos.getX(ca), ChunkPos.getX(cb));
+                    return cxCmp != 0 ? cxCmp : Integer.compare(ChunkPos.getZ(ca), ChunkPos.getZ(cb));
+                });
+                int hostIdx = order[0];
+                List<WorkUnit> hostUnits = atomUnits.get(hostIdx);
+                LongOpenHashSet hostFp = atomFootprints.get(hostIdx);
+                for (int k = 1; k < gCount; k++) {
+                    int candIdx = order[k];
+                    List<WorkUnit> candUnits = atomUnits.get(candIdx);
+                    LongOpenHashSet candFp = atomFootprints.get(candIdx);
+                    if (hostUnits.size() + candUnits.size() <= microMaxUnits
+                            && unionSizeBounded(hostFp, candFp, microMaxChunks) <= microMaxChunks) {
+                        hostUnits.addAll(candUnits);
+                        hostFp.addAll(candFp);
+                        if (absorbed == null) {
+                            absorbed = new boolean[atomCount];
+                        }
+                        absorbed[candIdx] = true;
+                    } else {
+                        hostIdx = candIdx;
+                        hostUnits = candUnits;
+                        hostFp = candFp;
+                    }
+                }
+            }
+        }
+
         List<SuperIsland> result = new ArrayList<>(atomCount);
         String[] emptyMutex = new String[0];
         for (int i = 0; i < atomCount; i++) {
@@ -1455,6 +1532,23 @@ public final class ModTopologyWaveRuntime {
                 fpKey, head.circuitGroup(), head.tier()));
         }
         return result;
+    }
+
+    private static int unionSizeBounded(LongOpenHashSet a, LongOpenHashSet b, int cap) {
+        int size = a.size();
+        if (size > cap) {
+            return size;
+        }
+        var it = b.iterator();
+        while (it.hasNext()) {
+            if (!a.contains(it.nextLong())) {
+                size++;
+                if (size > cap) {
+                    return size;
+                }
+            }
+        }
+        return size;
     }
 
     private static boolean isChunkSubset(LongOpenHashSet sub, LongOpenHashSet sup) {
@@ -3625,6 +3719,7 @@ public final class ModTopologyWaveRuntime {
             for (int i = 0, n = units.size(); i < n; i++) {
                 WorkUnit u = units.get(i);
                 scope.setActiveFootprintKey(adaptiveKeyOf(u));
+                scope.setActiveCircuitGroup(u.circuitGroup());
                 try {
                     u.action().run();
                     scope.markUnitCommitted();
@@ -3648,6 +3743,7 @@ public final class ModTopologyWaveRuntime {
             }
         } finally {
             scope.setActiveFootprintKey(null);
+            scope.setActiveCircuitGroup(null);
             io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
             if (localExecuted > 0) {
                 UNITS_EXECUTED.addAndGet(localExecuted);
@@ -3712,6 +3808,7 @@ public final class ModTopologyWaveRuntime {
             for (int i = 0; i < units.length; i++) {
                 WorkUnit u = units[i];
                 scope.setActiveFootprintKey(adaptiveKeyOf(u));
+                scope.setActiveCircuitGroup(u.circuitGroup());
                 try {
                     u.action().run();
                     scope.markUnitCommitted();
@@ -3735,6 +3832,7 @@ public final class ModTopologyWaveRuntime {
             }
         } finally {
             scope.setActiveFootprintKey(null);
+            scope.setActiveCircuitGroup(null);
             io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();
             if (localExecuted > 0) {
                 UNITS_EXECUTED.addAndGet(localExecuted);

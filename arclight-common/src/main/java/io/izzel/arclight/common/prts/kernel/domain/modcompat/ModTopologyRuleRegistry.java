@@ -279,6 +279,18 @@ public final class ModTopologyRuleRegistry {
     }
 
     private static void registerBuiltInRules() {
+        // Encased fans push/hurt entities across 2-4 chunks and mutate remote belt/addon handlers;
+        // pin unconditionally to L0_MAIN regardless of optimization addons.
+        RULES.add(new Rule(
+            "create-encased-fan", "com.simibubi.create.content.kinetics.fan.EncasedFanBlockEntity", "",
+            new String[0], "create:encased_fan", 0, false, "", ModDomain.Tier.L0_MAIN));
+        // Create's own bearing package (Mechanical, Windmill, Clockwork) defers rare assemble/disassemble
+        // transitions to the host and runs steady-state rotation ticks safely in L1_5_TOPOLOGY.
+        // Scoped by package prefix so addon subclasses (e.g. create_rns MinerBearing) keep their own lane.
+        RULES.add(new Rule(
+            "create-bearing", "", "com.simibubi.create.content.contraptions.bearing.",
+            createKineticShardingEnabled() ? new String[0] : new String[]{"network"},
+            "create:kinetic", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create contraption controllers, assemblers, train stations, and contraption entities
         // mutate multi-chunk blocks and spawn/discard structural entities; pin to host thread.
         RULES.add(new Rule(
@@ -546,6 +558,17 @@ public final class ModTopologyRuleRegistry {
     /** Monotonic version bumped whenever rules or spatial-auto prefixes change. */
     public static int version() {
         return VERSION.get();
+    }
+
+    /** Returns true when {@code type}'s compiled binding has no reflective accessor chain so
+     * spatial resolutions depend only on {@code (type, chunkKey, ruleVer, circuitVer, adaptiveVer)}. */
+    public static boolean hasZeroAccessorChain(Class<?> type) {
+        if (type == null) {
+            return false;
+        }
+        CachedEntry cached = BINDING_CACHE.get(type);
+        CompiledBinding binding = cached.version == VERSION.get() ? cached.binding : compileBinding(type);
+        return binding.chain.length == 0 && binding.fallbackChain.length == 0;
     }
 
     /** Returns the current number of registered topology rules (built-in plus custom). */
@@ -874,12 +897,6 @@ public final class ModTopologyRuleRegistry {
         String name = type.getName();
         String classCircuitKey = "cls:" + name;
         if (isPinnedL0Package(name)) {
-            return new CompiledBinding(null, modId, classCircuitKey, false, true,
-                new CompiledAccessor[0], new CompiledAccessor[0]);
-        }
-        if (hasTypeInHierarchy(type, "com.simibubi.create.content.kinetics.fan.EncasedFanBlockEntity")
-                && isClassPresent(type.getClassLoader(),
-                    "org.stellarvan.stellarcreateoptimization.kinetics.fan.FanAirCurrentTracker")) {
             return new CompiledBinding(null, modId, classCircuitKey, false, true,
                 new CompiledAccessor[0], new CompiledAccessor[0]);
         }
