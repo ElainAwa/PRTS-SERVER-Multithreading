@@ -1301,6 +1301,9 @@ public final class ModTopologyWaveRuntime {
         return from.isEmpty() ? null : FlatDagScheduler.Graph.build(n, from.elements(), to.elements(), from.size());
     }
 
+    // Smaller products showed little or no benefit from an additional dependency level.
+    private static final int MIN_JOIN_WIDTH = 12;
+
     /** Appends exact inter-island conflict edges from every exit node of {@code u} to every entry
      * node of {@code v} for each edge {@code u -> v} in {@code prepared.islandConflictGraph()}. */
     public static void appendIslandConflictEdges(PreparedWave prepared,
@@ -1308,11 +1311,24 @@ public final class ModTopologyWaveRuntime {
                                                  int[] islandTailNode,
                                                  it.unimi.dsi.fastutil.ints.IntArrayList edgeFrom,
                                                  it.unimi.dsi.fastutil.ints.IntArrayList edgeTo) {
+        appendIslandConflictEdges(prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo, -1);
+    }
+
+    /** Returns the number of internal join nodes allocated starting at firstJoin.
+     *
+     * <p>A negative firstJoin preserves the direct-edge representation for existing callers.
+     */
+    public static int appendIslandConflictEdges(PreparedWave prepared,
+                                                 int[] islandNodeBase, int[] islandTailNode,
+                                                 it.unimi.dsi.fastutil.ints.IntArrayList edgeFrom,
+                                                 it.unimi.dsi.fastutil.ints.IntArrayList edgeTo,
+                                                 int firstJoin) {
         FlatDagScheduler.Graph cg = prepared != null ? prepared.islandConflictGraph() : null;
         if (cg == null || cg.edgeCount() == 0) {
-            return;
+            return 0;
         }
         int n = prepared.islandCount();
+        int joins = 0;
         for (int u = 0; u < n; u++) {
             int eStart = cg.edgeStart(u);
             int eEnd = cg.edgeEnd(u);
@@ -1320,9 +1336,26 @@ public final class ModTopologyWaveRuntime {
                 continue;
             }
             int[] exits = collectIslandExitNodes(prepared, u, islandNodeBase, islandTailNode);
+            int join = -1;
             for (int e = eStart; e < eEnd; e++) {
                 int v = cg.edgeTarget(e);
                 int[] entries = collectIslandEntryNodes(prepared, v, islandNodeBase);
+                // One join can serve every wide successor of the same source. A tail
+                // already provides a single exit. Small products keep their direct order.
+                if (firstJoin >= 0 && exits.length >= MIN_JOIN_WIDTH && entries.length >= MIN_JOIN_WIDTH) {
+                    if (join < 0) {
+                        join = firstJoin + joins++;
+                        for (int exit : exits) {
+                            edgeFrom.add(exit);
+                            edgeTo.add(join);
+                        }
+                    }
+                    for (int entry : entries) {
+                        edgeFrom.add(join);
+                        edgeTo.add(entry);
+                    }
+                    continue;
+                }
                 for (int xi = 0; xi < exits.length; xi++) {
                     int fromNode = exits[xi];
                     for (int yi = 0; yi < entries.length; yi++) {
@@ -1332,6 +1365,7 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         }
+        return joins;
     }
 
     private static int[] collectIslandExitNodes(PreparedWave prepared, int islandIdx,
@@ -2688,9 +2722,10 @@ public final class ModTopologyWaveRuntime {
                         }
                     }
                 }
-                appendIslandConflictEdges(prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
-                FlatDagScheduler.Graph flatGraph = FlatDagScheduler.Graph.build(
-                    cursor, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size());
+                int joins = appendIslandConflictEdges(prepared, islandNodeBase, islandTailNode,
+                    edgeFrom, edgeTo, cursor);
+                FlatDagScheduler.Graph flatGraph = FlatDagScheduler.Graph.buildWithBarriers(
+                    cursor + joins, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), null, cursor, joins);
                 final ModWaveScope[][] childScopesRef = chunkChildScopes;
                 final AtomicLong[] costAccumRef = islandCostAccum;
                 final AtomicBoolean[] reclaimedRef = islandReclaimed;
@@ -2977,7 +3012,8 @@ public final class ModTopologyWaveRuntime {
             }
         }
 
-        appendIslandConflictEdges(boundedWave, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
+        int joins = appendIslandConflictEdges(boundedWave, islandNodeBase, islandTailNode,
+            edgeFrom, edgeTo, totalNodes);
 
         int[] seenBoundedMark = new int[bn];
         int markEpoch = 0;
@@ -3025,8 +3061,8 @@ public final class ModTopologyWaveRuntime {
         }
         laneWave.appendLaneConflictEdges(lOrder, flatBoundedCount, edgeFrom, edgeTo);
 
-        FlatDagScheduler.Graph unifiedGraph = FlatDagScheduler.Graph.build(
-            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size());
+        FlatDagScheduler.Graph unifiedGraph = FlatDagScheduler.Graph.buildWithBarriers(
+            totalNodes + joins, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), null, totalNodes, joins);
         return new StaticUnifiedGraph(laneWave, bEpoch, lEpoch, flatBoundedCount, totalNodes,
             nodeIsland, nodeShard, islandNodeCounts, lOrder, boundedFpKeys, laneFpKeys, unifiedGraph);
     }
@@ -3319,7 +3355,7 @@ public final class ModTopologyWaveRuntime {
             int[] laneOrder, int[] laneSlotOfIsland,
             int vanillaClusterCount, long[][] vanillaClusterChunks,
             it.unimi.dsi.fastutil.ints.IntArrayList edgeFrom,
-            it.unimi.dsi.fastutil.ints.IntArrayList edgeTo) {
+            it.unimi.dsi.fastutil.ints.IntArrayList edgeTo, int joins) {
         int bn = boundedWave != null ? boundedWave.islands.length : 0;
         int ln = laneWave != null ? laneWave.islands.length : 0;
         int modLaneTotal = flatBoundedCount + ln;
@@ -3397,7 +3433,8 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         }
-        return FlatDagScheduler.Graph.build(totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size());
+        return FlatDagScheduler.Graph.buildWithBarriers(totalNodes + joins, edgeFrom.elements(), edgeTo.elements(),
+            edgeFrom.size(), null, totalNodes, joins);
     }
 
     /** Launches bounded Mod entity islands, lane Mod entity islands, and vanilla entity clusters
@@ -3507,9 +3544,8 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         }
-        if (boundedWave != null) {
-            appendIslandConflictEdges(boundedWave, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
-        }
+        int joins = appendIslandConflictEdges(boundedWave, islandNodeBase, islandTailNode,
+            edgeFrom, edgeTo, totalNodes);
 
         int[] seenBoundedForLane = bn > 0 ? new int[bn] : null;
         int laneMarkEpoch = 0;
@@ -3563,7 +3599,7 @@ public final class ModTopologyWaveRuntime {
         }
         FlatDagScheduler.Graph unifiedGraph = buildUnifiedEntityDagGraph(
             boundedWave, laneWave, flatBoundedCount, islandNodeBase, islandTailNode,
-            lOrder, laneSlotOfIsland, vanillaClusterCount, vanillaClusterChunks, edgeFrom, edgeTo);
+            lOrder, laneSlotOfIsland, vanillaClusterCount, vanillaClusterChunks, edgeFrom, edgeTo, joins);
 
         ModWaveScope.WaveClaimBoard claimBoard = (boundedWave != null && laneWave != null)
             ? ModWaveScope.WaveClaimBoard.forWaves(worldId, boundedWave, laneWave)

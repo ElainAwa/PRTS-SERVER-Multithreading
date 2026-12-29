@@ -62,13 +62,14 @@ public final class RegionTickDagRuntime {
         final int[] staticEdgeFrom;
         final int[] staticEdgeTo;
         final int staticEdgeCount;
+        final int joinCount;
 
         StaticDagSkeleton(ModTopologyWaveRuntime.PreparedWave boundedWave, int boundedOrderEpoch,
                           ModTopologyWaveRuntime.PreparedWave laneWave, int laneOrderEpoch,
                           int flatBoundedCount, int[] nodeIsland, int[] nodeShard,
                           int[] islandNodeBase, int[] islandTailNode, int[] islandNodeCounts,
                           String[] boundedFootprintKeys, String[] laneFootprintKeys,
-                          int[] staticEdgeFrom, int[] staticEdgeTo, int staticEdgeCount) {
+                          int[] staticEdgeFrom, int[] staticEdgeTo, int staticEdgeCount, int joinCount) {
             this.boundedWave = boundedWave;
             this.boundedOrderEpoch = boundedOrderEpoch;
             this.laneWave = laneWave;
@@ -84,6 +85,7 @@ public final class RegionTickDagRuntime {
             this.staticEdgeFrom = staticEdgeFrom;
             this.staticEdgeTo = staticEdgeTo;
             this.staticEdgeCount = staticEdgeCount;
+            this.joinCount = joinCount;
         }
 
         boolean matches(ModTopologyWaveRuntime.PreparedWave b, ModTopologyWaveRuntime.PreparedWave l) {
@@ -1006,7 +1008,10 @@ public final class RegionTickDagRuntime {
         int[] islandTailNode = skeleton.islandTailNode;
         int[] islandNodeCounts = skeleton.islandNodeCounts;
 
-        int baseGate = flatBoundedCount + ln;
+        // Static joins follow the real bounded and lane nodes. Per-tick gates
+        // occupy the remaining IDs and are the only nodes with external permits.
+        int firstJoin = flatBoundedCount + ln;
+        int baseGate = firstJoin + skeleton.joinCount;
         int gatePar = baseGate;
         int gateHost = baseGate + 1;
         int gateVanilla = baseGate + 2;
@@ -1164,8 +1169,9 @@ public final class RegionTickDagRuntime {
                 }
             }
         }
-        FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithGates(
-            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), allGateIds);
+        FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithBarriers(
+            totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(),
+            allGateIds, firstJoin, skeleton.joinCount);
         boolean[] activeMask = bypassConfigGate ? null
             : prepared.selectActiveIslands(worldId, budgetTickSeq, pool.count());
         boolean[] laneActiveMask = (bypassConfigGate || !attachLane) ? null
@@ -1479,8 +1485,8 @@ public final class RegionTickDagRuntime {
             }
         }
 
-        ModTopologyWaveRuntime.appendIslandConflictEdges(
-            prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo);
+        int joins = ModTopologyWaveRuntime.appendIslandConflictEdges(
+            prepared, islandNodeBase, islandTailNode, edgeFrom, edgeTo, flatBoundedCount + ln);
 
         String[] laneFootprintKeys = null;
         if (ln > 0) {
@@ -1535,7 +1541,7 @@ public final class RegionTickDagRuntime {
         int[] staticTo = staticCount > 0 ? java.util.Arrays.copyOf(edgeTo.elements(), staticCount) : new int[0];
         return new StaticDagSkeleton(prepared, boundedOrderEpoch, lanePrepared, laneOrderEpoch,
             flatBoundedCount, nodeIsland, nodeShard, islandNodeBase, islandTailNode, islandNodeCounts,
-            boundedFootprintKeys, laneFootprintKeys, staticFrom, staticTo, staticCount);
+            boundedFootprintKeys, laneFootprintKeys, staticFrom, staticTo, staticCount, joins);
     }
 
     public static long dagLaunches() {

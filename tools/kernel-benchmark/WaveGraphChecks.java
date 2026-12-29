@@ -1,15 +1,23 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.modcompat;
 
+import io.izzel.arclight.common.prts.kernel.arena.ArenaLedger;
+import io.izzel.arclight.common.prts.kernel.dispatch.DispatchReadings;
+import io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler;
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime.PreparedWave;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime.SuperIsland;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime.WorkUnit;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /** Checks the lifetime of the flattened graph, including updates that leave island order unchanged. */
 public final class WaveGraphChecks {
@@ -113,7 +121,74 @@ public final class WaveGraphChecks {
             && old != wave.getOrBuildUnifiedGraph(lanes), "root order not invalidated");
     }
 
-    public static void main(String[] args) {
+    private static void joins() throws Exception {
+        var wave = bounded(1, 12);
+        int[] bases = {0, 12}, tails = {-1, -1};
+        var from = new IntArrayList();
+        var to = new IntArrayList();
+        ModTopologyWaveRuntime.appendIslandConflictEdges(wave, bases, tails, from, to);
+        check(from.size() == 144, "direct representation changed");
+        from.clear();
+        to.clear();
+        int joins = ModTopologyWaveRuntime.appendIslandConflictEdges(wave, bases, tails, from, to, 24);
+        check(joins == 1 && from.size() == 24, "join size");
+        var graph = FlatDagScheduler.Graph.buildWithBarriers(25, from.elements(), to.elements(),
+            from.size(), null, 24, 1);
+        check(graph.longestPathDepth() == 3, "join consumed an external permit");
+        var seen = new AtomicInteger();
+        FlatDagScheduler.execute(null, graph, id -> {
+            check(id < 24 && (id < 12 || seen.get() >= 12), "sequential join");
+            seen.incrementAndGet();
+        }, false, false);
+        check(seen.get() == 24, "sequential payload count");
+
+        // Hold one predecessor. Releasing the synthetic join must never bypass it.
+        from.add(25);
+        to.add(0);
+        var gated = FlatDagScheduler.Graph.buildWithBarriers(26, from.elements(), to.elements(),
+            from.size(), new int[]{25}, 24, 1);
+        check(gated.longestPathDepth() == 4, "external gate depth");
+        var cancelled = FlatDagScheduler.launchAsync(null, gated,
+            id -> { throw new AssertionError("ran cancelled task"); });
+        cancelled.cancelUnstartedAndReleaseGates();
+        cancelled.await(false, true);
+        var pool = WorkerPool.open(new WorkerPool.Spec(4, "join-check-", 5, 16, 1),
+            0, new DispatchReadings(), new ArenaLedger());
+        try {
+            for (int round = 0; round < 100; round++) {
+                var runs = new AtomicIntegerArray(24);
+                var count = new AtomicInteger();
+                var exec = FlatDagScheduler.launchAsync(pool, gated, id -> {
+                    check(runs.incrementAndGet(id) == 1, "duplicate payload");
+                    if (id < 12) count.incrementAndGet();
+                    else check(count.get() == 12, "entry preceded an exit");
+                }, (target, id, body) -> {
+                    check(id < 24, "internal node acquired a lane");
+                    return false;
+                }, 4);
+                exec.releaseGate(24);
+                exec.releaseGate(25);
+                exec.releaseGate(25);
+                exec.future().get(10, TimeUnit.SECONDS);
+                for (int i = 0; i < 24; i++) check(runs.get(i) == 1, "lost payload");
+            }
+        } finally {
+            check(pool.shutdown(true, true, 5000).terminated(), "join worker leak");
+        }
+
+        from.clear();
+        to.clear();
+        check(ModTopologyWaveRuntime.appendIslandConflictEdges(wave, bases, new int[]{24, -1},
+            from, to, 25) == 0 && from.size() == 12 && from.getInt(0) == 24, "tail bypass");
+        var small = bounded(1, 6);
+        from.clear();
+        to.clear();
+        check(ModTopologyWaveRuntime.appendIslandConflictEdges(small, new int[]{0, 6}, tails,
+            from, to, 12) == 0 && from.size() == 36, "small graph expanded");
+    }
+
+    public static void main(String[] args) throws Exception {
+        joins();
         shard(false);
         shard(true);
         roots();

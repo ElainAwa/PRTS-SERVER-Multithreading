@@ -47,6 +47,7 @@ public final class FlatDagScheduler {
         final int[] edgeHead;
         final int[] edgeTo;
         final int[] initialReady;
+        // 1 requires an external permit. 2 is an internal join with ordinary predecessors only.
         final int[] heldGates;
 
         Graph(int nodeCount, int[] initialInDegree, int[] edgeHead, int[] edgeTo, int[] initialReady) {
@@ -63,7 +64,7 @@ public final class FlatDagScheduler {
             this.initialReady = initialReady;
         }
 
-        /** Exact comparison for caches that preserve both dispatch order and dependency order. */
+        /** Compares both dispatch order and dependency order for graph caches. */
         public boolean sameLayout(Graph other) {
             return this == other || (other != null && nodeCount == other.nodeCount
                 && Arrays.equals(initialReady, other.initialReady)
@@ -129,7 +130,7 @@ public final class FlatDagScheduler {
             }
             if (heldGates != null) {
                 for (int i = 0; i < nodeCount; i++) {
-                    if (heldGates[i] != 0 && --inDeg[i] == 0) {
+                    if (heldGates[i] == 1 && --inDeg[i] == 0) {
                         queue[tail++] = i;
                         depth[i] = 1;
                     }
@@ -571,6 +572,18 @@ public final class FlatDagScheduler {
          * one additional in-degree until explicitly opened via {@link Execution#releaseGate(int)}. */
         public static Graph buildWithGates(int nodeCount, int[] from, int[] to, int edgeCount,
                                            int[] gateNodes) {
+            return buildWithBarriers(nodeCount, from, to, edgeCount, gateNodes, 0, 0);
+        }
+
+        /** Builds a graph whose node count includes the contiguous join range.
+         *
+         * <p>Joins propagate dependencies without a callback, lane acquisition or external permit.
+         */
+        public static Graph buildWithBarriers(int nodeCount, int[] from, int[] to, int edgeCount,
+                                               int[] gateNodes, int firstJoin, int joins) {
+            if (joins < 0 || (joins > 0 && (firstJoin < 0 || firstJoin > nodeCount - joins))) {
+                throw new IllegalArgumentException("invalid join range");
+            }
             if (nodeCount <= 0) {
                 return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
             }
@@ -591,6 +604,15 @@ public final class FlatDagScheduler {
                         held[g] = 1;
                         inDeg[g]++;
                     }
+                }
+            }
+            if (joins > 0) {
+                if (held == null) held = new int[nodeCount];
+                for (int j = firstJoin; j < firstJoin + joins; j++) {
+                    if (held[j] != 0 || inDeg[j] == 0) {
+                        throw new IllegalArgumentException("join requires predecessors and no external permit");
+                    }
+                    held[j] = 2;
                 }
             }
             int[] edgeHead = new int[nodeCount + 1];
@@ -1148,7 +1170,11 @@ public final class FlatDagScheduler {
             return;
         }
         if (graph.heldGates != null) {
-            throw new IllegalArgumentException("Held gates require launchAsync and explicit release");
+            for (int marker : graph.heldGates) {
+                if (marker == 1) {
+                    throw new IllegalArgumentException("Held gates require launchAsync and explicit release");
+                }
+            }
         }
         if (pool == null || !pool.accepting() || pool.count() <= 1 || graph.nodeCount == 1) {
             runSequential(graph, runner);
@@ -1174,7 +1200,7 @@ public final class FlatDagScheduler {
         }
         while (head < tail) {
             int u = queue[head++];
-            runner.accept(u);
+            if (graph.heldGates == null || graph.heldGates[u] == 0) runner.accept(u);
             for (int e = graph.edgeHead[u], end = graph.edgeHead[u + 1]; e < end; e++) {
                 int v = graph.edgeTo[e];
                 if (--inDeg[v] == 0) {

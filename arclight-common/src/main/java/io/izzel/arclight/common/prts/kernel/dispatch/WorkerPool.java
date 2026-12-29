@@ -1153,7 +1153,7 @@ public final class WorkerPool {
         return task;
     }
 
-    /** A true result transfers this copy's reservation to another turn in the pool. */
+    // A true result transfers this copy's reservation to another turn in the pool.
     abstract static class SlicedTask implements DropAware {
         abstract boolean runSlice();
 
