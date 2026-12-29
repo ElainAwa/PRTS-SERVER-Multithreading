@@ -17,6 +17,7 @@ public final class CooperativeWait {
     private static final long INITIAL_PARK_NANOS = 25_000L;
     private static final long MAX_PARK_NANOS = 125_000L;
     private static final int SPIN_BEFORE_PARK = 64;
+    private static final int PUMPS_BEFORE_STEAL = 8;
 
     private static volatile BooleanSupplier hostPump;
     private static volatile BooleanSupplier workerPump;
@@ -177,6 +178,7 @@ public final class CooperativeWait {
             long stealAfter = (stealWork != null && stealYieldNanos > 0L)
                 ? System.nanoTime() + stealYieldNanos : 0L;
             int spins = 0;
+            int busyPumps = 0;
             long parkNanos = INITIAL_PARK_NANOS;
             while (!done.getAsBoolean()) {
                 boolean served = false;
@@ -193,9 +195,13 @@ public final class CooperativeWait {
                 if (served) {
                     spins = 0;
                     parkNanos = INITIAL_PARK_NANOS;
-                    Thread.onSpinWait();
-                    continue;
+                    // Sustained read traffic must also let the host advance deferred lane work.
+                    if (stealWork == null || ++busyPumps < PUMPS_BEFORE_STEAL) {
+                        Thread.onSpinWait();
+                        continue;
+                    }
                 }
+                busyPumps = 0;
                 if (stealWork != null && (stealAfter == 0L || System.nanoTime() >= stealAfter)) {
                     boolean stolen = false;
                     try {
@@ -217,7 +223,7 @@ public final class CooperativeWait {
                 if (done.getAsBoolean()) {
                     break;
                 }
-                if (++spins < SPIN_BEFORE_PARK) {
+                if (served || ++spins < SPIN_BEFORE_PARK) {
                     Thread.onSpinWait();
                 } else {
                     LockSupport.parkNanos(parkNanos);

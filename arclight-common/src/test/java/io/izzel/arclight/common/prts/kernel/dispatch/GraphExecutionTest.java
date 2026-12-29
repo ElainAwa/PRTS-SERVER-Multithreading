@@ -4,7 +4,10 @@ package io.izzel.arclight.common.prts.kernel.dispatch;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -31,8 +34,51 @@ class GraphExecutionTest {
             assertTrue(exec.future().isDone());
             assertSame(error, assertThrows(CompletionException.class, exec.future()::join).getCause());
             if (early) {
-                assertSame(initial, exec.future());
+                assertNotSame(initial, exec.future());
+                assertSame(error, assertThrows(CompletionException.class, initial::join).getCause());
             }
+        }
+    }
+
+    @Test
+    void observingTheGraphDoesNotGrantCancellationOfOtherObservers() {
+        var exec = FlatDagScheduler.launchAsync(null, chain(0), node -> {});
+        var observer = exec.future();
+        assertTrue(exec.future().cancel(false));
+        assertFalse(observer.isDone());
+        assertFalse(exec.future().isDone());
+        exec.releaseGate(0);
+        exec.await(false, true);
+        observer.join();
+    }
+
+    @Test
+    void lastDroppedDrainerReleasesCancelledSuccessorsWithoutAHostWait() throws Exception {
+        WorkerPool pool = WorkerPool.open(new WorkerPool.Spec(1, "shutdown-graph-", 5, 4, 1),
+            0, new DispatchReadings(), null);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        AtomicInteger ran = new AtomicInteger();
+        try {
+            assertTrue(pool.submitFast(() -> {
+                started.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            var exec = FlatDagScheduler.launchAsync(pool, chain(2), node -> ran.incrementAndGet());
+            var observer = exec.future();
+            assertEquals(1, pool.shutdown(true, false, 1).queuedDropped());
+            assertTrue(exec.isDone());
+            assertTrue(observer.isCompletedExceptionally());
+            assertThrows(CancellationException.class, () -> exec.await(false, false));
+            assertEquals(0, ran.get());
+        } finally {
+            release.countDown();
+            pool.shutdown(true, true, 1000);
         }
     }
 

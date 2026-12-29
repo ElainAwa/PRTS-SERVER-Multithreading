@@ -97,6 +97,28 @@ class RangeExecutionTest {
     }
 
     @Test
+    void continuousReadRequestsCannotStarveTheOnlyStealer() throws Exception {
+        var pending = new CompletableFuture<Void>();
+        AtomicInteger calls = new AtomicInteger();
+        boolean primary = CooperativeWait.isPrimaryHostThread();
+        var field = CooperativeWait.class.getDeclaredField(primary ? "hostPump" : "workerPump");
+        field.setAccessible(true);
+        Object previous = field.get(null);
+        try {
+            field.set(null, (java.util.function.BooleanSupplier) () -> {
+                if (calls.incrementAndGet() == 1024) {
+                    pending.completeExceptionally(new AssertionError("stealer starved"));
+                }
+                return true;
+            });
+            CooperativeWait.awaitFuture(pending, true, false, () -> pending.complete(null));
+            assertTrue(calls.get() > 1 && calls.get() < 1024);
+        } finally {
+            field.set(null, previous);
+        }
+    }
+
+    @Test
     void supportFailureDoesNotSkipTheRestOfTheJoin() {
         var failure = new IllegalStateException("support");
         var pending = new CompletableFuture<Void>();

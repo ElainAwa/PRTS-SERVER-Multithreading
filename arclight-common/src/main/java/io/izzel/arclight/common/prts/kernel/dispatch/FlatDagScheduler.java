@@ -661,7 +661,7 @@ public final class FlatDagScheduler {
             return done;
         }
 
-        /** Observes node and completion-hook termination. Most DAGs never request a future. */
+        /** Returns an independent notification of node and completion-hook termination. */
         public CompletableFuture<Void> future() {
             CompletableFuture<Void> signal = completion;
             if (signal == null) {
@@ -676,7 +676,7 @@ public final class FlatDagScheduler {
                     signalCompletion(signal);
                 }
             }
-            return signal;
+            return signal.copy();
         }
 
         private void signalCompletion(CompletableFuture<Void> signal) {
@@ -845,10 +845,23 @@ public final class FlatDagScheduler {
 
             @Override
             public void dropped() {
-                cancelOnShutdown();
                 activeWorkers.decrementAndGet();
+                // A stolen last root leaves an empty drainer. Only abandoned ready work needs cancellation.
+                drainAbandonedNodes();
             }
         };
+
+        private void drainAbandonedNodes() {
+            int node = pollReady();
+            if (node < 0) {
+                return;
+            }
+            cancelOnShutdown();
+            while (node >= 0) {
+                node = runNodeAndRelease(node, true);
+            }
+            drainReadyLoop();
+        }
 
         private void spawnWorkersUpTo(int desired) {
             if (desired <= 0 || pool == null || !pool.accepting()) {
@@ -948,6 +961,10 @@ public final class FlatDagScheduler {
             }
             int left = remaining.decrementAndGet();
             completeIfZero(left);
+            // External gate callbacks have no worker loop to consume their newly ready successors.
+            if (!allowInlineNext && pushed > 0 && pool != null && !pool.accepting()) {
+                drainAbandonedNodes();
+            }
             return nextInline;
         }
 
