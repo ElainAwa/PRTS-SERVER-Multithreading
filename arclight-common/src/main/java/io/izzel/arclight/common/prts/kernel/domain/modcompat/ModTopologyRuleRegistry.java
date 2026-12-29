@@ -291,6 +291,12 @@ public final class ModTopologyRuleRegistry {
             "create-bearing", "", "com.simibubi.create.content.contraptions.bearing.",
             createKineticShardingEnabled() ? new String[0] : new String[]{"network"},
             "create:kinetic", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create: Rock & Stone deposit miners (including MinerBearingBlockEntity, which implements
+        // IControlContraption/IDisplayAssemblyExceptions) defer assembly transitions to the host and
+        // execute steady-state ticks on one dedicated L1 lane; must precede contraption L0 rules.
+        RULES.add(new Rule(
+            "create-rns-deposit", "", "com.bmaster.createrns.content.deposit.",
+            new String[0], "create_rns:deposit", 1, false, "create_rns:deposit", ModDomain.Tier.L1_LANE));
         // Create contraption controllers, assemblers, train stations, and contraption entities
         // mutate multi-chunk blocks and spawn/discard structural entities; pin to host thread.
         RULES.add(new Rule(
@@ -305,12 +311,14 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
             new String[0], "create:contraption", 0, false, "", ModDomain.Tier.L0_MAIN));
-        // Create: Factory Controller mutates shared PromiseCounts, DeployerBackend, SavedData stores,
-        // and issues main-thread-gated production orders; pin to host thread.
+        // Create: Factory Controller serializes all controllers on one cross-dimension L1 lane
+        // with leaf locks on PromiseCounts/OrderableGaugeRegistry and host deferral for pattern
+        // broadcasts and virtual redstone links, keeping controller ticks off the server thread.
         RULES.add(new Rule(
             "create-factory-controller",
             "io.github.nbcss.createfactorycontroller.content.block.FactoryControllerBlockEntity", "",
-            new String[0], "createfactorycontroller:controller", 0, false, "", ModDomain.Tier.L0_MAIN));
+            new String[0], "createfactorycontroller:controller", 1, true,
+            "createfactorycontroller:controller", ModDomain.Tier.L1_LANE));
         // Create trains/signals share a cross-dimension TrackGraph: isolate on one dedicated L1 lane.
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
@@ -341,10 +349,6 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-power-loader", "com.hlysine.create_power_loader.content.AbstractChunkLoaderBlockEntity", "",
             new String[0], "create_power_loader:chunk_loader", 0, false, "create_power_loader:chunk_loader", ModDomain.Tier.L1_LANE));
-        // Create: Rock & Stone deposit miners mutate world-level deposit claimer tables.
-        RULES.add(new Rule(
-            "create-rns-deposit", "", "com.bmaster.createrns.content.deposit.",
-            new String[0], "create_rns:deposit", 1, false, "create_rns:deposit", ModDomain.Tier.L1_LANE));
         // Create kinetic BEs: with per-KineticNetwork locks active, shard spatially per chunk
         // (border BEs still merge via buildBlockEntitySeedChunks) to eliminate 2,600-BE single islands.
         RULES.add(new Rule(

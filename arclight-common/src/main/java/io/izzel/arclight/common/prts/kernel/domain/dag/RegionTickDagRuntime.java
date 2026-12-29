@@ -21,12 +21,14 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -852,6 +854,56 @@ public final class RegionTickDagRuntime {
             hostSerialEntityChunks, false);
     }
 
+    /** Offloads intra-tick Entity->BE DAG construction and launch to a {@link WorkerPool} worker
+     * while performing only O(1) sequence resolution and stale-DAG drain on the calling host thread.
+     * Invokes {@code onReady} on the completing worker as soon as the BE DAG is live. */
+    public static CompletableFuture<PreLaunchedBeDag> beginEntityToBeDagAsync(
+            WorkerPool pool, ServerLevel level, String worldId,
+            LongOpenHashSet parallelEntityChunks, LongOpenHashSet hostSerialEntityChunks,
+            Consumer<PreLaunchedBeDag> onReady) {
+        if (level == null) {
+            return null;
+        }
+        return beginEntityToBeDagAsyncInternal(pool, level, worldId, parallelEntityChunks,
+            hostSerialEntityChunks, onReady, false);
+    }
+
+    static CompletableFuture<PreLaunchedBeDag> beginEntityToBeDagAsyncInternal(
+            WorkerPool pool, ServerLevel level, String worldId,
+            LongOpenHashSet parallelEntityChunks, LongOpenHashSet hostSerialEntityChunks,
+            Consumer<PreLaunchedBeDag> onReady, boolean bypassConfigGate) {
+        if ((!bypassConfigGate && !enabled()) || pool == null || !pool.accepting() || pool.count() < 2
+                || worldId == null || ModWaveScope.active()) {
+            return null;
+        }
+        RegisteredBeWave reg = REGISTERED_BE.get(worldId);
+        if (reg == null || !reg.stillValid()) {
+            return null;
+        }
+        PreLaunchedBeDag stale = ACTIVE_DAGS.remove(worldId);
+        if (stale != null) {
+            stale.drainLaunchedOnlyOnHost();
+        }
+        long budgetTickSeq = resolveBudgetTickSeqOnHost(reg, level);
+        CompletableFuture<PreLaunchedBeDag> future = new CompletableFuture<>();
+        Runnable buildTask = () -> {
+            try {
+                PreLaunchedBeDag dag = buildAndLaunchBeDag(pool, level, worldId, reg, budgetTickSeq,
+                    parallelEntityChunks, hostSerialEntityChunks, bypassConfigGate);
+                if (dag != null && onReady != null) {
+                    onReady.accept(dag);
+                }
+                future.complete(dag);
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        };
+        if (!pool.submitFast(buildTask)) {
+            buildTask.run();
+        }
+        return future;
+    }
+
     static PreLaunchedBeDag beginEntityToBeDagInternal(WorkerPool pool, ServerLevel level,
                                                        String worldId,
                                                        LongOpenHashSet parallelEntityChunks,
@@ -865,6 +917,31 @@ public final class RegionTickDagRuntime {
         if (reg == null || !reg.stillValid()) {
             return null;
         }
+        PreLaunchedBeDag stale = ACTIVE_DAGS.remove(worldId);
+        if (stale != null) {
+            stale.drainLaunchedOnlyOnHost();
+        }
+        long budgetTickSeq = resolveBudgetTickSeqOnHost(reg, level);
+        return buildAndLaunchBeDag(pool, level, worldId, reg, budgetTickSeq,
+            parallelEntityChunks, hostSerialEntityChunks, bypassConfigGate);
+    }
+
+    private static long resolveBudgetTickSeqOnHost(RegisteredBeWave reg, ServerLevel level) {
+        if (reg.onBeforeLaunchSeq != null) {
+            return reg.onBeforeLaunchSeq.getAsLong();
+        }
+        if (reg.onBeforeLaunch != null) {
+            reg.onBeforeLaunch.run();
+        }
+        return level != null ? level.getGameTime() : 0L;
+    }
+
+    private static PreLaunchedBeDag buildAndLaunchBeDag(WorkerPool pool, ServerLevel level,
+                                                        String worldId, RegisteredBeWave reg,
+                                                        long budgetTickSeq,
+                                                        LongOpenHashSet parallelEntityChunks,
+                                                        LongOpenHashSet hostSerialEntityChunks,
+                                                        boolean bypassConfigGate) {
         ModTopologyWaveRuntime.PreparedWave prepared = reg.boundedWave;
         ModTopologyWaveRuntime.SuperIsland[] islands = prepared.islands();
         int n = islands.length;
@@ -1083,15 +1160,6 @@ public final class RegionTickDagRuntime {
         }
         FlatDagScheduler.Graph graph = FlatDagScheduler.Graph.buildWithGates(
             totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), allGateIds);
-        long budgetTickSeq;
-        if (reg.onBeforeLaunchSeq != null) {
-            budgetTickSeq = reg.onBeforeLaunchSeq.getAsLong();
-        } else {
-            if (reg.onBeforeLaunch != null) {
-                reg.onBeforeLaunch.run();
-            }
-            budgetTickSeq = gameTime;
-        }
         boolean[] activeMask = bypassConfigGate ? null
             : prepared.selectActiveIslands(worldId, budgetTickSeq, pool.count());
         boolean[] laneActiveMask = (bypassConfigGate || !attachLane) ? null
@@ -1103,10 +1171,7 @@ public final class RegionTickDagRuntime {
             nodeIsland, nodeShard, flatBoundedCount, pool,
             attachLane ? lanePrepared : null, laneScopes, graph, gatePar, gateHost, gateVanilla,
             activeTopo, gateParByRegion, gateHostByRegion, gateVanillaByRegion, allGateIds);
-        PreLaunchedBeDag prev = ACTIVE_DAGS.put(worldId, dag);
-        if (prev != null) {
-            prev.drainLaunchedOnlyOnHost();
-        }
+        ACTIVE_DAGS.put(worldId, dag);
         if (vanillaBe == null || vanillaBe.isEmpty()) {
             dag.releaseAllVanillaGates();
         }

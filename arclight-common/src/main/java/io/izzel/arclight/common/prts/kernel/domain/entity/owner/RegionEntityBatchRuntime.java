@@ -831,21 +831,23 @@ public final class RegionEntityBatchRuntime {
                     new RegionTickDagRuntime.PreLaunchedBeDag[1];
                 final ModTopologyWaveRuntime.ActiveWave[] modActiveRef =
                     new ModTopologyWaveRuntime.ActiveWave[1];
+                java.util.concurrent.CompletableFuture<RegionTickDagRuntime.PreLaunchedBeDag> preBeDagFuture = null;
                 try {
                     boolean ranUnifiedDag = false;
                     if (useUnifiedEntityDag) {
+                        preBeDagFuture = RegionTickDagRuntime.beginEntityToBeDagAsync(
+                            pool, level, dagWorldId, parChunks, hostChunks, dag -> {
+                                preBeDagRef[0] = dag;
+                                if (parTracker != null && dag != null) {
+                                    parTracker.attachDag(dag);
+                                }
+                            });
                         NativeWritePartitioner.Partition partition =
                             NativeWritePartitioner.partitionEntities(level, parallelArr, pOut, pool);
                         VanillaEntityCluster[] clusters = buildVanillaEntityClusters(parallelArr, pOut, partition);
                         long[][] clusterChunks = new long[clusters.length][];
                         for (int ci = 0; ci < clusters.length; ci++) {
                             clusterChunks[ci] = clusters[ci].chunkKeys;
-                        }
-                        RegionTickDagRuntime.PreLaunchedBeDag dag = RegionTickDagRuntime.beginEntityToBeDag(
-                            pool, level, dagWorldId, parChunks, hostChunks);
-                        preBeDagRef[0] = dag;
-                        if (parTracker != null && dag != null) {
-                            parTracker.attachDag(dag);
                         }
                         final boolean[] cInactive = inactiveTickFlags;
                         final OwnerWorkerSideEffects[] cSideEffects = sideEffects;
@@ -894,24 +896,25 @@ public final class RegionEntityBatchRuntime {
                             // 100% quiescent, draining any deferred L1_LANE tasks, and ONLY then runs
                             // ModWaveScope.flushOnHost on the server thread.
                             unified.awaitAndFinishOnHost(preBeStealer);
-                            waveBeDag = preBeDagRef[0];
+                            waveBeDag = awaitPreLaunchedBeDag(preBeDagFuture, preBeDagRef);
                         }
                     }
                     if (!ranUnifiedDag) {
-                        Runnable launchModAndBe = () -> {
+                        if (preBeDagFuture == null && preBeDagRef[0] == null) {
+                            preBeDagFuture = RegionTickDagRuntime.beginEntityToBeDagAsync(
+                                pool, level, dagWorldId, parChunks, hostChunks, dag -> {
+                                    preBeDagRef[0] = dag;
+                                    if (parTracker != null && dag != null) {
+                                        parTracker.attachDag(dag);
+                                    }
+                                });
+                        }
+                        Runnable launchMod = () -> {
                             if (preparedModWave != null || preparedLaneWave != null) {
                                 modActiveRef[0] = ModTopologyWaveRuntime.launchUnifiedWavesAsync(
                                     pool, level, ModDomain.Kind.ENTITY, preparedModWave, preparedLaneWave,
                                     false, null, entityBudgetTickSeq);
                                 modLaunch.activeWave = modActiveRef[0];
-                            }
-                            if (preBeDagRef[0] == null) {
-                                RegionTickDagRuntime.PreLaunchedBeDag dag = RegionTickDagRuntime.beginEntityToBeDag(
-                                    pool, level, dagWorldId, parChunks, hostChunks);
-                                preBeDagRef[0] = dag;
-                                if (parTracker != null && dag != null) {
-                                    parTracker.attachDag(dag);
-                                }
                             }
                         };
                         AsyncVanillaWaveHandle disjointHandle = null;
@@ -921,7 +924,7 @@ public final class RegionEntityBatchRuntime {
                                 workerPreNeeded, soloPost, sideEffects, fxBits, anyPortal, anyFailure,
                                 failures, workerPostRan, workerPreCanceled, parTracker);
                         }
-                        launchModAndBe.run();
+                        launchMod.run();
                         if (serialOverlapWork != null) {
                             serialOverlapWork.run();
                             serialOverlapWork = null;
@@ -955,32 +958,49 @@ public final class RegionEntityBatchRuntime {
                                 anyFailure, failures, workerPostRan, workerPreCanceled, null, null,
                                 null, preBeDagRef, parTracker, false);
                         }
-                        waveBeDag = preBeDagRef[0];
+                        waveBeDag = awaitPreLaunchedBeDag(preBeDagFuture, preBeDagRef);
                     }
                 } finally {
+                    if (preBeDagFuture != null && !preBeDagFuture.isDone()) {
+                        awaitPreLaunchedBeDag(preBeDagFuture, preBeDagRef);
+                    }
                     OwnerReadDemand.exitWaveDeferral();
                 }
             } else {
                 RegionTickDagRuntime.PreLaunchedBeDag preBeDag = null;
                 MacroRegionParTracker parTracker = null;
+                java.util.concurrent.CompletableFuture<RegionTickDagRuntime.PreLaunchedBeDag> preBeDagFuture = null;
+                final RegionTickDagRuntime.PreLaunchedBeDag[] preBeDagRef =
+                    new RegionTickDagRuntime.PreLaunchedBeDag[1];
                 if (onHostThread && RegionTickDagRuntime.enabled()) {
                     String dagWorldId = level.dimension().location().toString();
                     it.unimi.dsi.fastutil.longs.LongOpenHashSet parChunks =
                         collectEntityChunks(parallelArr, pOut, null);
                     it.unimi.dsi.fastutil.longs.LongOpenHashSet hostChunks =
                         collectEntityChunks(serialArr, sOut, null);
-                    preBeDag = RegionTickDagRuntime.beginEntityToBeDag(
-                        pool, level, dagWorldId, parChunks, hostChunks);
-                    if (preBeDag != null && preBeDag.macroRegionGateCount() >= 2) {
-                        parTracker = MacroRegionParTracker.createForDag(preBeDag, parallelArr, pOut, null,
-                            residentTopo, parallelRegionOf);
-                        waveParTracker = parTracker;
+                    final MacroRegionParTracker tracker = MacroRegionParTracker.create(
+                        dagWorldId, parallelArr, pOut, null, residentTopo, parallelRegionOf);
+                    parTracker = tracker;
+                    waveParTracker = tracker;
+                    preBeDagFuture = RegionTickDagRuntime.beginEntityToBeDagAsync(
+                        pool, level, dagWorldId, parChunks, hostChunks, dag -> {
+                            preBeDagRef[0] = dag;
+                            if (tracker != null && dag != null) {
+                                tracker.attachDag(dag);
+                            }
+                        });
+                }
+                try {
+                    executeParallelWave(level, parallelArr, resetNoAction, inactiveTickFlags, 0, pOut,
+                        pool, onHostThread, hostPreNeeded, workerPreNeeded, soloPost, sideEffects, fxBits,
+                        anyPortal, anyFailure, failures, workerPostRan, workerPreCanceled,
+                        hostOverlapPrep, null, null, preBeDagRef, parTracker, true);
+                    preBeDag = awaitPreLaunchedBeDag(preBeDagFuture, preBeDagRef);
+                } finally {
+                    if (preBeDagFuture != null && !preBeDagFuture.isDone()) {
+                        awaitPreLaunchedBeDag(preBeDagFuture, preBeDagRef);
                     }
                 }
-                executeParallelWave(level, parallelArr, resetNoAction, inactiveTickFlags, 0, pOut,
-                    pool, onHostThread, hostPreNeeded, workerPreNeeded, soloPost, sideEffects, fxBits,
-                    anyPortal, anyFailure, failures, workerPostRan, workerPreCanceled,
-                    hostOverlapPrep, null, preBeDag, parTracker, true);
                 waveBeDag = preBeDag;
             }
             if (waveBeDag != null && !onHostThread) {
@@ -2214,12 +2234,12 @@ public final class RegionEntityBatchRuntime {
             ModTopologyWaveRuntime.PreparedWave preparedModWave = null;
             boolean[] boundedAdmitted = null;
             int[] boundedSlot = null;
-
+            List<ModTopologyWaveRuntime.WorkUnit> boundedUnits = null;
             if (!boundedCandidates.isEmpty()) {
                 int bCount = boundedCandidates.size();
                 boundedSlot = new int[bCount];
                 Arrays.fill(boundedSlot, -1);
-                List<ModTopologyWaveRuntime.WorkUnit> boundedUnits = new ArrayList<>(bCount);
+                boundedUnits = new ArrayList<>(bCount);
                 for (int bi = 0; bi < bCount; bi++) {
                     Entity entity = boundedCandidates.get(bi);
                     ModTopologyRuleRegistry.Resolution res = boundedResolutions.get(bi);
@@ -2233,18 +2253,105 @@ public final class RegionEntityBatchRuntime {
                         new BoundedEntityAction(bi, entity, level, boundedSlot, runState,
                             workerPreNeeded, soloPost)));
                 }
-                ModTopologyWaveRuntime.PreparedWave rawBounded =
-                    ModTopologyWaveRuntime.prepareWave(worldId, boundedUnits);
-                if (rawBounded != null && rawBounded.islandCount() > 0) {
-                    boolean[] entityMask = rawBounded.selectActiveIslands(
-                        worldId, budgetTickSeq, workerCount, RegionBudgetScheduler.DOMAIN_ENTITY);
-                    if (entityMask != null) {
-                        boundedAdmitted = markAdmittedBoundedCandidates(rawBounded, entityMask, bCount);
-                        preparedModWave = rawBounded.filterByMask(entityMask);
-                    } else {
-                        preparedModWave = rawBounded;
+            }
+
+            ModTopologyWaveRuntime.PreparedWave preparedLaneWave = null;
+            boolean[] laneAdmitted = null;
+            int[] laneSlot = null;
+            List<ModTopologyWaveRuntime.WorkUnit> laneUnits = null;
+            if (!laneCandidates.isEmpty()) {
+                int lCount = laneCandidates.size();
+                laneSlot = new int[lCount];
+                Arrays.fill(laneSlot, -1);
+                laneUnits = new ArrayList<>(lCount);
+                for (int li = 0; li < lCount; li++) {
+                    Entity entity = laneCandidates.get(li);
+                    ModTopologyRuleRegistry.Resolution res = laneResolutions.get(li);
+                    BlockPos pos = entity.blockPosition();
+                    int radius = res.footprintRadius();
+                    long[] seed = buildModEntitySeedChunks(entity, pos, radius, false);
+                    laneUnits.add(new ModTopologyWaveRuntime.WorkUnit(
+                        worldId, res.circuitKey(), ModDomain.Kind.ENTITY, res.tier(),
+                        res.topologyKey(), res.processMutexKey(), seed, radius,
+                        new BoundedEntityAction(li, entity, level, laneSlot, runState,
+                            workerPreNeeded, soloPost)));
+                }
+            }
+
+            boolean offloadPrep = pool != null && pool.accepting() && pool.count() >= 2
+                && ((boundedUnits != null && boundedUnits.size() >= 8)
+                    || (laneUnits != null && laneUnits.size() >= 8)
+                    || (boundedUnits != null && laneUnits != null));
+            PreparedEntityWaveResult boundedRes = null;
+            PreparedEntityWaveResult laneRes = null;
+            if (offloadPrep) {
+                java.util.concurrent.CompletableFuture<PreparedEntityWaveResult> boundedFuture = null;
+                java.util.concurrent.CompletableFuture<PreparedEntityWaveResult> laneFuture = null;
+                if (boundedUnits != null) {
+                    final List<ModTopologyWaveRuntime.WorkUnit> bUnitsRef = boundedUnits;
+                    final int bCount = boundedCandidates.size();
+                    boundedFuture = new java.util.concurrent.CompletableFuture<>();
+                    final java.util.concurrent.CompletableFuture<PreparedEntityWaveResult> bf = boundedFuture;
+                    Runnable task = () -> {
+                        try {
+                            bf.complete(prepareEntityWaveOnWorker(
+                                worldId, bUnitsRef, bCount, budgetTickSeq, workerCount, false));
+                        } catch (Throwable t) {
+                            bf.completeExceptionally(t);
+                        }
+                    };
+                    if (!pool.submitFast(task)) {
+                        task.run();
                     }
                 }
+                if (laneUnits != null) {
+                    final List<ModTopologyWaveRuntime.WorkUnit> lUnitsRef = laneUnits;
+                    final int lCount = laneCandidates.size();
+                    laneFuture = new java.util.concurrent.CompletableFuture<>();
+                    final java.util.concurrent.CompletableFuture<PreparedEntityWaveResult> lf = laneFuture;
+                    Runnable task = () -> {
+                        try {
+                            lf.complete(prepareEntityWaveOnWorker(
+                                worldId, lUnitsRef, lCount, budgetTickSeq, workerCount, true));
+                        } catch (Throwable t) {
+                            lf.completeExceptionally(t);
+                        }
+                    };
+                    if (!pool.submitFast(task)) {
+                        task.run();
+                    }
+                }
+                if (boundedFuture != null) {
+                    if (!boundedFuture.isDone()) {
+                        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                            boundedFuture, true, true, null);
+                    }
+                    boundedRes = boundedFuture.join();
+                }
+                if (laneFuture != null) {
+                    if (!laneFuture.isDone()) {
+                        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                            laneFuture, true, true, null);
+                    }
+                    laneRes = laneFuture.join();
+                }
+            } else {
+                if (boundedUnits != null) {
+                    boundedRes = prepareEntityWaveOnWorker(
+                        worldId, boundedUnits, boundedCandidates.size(), budgetTickSeq, workerCount, false);
+                }
+                if (laneUnits != null) {
+                    laneRes = prepareEntityWaveOnWorker(
+                        worldId, laneUnits, laneCandidates.size(), budgetTickSeq, workerCount, true);
+                }
+            }
+            if (boundedRes != null) {
+                preparedModWave = boundedRes.wave;
+                boundedAdmitted = boundedRes.admitted;
+            }
+            if (laneRes != null) {
+                preparedLaneWave = laneRes.wave;
+                laneAdmitted = laneRes.admitted;
             }
 
             List<Entity> modEntities = new ArrayList<>(boundedCandidates.size() + laneCandidates.size());
@@ -2270,38 +2377,8 @@ public final class RegionEntityBatchRuntime {
                 preparedModWave = null;
             }
 
-            ModTopologyWaveRuntime.PreparedWave preparedLaneWave = null;
-            boolean[] laneAdmitted = null;
-            int[] laneSlot = null;
             if (!laneCandidates.isEmpty()) {
                 int lCount = laneCandidates.size();
-                laneSlot = new int[lCount];
-                Arrays.fill(laneSlot, -1);
-                List<ModTopologyWaveRuntime.WorkUnit> laneUnits = new ArrayList<>(lCount);
-                for (int li = 0; li < lCount; li++) {
-                    Entity entity = laneCandidates.get(li);
-                    ModTopologyRuleRegistry.Resolution res = laneResolutions.get(li);
-                    BlockPos pos = entity.blockPosition();
-                    int radius = res.footprintRadius();
-                    long[] seed = buildModEntitySeedChunks(entity, pos, radius, false);
-                    laneUnits.add(new ModTopologyWaveRuntime.WorkUnit(
-                        worldId, res.circuitKey(), ModDomain.Kind.ENTITY, res.tier(),
-                        res.topologyKey(), res.processMutexKey(), seed, radius,
-                        new BoundedEntityAction(li, entity, level, laneSlot, runState,
-                            workerPreNeeded, soloPost)));
-                }
-                ModTopologyWaveRuntime.PreparedWave rawLane =
-                    ModTopologyWaveRuntime.prepareWave(worldId, laneUnits);
-                if (rawLane != null && rawLane.islandCount() > 0) {
-                    boolean[] laneMask = rawLane.selectActiveLaneIslands(
-                        worldId, budgetTickSeq, RegionBudgetScheduler.DOMAIN_ENTITY);
-                    if (laneMask != null) {
-                        laneAdmitted = markAdmittedBoundedCandidates(rawLane, laneMask, lCount);
-                        preparedLaneWave = rawLane.filterByMask(laneMask);
-                    } else {
-                        preparedLaneWave = rawLane;
-                    }
-                }
                 int admittedLaneCount = 0;
                 for (int li = 0; li < lCount; li++) {
                     if (laneAdmitted != null && !laneAdmitted[li]) {
@@ -2346,6 +2423,42 @@ public final class RegionEntityBatchRuntime {
         } finally {
             waveScratch.reset(sOut);
         }
+    }
+
+    private record PreparedEntityWaveResult(ModTopologyWaveRuntime.PreparedWave wave, boolean[] admitted) {
+    }
+
+    private static PreparedEntityWaveResult prepareEntityWaveOnWorker(
+            String worldId, List<ModTopologyWaveRuntime.WorkUnit> units, int candidateCount,
+            long budgetTickSeq, int workerCount, boolean lane) {
+        ModTopologyWaveRuntime.PreparedWave raw = ModTopologyWaveRuntime.prepareWave(worldId, units);
+        if (raw == null || raw.islandCount() <= 0) {
+            return null;
+        }
+        boolean[] mask = lane
+            ? raw.selectActiveLaneIslands(worldId, budgetTickSeq, RegionBudgetScheduler.DOMAIN_ENTITY)
+            : raw.selectActiveIslands(worldId, budgetTickSeq, workerCount, RegionBudgetScheduler.DOMAIN_ENTITY);
+        if (mask != null) {
+            return new PreparedEntityWaveResult(
+                raw.filterByMask(mask),
+                markAdmittedBoundedCandidates(raw, mask, candidateCount));
+        }
+        return new PreparedEntityWaveResult(raw, null);
+    }
+
+    private static RegionTickDagRuntime.PreLaunchedBeDag awaitPreLaunchedBeDag(
+            java.util.concurrent.CompletableFuture<RegionTickDagRuntime.PreLaunchedBeDag> future,
+            RegionTickDagRuntime.PreLaunchedBeDag[] fallbackRef) {
+        if (future == null) {
+            return fallbackRef[0];
+        }
+        if (!future.isDone()) {
+            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
+                future, true, true, null);
+        }
+        RegionTickDagRuntime.PreLaunchedBeDag dag = future.join();
+        fallbackRef[0] = dag;
+        return dag;
     }
 
     private static boolean[] markAdmittedBoundedCandidates(ModTopologyWaveRuntime.PreparedWave rawBounded,
