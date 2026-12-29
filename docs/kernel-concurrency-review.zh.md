@@ -121,3 +121,8 @@ java -Xms256m -Xmx256m -cp "$tmp/tool:$cp" GraphBench
 ## 第九轮审查，非游戏调用点的映射边界
 
 NeoForge 单独运行 remapJar 时报告 5 次 Cannot resolve class，指向两个 Netty Channel 调用和三处 NeoForge IEventBus 调用。核对实际编译类路径及沙箱中的 netty-transport 4.1.97.Final、bus 8.0.5，Channel 从 ChannelOutboundInvoker 继承的 write 与 writeAndFlush 和 IEventBus.post 的描述符均与源代码相符。只有 Minecraft 方法需要按平台转换。将外部 API 的五个 @At 目标显式保留原名，继续转换宿主方法，不更改注入数量约束。比较成品两端宿主选择器、外部签名及动态导出。合成 lambda 名称用真实平台预检验证，不能为压掉警告而取消游戏侧重映射。
+
+## 第十轮审查，线程退役与关闭预算
+
+- **P0，最后一名执行者退役后仍接受等待。** WorkerPool.retire 从 threads 移除线程但没有拒绝新派发和结清旧队列。最后一名工作线程因硬故障退役或被 shrink 时，队列中已接受的切片和通用任务无法到达终态，SharedRuntime.ensurePool 仍能返回僵死池。最后一次退役应在发布边界关闭接单，通知尚未开始的工作。保留还在执行的旧代资源直到所属线程真正退出。若启动部分线程后失败，也要唤醒并停止已启动的线程。
+- **P1，关池实际等待超过声明值。** 先等一次在途任务，然后对每个活跃线程重复整个超时。移出 threads 但仍在执行清理的线程又未被 join，terminated 可能为真。以一个截止时间为整个等待分配预算，检查原始线程数组，在等待结束后再读取活动数。验证退役最后一名执行者、排队任务释放、重试关闭，以及部分退役后仍能处理任务。该预算约束等待阶段，无法限制第三方回调自身的耗时。
