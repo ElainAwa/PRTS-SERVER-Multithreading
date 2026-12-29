@@ -321,7 +321,7 @@ public final class ServerThreadOwnerPhase {
             .EntityTickOwnership.live();
         EntityDueWindow.Row[] built = new EntityDueWindow.Row[count];
         net.minecraft.world.entity.Entity[] kept = new net.minecraft.world.entity.Entity[count];
-        int maxSlots = Math.min(13, pool.count());
+        int maxSlots = pool.scanSlots(count, 256);
         int[] sliceCounts = new int[maxSlots];
         io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[] censuses =
             new io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[maxSlots];
@@ -413,7 +413,7 @@ public final class ServerThreadOwnerPhase {
         boolean ownershipLive = io.izzel.arclight.common.prts.kernel.domain.entity.ownership
             .EntityTickOwnership.live();
         EntityDueWindow.Row[] built = new EntityDueWindow.Row[count];
-        int maxSlots = Math.min(13, pool.count());
+        int maxSlots = pool.scanSlots(count, 256);
         io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[] censuses =
             new io.izzel.arclight.common.prts.support.PrtsEntityCapability.BatchCensus[maxSlots];
         int usedSlots = pool.parallelForIndexed(count, 256, maxSlots, (slot, from, to) -> {

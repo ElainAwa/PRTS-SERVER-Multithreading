@@ -178,6 +178,67 @@ public final class FlatDagScheduler {
             return buildChunkNeighborhoodInternal(chunkKeys, weights, writeRadii, -1);
         }
 
+        // A padded rectangle eliminates hash probes in both neighborhood passes. Its size is
+        // bounded by the node count even when players are spread across distant regions.
+        private static final class ChunkIndex {
+            private final int originX;
+            private final int originZ;
+            private final int stride;
+            private final int[] cells;
+            private final Long2IntOpenHashMap sparse;
+
+            ChunkIndex(long[] keys, int padding) {
+                int minX = Integer.MAX_VALUE;
+                int maxX = Integer.MIN_VALUE;
+                int minZ = Integer.MAX_VALUE;
+                int maxZ = Integer.MIN_VALUE;
+                for (long key : keys) {
+                    int x = (int) key;
+                    int z = (int) (key >>> 32);
+                    minX = Math.min(minX, x);
+                    maxX = Math.max(maxX, x);
+                    minZ = Math.min(minZ, z);
+                    maxZ = Math.max(maxZ, z);
+                }
+                long width = (long) maxX - minX + 1 + 2L * padding;
+                long depth = (long) maxZ - minZ + 1 + 2L * padding;
+                long limit = Math.min(8L * keys.length, Integer.MAX_VALUE - 8L);
+                if (width <= limit / depth) {
+                    originX = minX - padding;
+                    originZ = minZ - padding;
+                    stride = (int) depth;
+                    cells = new int[(int) (width * depth)];
+                    sparse = null;
+                } else {
+                    originX = originZ = stride = 0;
+                    cells = null;
+                    sparse = new Long2IntOpenHashMap(Math.max(16, keys.length * 2));
+                    sparse.defaultReturnValue(-1);
+                }
+            }
+
+            boolean insert(long key, int node) {
+                if (cells == null) {
+                    return sparse.put(key, node) == -1;
+                }
+                int slot = offset((int) key, (int) (key >>> 32));
+                if (cells[slot] != 0) {
+                    return false;
+                }
+                cells[slot] = node + 1;
+                return true;
+            }
+
+            private int offset(int x, int z) {
+                return (x - originX) * stride + (z - originZ);
+            }
+
+            int get(int x, int z) {
+                return cells != null ? cells[offset(x, z)] - 1
+                    : sparse.get((x & 0xFFFFFFFFL) | ((long) z << 32));
+            }
+        }
+
         private static Graph buildChunkNeighborhoodInternal(long[] chunkKeys, int[] weights,
                                                             int[] writeRadii, int uniformExclusionRadius) {
             int n = chunkKeys.length;
@@ -217,10 +278,10 @@ public final class FlatDagScheduler {
                 return Long.compare(chunkKeys[a], chunkKeys[b]);
             });
 
-            Long2IntOpenHashMap byKey = new Long2IntOpenHashMap(Math.max(16, n * 2));
-            byKey.defaultReturnValue(-1);
+            int padding = heterogeneous ? 2 * maxShardRadius : uniformExclusionRadius;
+            ChunkIndex byKey = new ChunkIndex(chunkKeys, padding);
             for (int i = 0; i < n; i++) {
-                if (byKey.put(chunkKeys[i], i) != -1) {
+                if (!byKey.insert(chunkKeys[i], i)) {
                     // Multiple shards can share a cell. A single index would hide earlier writers.
                     return buildSharedCellGraph(chunkKeys, weights, radii, uniformExclusionRadius);
                 }
@@ -258,8 +319,7 @@ public final class FlatDagScheduler {
                             continue;
                         }
                         int dist = Math.max(adx, Math.abs(dz));
-                        long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
-                        int v = byKey.get(nk);
+                        int v = byKey.get(cx + dx, cz + dz);
                         if (v < 0) {
                             continue;
                         }
@@ -319,8 +379,7 @@ public final class FlatDagScheduler {
                             continue;
                         }
                         int dist = Math.max(adx, Math.abs(dz));
-                        long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
-                        int v = byKey.get(nk);
+                        int v = byKey.get(cx + dx, cz + dz);
                         if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
                             edgeTo[cursor++] = v;
                         }
@@ -646,6 +705,13 @@ public final class FlatDagScheduler {
                 return;
             }
             int[] roots = graph.initialReady;
+            if (laneGate == null) {
+                // No lane callback can publish a successor before the first drainer starts.
+                System.arraycopy(roots, 0, readyBuf, 0, roots.length);
+                readyWrite.set(roots.length);
+                spawnWorkersUpTo(Math.min(roots.length, maxWorkers));
+                return;
+            }
             int pushed = 0;
             for (int i = 0; i < roots.length; i++) {
                 if (!offerToLane(roots[i])) {
@@ -869,19 +935,15 @@ public final class FlatDagScheduler {
             if (desired <= 0 || pool == null || !pool.accepting()) {
                 return;
             }
-            int count = 0;
-            while (count < desired) {
-                int cur = activeWorkers.get();
-                if (cur >= maxWorkers) {
-                    break;
+            int count;
+            int cur;
+            do {
+                cur = activeWorkers.get();
+                count = Math.min(desired, maxWorkers - cur);
+                if (count <= 0) {
+                    return;
                 }
-                if (activeWorkers.compareAndSet(cur, cur + 1)) {
-                    count++;
-                }
-            }
-            if (count <= 0) {
-                return;
-            }
+            } while (!activeWorkers.compareAndSet(cur, cur + count));
             int submitted = pool.submitFastFanout(count, drainer);
             if (submitted < count) {
                 activeWorkers.addAndGet(submitted - count);

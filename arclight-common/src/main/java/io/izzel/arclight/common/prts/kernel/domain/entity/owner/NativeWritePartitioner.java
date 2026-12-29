@@ -279,7 +279,7 @@ final class NativeWritePartitioner {
         byte[] spatialCellCounts = scratch.spatialCellCounts;
         java.util.Arrays.fill(targetEntityCounts, 0, count, (byte) 0);
         java.util.Arrays.fill(spatialCellCounts, 0, count, (byte) 0);
-        int maxSlots = Math.min(20, pool.count());
+        int maxSlots = pool.scanSlots(count, 256);
         boolean[] sliceHasEntityTargets = new boolean[maxSlots];
         int[] slicePoiCounts = new int[maxSlots];
         int[] sliceEntityTargetCounts = new int[maxSlots];

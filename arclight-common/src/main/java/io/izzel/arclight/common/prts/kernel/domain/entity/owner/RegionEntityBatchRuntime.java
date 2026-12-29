@@ -468,7 +468,7 @@ public final class RegionEntityBatchRuntime {
         // 3 = parallel eligible + reset Mob.noActionTime=0 on worker (fast checkDespawn),
         // 4 = inactive Villager brain tick dispatched onto the parallel worker wave
         byte[] decision = new byte[total];
-        int maxSlots = Math.min(24, pool.count());
+        int maxSlots = pool.scanSlots(total, 256);
         int[] parallelCounts = new int[maxSlots];
         int[] serialCounts = new int[maxSlots];
         int[] inactiveParallelCounts = new int[maxSlots];

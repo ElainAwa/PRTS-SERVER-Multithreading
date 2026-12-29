@@ -384,28 +384,31 @@ public final class WorkerPool {
         if (count <= 0) {
             return;
         }
-        int chunk = Math.max(minChunk, Math.ceilDiv(count, 48));
-        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Integer.MAX_VALUE
-            : HOST_STEAL_PARALLEL_WORK ? 25 : 24;
-        runRanges(count, chunk, cap, (slot, from, to) -> task.run(from, to));
+        runRanges(count, minChunk, count(), (slot, from, to) -> task.run(from, to));
     }
 
-    /** Executes {@code [0, count)} using dynamic chunk stealing with a unique slot index in
-     * {@code [0, slots)} per participating thread and a work-count completion barrier. Non-worker
-     * callers offload all slots to pool workers by default while returning {@code slots <= maxSlots}. */
+    /** Executes {@code [0, count)} with a distinct slot for each admitted participant. */
     public int parallelForIndexed(int count, int minChunk, int maxSlots, IndexedRangeTask task) {
         if (count <= 0) {
             return 0;
         }
-        int chunk = Math.max(minChunk, Math.ceilDiv(count, 48));
-        return runRanges(count, chunk, Math.max(1, maxSlots), task);
+        return runRanges(count, minChunk, Math.max(1, maxSlots), task);
     }
 
-    private int runRanges(int count, int chunk, int slots, IndexedRangeTask task) {
+    /** Sizes per-participant scratch space for a scan with a minimum amount of work per slot. */
+    public int scanSlots(int rows, int rowsPerSlot) {
+        return Math.max(1, Math.min(alive(), Math.ceilDiv(rows, rowsPerSlot)));
+    }
+
+    private int runRanges(int count, int minChunk, int slots, IndexedRangeTask task) {
+        int width = Math.min(slots, alive());
+        // Preserve the original granularity on smaller pools. Wider pools need at least
+        // two slices per participant for a second round of load balancing on large scans.
+        int chunk = Math.max(minChunk, Math.ceilDiv(count, Math.max(48, 2 * width)));
         int chunks = Math.ceilDiv(count, chunk);
         boolean worker = Thread.currentThread() instanceof PrtsWorkerThread;
         boolean callerRuns = worker || HOST_STEAL_PARALLEL_WORK;
-        int participants = Math.min(slots, Math.min(alive(), chunks));
+        int participants = Math.min(width, chunks);
         if (worker) {
             participants = Math.min(participants, Math.max(12, count() - 3) + 1);
         }
