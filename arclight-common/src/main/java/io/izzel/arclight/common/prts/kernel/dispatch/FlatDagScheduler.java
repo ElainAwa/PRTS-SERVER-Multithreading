@@ -778,7 +778,7 @@ public final class FlatDagScheduler {
                 return;
             }
             if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread) {
-                drainReadyLoop();
+                drainReadyLoop(false);
             }
             await(deferLifecycle, true);
         }
@@ -905,10 +905,10 @@ public final class FlatDagScheduler {
             cancelUnstartedAndReleaseGates();
         }
 
-        private final WorkerPool.DropAware drainer = new WorkerPool.DropAware() {
+        private final WorkerPool.SlicedTask drainer = new WorkerPool.SlicedTask() {
             @Override
-            public void run() {
-                workerLoop();
+            public boolean runSlice() {
+                return workerLoop();
             }
 
             @Override
@@ -928,7 +928,7 @@ public final class FlatDagScheduler {
             while (node >= 0) {
                 node = runNodeAndRelease(node, true);
             }
-            drainReadyLoop();
+            drainReadyLoop(false);
         }
 
         private void spawnWorkersUpTo(int desired) {
@@ -950,10 +950,11 @@ public final class FlatDagScheduler {
             }
         }
 
-        private void workerLoop() {
+        private boolean workerLoop() {
             try {
                 while (!done) {
-                    drainReadyLoop();
+                    // A queued continuation still owns this active-worker slot.
+                    if (drainReadyLoop(true)) return true;
                     activeWorkers.decrementAndGet();
                     if (!done && readyRead.get() < readyWrite.get()) {
                         boolean reacquired = false;
@@ -971,7 +972,7 @@ public final class FlatDagScheduler {
                             continue;
                         }
                     }
-                    return;
+                    return false;
                 }
                 activeWorkers.decrementAndGet();
             } catch (Throwable unexpected) {
@@ -979,15 +980,30 @@ public final class FlatDagScheduler {
                 firstFailure.compareAndSet(null, unexpected);
                 completeIfZero(remaining.get());
             }
+            return false;
         }
 
-        private void drainReadyLoop() {
+        private boolean drainReadyLoop(boolean allowYield) {
+            int budget = WorkerPool.FAST_BURST;
             int node;
             while (!done && (node = pollReady()) >= 0) {
                 while (node >= 0) {
                     node = runNodeAndRelease(node, true);
+                    if (--budget == 0 && allowYield) {
+                        budget = WorkerPool.FAST_BURST;
+                        if (pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
+                            // Inline successors have not occupied a ready slot yet. Never
+                            // yield a claimed node or suspend a caller inside a nested DAG.
+                            if (node >= 0) {
+                                enqueueReady(node);
+                                return true;
+                            }
+                            if (readyRead.get() < readyWrite.get()) return true;
+                        }
+                    }
                 }
             }
+            return false;
         }
 
         private int runNodeAndRelease(int nodeId, boolean allowInlineNext) {

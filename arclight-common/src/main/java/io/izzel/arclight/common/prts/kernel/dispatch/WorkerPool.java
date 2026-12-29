@@ -1153,29 +1153,76 @@ public final class WorkerPool {
         return task;
     }
 
-    private void runFastTask(Runnable task) {
+    /** A true result transfers this copy's reservation to another turn in the pool. */
+    abstract static class SlicedTask implements DropAware {
+        abstract boolean runSlice();
+
+        @Override
+        public final void run() {
+            while (runSlice()) {
+                // Direct invocation has no pool loop to own a continuation.
+            }
+        }
+    }
+
+    boolean hasQueuedLegacyWork() {
+        return legacyQueued.get() > 0;
+    }
+
+    // A yielded task keeps its original in-flight permit, even at capacity.
+    // Use the normal publication lock so shutdown either sees the copy or refuses it.
+    private boolean requeueSlice(SlicedTask task) {
+        drainLock.readLock().lock();
         try {
-            task.run();
+            if (!accepting.get()) return false;
+            fastInbox.offer(task);
+            fastQueued.incrementAndGet();
+            return true;
+        } finally {
+            drainLock.readLock().unlock();
+        }
+    }
+
+    private boolean runFastTask(Runnable task) {
+        boolean requeued = false;
+        try {
+            if (!(task instanceof SlicedTask sliced)) {
+                task.run();
+            } else if (sliced.runSlice()) {
+                requeued = requeueSlice(sliced);
+                if (requeued) wakeParked(1);
+                else notifyDropped(task);
+            }
         } catch (Throwable ignored) {
             // Fast tasks isolate their own failures; a thrown fault must not kill the worker.
         } finally {
-            inFlight.decrementAndGet();
+            if (!requeued) inFlight.decrementAndGet();
             running.decrementAndGet();
         }
+        return requeued;
     }
+
+    // Bound fast-queue preference without taking the shared legacy lock on every fast task.
+    static final int FAST_BURST = 32;
 
     private void work() {
         Thread self = Thread.currentThread();
         PrtsWorkerThread prtsSelf = self instanceof PrtsWorkerThread wt ? wt : null;
         int availCores = Runtime.getRuntime().availableProcessors();
         boolean recentlyActive = false;
+        int fastBudget = FAST_BURST;
         while (!shuttingDown.get() && (prtsSelf == null || !prtsSelf.retired)) {
             // Interrupts belong to the preceding job. Shutdown and retirement have explicit flags.
             Thread.interrupted();
-            Runnable fast = pollFastTask(prtsSelf);
+            Item item = null;
+            if (fastBudget == 0) {
+                fastBudget = FAST_BURST;
+                if (legacyQueued.get() > 0) item = poll();
+            }
+            Runnable fast = item == null ? pollFastTask(prtsSelf) : null;
             if (fast != null) {
                 cascadeWakeIfNeeded();
-                runFastTask(fast);
+                fastBudget = runFastTask(fast) ? 0 : fastBudget - 1;
                 recentlyActive = true;
                 if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
                     handoffWakeOnExit();
@@ -1183,7 +1230,8 @@ public final class WorkerPool {
                 }
                 continue;
             }
-            Item item = legacyQueued.get() > 0 ? poll() : null;
+            if (item == null && legacyQueued.get() > 0) item = poll();
+            fastBudget = FAST_BURST;
             if (item != null) {
                 cascadeWakeIfNeeded();
                 runItem(item, true);
