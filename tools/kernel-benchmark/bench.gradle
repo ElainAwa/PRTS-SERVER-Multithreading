@@ -1,0 +1,29 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+// Optional init script to run the benchmarks on the same named classpath as common.
+gradle.projectsEvaluated {
+    def common = gradle.rootProject.findProject(':arclight-common')
+    if (common == null) {
+        return
+    }
+    def output = common.layout.buildDirectory.dir('kernel-benchmark')
+    def runtime = common.sourceSets.main.runtimeClasspath
+    def compile = common.tasks.register('compileKernelBenchmarks', JavaCompile) {
+        source = common.rootProject.fileTree('tools/kernel-benchmark') {
+            include '*.java'
+        }
+        destinationDirectory = output
+        classpath = runtime
+        options.encoding = 'UTF-8'
+        options.compilerArgs.add('-proc:none')
+    }
+    ['benchChunkGraph': 'GraphBench',
+     'benchLaneGraph': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.LaneGraphBench'].each { name, entry ->
+        common.tasks.register(name, JavaExec) {
+            dependsOn compile
+            classpath = common.files(output) + runtime
+            mainClass = entry
+            minHeapSize = '256m'
+            maxHeapSize = '256m'
+        }
+    }
+}

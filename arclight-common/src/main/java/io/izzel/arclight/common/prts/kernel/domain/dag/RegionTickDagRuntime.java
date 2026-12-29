@@ -1451,14 +1451,8 @@ public final class RegionTickDagRuntime {
                         }
                     }
                 }
-                for (int prevLi = 0; prevLi < li; prevLi++) {
-                    if (ModTopologyWaveRuntime.footprintsOverlapWithinOne(
-                            lIslands[prevLi].footprintChunks(), lChunks)) {
-                        edgeFrom.add(flatBoundedCount + prevLi);
-                        edgeTo.add(laneNode);
-                    }
-                }
             }
+            lanePrepared.appendLaneConflictEdges(null, flatBoundedCount, edgeFrom, edgeTo);
         }
         int staticCount = edgeFrom.size();
         int[] staticFrom = staticCount > 0 ? java.util.Arrays.copyOf(edgeFrom.elements(), staticCount) : new int[0];

@@ -8,6 +8,7 @@ import io.izzel.arclight.common.prts.kernel.dispatch.FlatDagScheduler;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.server.level.ServerLevel;
@@ -15,6 +16,7 @@ import net.minecraft.world.level.ChunkPos;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -336,6 +338,10 @@ public final class ModTopologyWaveRuntime {
         private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> sharedChunkOwners;
         private volatile FlatDagScheduler.Graph islandConflictGraph;
         private volatile StaticUnifiedGraph cachedUnifiedGraph;
+        private volatile LaneGraph cachedLaneGraph;
+
+        private record LaneGraph(int[] order, FlatDagScheduler.Graph graph) {
+        }
         private final boolean allMutexFree;
         private final int totalUnits;
         private final long[] islandCostNanos;
@@ -684,6 +690,82 @@ public final class ModTopologyWaveRuntime {
             }
             if (islands.length == 1 && islands[0].footprintChunks().contains(chunkKey)) {
                 consumer.accept(0);
+            }
+        }
+
+        FlatDagScheduler.Graph laneGraph(int[] order) {
+            LaneGraph cached = cachedLaneGraph;
+            if (cached != null && Arrays.equals(cached.order, order)) {
+                return cached.graph;
+            }
+            // The host sorts dispatchOrder in place after a barrier. Never retain that live array.
+            int[] snapshot = order.clone();
+            var from = new IntArrayList(islands.length * 2);
+            var to = new IntArrayList(islands.length * 2);
+            appendLaneConflictEdges(snapshot, 0, from, to);
+            var graph = FlatDagScheduler.Graph.build(islands.length, from.elements(), to.elements(), from.size());
+            cachedLaneGraph = new LaneGraph(snapshot, graph);
+            return graph;
+        }
+
+        /**
+         * Appends adjacent lane pairs in dispatch order.
+         *
+         * <p>Regional graphs pass a null order because their lane nodes use island indices directly.
+         * Each source emits its destinations once in ascending order, including shared chunks.
+         */
+        public void appendLaneConflictEdges(int[] order, int base, IntArrayList from, IntArrayList to) {
+            int n = islands.length;
+            if (n < 2) {
+                return;
+            }
+            long remaining = 0;
+            for (SuperIsland island : islands) {
+                remaining += island.footprintChunks().size();
+            }
+            // Direct comparisons can stop at the first hit on small or heavily overlapping waves.
+            boolean indexed = n > 8 && remaining <= 2L * declaredOwner.size();
+            int[] rank = indexed && order != null ? new int[n] : null;
+            if (rank != null) {
+                for (int i = 0; i < n; i++) {
+                    rank[order[i]] = i;
+                }
+            }
+            BitSet targets = indexed ? new BitSet(n) : null;
+            java.util.function.IntConsumer mark = owner -> targets.set(rank == null ? owner : rank[owner]);
+            for (int a = 0; a < n - 1; a++) {
+                LongOpenHashSet chunks = islands[order == null ? a : order[a]].footprintChunks();
+                remaining -= chunks.size();
+                if (remaining == 0) {
+                    break;
+                }
+                // A large network can dwarf all other footprints. Scan the smaller side in that case.
+                if (!indexed || chunks.size() >= remaining) {
+                    for (int b = a + 1; b < n; b++) {
+                        SuperIsland other = islands[order == null ? b : order[b]];
+                        if (footprintsOverlapWithinOne(chunks, other.footprintChunks())) {
+                            from.add(base + a);
+                            to.add(base + b);
+                        }
+                    }
+                    continue;
+                }
+                targets.clear();
+                var iterator = chunks.iterator();
+                while (iterator.hasNext()) {
+                    long chunk = iterator.nextLong();
+                    int x = ChunkPos.getX(chunk);
+                    int z = ChunkPos.getZ(chunk);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            forEachOwnerIsland(ChunkPos.asLong(x + dx, z + dz), mark);
+                        }
+                    }
+                }
+                for (int b = targets.nextSetBit(a + 1); b >= 0; b = targets.nextSetBit(b + 1)) {
+                    from.add(base + a);
+                    to.add(base + b);
+                }
             }
         }
 
@@ -2579,19 +2661,7 @@ public final class ModTopologyWaveRuntime {
             } else {
                 // Separate L1_LANE islands may share chunks; orient overlapping pairs in one flat
                 // DAG while non-overlapping lanes run truly concurrently under ModLaneCoordinator.
-                it.unimi.dsi.fastutil.ints.IntArrayList eFrom = new it.unimi.dsi.fastutil.ints.IntArrayList(islandCount * 2);
-                it.unimi.dsi.fastutil.ints.IntArrayList eTo = new it.unimi.dsi.fastutil.ints.IntArrayList(islandCount * 2);
-                for (int a = 0; a < islandCount; a++) {
-                    LongOpenHashSet fpA = islands[order[a]].footprintChunks();
-                    for (int b = a + 1; b < islandCount; b++) {
-                        if (footprintsOverlapWithinOne(fpA, islands[order[b]].footprintChunks())) {
-                            eFrom.add(a);
-                            eTo.add(b);
-                        }
-                    }
-                }
-                FlatDagScheduler.Graph laneGraph = FlatDagScheduler.Graph.build(
-                    islandCount, eFrom.elements(), eTo.elements(), eFrom.size());
+                FlatDagScheduler.Graph laneGraph = prepared.laneGraph(order);
                 ModLaneCoordinator.DeferredQueue rejectedQueue = new ModLaneCoordinator.DeferredQueue();
                 boolean[] rejectedFlags = new boolean[islandCount];
                 FlatDagScheduler.LaneGate laneGate = new FlatDagScheduler.LaneGate() {
@@ -2802,13 +2872,8 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
             }
-            for (int prevLs = 0; prevLs < ls; prevLs++) {
-                if (footprintsOverlapWithinOne(lIslands[lOrder[prevLs]].footprintChunks(), lChunks)) {
-                    edgeFrom.add(flatBoundedCount + prevLs);
-                    edgeTo.add(laneNode);
-                }
-            }
         }
+        laneWave.appendLaneConflictEdges(lOrder, flatBoundedCount, edgeFrom, edgeTo);
 
         FlatDagScheduler.Graph unifiedGraph = FlatDagScheduler.Graph.build(
             totalNodes, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size());
