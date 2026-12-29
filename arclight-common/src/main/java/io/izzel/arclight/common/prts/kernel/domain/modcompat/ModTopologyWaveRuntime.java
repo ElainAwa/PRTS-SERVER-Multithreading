@@ -248,6 +248,21 @@ public final class ModTopologyWaveRuntime {
             this.tailUnits = tailUnits;
         }
 
+        // Recomposition can keep both waves alive. A recolor must only invalidate the
+        // graph owned by the wave that publishes the new epoch. Geometry is read-only.
+        ChunkDagPlan(ChunkDagPlan prior) {
+            this.chunkShards = prior.chunkShards;
+            this.chunkKeys = prior.chunkKeys;
+            this.shardRadii = prior.shardRadii;
+            this.boxMinCx = prior.boxMinCx;
+            this.boxMaxCx = prior.boxMaxCx;
+            this.boxMinCz = prior.boxMinCz;
+            this.boxMaxCz = prior.boxMaxCz;
+            this.shardCostNanos = prior.shardCostNanos.clone();
+            this.graph = prior.graph;
+            this.tailUnits = prior.tailUnits;
+        }
+
         ModWaveScope forkScope(ModWaveScope parent, int shardIdx) {
             if (boxMinCx != null && shardIdx >= 0 && shardIdx < boxMinCx.length) {
                 return parent.forkSubShardBox(
@@ -265,10 +280,10 @@ public final class ModTopologyWaveRuntime {
             shardCostNanos[shardIdx] = prev == 0L ? clamped : ((prev * 7L + clamped) >>> 3);
         }
 
-        void recolorByEwmaWeights() {
+        boolean recolorByEwmaWeights() {
             int n = chunkShards.length;
             if (n < 2) {
-                return;
+                return false;
             }
             int[] weights = new int[n];
             boolean anyTimed = false;
@@ -282,16 +297,16 @@ public final class ModTopologyWaveRuntime {
                 }
             }
             if (!anyTimed) {
-                return;
+                return false;
             }
             FlatDagScheduler.Graph rebuilt = boxMinCx != null
                 ? FlatDagScheduler.Graph.buildBoundingBoxConflictGraph(
                     boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, weights)
                 : FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(
                     chunkKeys, weights, shardRadii);
-            if (rebuilt.rootCount() >= 2) {
-                this.graph = rebuilt;
-            }
+            if (rebuilt.rootCount() < 2 || graph.sameLayout(rebuilt)) return false;
+            this.graph = rebuilt;
+            return true;
         }
     }
 
@@ -494,7 +509,8 @@ public final class ModTopologyWaveRuntime {
                     : new SuperIsland(cursor, isl.units(), isl.processMutexKeys(),
                         isl.footprintChunks(), isl.primaryFootprintKey(),
                         isl.primaryCircuitGroup(), isl.primaryTier());
-                mergedPlans[cursor] = previous.chunkDagPlan(i);
+                ChunkDagPlan prior = previous.chunkDagPlan(i);
+                mergedPlans[cursor] = prior == null ? null : new ChunkDagPlan(prior);
                 mergedCosts[cursor] = previous.islandCostNanos[i];
                 if (isl.processMutexKeys().length > 0) {
                     allMutexFree = false;
@@ -814,7 +830,7 @@ public final class ModTopologyWaveRuntime {
             refreshOrderAndSnapshot(resolvedWorld, domain);
         }
 
-        /** Monotonic epoch incremented after each dispatchOrder/recolor/conflict-graph refresh. */
+        /** Version of the ordered island layout and its shard and inter-island dependencies. */
         public int orderEpoch() {
             return orderEpoch;
         }
@@ -930,6 +946,7 @@ public final class ModTopologyWaveRuntime {
             if (run != 1 && (run & 15) != 0) {
                 return;
             }
+            boolean layoutChanged = false;
             if (n >= 2) {
                 // Insertion sort on dispatchOrder (typically <= 100 islands): zero allocation.
                 for (int i = 1; i < n; i++) {
@@ -947,20 +964,26 @@ public final class ModTopologyWaveRuntime {
                         dispatchOrder[j + 1] = prevIdx;
                         j--;
                     }
+                    if (j + 1 != i) layoutChanged = true;
                     dispatchOrder[j + 1] = keyIdx;
                 }
             }
             if (chunkDagPlans != null) {
                 for (int i = 0; i < chunkDagPlans.length; i++) {
                     if (chunkDagPlans[i] != null) {
-                        chunkDagPlans[i].recolorByEwmaWeights();
+                        layoutChanged |= chunkDagPlans[i].recolorByEwmaWeights();
                     }
                 }
             }
             if (sharedChunkOwners != null && n >= 2) {
-                this.islandConflictGraph = buildIslandConflictGraph(islands, sharedChunkOwners, islandCostNanos);
+                FlatDagScheduler.Graph rebuilt = buildIslandConflictGraph(islands, sharedChunkOwners, islandCostNanos);
+                FlatDagScheduler.Graph old = this.islandConflictGraph;
+                if (old == null ? rebuilt != null : !old.sameLayout(rebuilt)) {
+                    this.islandConflictGraph = rebuilt;
+                    layoutChanged = true;
+                }
             }
-            this.orderEpoch++;
+            if (layoutChanged) this.orderEpoch++;
             long totalNanos = 0L;
             for (int i = 0; i < n; i++) {
                 totalNanos += islandCostNanos[i];

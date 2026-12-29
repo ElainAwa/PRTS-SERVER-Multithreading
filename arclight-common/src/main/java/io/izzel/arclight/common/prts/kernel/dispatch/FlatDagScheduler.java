@@ -63,6 +63,16 @@ public final class FlatDagScheduler {
             this.initialReady = initialReady;
         }
 
+        /** Exact comparison for caches that preserve both dispatch order and dependency order. */
+        public boolean sameLayout(Graph other) {
+            return this == other || (other != null && nodeCount == other.nodeCount
+                && Arrays.equals(initialReady, other.initialReady)
+                && Arrays.equals(edgeHead, other.edgeHead)
+                && Arrays.equals(edgeTo, other.edgeTo)
+                && Arrays.equals(initialInDegree, other.initialInDegree)
+                && Arrays.equals(heldGates, other.heldGates));
+        }
+
         /** Total number of nodes in this graph. */
         public int nodeCount() {
             return nodeCount;
@@ -618,6 +628,7 @@ public final class FlatDagScheduler {
         private final int maxWorkers;
         private final int[] inDegree;
         private final int[] readyBuf;
+        private final boolean fixedRoots;
         private final AtomicInteger readyWrite = new AtomicInteger();
         private final AtomicInteger readyRead = new AtomicInteger();
         private final AtomicInteger remaining;
@@ -641,9 +652,13 @@ public final class FlatDagScheduler {
             this.maxWorkers = Math.max(1, maxWorkers);
             this.onAllNodesComplete = onAllNodesComplete;
             int n = graph.nodeCount;
-            this.inDegree = Arrays.copyOf(graph.initialInDegree, n);
-            this.readyBuf = new int[n];
-            Arrays.fill(this.readyBuf, EMPTY_SLOT);
+            // With no incoming edges, gates or lane callbacks the entire ready list
+            // is immutable. Each execution owns only its cursor and completion count.
+            this.fixedRoots = this.maxWorkers > 1 && graph.initialReady.length == n
+                && laneGate == null && gateIds == null;
+            this.inDegree = fixedRoots ? graph.initialInDegree : Arrays.copyOf(graph.initialInDegree, n);
+            this.readyBuf = fixedRoots ? graph.initialReady : new int[n];
+            if (!fixedRoots) Arrays.fill(this.readyBuf, EMPTY_SLOT);
             this.remaining = new AtomicInteger(n);
             int[] gates = graph.heldGates == null ? null : graph.heldGates.clone();
             // The graph owns the external permits. Older launch callers can also mark ordinary
@@ -707,7 +722,7 @@ public final class FlatDagScheduler {
             int[] roots = graph.initialReady;
             if (laneGate == null) {
                 // No lane callback can publish a successor before the first drainer starts.
-                System.arraycopy(roots, 0, readyBuf, 0, roots.length);
+                if (!fixedRoots) System.arraycopy(roots, 0, readyBuf, 0, roots.length);
                 readyWrite.set(roots.length);
                 spawnWorkersUpTo(Math.min(roots.length, maxWorkers));
                 return;
@@ -881,6 +896,11 @@ public final class FlatDagScheduler {
         }
 
         private int pollReady() {
+            if (fixedRoots) {
+                if (readyRead.get() >= readyBuf.length) return EMPTY_SLOT;
+                int slot = readyRead.getAndIncrement();
+                return slot < readyBuf.length ? readyBuf[slot] : EMPTY_SLOT;
+            }
             while (true) {
                 int r = readyRead.get();
                 if (r >= readyWrite.get()) {
@@ -984,6 +1004,7 @@ public final class FlatDagScheduler {
         }
 
         private boolean drainReadyLoop(boolean allowYield) {
+            if (fixedRoots) return drainRoots(allowYield);
             int budget = WorkerPool.FAST_BURST;
             int node;
             while (!done && (node = pollReady()) >= 0) {
@@ -1006,7 +1027,21 @@ public final class FlatDagScheduler {
             return false;
         }
 
-        private int runNodeAndRelease(int nodeId, boolean allowInlineNext) {
+        private boolean drainRoots(boolean allowYield) {
+            // Claim one root at a time so peers can steal until the last task. Only
+            // completion accounting is batched, since no successor needs to be woken.
+            int finished = 0;
+            int node;
+            while ((node = pollReady()) >= 0) {
+                runNode(node);
+                if (++finished % WorkerPool.FAST_BURST == 0 && allowYield
+                        && pool.hasQueuedLegacyWork() && !cancelledUnstarted) break;
+            }
+            if (finished != 0) completeIfZero(remaining.addAndGet(-finished));
+            return readyRead.get() < readyBuf.length;
+        }
+
+        private void runNode(int nodeId) {
             if (!cancelledUnstarted && (gateNodes == null || gateNodes[nodeId] == 0)) {
                 try {
                     runner.accept(nodeId);
@@ -1014,6 +1049,10 @@ public final class FlatDagScheduler {
                     firstFailure.compareAndSet(null, failure);
                 }
             }
+        }
+
+        private int runNodeAndRelease(int nodeId, boolean allowInlineNext) {
+            runNode(nodeId);
             return releaseSuccessorsAndFinish(nodeId, allowInlineNext);
         }
 
