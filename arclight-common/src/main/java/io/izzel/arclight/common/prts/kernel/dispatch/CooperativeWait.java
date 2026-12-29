@@ -3,7 +3,6 @@ package io.izzel.arclight.common.prts.kernel.dispatch;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 
@@ -122,22 +121,29 @@ public final class CooperativeWait {
     }
 
     /** Awaits every future in {@code futures} cooperatively while pumping host/worker demands. */
-    public static void joinAll(List<CompletableFuture<Void>> futures) {
+    public static void joinAll(List<? extends CompletableFuture<?>> futures) {
         if (futures == null || futures.isEmpty()) {
             return;
         }
-        RuntimeException failure = null;
-        for (CompletableFuture<Void> future : futures) {
+        Throwable failure = null;
+        for (CompletableFuture<?> future : futures) {
             try {
                 awaitFuture(future, true, false, null, 0L, 0L);
-            } catch (CompletionException | java.util.concurrent.CancellationException ex) {
+            } catch (RuntimeException | Error ex) {
                 if (failure == null) {
                     failure = ex;
                 }
             }
         }
-        if (failure != null) {
-            throw failure;
+        rethrow(failure);
+    }
+
+    private static void rethrow(Throwable failure) {
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException ex) {
+            throw ex;
         }
     }
 
@@ -155,7 +161,16 @@ public final class CooperativeWait {
         if (done.getAsBoolean()) {
             return;
         }
-        boolean deferred = deferLifecycle && enterWaveDeferral();
+        // A failed support callback must not release a barrier while workers can still write.
+        Throwable failure = null;
+        boolean deferred = false;
+        if (deferLifecycle) {
+            try {
+                deferred = enterWaveDeferral();
+            } catch (RuntimeException | Error ex) {
+                failure = ex;
+            }
+        }
         try {
             boolean primary = isPrimaryHostThread();
             BooleanSupplier pump = primary ? hostPump : workerPump;
@@ -164,7 +179,14 @@ public final class CooperativeWait {
             int spins = 0;
             long parkNanos = INITIAL_PARK_NANOS;
             while (!done.getAsBoolean()) {
-                boolean served = pump != null && pump.getAsBoolean();
+                boolean served = false;
+                try {
+                    served = pump != null && pump.getAsBoolean();
+                } catch (RuntimeException | Error ex) {
+                    if (failure == null) {
+                        failure = ex;
+                    }
+                }
                 if (done.getAsBoolean()) {
                     break;
                 }
@@ -175,7 +197,15 @@ public final class CooperativeWait {
                     continue;
                 }
                 if (stealWork != null && (stealAfter == 0L || System.nanoTime() >= stealAfter)) {
-                    if (stealWork.getAsBoolean()) {
+                    boolean stolen = false;
+                    try {
+                        stolen = stealWork.getAsBoolean();
+                    } catch (RuntimeException | Error ex) {
+                        if (failure == null) {
+                            failure = ex;
+                        }
+                    }
+                    if (stolen) {
                         if (stealCooldownNanos > 0L) {
                             stealAfter = System.nanoTime() + stealCooldownNanos;
                         }
@@ -197,12 +227,25 @@ public final class CooperativeWait {
                 }
             }
             if (pump != null) {
-                pump.getAsBoolean();
+                try {
+                    pump.getAsBoolean();
+                } catch (RuntimeException | Error ex) {
+                    if (failure == null) {
+                        failure = ex;
+                    }
+                }
             }
         } finally {
             if (deferred) {
-                exitWaveDeferral();
+                try {
+                    exitWaveDeferral();
+                } catch (RuntimeException | Error ex) {
+                    if (failure == null) {
+                        failure = ex;
+                    }
+                }
             }
         }
+        rethrow(failure);
     }
 }

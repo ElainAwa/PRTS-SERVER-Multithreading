@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 /** The pool is never shared with the host or with a mod: it has a fixed size, its threads are
  * named so a result can be attributed to the thread that produced it, their priority never exceeds
@@ -377,7 +378,7 @@ public final class WorkerPool {
             return;
         }
         int chunk = Math.max(minChunk, Math.ceilDiv(count, 48));
-        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Math.max(12, count() - 3) + 1
+        int cap = Thread.currentThread() instanceof PrtsWorkerThread ? Integer.MAX_VALUE
             : HOST_STEAL_PARALLEL_WORK ? 25 : 24;
         runRanges(count, chunk, cap, (slot, from, to) -> task.run(from, to));
     }
@@ -406,18 +407,12 @@ public final class WorkerPool {
             task.run(0, 0, count);
             return 1;
         }
-        RangeBatch batch = new RangeBatch(count, chunk, chunks, task, callerRuns);
+        RangeExecution batch = new RangeExecution(count, chunk, chunks, task, callerRuns);
         int submitted = submitFastFanout(workers, batch);
         if (callerRuns || submitted == 0) {
             batch.drain(0);
         }
-        if (!batch.done.isDone()) {
-            CooperativeWait.awaitFuture(batch.done, false, false, null);
-        }
-        Throwable failure = batch.failure.get();
-        if (failure != null) {
-            rethrowUnchecked(failure);
-        }
+        batch.awaitAfter(null, false, null, 0L);
         return Math.max(1, submitted + (callerRuns ? 1 : 0));
     }
 
@@ -426,20 +421,38 @@ public final class WorkerPool {
         void dropped();
     }
 
-    // Count slices, not submitted drainers. Nested calls must not wait for queued copies
-    // when every pool worker is already participating in a different nested batch.
-    private static final class RangeBatch implements DropAware {
-        final int count;
-        final int chunk;
-        final int chunks;
-        final IndexedRangeTask task;
-        final AtomicInteger cursor = new AtomicInteger();
-        final AtomicInteger nextSlot;
-        final AtomicInteger remaining;
-        final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final CompletableFuture<Void> done = new CompletableFuture<>();
+    /**
+     * Launches fixed-size ranges for a domain that overlaps them with other work. The caller must
+     * join before reusing its inputs. Zero admissions run inline, preserving the same boundaries.
+     */
+    public RangeExecution launchRanges(int count, int grain, int maxWorkers, RangeTask task) {
+        if (count <= 0 || grain <= 0 || maxWorkers <= 0 || task == null) {
+            throw new IllegalArgumentException("positive count, grain, worker limit and a task required");
+        }
+        int chunks = Math.ceilDiv(count, grain);
+        RangeExecution batch = new RangeExecution(count, grain, chunks,
+            (slot, from, to) -> task.run(from, to), false);
+        batch.submitted = submitFastFanout(Math.min(maxWorkers, chunks), batch);
+        if (batch.submitted == 0) {
+            batch.drain(0);
+        }
+        return batch;
+    }
 
-        RangeBatch(int count, int chunk, int chunks, IndexedRangeTask task, boolean callerRuns) {
+    /** Counts slices, not drainers. Nested callers can finish without waiting for queued copies. */
+    public static final class RangeExecution implements DropAware {
+        private final int count;
+        private final int chunk;
+        private final int chunks;
+        private final IndexedRangeTask task;
+        private final AtomicInteger cursor = new AtomicInteger();
+        private final AtomicInteger nextSlot;
+        private final AtomicInteger remaining;
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final CompletableFuture<Void> done = new CompletableFuture<>();
+        private int submitted;
+
+        private RangeExecution(int count, int chunk, int chunks, IndexedRangeTask task, boolean callerRuns) {
             this.count = count;
             this.chunk = chunk;
             this.chunks = chunks;
@@ -453,22 +466,83 @@ public final class WorkerPool {
             drain(nextSlot.getAndIncrement());
         }
 
-        void drain(int slot) {
+        public int submitted() {
+            return submitted;
+        }
+
+        public boolean isDone() {
+            return done.isDone();
+        }
+
+        /** Returns a dependent notification. Cancelling it cannot end the actual writer barrier. */
+        public CompletableFuture<Void> future() {
+            return done.copy();
+        }
+
+        /** Runs at most one unclaimed range while the caller services a cooperative wait. */
+        public boolean tryRunOne() {
+            if (cursor.get() >= chunks) {
+                return false;
+            }
+            int idx = cursor.getAndIncrement();
+            if (idx < 0 || idx >= chunks) {
+                return false;
+            }
+            try {
+                runSlice(0, idx);
+            } catch (Throwable cause) {
+                abort(cause);
+            } finally {
+                finish(1);
+            }
+            return true;
+        }
+
+        /** Runs the overlap at most once, then drains writers even when that overlap fails. */
+        public void awaitAfter(Runnable overlap, boolean deferLifecycle, BooleanSupplier stealer,
+                               long stealYieldNanos) {
+            long start = stealYieldNanos > 0L ? System.nanoTime() : 0L;
+            if (overlap != null) {
+                try {
+                    overlap.run();
+                } catch (Throwable cause) {
+                    abort(cause);
+                }
+            }
+            if (!done.isDone()) {
+                long delay = stealYieldNanos > 0L ? Math.max(0L, stealYieldNanos - (System.nanoTime() - start)) : 0L;
+                CooperativeWait.awaitFuture(done, false, deferLifecycle, stealer, delay, 0L);
+            }
+            Throwable cause = failure.get();
+            if (cause != null) {
+                rethrowUnchecked(cause);
+            }
+        }
+
+        private void runSlice(int slot, int index) {
+            int from = index * chunk;
+            task.run(slot, from, from + Math.min(count - from, chunk));
+        }
+
+        private void drain(int slot) {
             int claimed = 0;
             try {
                 int idx;
-                while ((idx = cursor.getAndIncrement()) < chunks) {
+                while ((idx = cursor.getAndIncrement()) >= 0 && idx < chunks) {
                     claimed++;
-                    int from = idx * chunk;
-                    task.run(slot, from, from + Math.min(count - from, chunk));
+                    runSlice(slot, idx);
                 }
             } catch (Throwable t) {
-                failure.compareAndSet(null, t);
-                // Close admission atomically. Already claimed slices still own their output.
-                claimed += Math.max(0, chunks - cursor.getAndSet(chunks));
+                abort(t);
             } finally {
                 finish(claimed);
             }
+        }
+
+        private void abort(Throwable cause) {
+            failure.compareAndSet(null, cause);
+            // Close admission atomically. Already claimed slices still own their output.
+            finish(chunks - cursor.getAndSet(chunks));
         }
 
         @Override
@@ -482,7 +556,12 @@ public final class WorkerPool {
 
         private void finish(int slices) {
             if (slices > 0 && remaining.addAndGet(-slices) == 0) {
-                done.complete(null);
+                Throwable cause = failure.get();
+                if (cause == null) {
+                    done.complete(null);
+                } else {
+                    done.completeExceptionally(cause);
+                }
             }
         }
     }
@@ -564,6 +643,23 @@ public final class WorkerPool {
     /** Submits one fast task to the owning worker's deque or the shared inbox. */
     public boolean submitFast(Runnable task) {
         return enqueueFast(1, task, true) != 0;
+    }
+
+    /** Registers cleanup for accepted tasks discarded during shutdown. A rejected submission
+     * still belongs to its caller and does not run either callback. */
+    public boolean submitFast(Runnable task, Runnable onDrop) {
+        if (task == null || onDrop == null) {
+            return false;
+        }
+        return submitFast(new DropAware() {
+            @Override public void run() {
+                task.run();
+            }
+
+            @Override public void dropped() {
+                onDrop.run();
+            }
+        });
     }
 
     /** Submits copies to the shared inbox without per-copy futures. */
