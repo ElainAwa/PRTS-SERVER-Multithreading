@@ -7,6 +7,7 @@ import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
 import io.izzel.arclight.common.prts.kernel.dispatch.WaveBarrier;
+import io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
@@ -1504,10 +1505,76 @@ public final class TickParallelRuntime {
             this.stealer = stealer;
         }
 
+        void awaitSampling() {
+            boolean assist = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread
+                || WorkerPool.hostStealParallelWorkEnabled();
+            CooperativeWait.awaitFuture(samplingDone, true, true, assist ? stealer : null);
+        }
+
         /** Returns a lock-free read-only slice stealer so the host can help sample while awaiting spawn waves. */
         public java.util.function.BooleanSupplier stealer() {
             return this.stealer;
         }
+    }
+
+    // A prebuilt batch must always be joined. A late scan is only needed when spawning
+    // actually offers overlap time, since the ordinary broadcast phase still runs afterwards.
+    static final class PendingBroadcast implements Runnable, AutoCloseable {
+        private final Runnable prepared;
+        private final Runnable fallback;
+        private boolean finished;
+
+        PendingBroadcast(Runnable prepared, Runnable fallback) {
+            this.prepared = prepared;
+            this.fallback = fallback;
+        }
+
+        @Override
+        public void run() {
+            if (!finished) {
+                finished = true;
+                (prepared != null ? prepared : fallback).run();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (prepared != null) {
+                run();
+            }
+        }
+    }
+
+    /** Overlaps packet encoding, random sampling and spawning before random ticks can mutate the world. */
+    public static void finishChunkBatches(ServerLevel level, Runnable preparedBroadcast, Runnable fallback) {
+        PreparedRandomBatch random = null;
+        try (PendingBroadcast broadcast = new PendingBroadcast(preparedBroadcast, fallback)) {
+            random = startRandomTickSamplingAsync(level);
+            NaturalSpawnerParallelRuntime.finishSpawnBatch(level, broadcast,
+                random == null ? null : random.stealer());
+        } catch (Throwable failure) {
+            if (random != null) {
+                try {
+                    random.awaitSampling();
+                } catch (Throwable cleanup) {
+                    if (cleanup != failure) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+            }
+            throw failure;
+        }
+        if (random != null) {
+            finishPreparedRandomTickBatch(level, random);
+        } else {
+            finishRandomTickBatch(level);
+        }
+    }
+
+    /** Releases unsubmitted input after a failed chunk tick without executing more world mutations. */
+    public static void discardChunkBatches(ServerLevel level) {
+        NaturalSpawnerParallelRuntime.discardSpawnBatch(level);
+        TickRandomBatchRuntime.discardRandomTickBatch(level);
     }
 
     /** Launches the read-only random-tick sampling pass asynchronously so it overlaps with

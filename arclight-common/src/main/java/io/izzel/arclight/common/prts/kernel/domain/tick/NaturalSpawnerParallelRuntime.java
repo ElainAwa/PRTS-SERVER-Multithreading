@@ -571,18 +571,26 @@ public final class NaturalSpawnerParallelRuntime {
 
     /** Opens a per-tick natural spawn batch for one ServerLevel. */
     public static void beginSpawnBatch(ServerLevel level) {
-        if (!KernelSettings.entityParallel() || level == null) {
-            ACTIVE_BATCH.remove();
+        if (!KernelSettings.entityParallel() || level == null || ACTIVE_BATCH.get() != null) {
             return;
         }
         SpawnBatch batch = REUSABLE_BATCH.get();
         if (batch == null) {
             batch = new SpawnBatch(level);
-            REUSABLE_BATCH.set(batch);
         } else {
+            REUSABLE_BATCH.remove();
             batch.reset(level);
         }
         ACTIVE_BATCH.set(batch);
+    }
+
+    static void discardSpawnBatch(ServerLevel level) {
+        SpawnBatch batch = ACTIVE_BATCH.get();
+        if (batch != null && batch.level == level) {
+            ACTIVE_BATCH.remove();
+            batch.reset(null);
+            REUSABLE_BATCH.set(batch);
+        }
     }
 
     /** Enqueues one eligible chunk for parallel NaturalSpawner.spawnForChunk execution. */
@@ -622,6 +630,17 @@ public final class NaturalSpawnerParallelRuntime {
             return;
         }
         ACTIVE_BATCH.remove();
+        try {
+            finishCollectedSpawns(level, batch, hostOverlapWork, secondaryStealer);
+        } finally {
+            // A nested world tick must not reuse chunks while this batch is still being read.
+            batch.reset(null);
+            REUSABLE_BATCH.set(batch);
+        }
+    }
+
+    private static void finishCollectedSpawns(ServerLevel level, SpawnBatch batch, Runnable hostOverlapWork,
+                                               java.util.function.BooleanSupplier secondaryStealer) {
         int count = batch.chunks.size();
         if (count == 0 || batch.spawnState == null) {
             return;
@@ -710,7 +729,7 @@ public final class NaturalSpawnerParallelRuntime {
         if (!ArclightServer.isPrimaryThread()) {
             pool.parallelFor(count, grain, sliceRunner);
         } else {
-            WorkerPool.RangeExecution wave = pool.launchRanges(count, grain, pool.count(), sliceRunner);
+            WorkerPool.RangeExecution wave = pool.launchRanges(count, grain, Math.max(1, pool.count()), sliceRunner);
             net.minecraft.server.MinecraftServer server = level.getServer();
             boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
             boolean allowSteal = !onHost || WorkerPool.hostStealParallelWorkEnabled();

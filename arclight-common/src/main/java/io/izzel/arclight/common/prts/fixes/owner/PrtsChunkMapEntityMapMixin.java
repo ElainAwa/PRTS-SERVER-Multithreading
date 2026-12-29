@@ -164,12 +164,15 @@ public abstract class PrtsChunkMapEntityMapMixin implements SpatialTrackerGrid.S
         if (snap != null) {
             return snap;
         }
-        ChunkHolder[] built;
         synchronized (this.prts$tickingLock) {
-            built = java.util.Arrays.copyOf(this.prts$tickingArr, this.prts$tickingSize);
+            snap = this.prts$tickingHoldersSnap;
+            if (snap == null) {
+                // Publish before unlocking so a later invalidation cannot be overwritten.
+                snap = java.util.Arrays.copyOf(this.prts$tickingArr, this.prts$tickingSize);
+                this.prts$tickingHoldersSnap = snap;
+            }
+            return snap;
         }
-        this.prts$tickingHoldersSnap = built;
-        return built;
     }
 
     @Inject(method = "onFullChunkStatusChange", at = @At("HEAD"))

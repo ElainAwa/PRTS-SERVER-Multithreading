@@ -130,6 +130,13 @@ final class TickRandomBatchRuntime {
         return true;
     }
 
+    static void discardRandomTickBatch(ServerLevel level) {
+        TickParallelRuntime.RandomTickBatch batch = ACTIVE_RANDOM_BATCH.get();
+        if (batch != null && batch.level == level) {
+            ACTIVE_RANDOM_BATCH.remove();
+        }
+    }
+
     /** Enqueues a chunk into the active random-tick batch instead of running tickChunk serially. */
     static boolean enqueueRandomTickChunk(ServerLevel level, LevelChunk chunk, int randomTickSpeed) {
         TickParallelRuntime.RandomTickBatch batch = ACTIVE_RANDOM_BATCH.get();
@@ -181,7 +188,8 @@ final class TickRandomBatchRuntime {
             });
         CompletableFuture<Void> samplingDone = new CompletableFuture<>();
         TickParallelRuntime.PreparedRandomBatch prepared =
-            new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone, sampling::tryRunOne);
+            new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone,
+                sampling::tryRunOne);
         sampling.future().whenComplete((ignored, failure) -> {
             if (failure != null) {
                 samplingDone.completeExceptionally(failure);
@@ -202,15 +210,7 @@ final class TickRandomBatchRuntime {
         if (prepared == null || prepared.level != level) {
             return;
         }
-        if (!prepared.samplingDone.isDone()) {
-            java.util.function.BooleanSupplier stealer =
-                Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread
-                    || WorkerPool.hostStealParallelWorkEnabled() ? prepared.stealer : null;
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                prepared.samplingDone, true, true, stealer);
-        } else {
-            prepared.samplingDone.join();
-        }
+        prepared.awaitSampling();
         WorkerPool pool = SharedRuntime.shared().ensurePool();
         executeSampledRandomBatch(level, prepared.worldId, prepared.samples, prepared.count, pool,
             prepared.prebuiltDag);
