@@ -26,7 +26,6 @@ import org.bukkit.event.player.PlayerMoveEvent;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
@@ -1056,11 +1055,6 @@ public final class PlayerRegionParallelRuntime {
         return System.identityHashCode(level);
     }
 
-    @FunctionalInterface
-    private interface RangeTask {
-        void run(int from, int to);
-    }
-
     private static boolean isSerialConnDisjointFromParallel(Connection conn,
                                                             long[] parallelWorlds,
                                                             int[] parallelCellX,
@@ -1087,12 +1081,12 @@ public final class PlayerRegionParallelRuntime {
     }
 
     private static void dispatchClustersOnWorkers(WorkerPool pool, int[][] clusters,
-                                                  RangeTask task) {
+                                                  WorkerPool.RangeTask task) {
         dispatchClustersOnWorkers(pool, clusters, task, null);
     }
 
     private static void dispatchClustersOnWorkers(WorkerPool pool, int[][] clusters,
-                                                  RangeTask task, Runnable hostOverlapWork) {
+                                                  WorkerPool.RangeTask task, Runnable hostOverlapWork) {
         int count = clusters.length;
         if (count == 0) {
             if (hostOverlapWork != null) {
@@ -1107,72 +1101,8 @@ public final class PlayerRegionParallelRuntime {
         boolean hostCanSteal = primary && hostOverlapWork == null && slices >= 2
             && WorkerPool.hostStealParallelWorkEnabled();
         int workers = Math.min(hostCanSteal ? (slices - 1) : slices, Math.max(1, cap));
-        java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
-        java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(slices);
-        CompletableFuture<Void> waveDone = new CompletableFuture<>();
-        int submitted = pool.submitFastFanout(workers, () -> {
-            int doneLocal = 0;
-            try {
-                int s;
-                while ((s = cursor.getAndIncrement()) < slices) {
-                    int from = s * step;
-                    try {
-                        task.run(from, Math.min(count, from + step));
-                    } finally {
-                        doneLocal++;
-                    }
-                }
-            } finally {
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
-                }
-            }
-        });
-        if (submitted == 0) {
-            task.run(0, count);
-            if (hostOverlapWork != null) {
-                hostOverlapWork.run();
-            }
-            return;
-        }
-        if (primary && hostOverlapWork != null) {
-            hostOverlapWork.run();
-        }
-        if (!primary) {
-            int doneLocal = 0;
-            try {
-                int s;
-                while ((s = cursor.getAndIncrement()) < slices) {
-                    int from = s * step;
-                    try {
-                        task.run(from, Math.min(count, from + step));
-                    } finally {
-                        doneLocal++;
-                    }
-                }
-            } finally {
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
-                }
-            }
-        }
-        java.util.function.BooleanSupplier hostStealer = hostCanSteal ? () -> {
-            int s = cursor.getAndIncrement();
-            if (s >= slices) {
-                return false;
-            }
-            int from = s * step;
-            try {
-                task.run(from, Math.min(count, from + step));
-            } finally {
-                if (remaining.decrementAndGet() == 0) {
-                    waveDone.complete(null);
-                }
-            }
-            return true;
-        } : null;
-        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-            waveDone, true, true, hostStealer);
+        WorkerPool.RangeExecution wave = pool.launchRanges(count, step, workers, task);
+        wave.awaitAfter(hostOverlapWork, true, !primary || hostCanSteal ? wave::tryRunOne : null, 0L);
     }
 
     private static OwnerWorkerSideEffects runPlayerMoveOnWorker(ServerGamePacketListenerImpl handler,

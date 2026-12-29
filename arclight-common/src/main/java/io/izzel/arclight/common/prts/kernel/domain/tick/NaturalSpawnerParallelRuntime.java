@@ -37,7 +37,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
@@ -708,67 +707,19 @@ public final class NaturalSpawnerParallelRuntime {
             }
         };
         int grain = 4;
-        int totalSlices = (count + grain - 1) / grain;
         if (!ArclightServer.isPrimaryThread()) {
             pool.parallelFor(count, grain, sliceRunner);
         } else {
-            java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
-            java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(totalSlices);
-            CompletableFuture<Void> waveDone = new CompletableFuture<>();
-            int workers = Math.min(pool.count(), totalSlices);
-            int submitted = pool.submitFastFanout(workers, () -> {
-                int doneLocal = 0;
-                try {
-                    int s;
-                    while ((s = cursor.getAndIncrement()) < totalSlices) {
-                        int from = s * grain;
-                        try {
-                            sliceRunner.run(from, Math.min(count, from + grain));
-                        } finally {
-                            doneLocal++;
-                        }
-                    }
-                } finally {
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
-                    }
-                }
-            });
-            if (submitted == 0) {
-                sliceRunner.run(0, count);
-            } else {
-                net.minecraft.server.MinecraftServer server = level.getServer();
-                boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
-                boolean allowSteal = !onHost || WorkerPool.hostStealParallelWorkEnabled();
-                long yieldNanos = (allowSteal && onHost && submitted >= 2) ? 40_000L : 20_000L;
-                long cooldownNanos = 0L;
-                long launchNanos = System.nanoTime();
-                java.util.function.BooleanSupplier hostStealer = allowSteal ? () -> {
-                    int s = cursor.getAndIncrement();
-                    if (s >= totalSlices) {
-                        return secondaryStealer != null && secondaryStealer.getAsBoolean();
-                    }
-                    int from = s * grain;
-                    try {
-                        sliceRunner.run(from, Math.min(count, from + grain));
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) {
-                            waveDone.complete(null);
-                        }
-                    }
-                    return true;
-                } : null;
-                try {
-                    if (onHost && hostOverlapWork != null && !waveDone.isDone()) {
-                        hostOverlapWork.run();
-                    }
-                } finally {
-                    long elapsed = System.nanoTime() - launchNanos;
-                    long remainingYield = allowSteal ? Math.max(0L, yieldNanos - elapsed) : 0L;
-                    io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                        waveDone, true, true, hostStealer, remainingYield, cooldownNanos);
-                }
-            }
+            WorkerPool.RangeExecution wave = pool.launchRanges(count, grain, pool.count(), sliceRunner);
+            net.minecraft.server.MinecraftServer server = level.getServer();
+            boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
+            boolean allowSteal = !onHost || WorkerPool.hostStealParallelWorkEnabled();
+            long yieldNanos = allowSteal ? (onHost && wave.submitted() >= 2 ? 40_000L : 20_000L) : 0L;
+            java.util.function.BooleanSupplier helper = allowSteal
+                ? () -> wave.tryRunOne() || (secondaryStealer != null && secondaryStealer.getAsBoolean())
+                : null;
+            Runnable overlap = onHost && !wave.isDone() ? hostOverlapWork : null;
+            wave.awaitAfter(overlap, true, helper, yieldNanos);
         }
         PARALLEL_WAVES.incrementAndGet();
         CHUNKS_PROBED_PARALLEL.addAndGet(count);
