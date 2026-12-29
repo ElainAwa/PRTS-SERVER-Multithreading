@@ -77,6 +77,36 @@ class DeferredLaneTest {
         }
     }
 
+    @Test
+    void tailStealerObservesTheSameSafePointMaskAsWorkers() {
+        WorkerPool pool = WorkerPool.open(new WorkerPool.Spec(1, "mask-test-", 5, 2, 1),
+            0, new DispatchReadings(), null);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger effects = new AtomicInteger();
+        try {
+            assertTrue(pool.submitFast(() -> {
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            var unit = new ModTopologyWaveRuntime.WorkUnit("test", "bounded", ModDomain.Kind.CENTRAL_HUB,
+                ModDomain.Tier.L2_REGION, "cell:test", "", new long[]{12L}, 0, effects::incrementAndGet);
+            var prepared = ModTopologyWaveRuntime.prepareWave("test", java.util.List.of(unit));
+            var active = ModTopologyWaveRuntime.launchPreparedWaveAsync(
+                pool, null, ModDomain.Kind.CENTRAL_HUB, prepared, false, new boolean[]{false}, 1L);
+            assertNotNull(active);
+            active.tryStealTailOnHost();
+            active.awaitAndFinishOnHost();
+            assertEquals(0, effects.get());
+            assertTrue(active.future().isDone());
+        } finally {
+            release.countDown();
+            pool.shutdown(true, true, 1000);
+        }
+    }
+
     private static void checkContention(int count) {
         WorkerPool pool = WorkerPool.open(new WorkerPool.Spec(1, "lane-test-", 5, 1, 1),
             0, new DispatchReadings(), null);
@@ -112,6 +142,7 @@ class DeferredLaneTest {
             }
             try {
                 assertFalse(active.isDone());
+                assertFalse(active.future().isDone());
                 assertFalse(active.tryStealTailOnHost());
                 assertEquals(0, ran.get());
             } finally {
@@ -120,6 +151,8 @@ class DeferredLaneTest {
                 }
             }
             active.awaitAndFinishOnHost();
+            assertTrue(active.future().isDone());
+            active.future().join();
             assertEquals(count, ran.get());
             assertEquals(0, unprotected.get());
             for (var unit : units) {

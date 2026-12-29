@@ -8,6 +8,7 @@ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -567,6 +568,7 @@ public final class FlatDagScheduler {
         private final Runnable onAllNodesComplete;
         private final AtomicBoolean completionHookRan = new AtomicBoolean();
         private volatile boolean done;
+        private volatile CompletableFuture<Void> completion;
         private volatile boolean cancelledUnstarted;
 
         Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers) {
@@ -645,6 +647,33 @@ public final class FlatDagScheduler {
         /** Returns true once every node in the DAG has finished. */
         public boolean isDone() {
             return done;
+        }
+
+        /** Observes node and completion-hook termination. Most DAGs never request a future. */
+        public CompletableFuture<Void> future() {
+            CompletableFuture<Void> signal = completion;
+            if (signal == null) {
+                synchronized (this) {
+                    signal = completion;
+                    if (signal == null) {
+                        completion = signal = new CompletableFuture<>();
+                    }
+                }
+                // Registration and completion may race. Each publishes before checking the other.
+                if (done) {
+                    signalCompletion(signal);
+                }
+            }
+            return signal;
+        }
+
+        private void signalCompletion(CompletableFuture<Void> signal) {
+            Throwable cause = firstFailure.get();
+            if (cause == null) {
+                signal.complete(null);
+            } else {
+                signal.completeExceptionally(cause);
+            }
         }
 
         /** Steals and executes at most one ready node on the calling thread, releasing its
@@ -920,6 +949,10 @@ public final class FlatDagScheduler {
                     }
                 }
                 done = true;
+                CompletableFuture<Void> signal = completion;
+                if (signal != null) {
+                    signalCompletion(signal);
+                }
                 Thread w = waiter.get();
                 if (w != null) {
                     LockSupport.unpark(w);

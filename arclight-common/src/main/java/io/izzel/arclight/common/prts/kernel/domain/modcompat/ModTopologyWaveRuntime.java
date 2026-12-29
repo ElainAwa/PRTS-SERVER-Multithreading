@@ -2041,8 +2041,9 @@ public final class ModTopologyWaveRuntime {
             return flatExecution != null ? flatExecution.isDone() : waveDone.isDone();
         }
 
+        /** Signals node completion. Host-side scope flushing still requires awaitAndFinishOnHost. */
         public CompletableFuture<Void> future() {
-            return waveDone;
+            return flatExecution != null ? flatExecution.future() : waveDone;
         }
 
         private boolean tryDrainOneDeferredLane() {
@@ -2501,8 +2502,25 @@ public final class ModTopologyWaveRuntime {
                     refreshedRef.set(true);
                 });
             } else if (prepared.allMutexFree) {
-                freeOrder = order;
-                freeDeque = new AtomicLong(islandCount & 0xFFFFFFFFL);
+                // The worker head and host tail must consume the same admitted island set.
+                final int[] admittedOrder;
+                if (admittedIslands == islandCount) {
+                    admittedOrder = order;
+                } else {
+                    admittedOrder = new int[admittedIslands];
+                    int next = 0;
+                    for (int idx : order) {
+                        if (activeMask[idx]) {
+                            admittedOrder[next++] = idx;
+                        }
+                    }
+                    remaining.set(admittedIslands);
+                    if (admittedIslands == 0) {
+                        waveDone.complete(null);
+                    }
+                }
+                freeOrder = admittedOrder;
+                freeDeque = new AtomicLong(admittedIslands & 0xFFFFFFFFL);
                 final AtomicLong dequeRef = freeDeque;
                 islandReclaimed = new AtomicBoolean[islandCount];
                 for (int i = 0; i < islandCount; i++) {
@@ -2515,20 +2533,11 @@ public final class ModTopologyWaveRuntime {
                 final AtomicReferenceArray<ModWaveScope> nonEmptyRef = nonEmptyBoundedScopes;
                 final AtomicBoolean anyNonEmptyRef = anyNonEmptyBoundedScope;
                 final AtomicBoolean refreshedRef = workerBoundedRefreshed;
-                int workerCount = Math.min(islandCount, pool.count());
+                int workerCount = Math.min(admittedIslands, pool.count());
                 int submitted = pool.submitFastFanout(workerCount, () -> {
                     int slot;
                     while ((slot = claimHead(dequeRef)) >= 0) {
-                        int idx = order[slot];
-                        if (activeMask != null && !activeMask[idx]) {
-                            reclaimedRef[idx].set(true);
-                            if (remaining.decrementAndGet() == 0) {
-                                prepared.refreshOrderAndSnapshot(worldId, domain);
-                                refreshedRef.set(true);
-                                waveDone.complete(null);
-                            }
-                            continue;
-                        }
+                        int idx = admittedOrder[slot];
                         long t0 = System.nanoTime();
                         try {
                             executeIslandOnWorker(worldId, islands[idx], scopes[idx],
@@ -2554,15 +2563,13 @@ public final class ModTopologyWaveRuntime {
                 if (submitted == 0) {
                     int slot;
                     while ((slot = claimHead(dequeRef)) >= 0) {
-                        int idx = order[slot];
-                        if (activeMask == null || activeMask[idx]) {
-                            long t0 = System.nanoTime();
-                            runInlineOrdered(islands[idx].units());
-                            long elapsed = System.nanoTime() - t0;
-                            prepared.recordIslandCost(idx, elapsed);
-                            recordExecutedIslandForBudget(worldId, budgetDomain, budgetTickSeq, islands[idx],
-                                elapsed, executedCpuSum, maxExecutedIsland, executedIslandCount);
-                        }
+                        int idx = admittedOrder[slot];
+                        long t0 = System.nanoTime();
+                        runInlineOrdered(islands[idx].units());
+                        long elapsed = System.nanoTime() - t0;
+                        prepared.recordIslandCost(idx, elapsed);
+                        recordExecutedIslandForBudget(worldId, budgetDomain, budgetTickSeq, islands[idx],
+                            elapsed, executedCpuSum, maxExecutedIsland, executedIslandCount);
                         reclaimedRef[idx].set(true);
                         if (remaining.decrementAndGet() == 0) {
                             waveDone.complete(null);
