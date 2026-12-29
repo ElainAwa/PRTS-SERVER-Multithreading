@@ -174,6 +174,18 @@ public class ArclightCaptures {
         currentFrame().isPrimaryEvent = true;
     }
 
+    /** Clears an unconsumed primary-event flag after fireBlockBreak returns. */
+    public static void clearPendingPrimaryBlockBreakFlag() {
+        currentFrame().isPrimaryEvent = false;
+    }
+
+    /** Returns whether the current thread is inside an active ServerPlayerGameMode#destroyBlock
+     * capture scope that will pair and pop any pushed BlockBreakEventContext. */
+    public static boolean isCapturingBlockBreak() {
+        CaptureFrame frame = currentFrame();
+        return frame.isPrimaryEvent || !frame.blockBreakEventStack.isEmpty();
+    }
+
     public static void captureBlockBreakPlayer(BlockBreakEvent event) {
         CaptureFrame frame = currentFrame();
         frame.blockBreakEventStack.push(new BlockBreakEventContext(event, frame.isPrimaryEvent));
