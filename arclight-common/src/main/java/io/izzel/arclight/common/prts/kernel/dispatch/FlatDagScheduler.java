@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.dispatch;
 
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
 import java.lang.invoke.MethodHandles;
@@ -193,12 +195,12 @@ public final class FlatDagScheduler {
             }
             // Sort nodes by weight descending (ties by write radius descending, then chunk key)
             // for Welsh-Powell greedy coloring.
-            Integer[] order = new Integer[n];
+            int[] order = new int[n];
             for (int i = 0; i < n; i++) {
                 order[i] = i;
             }
             final int[] radiiRef = radii;
-            Arrays.sort(order, (a, b) -> {
+            IntArrays.quickSort(order, (int a, int b) -> {
                 int wa = weights != null ? weights[a] : 1;
                 int wb = weights != null ? weights[b] : 1;
                 int cmp = Integer.compare(wb, wa);
@@ -217,8 +219,18 @@ public final class FlatDagScheduler {
             Long2IntOpenHashMap byKey = new Long2IntOpenHashMap(Math.max(16, n * 2));
             byKey.defaultReturnValue(-1);
             for (int i = 0; i < n; i++) {
-                byKey.put(chunkKeys[i], i);
+                if (byKey.put(chunkKeys[i], i) != -1) {
+                    // Multiple shards can share a cell. A single index would hide earlier writers.
+                    return buildSharedCellGraph(chunkKeys, weights, radii, uniformExclusionRadius);
+                }
             }
+            if (heterogeneous && maxShardRadius == 0) {
+                return new Graph(n, new int[n], new int[n + 1], new int[0], order);
+            }
+
+            int[] outCount = new int[n];
+            int[] inDeg = new int[n];
+            IntArrayList prior = new IntArrayList(32);
 
             // Greedy graph coloring in descending weight order.
             int[] color = new int[n];
@@ -237,6 +249,7 @@ public final class FlatDagScheduler {
                 int cz = (int) (ck >>> 32);
                 int ru = heterogeneous ? radii[u] : 0;
                 markEpoch++;
+                prior.clear();
                 for (int dx = -searchR; dx <= searchR; dx++) {
                     int adx = Math.abs(dx);
                     for (int dz = -searchR; dz <= searchR; dz++) {
@@ -260,6 +273,7 @@ public final class FlatDagScheduler {
                             usedMark = Arrays.copyOf(usedMark, Math.max(cv + 1, usedMark.length << 1));
                         }
                         usedMark[cv] = markEpoch;
+                        prior.add(v);
                     }
                 }
                 int chosen = 0;
@@ -267,47 +281,25 @@ public final class FlatDagScheduler {
                     chosen++;
                 }
                 color[u] = chosen;
-            }
-
-            // Orient every undirected conflict edge {u, v} strictly from lower color to higher color.
-            int[] outCount = new int[n];
-            int[] inDeg = new int[n];
-            int totalEdges = 0;
-            for (int u = 0; u < n; u++) {
-                int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
-                if (searchR <= 0) {
-                    continue;
-                }
-                long ck = chunkKeys[u];
-                int cx = (int) ck;
-                int cz = (int) (ck >>> 32);
-                int ru = heterogeneous ? radii[u] : 0;
-                int cu = color[u];
-                int deg = 0;
-                for (int dx = -searchR; dx <= searchR; dx++) {
-                    int adx = Math.abs(dx);
-                    for (int dz = -searchR; dz <= searchR; dz++) {
-                        if (dx == 0 && dz == 0) {
-                            continue;
-                        }
-                        int dist = Math.max(adx, Math.abs(dz));
-                        long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
-                        int v = byKey.get(nk);
-                        if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
-                            deg++;
-                            inDeg[v]++;
-                        }
+                // Each edge is seen once with an already colored neighbor. Reuse that lookup
+                // to size the CSR rows, keeping the fill pass in the original coordinate order.
+                for (int j = 0; j < prior.size(); j++) {
+                    int v = prior.getInt(j);
+                    if (chosen < color[v]) {
+                        outCount[u]++;
+                        inDeg[v]++;
+                    } else {
+                        outCount[v]++;
+                        inDeg[u]++;
                     }
                 }
-                outCount[u] = deg;
-                totalEdges += deg;
             }
+
             int[] edgeHead = new int[n + 1];
             for (int i = 0; i < n; i++) {
                 edgeHead[i + 1] = edgeHead[i] + outCount[i];
             }
-            int[] edgeTo = new int[totalEdges];
-            int[] cursor = Arrays.copyOf(edgeHead, n);
+            int[] edgeTo = new int[edgeHead[n]];
             for (int u = 0; u < n; u++) {
                 int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
                 if (searchR <= 0) {
@@ -318,6 +310,7 @@ public final class FlatDagScheduler {
                 int cz = (int) (ck >>> 32);
                 int ru = heterogeneous ? radii[u] : 0;
                 int cu = color[u];
+                int cursor = edgeHead[u];
                 for (int dx = -searchR; dx <= searchR; dx++) {
                     int adx = Math.abs(dx);
                     for (int dz = -searchR; dz <= searchR; dz++) {
@@ -328,7 +321,7 @@ public final class FlatDagScheduler {
                         long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
                         int v = byKey.get(nk);
                         if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
-                            edgeTo[cursor[u]++] = v;
+                            edgeTo[cursor++] = v;
                         }
                     }
                 }
@@ -350,6 +343,27 @@ public final class FlatDagScheduler {
             return new Graph(n, inDeg, edgeHead, edgeTo, initialReady);
         }
 
+        private static Graph buildSharedCellGraph(long[] keys, int[] weights, int[] radii, int radius) {
+            int n = keys.length;
+            int[] minX = new int[n];
+            int[] maxX = new int[n];
+            int[] minZ = new int[n];
+            int[] maxZ = new int[n];
+            for (int i = 0; i < n; i++) {
+                // Uniform exclusion uses a one-sided interval of width radius. Heterogeneous
+                // exclusion compares the sum of the two write radii around their centers.
+                int left = radii == null ? 0 : radii[i];
+                int right = radii == null ? radius : radii[i];
+                int x = (int) keys[i];
+                int z = (int) (keys[i] >>> 32);
+                minX[i] = x - left;
+                maxX[i] = x + right;
+                minZ[i] = z - left;
+                maxZ[i] = z + right;
+            }
+            return buildBoundingBoxConflictGraph(minX, maxX, minZ, maxZ, weights);
+        }
+
         /** Builds an exact axis-aligned bounding-box conflict DAG for heterogeneous single-chunk
          * and multi-chunk components. Two nodes {@code u != v} conflict iff their expanded chunk
          * rectangles {@code [minX[u]..maxX[u]] x [minZ[u]..maxZ[u]]} intersect. */
@@ -360,11 +374,11 @@ public final class FlatDagScheduler {
             if (n == 0) {
                 return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
             }
-            Integer[] order = new Integer[n];
+            int[] order = new int[n];
             for (int i = 0; i < n; i++) {
                 order[i] = i;
             }
-            Arrays.sort(order, (a, b) -> {
+            IntArrays.quickSort(order, (int a, int b) -> {
                 int wa = weights != null ? weights[a] : 1;
                 int wb = weights != null ? weights[b] : 1;
                 int cmp = Integer.compare(wb, wa);
