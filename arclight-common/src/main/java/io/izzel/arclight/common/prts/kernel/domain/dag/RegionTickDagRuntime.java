@@ -22,7 +22,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -163,14 +162,11 @@ public final class RegionTickDagRuntime {
         private final ModWaveScope[] scopes;
         private final ModTopologyWaveRuntime.SuperIsland[] islands;
         private final WorkerPool pool;
-        private record DeferredLaneTask(int laneIdx, ModTopologyWaveRuntime.SuperIsland island,
-                                        ModWaveScope scope, Runnable releaseBody) {
-        }
 
         private final ModTopologyWaveRuntime.PreparedWave lanePrepared;
         private final ModTopologyWaveRuntime.SuperIsland[] laneIslands;
         private final ModWaveScope[] laneScopes;
-        private final ConcurrentLinkedQueue<DeferredLaneTask> laneRejected;
+        private final ModLaneCoordinator.DeferredQueue laneRejected;
         private final ModWaveScope[][] chunkChildScopes;
         private final AtomicLong[] chunkIslandCostAccum;
         private final AtomicInteger[] islandRemainingNodes;
@@ -265,7 +261,7 @@ public final class RegionTickDagRuntime {
                 this.laneIslands = lanePrepared.islands();
                 this.laneScopes = laneScopes;
                 this.laneCount = this.laneIslands.length;
-                this.laneRejected = new ConcurrentLinkedQueue<>();
+                this.laneRejected = new ModLaneCoordinator.DeferredQueue();
                 this.laneExecutedFlags = new AtomicBoolean[this.laneCount];
                 this.laneRejectedFlags = new boolean[this.laneCount];
                 for (int i = 0; i < this.laneCount; i++) {
@@ -344,30 +340,13 @@ public final class RegionTickDagRuntime {
                 // Hold DAG successors until the host runs this rejected lane island with its scope.
                 laneRejectedFlags[laneIdx] = true;
                 anyLaneRejected.set(true);
-                laneRejected.add(new DeferredLaneTask(laneIdx, laneIslands[laneIdx], laneScopes[laneIdx], body));
+                laneRejected.add(mutexes, body);
             }
             return true;
         }
 
         private boolean tryDrainOneDeferredLane(boolean executeIsland) {
-            if (laneRejected == null) {
-                return false;
-            }
-            DeferredLaneTask task = laneRejected.poll();
-            if (task == null) {
-                return false;
-            }
-            if (executeIsland) {
-                long t0 = System.nanoTime();
-                try {
-                    ModTopologyWaveRuntime.executeIslandOnCurrentThread(worldId, task.island(), task.scope());
-                    task.scope().flushOnHost();
-                } finally {
-                    lanePrepared.recordIslandCostExternal(task.laneIdx(), System.nanoTime() - t0);
-                }
-            }
-            task.releaseBody().run();
-            return true;
+            return laneRejected != null && (executeIsland ? laneRejected.tryRunOne() : laneRejected.discardOne());
         }
 
         private void runDagNode(int nodeId) {
@@ -424,7 +403,7 @@ public final class RegionTickDagRuntime {
                 return;
             }
             int laneIdx = nodeId - flatBoundedCount;
-            if (laneIdx < laneCount && !laneRejectedFlags[laneIdx]) {
+            if (laneIdx < laneCount) {
                 if (laneActiveMask != null && !laneActiveMask[laneIdx]) {
                     return;
                 }
@@ -433,6 +412,9 @@ public final class RegionTickDagRuntime {
                 try {
                     ModTopologyWaveRuntime.executeIslandOnCurrentThread(
                         worldId, laneIslands[laneIdx], laneScopes[laneIdx]);
+                    if (laneRejectedFlags[laneIdx]) {
+                        laneScopes[laneIdx].flushOnHost();
+                    }
                 } finally {
                     long laneElapsed = System.nanoTime() - t0;
                     lanePrepared.recordIslandCostExternal(laneIdx, laneElapsed);

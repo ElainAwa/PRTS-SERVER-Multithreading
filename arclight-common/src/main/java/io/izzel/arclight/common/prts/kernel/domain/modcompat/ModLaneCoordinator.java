@@ -105,6 +105,81 @@ public final class ModLaneCoordinator {
         return true;
     }
 
+    /**
+     * A rejected DAG node still belongs to its wave. The initial attempt released its keys, so
+     * the host must acquire all of them again before running the original gated body. Never hold
+     * keys while waiting for the host, or block the host while another wave owns a key.
+     */
+    public static final class DeferredQueue {
+        private record Deferred(String[] keys, Runnable body) {
+        }
+
+        // Repeated polling under contention should not allocate a queue node on every spin.
+        private ArrayDeque<Deferred> queue;
+        private volatile boolean pending;
+
+        public void add(String[] keys, Runnable body) {
+            Deferred task = new Deferred(normalizeKeys(keys), body);
+            synchronized (COORD_LOCK) {
+                if (queue == null) {
+                    queue = new ArrayDeque<>(4);
+                }
+                queue.addLast(task);
+                pending = true;
+            }
+        }
+
+        public boolean isEmpty() {
+            return !pending;
+        }
+
+        private Deferred poll(boolean acquire) {
+            if (!pending) {
+                return null;
+            }
+            synchronized (COORD_LOCK) {
+                if (!pending) {
+                    return null;
+                }
+                Deferred task = queue.removeFirst();
+                if (acquire && findFirstBusySlotLocked(task.keys) != null) {
+                    queue.addLast(task);
+                    return null;
+                }
+                if (acquire) {
+                    markBusyLocked(task.keys, true);
+                }
+                pending = !queue.isEmpty();
+                return task;
+            }
+        }
+
+        public boolean tryRunOne() {
+            Deferred task = poll(true);
+            if (task == null) {
+                return false;
+            }
+            try {
+                task.body.run();
+            } finally {
+                releaseAndDrain(task.keys);
+            }
+            return true;
+        }
+
+        /** Called only after the owning graph has cancelled unstarted nodes. */
+        public boolean discardOne() {
+            Deferred task = poll(false);
+            if (task == null) {
+                return false;
+            }
+            if (task.body instanceof WorkerPool.DropAware aware) {
+                aware.dropped();
+            }
+            return true;
+        }
+    }
+
     /** Attempts immediate process-wide acquisition of a single lane key without blocking. */
     public static boolean tryAcquire(String laneKey) {
         if (laneKey == null || laneKey.isEmpty()) {
@@ -218,8 +293,8 @@ public final class ModLaneCoordinator {
 
     private static LaneSlot findFirstBusySlotLocked(String[] sortedKeys) {
         for (int i = 0; i < sortedKeys.length; i++) {
-            LaneSlot s = slotLocked(sortedKeys[i]);
-            if (s.busy) {
+            LaneSlot s = SLOTS.get(sortedKeys[i]);
+            if (s != null && s.busy) {
                 return s;
             }
         }
