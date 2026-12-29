@@ -295,15 +295,14 @@ public final class WorkerPool {
             return null;
         }
         WorkerHandle handle = new WorkerHandle(batch.batchId(), batch.batchEpoch());
-        retainToken(token);
         Item item = new Item(batch, token, body, slot, lease, handle, null, null, null, Thread.currentThread());
         drainLock.readLock().lock();
         try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
-                releaseToken(token);
                 return null;
             }
+            retainToken(token);
             newestEpoch.accumulateAndGet(batch.batchEpoch(), Math::max);
             shards.computeIfAbsent(batch.task().worldId(), key -> new LinkedBlockingQueue<>()).offer(item);
             legacyQueued.incrementAndGet();
@@ -624,16 +623,15 @@ public final class WorkerPool {
             inFlight.decrementAndGet();
             return null;
         }
-        retainToken(token);
         CompletableFuture<Void> future = new CompletableFuture<>();
         Item item = genericItem(job, token, null, future);
         drainLock.readLock().lock();
         try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
-                releaseToken(token);
                 return null;
             }
+            retainToken(token);
             highPriorityQueue.offer(item);
             legacyQueued.incrementAndGet();
             readings.noteQueueDepth(queued());
@@ -651,7 +649,7 @@ public final class WorkerPool {
 
     /** Submits one fast task to the owning worker's deque or the shared inbox. */
     public boolean submitFast(Runnable task) {
-        return enqueueFast(1, task, true) != 0;
+        return enqueueFast(1, task, true, null) != 0;
     }
 
     /**
@@ -676,10 +674,10 @@ public final class WorkerPool {
 
     /** Submits copies to the shared inbox without per-copy futures. */
     public int submitFastFanout(int copies, Runnable task) {
-        return enqueueFast(copies, task, false);
+        return enqueueFast(copies, task, false, null);
     }
 
-    private int enqueueFast(int copies, Runnable task, boolean local) {
+    private int enqueueFast(int copies, Runnable task, boolean local, GenericCancel token) {
         if (copies <= 0 || task == null || !accepting.get()) {
             return 0;
         }
@@ -693,6 +691,10 @@ public final class WorkerPool {
             admitted = reserveInFlightUpTo(copies, spec.queueCap());
             if (admitted == 0) {
                 return 0;
+            }
+            if (token != null) {
+                // Publish the full count before any copy can start and release its share.
+                tokens.merge(token, admitted, Integer::sum);
             }
             if (local && Thread.currentThread() instanceof PrtsWorkerThread wt && wt.ownerPool == this) {
                 wt.localDeque.pushBottom(task);
@@ -714,18 +716,29 @@ public final class WorkerPool {
         if (copies <= 0 || job == null || token == null || !accepting.get() || active.get() <= 0) {
             return 0;
         }
-        Runnable shared = () -> {
-            if (!token.cancelled()) {
+        DropAware shared = new DropAware() {
+            @Override
+            public void run() {
                 try {
-                    job.run(token);
-                } catch (Throwable ignored) {
+                    if (!token.cancelled()) {
+                        job.run(token);
+                    }
+                } catch (Exception ignored) {
+                    // These jobs have no result channel. Their failures must stay local to the copy.
+                } finally {
+                    releaseToken(token);
                 }
             }
+
+            @Override
+            public void dropped() {
+                releaseToken(token);
+            }
         };
-        return submitFastFanout(copies, shared);
+        return enqueueFast(copies, shared, false, token);
     }
 
-    /** Submits a batch of distinct generic jobs under a single lock and semaphore release. */
+    /** Admits a batch of distinct generic jobs under one shared lock and wakes the workers once. */
     public int submitGenericBatch(GenericJob[] jobs, GenericCancel token) {
         if (jobs == null || jobs.length == 0 || token == null || !accepting.get() || active.get() <= 0) {
             return 0;
@@ -789,16 +802,15 @@ public final class WorkerPool {
             inFlight.decrementAndGet();
             return null;
         }
-        retainToken(token);
         CompletableFuture<Void> future = new CompletableFuture<>();
         Item item = genericItem(job, token, afterRelease, future);
         drainLock.readLock().lock();
         try {
             if (!accepting.get()) {
                 inFlight.decrementAndGet();
-                releaseToken(token);
                 return null;
             }
+            retainToken(token);
             genericQueue.offer(item);
             legacyQueued.incrementAndGet();
             readings.noteQueueDepth(queued());
@@ -1406,8 +1418,14 @@ public final class WorkerPool {
         wakeAllWorkers();
         int cancelled = 0;
         for (GenericCancel token : tokens.keySet()) {
-            if (token.cancel()) {
-                cancelled++;
+            try {
+                if (token.cancel()) {
+                    cancelled++;
+                }
+            } catch (Throwable failure) {
+                // A faulty cancellation hook must not prevent other tokens or queues from draining.
+                System.getLogger(WorkerPool.class.getName()).log(System.Logger.Level.WARNING,
+                    "Worker cancellation callback failed", failure);
             }
         }
         int queuedDropped = drainQueued();
