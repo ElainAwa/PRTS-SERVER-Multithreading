@@ -1,0 +1,32 @@
+# PRTS 并发内核审查与修复路线
+
+基线为 `base/new-kernel` 的 `ae2c836e74484b736e37ff78b60c57b9afe8d3fb`，目标环境为 Java 21、Minecraft 1.21.1 和 NeoForge 21.1.268。审查按入口、共享状态、等待关系与异常出口追踪。清点覆盖 12 份 Mixin 配置及路径含 prts 的 1214 个 Java 文件，其中 kernel 目录 496 个。以下结论限于列出的路径和试验，文件计数只表示检索范围。
+
+## 从服务端入口到提交
+
+| 层次 | 入口与职责 | 审查要点 |
+| --- | --- | --- |
+| 构建及加载 | settings.gradle 纳入 installer、i18n-config、common、NeoForge、Fabric、bootstrap。buildSrc 生成 Spigot 并重映射。common 中 PrtsMixinPlugin 与平台插件按配置选择注入 | 同一目标可能由不同清单声明，必须结合插件过滤、优先级和实际导出字节码判断。保留默认开关与平台隔离 |
+| 帧和维度 | KernelModule.beginTickEarly / beginTick 建立 tick 上下文，TickPlanStore 按序列发布，SharedRuntime 管理线程池和 arena。MultiWorldTickRuntime 依据监听器与世界资格决定并发或串行 | 世界卸载、重载和未完成工作交叉时须保留旧代资源，主线程需继续服务读请求 |
+| 派发 | WorkerPool 的 fast 路径使用本地双端队列、公共 inbox 和窃取，随后轮询高优先级、通用和按世界分片的队列。CooperativeWait 在等待中泵送宿主或 worker 需求 | 饱和、嵌套、异常、取消均须有终态。不能让同池所有线程等待队尾的空壳任务 |
+| 实体和方块实体 | EntityDeclarationIntake、NativeEntityPump、ServerThreadOwnerPhase 做分片与所有权处理。RegionTickDagRuntime 把实体、宿主及原版 BE 门与 ModTopologyWaveRuntime 的岛依赖接起来 | 跟踪按区开门、缓存失效时取消、已执行动作去重和收敛。主线程不可随意代跑带权限的模组体 |
+| 区块与 tick | TickParallelRuntime、TickRandomBatchRuntime 和大岛分片走 FlatDagScheduler。先着色，再按颜色定向并生成 CSR。NaturalSpawnerParallelRuntime 另用分槽归并 | 保留负坐标、权重、半径、邻接顺序和每个槽唯一写者。独立节点可同时开始，相交写域须有序 |
+| 模组和插件 | ModTopologyRuleRegistry 编译规则，ModCircuitBreaker 降级与冷却，AdaptiveFootprintRegistry 记录额外写入，ModLaneCoordinator 协调跨世界互斥键。SimplePluginManagerMixin 依次检查空链、owner 同步许可、插件通道和宿主回退 | 检查配置撤销、单次事件实际监听器、租约恢复、故障后的再次准入。Create、MineColonies 还各有专用注入，通用通道测试不能替代整包实测 |
+| 读写与退出 | PrtsChunkDemand、OwnerReadDemand、ChunkPacketShareCache、PlayerRegionParallelRuntime、DispatchReadings、SharedRuntime.close | 区块按代缓存、移动包按连接排序、关闭时隔离仍有写者的 arena。检查等待中断、失败传播与线程存活 |
+
+## 优先级、证据与修复顺序
+
+1. **P0，错误返回后仍有写者。** WorkerPool.parallelFor 和 parallelForIndexed 在 catch 里直接完成异常 future，调用侧也可能直接抛出。用两个 worker 让切片 0 等待闩锁、另一片抛错，基线两个调用都在闩锁打开前结束。实体预处理、刷怪槽、BE 数组可能被提前重用。统一切片控制逻辑，首错封闭未领取区间，只等已领取片退出后重抛。保留嵌套调用方参与及部分接单。CooperativeWait.joinAll 同样须排空其余 future。验证关闭丢弃未启动切片也能终止。
+2. **P0，饱和时模组通道递归。** ModLaneCoordinator.releaseAndDrain → dispatchAcquired → inline fallback → releaseAndDrain。单槽已满，持有同一键后排入一万项，释放时基线抛 StackOverflowError。改为迭代排空，始终在锁外执行，保留首次拒绝交还调用方的语义。覆盖多键重排、异常、完成回调、键可再次获取。
+3. **P0，队列槽与线程生命周期。** WorkStealingDeque.stealTop 先 CAS 推进 top，再清数组。若窃取者暂停到环绕，可能清掉后来的任务，且 fanout 可以复用同一 Runnable。用每次入队唯一的标识保护清理。WorkerPool.work 在 park 后发现任务残留中断便退出，active 却未减少，单 worker 基线下一任务超时。仅在任务边界消费旧中断，保留关闭与退役检查。排空与发布互斥，检查共享取消令牌由最后一项释放。
+4. **P1，DAG 门与关键路径。** buildWithGates 允许门带真实前驱，releaseGate 每次都减入度，重复通知可能提前释放。当前区域门主要是源节点，带入边风险属于通用接口。按每次执行独立记录开门，拒绝非门通知，覆盖重复声明、重复开启、深链取消。避免递归释放深链。
+5. **P1，模组降级可见性。** ConcurrentHashMap 仅发布 Entry[]，槽位在放入 map 后才赋值，读取未同步。onServerTick 扫描后写 false 可能覆盖并发的新探测请求。改用原子槽与扫描前领取信号，单项计数继续按 entry 加锁。验证首次并发上报、域隔离与冷却。
+6. **P1，插件准入和规则刷新。** ModEventAndPluginRouter 判断和执行两次取 HandlerList，期间注册或启用的新监听器可能落入错误的插件通道。保留一次准入快照，禁用监听器不补入，执行后恢复租约。ModTopologyRuleRegistry 每次刷新把规则再次前插且只增不减插件授权，ClassValue 版本失配后每次解析都重新编译。分离 YAML 和运行时注册，完整解析后替换配置，按版本更新缓存。保留永久 L0 安全钉和手工注册。测删除、重复加载和失败保留。
+7. **P2，构图成本。** FlatDagScheduler 对同一组邻居做着色、度数统计和填边三次查表，两种排序还会装箱。改为原始类型排序，在着色时用已着色邻居累计度数，再按原顺序填边。比较随机图与朴素冲突矩阵，检查根顺序、边和拓扑可达性。4096 节点，固定种子 836，预热 40 次，采样 61 次，比较构图时间和当前线程分配量。不得据此推断全服 TPS。
+
+## 后续实服验证和有条件优化
+
+- 负载矩阵覆盖全部关闭、仅实体、BE 加模组、随机与计划 tick、多维度共同开启。固定存档副本、玩家脚本和视距，比较 MSPT p50/p95/p99、各队列等待、宿主回退、区块读取、GC 和每 tick 已处理量。小图、密集热点、跨区机械网络分别记录。先确认输出一致再考虑调整 48 片、24 worker 上限和唤醒数。
+- fast 队列持续非空时可能挤压普通队列。先记录最老任务年龄和读请求等待，验证是否需要按预算让行。强行轮转可能让依赖当前阶段的任务重入。检查原始 submitFast 调用的 shutdown 语义，逐域验证取消时资源归还。
+- Create 的 TorquePropagator 在 common 和 NeoForge 清单均出现。检查实际选中 mixin、世界载入与卸载、同网络并行创建和断连。MineColonies 验证跨区居民与中心数据，插件验证监听器注册变动、回退恰好一次。检查玩家移动后立刻传送、断线和跨维度卸载。未获得真实模组和运行证据前，保留专用兼容钩子。
+- 使用仓库 tools/mixin-dynamic-test 核对注入命中和行为。按功能提交，发现回归可逆序回退相关提交。紧急处置先关闭受影响的并行开关，停服后切换已验证构件并使用备份副本验证。
