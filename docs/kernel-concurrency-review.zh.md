@@ -67,3 +67,9 @@ javac -encoding UTF-8 -cp "$cp" -d "$tmp/tool" tools/kernel-benchmark/GraphBench
 java -Xms256m -Xmx256m -cp "$tmp/base:$tmp/tool:$cp" GraphBench
 java -Xms256m -Xmx256m -cp "$tmp/tool:$cp" GraphBench
 ```
+
+## 第三轮审查，饱和回退与异常退出
+
+- **P0，宿主补跑丢失进程互斥。** ModLaneCoordinator 对首次提交失败的任务先释放所有键再返回 false。RegionTickDagRuntime 和 ModTopologyWaveRuntime 将真实动作移到另一个队列，宿主取出时未重新检查键。另一维度可在此期间取得同一键。补跑抛错还会越过 releaseBody，或在缓存不匹配时遗漏已执行标记。用单槽池制造拒绝，在补跑前占用第二个键，检查不能部分持有或穿透。保留原 DAG 节点和作用域，宿主以非阻塞方式重新原子取得全部键，冲突时让出并继续泵送，取消只结束节点。单个带锁岛也走同一拒绝路径。
+- **P0，异常导致未完成即退出。** RegionTickDagRuntime.finishRemainingOnHost 在宿主重叠工作抛错时已置 consumed，后续无法再排空。调度器在门谓词或提交回调抛错时可能丢掉节点，取消遗漏一个门也会无限等待。先记录首错，关闭未开始节点，继续收敛已发工作再返回异常。验证无参数取消、迟到的开门、回调故障与仍在运行的同伴。同步 execute 没有外部开门句柄，须拒绝带门的图。
+- **P1，验证结果的来源可能混淆。** 在 Spigot 生成期间推进纯文档提交，实测保留包出现文件名和短哈希指向旧提交、完整哈希和时间指向新提交。使构建在版本不一致时明确失败，最终验证保持工作树干净且整个构建期间不切换版本。超平坦测试世界未给地层时服务端报告 No key layers，显式提供原版默认四层。
