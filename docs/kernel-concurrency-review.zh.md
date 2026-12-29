@@ -75,3 +75,9 @@ java -Xms256m -Xmx256m -cp "$tmp/tool:$cp" GraphBench
 - **P1，验证结果的来源可能混淆。** 在 Spigot 生成期间推进纯文档提交，实测保留包出现文件名和短哈希指向旧提交、完整哈希和时间指向新提交。使构建在版本不一致时明确失败，最终验证保持工作树干净且整个构建期间不切换版本。超平坦测试世界未给地层时服务端报告 No key layers，显式提供原版默认四层。
 
 - **P1，安全点筛选和异步状态不一致。** ModTopologyWaveRuntime 无锁队列中 worker 会跳过 activeMask 屏蔽项，宿主偷取队尾没有同一检查。派发前依据掩码压紧可执行下标，使两端共享同一集合并处理全屏蔽。ActiveWave.isDone 跟踪 DAG，future 却返回另一份永不完成或启动时已完成的信号。由同一个图在完成钩子结束后发布状态和异常，按需创建通知对象。检查关闭、正常完成和失败。此信号表示节点收敛，作用域刷新仍需 awaitAndFinishOnHost。
+
+## 第四轮审查，领域调度的重复实现
+
+- **P0，玩家与随机 tick 重复实现批次协议。** PlayerRegionParallelRuntime 先执行 hostOverlapWork 再等待，宿主抛错时遗漏等待，非宿主在提交成功时可能完全略过重叠动作。TickRandomBatchRuntime 采样首错直接结束 samplingDone，仍有其他采样器访问同一个世界，且多世界 worker 默认不帮助自身的采样任务。NaturalSpawnerParallelRuntime 的主线程路径另有一份无法感知关池丢弃的计数器。为需要固定步长及异步重叠的调用方复用 WorkerPool 区间执行器，保留每个领域的粒度、并发度、宿主偷取开关和刷新顺序。
+- **P0，关池丢弃的工作缺失终态。** MultiWorldTickRuntime 的 worldDone 及 BlockEntityParallelRuntime 的重建 future 只从任务体完成。OwnerReadDemand 的预热限额、在途键和紧急标记同样依赖原任务体执行。关池丢弃已接单任务会让等待失去唤醒，或跨代保留预热状态。为独立任务登记丢弃回调，配对构图任务合并等待。验证拒绝、接受后丢弃、错误和回调清理均只发生一次。
+- **P1，协作等待器自身的异常。** 读请求泵或辅助执行回调也能抛错，原 awaitCondition 会退出并提前解除生命周期延迟。记下首次异常，继续服务直至完成，恢复延迟后再传播。审查广播包、计划 tick 与 BE 组件的其它扇出点，避免把不同的所有权或后继触发条件强行合并。
