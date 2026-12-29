@@ -30,12 +30,15 @@ public final class WaveGraphChecks {
     }
 
     static SuperIsland island(int id, int width, boolean adjacent) {
+        return island(id, width, adjacent, 0, (id / 2) * 32);
+    }
+
+    private static SuperIsland island(int id, int width, boolean adjacent, int offset, int z) {
         var units = new ArrayList<WorkUnit>();
         var keys = new LongOpenHashSet();
         for (int i = 0; i < 12; i++) {
             int slot = i % width;
-            int x = slot * ((id & 1) == 0 ? 1 : -1);
-            int z = (id / 2) * 32;
+            int x = offset + slot * ((id & 1) == 0 ? 1 : -1);
             int halo = adjacent && slot == 0 ? 1 : 0;
             units.add(new WorkUnit(WORLD, "spatial", ENTITY, REGION, "", "",
                 new long[]{ChunkPos.asLong(x, z)}, halo, () -> {}));
@@ -180,6 +183,16 @@ public final class WaveGraphChecks {
         to.clear();
         check(ModTopologyWaveRuntime.appendIslandConflictEdges(wave, bases, new int[]{24, -1},
             from, to, 25) == 0 && from.size() == 12 && from.getInt(0) == 24, "tail bypass");
+        var star = new PreparedWave(WORLD, new SuperIsland[]{island(0, 12, false),
+            island(1, 12, false), island(2, 12, false, 11, 0)}, null, true, 36);
+        from.clear();
+        to.clear();
+        check(ModTopologyWaveRuntime.appendIslandConflictEdges(star, new int[]{0, 12, 24},
+            new int[]{-1, -1, -1}, from, to, 36) == 1 && from.size() == 36, "shared join");
+        var fan = FlatDagScheduler.Graph.buildWithBarriers(37, from.elements(), to.elements(),
+            from.size(), null, 36, 1);
+        for (int i = 0; i < 36; i++)
+            check(i < 12 ? fan.hasEdge(i, 36) : fan.hasEdge(36, i), "missing dependency");
         var small = bounded(1, 6);
         from.clear();
         to.clear();

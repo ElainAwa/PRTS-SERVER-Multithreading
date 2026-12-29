@@ -161,6 +161,43 @@ public final class MixedDispatchChecks {
         }
     }
 
+    // A no-op gate in the middle of a chain owns both a real edge and an external
+    // permit. Opening either first must leave its successor blocked until both arrive.
+    private static void middleGate() throws Exception {
+        var gated = FlatDagScheduler.Graph.buildWithGates(5, new int[]{0, 1, 2, 3},
+            new int[]{1, 2, 4, 4}, 4, new int[]{1});
+        var pool = open(4, 8);
+        try {
+            for (int i = 0; i < 100; i++) {
+                var visits = new AtomicIntegerArray(5);
+                var entered = new CountDownLatch(1);
+                var proceed = new CountDownLatch(1);
+                var exec = FlatDagScheduler.launchAsync(pool, gated, id -> {
+                    if (id == 0) {
+                        entered.countDown();
+                        await(proceed);
+                    }
+                    check(id != 1 && visits.incrementAndGet(id) == 1, "unexpected node");
+                    if (id == 2) check(visits.get(0) == 1, "gate lost predecessor");
+                    if (id == 4) check(visits.get(2) == 1 && visits.get(3) == 1, "early fan-in");
+                });
+                await(entered);
+                if (i % 2 == 0) exec.releaseGate(1);
+                proceed.countDown();
+                if (i % 2 != 0) {
+                    MixedDispatchBench.awaitIdle(pool);
+                    check(visits.get(2) == 0 && !exec.isDone(), "gate lost permit");
+                }
+                exec.releaseGate(1);
+                exec.future().get(10, TimeUnit.SECONDS);
+                check(visits.get(4) == 1, "missed fan-in");
+                MixedDispatchBench.awaitIdle(pool);
+            }
+        } finally {
+            close(pool);
+        }
+    }
+
     private static void lanes() {
         var pool = open(2, 2);
         String a = "mixed-test-a", b = "mixed-test-b";
@@ -199,6 +236,7 @@ public final class MixedDispatchChecks {
             atCapacity(chain, true);
         }
         concurrent();
+        middleGate();
         lanes();
         System.out.println("Mixed dispatch checks passed");
     }

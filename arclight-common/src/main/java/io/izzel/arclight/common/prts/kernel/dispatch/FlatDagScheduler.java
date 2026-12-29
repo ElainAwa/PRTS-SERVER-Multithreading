@@ -1085,7 +1085,9 @@ public final class FlatDagScheduler {
             int end = graph.edgeHead[nodeId + 1];
             for (int e = start; e < end; e++) {
                 int succ = graph.edgeTo[e];
-                if (((int) INT_ARRAY.getAndAdd(inDegree, succ, -1)) == 1) {
+                // The immutable initial count includes the external permit of any
+                // held gate. A sole predecessor can publish directly without an atomic RMW.
+                if (graph.initialInDegree[succ] == 1 || (int) INT_ARRAY.getAndAdd(inDegree, succ, -1) == 1) {
                     if (offerToLane(succ)) {
                         continue;
                     }
