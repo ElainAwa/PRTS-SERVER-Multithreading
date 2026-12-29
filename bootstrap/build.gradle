@@ -302,6 +302,8 @@ project.sourceSets.neoforge.output.dir file('build/neoforge_async_catcher'), bui
 project.sourceSets.fabric.output.dir file('build/fabric_async_catcher'), builtBy: tasks.register('fabricAsyncCatcher', RenameAsyncCatcherTask) {
     inputFile.set project.file('async_catcher.json')
     mapping.set 'intermediary'
+    tinyMappings.set(net.fabricmc.loom.LoomGradleExtension.get(project.project(':arclight-common'))
+        .mappingConfiguration.tinyMappings.toFile())
     outputs.file('build/fabric_async_catcher/async_catcher.json')
 }
 

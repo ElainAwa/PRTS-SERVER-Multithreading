@@ -36,3 +36,7 @@
 - **P0，部分拒绝导致提前读取。** PrtsChunkDurableSaveMixin 的 IO 回退和 PrtsExplosionFastMixin 的可见性预计算都在拒绝时 countDown 一次，随后又按 workers - launched 扣除全部未提交项。两项中只接收第一项时，调用方可立即越过闩锁，丢掉尚在编码的 NBT 或把未算出的默认零值作为爆炸遮挡率。抽取共用的调用方参与式汇合逻辑，用只接收一次的执行器和阻塞写者测试，退出前恢复中断。
 - **P1，刷怪重放粒度。** NaturalSpawnerParallelRuntime 在非主线程用 parallelFor(count, 4) 动态扩大范围，却按固定四块补跑。193 个区块时内部步长为 5，首个范围失败就可能连同相邻范围的成功项一起补跑。两条路径还会重复调用失败点之前已完成的区块。按绝对索引只记录失败点与未访问后缀，保留原有冷区块跳过和提交上限。单个模组调用在抛错前的外部副作用无法由调度层撤销。
 - **P1，跨模组分组发布。** ModIdentityResolver 的两次并发并查集重建可能按反序发布，后写者覆盖较新的合并。仅串行化新增边后的重建，保留读取快照和重复边快速路径。已加入并发长链验证。
+
+## 构建与测试工具审查
+
+干净 Gradle 8.13 缓存实际在 :bootstrap:fabricAsyncCatcher 因缺失 mappings-srg.tiny 失败。RenameAsyncCatcherTask 两个平台都读 common 的 SRG 扩展表，但当前 Loom 的 common 只生成含 official、intermediary、named 的 mappings.tiny。NeoForge 需要的已经是 named，直接保留原表。Fabric 显式声明标准 Tiny 文件为任务输入，检查映射后的类、方法描述符和所有原因字符串，禁止用空表跳过异步检查。Windows 上验证工具硬编码冒号类路径、默认相对链接及离线服全网卡监听也影响复现实验，改用平台分隔符、绝对路径、必要时复制和回环绑定。
