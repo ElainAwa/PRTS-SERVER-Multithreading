@@ -118,11 +118,6 @@ public final class CooperativeWait {
         awaitCondition(future::isDone, stealWork, deferLifecycle, stealYieldNanos, stealCooldownNanos);
         if (propagateFailure) {
             future.join();
-        } else {
-            try {
-                future.join();
-            } catch (CompletionException ignored) {
-            }
         }
     }
 
@@ -131,8 +126,18 @@ public final class CooperativeWait {
         if (futures == null || futures.isEmpty()) {
             return;
         }
-        for (int i = 0, n = futures.size(); i < n; i++) {
-            awaitFuture(futures.get(i), true, false, null, 0L, 0L);
+        RuntimeException failure = null;
+        for (CompletableFuture<Void> future : futures) {
+            try {
+                awaitFuture(future, true, false, null, 0L, 0L);
+            } catch (CompletionException | java.util.concurrent.CancellationException ex) {
+                if (failure == null) {
+                    failure = ex;
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 

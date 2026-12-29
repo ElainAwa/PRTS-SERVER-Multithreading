@@ -15,7 +15,7 @@ import java.util.Map;
  * stays queued off worker threads and chains directly on completion without lost wakeups. */
 public final class ModLaneCoordinator {
 
-    private static final class PendingItem {
+    private static final class PendingItem implements WorkerPool.DropAware {
         final String[] sortedKeys;
         final WorkerPool pool;
         final Runnable body;
@@ -26,6 +26,40 @@ public final class ModLaneCoordinator {
             this.pool = pool;
             this.body = body;
             this.onComplete = onComplete;
+        }
+
+        @Override
+        public void run() {
+            try {
+                body.run();
+            } finally {
+                finish();
+            }
+        }
+
+        @Override
+        public void dropped() {
+            try {
+                cancelBody();
+            } finally {
+                finish();
+            }
+        }
+
+        void cancelBody() {
+            if (body instanceof WorkerPool.DropAware aware) {
+                aware.dropped();
+            }
+        }
+
+        private void finish() {
+            try {
+                releaseAndDrain(sortedKeys);
+            } finally {
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
         }
     }
 
@@ -52,7 +86,7 @@ public final class ModLaneCoordinator {
         String[] sorted = normalizeKeys(requiredKeys);
         PendingItem item = new PendingItem(sorted, pool, body, onComplete);
         if (sorted.length == 0) {
-            return dispatchAcquired(item, false);
+            return dispatchAcquired(item);
         }
         boolean acquired;
         synchronized (COORD_LOCK) {
@@ -66,7 +100,7 @@ public final class ModLaneCoordinator {
             }
         }
         if (acquired) {
-            return dispatchAcquired(item, false);
+            return dispatchAcquired(item);
         }
         return true;
     }
@@ -101,29 +135,8 @@ public final class ModLaneCoordinator {
         }
     }
 
-    private static boolean dispatchAcquired(PendingItem item, boolean inlineOnReject) {
-        boolean accepted = item.pool.submitFast(() -> {
-            try {
-                item.body.run();
-            } finally {
-                releaseAndDrain(item.sortedKeys);
-                if (item.onComplete != null) {
-                    item.onComplete.run();
-                }
-            }
-        });
-        if (accepted) {
-            return true;
-        }
-        if (inlineOnReject) {
-            try {
-                item.body.run();
-            } finally {
-                releaseAndDrain(item.sortedKeys);
-                if (item.onComplete != null) {
-                    item.onComplete.run();
-                }
-            }
+    private static boolean dispatchAcquired(PendingItem item) {
+        if (item.pool.submitFast(item)) {
             return true;
         }
         releaseAndDrain(item.sortedKeys);
@@ -131,37 +144,76 @@ public final class ModLaneCoordinator {
     }
 
     private static void releaseAndDrain(String[] sortedKeys) {
-        if (sortedKeys == null || sortedKeys.length == 0) {
+        if (sortedKeys.length == 0) {
             return;
         }
-        List<PendingItem> ready = null;
-        synchronized (COORD_LOCK) {
-            markBusyLocked(sortedKeys, false);
-            for (int i = 0; i < sortedKeys.length; i++) {
-                LaneSlot s = SLOTS.get(sortedKeys[i]);
-                if (s == null) {
-                    continue;
+        ArrayDeque<PendingItem> ready = releaseKeys(sortedKeys, null);
+        Throwable failure = null;
+        // Already accepted waiters cannot be handed back to their callers. A full pool can
+        // reject an entire lane, so use a worklist instead of nesting one call per waiter.
+        while (ready != null && !ready.isEmpty()) {
+            PendingItem item = ready.removeFirst();
+            if (item.pool.submitFast(item)) {
+                continue;
+            }
+            try {
+                if (item.pool.accepting()) {
+                    item.body.run();
+                } else {
+                    item.cancelBody();
                 }
-                while (!s.busy && !s.waiters.isEmpty()) {
-                    PendingItem next = s.waiters.pollFirst();
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                }
+            } finally {
+                releaseKeys(item.sortedKeys, ready);
+            }
+            if (item.onComplete != null) {
+                try {
+                    item.onComplete.run();
+                } catch (Throwable t) {
+                    if (failure == null) {
+                        failure = t;
+                    }
+                }
+            }
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException ex) {
+            throw ex;
+        }
+        if (failure != null) {
+            throw new RuntimeException(failure);
+        }
+    }
+
+    private static ArrayDeque<PendingItem> releaseKeys(String[] keys, ArrayDeque<PendingItem> ready) {
+        synchronized (COORD_LOCK) {
+            markBusyLocked(keys, false);
+            for (String key : keys) {
+                LaneSlot slot = SLOTS.get(key);
+                while (!slot.busy && !slot.waiters.isEmpty()) {
+                    PendingItem next = slot.waiters.removeFirst();
                     LaneSlot blocker = findFirstBusySlotLocked(next.sortedKeys);
                     if (blocker == null) {
                         markBusyLocked(next.sortedKeys, true);
                         if (ready == null) {
-                            ready = new ArrayList<>(4);
+                            ready = new ArrayDeque<>(4);
                         }
-                        ready.add(next);
-                        break;
+                        ready.addLast(next);
+                    } else {
+                        blocker.waiters.addLast(next);
                     }
-                    blocker.waiters.addLast(next);
+                }
+                if (!slot.busy && slot.waiters.isEmpty()) {
+                    SLOTS.remove(key);
                 }
             }
         }
-        if (ready != null) {
-            for (int i = 0, n = ready.size(); i < n; i++) {
-                dispatchAcquired(ready.get(i), true);
-            }
-        }
+        return ready;
     }
 
     private static LaneSlot findFirstBusySlotLocked(String[] sortedKeys) {
