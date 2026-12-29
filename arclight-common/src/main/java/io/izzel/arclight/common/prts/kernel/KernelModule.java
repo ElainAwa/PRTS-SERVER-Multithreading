@@ -246,18 +246,111 @@ public final class KernelModule {
     private final ChunkDemandObserver chunkDemand = new ChunkDemandObserver();
     private static final int CACHED_AVAIL_CORES =
         Math.max(2, Runtime.getRuntime().availableProcessors());
-    private static final int CACHED_COLD_CAP = resolveBoundedIntProperty(
-        "arclight.prts.chunkColdThreads",
-        CACHED_AVAIL_CORES <= 8
-            ? 1
-            : (CACHED_AVAIL_CORES <= 16 ? 2 : Math.min(4, Math.max(2, CACHED_AVAIL_CORES / 6))),
-        CACHED_AVAIL_CORES);
-    private static final int CACHED_COLD_SURGE = CACHED_AVAIL_CORES <= 16 ? 1 : 2;
+    private static final int EXPLICIT_COLD_CAP = resolveBoundedIntProperty(
+        "arclight.prts.chunkColdThreads", -1, CACHED_AVAIL_CORES);
+    private static final int CACHED_COLD_SURGE =
+        CACHED_AVAIL_CORES <= 8 ? 1 : (CACHED_AVAIL_CORES <= 16 ? 2 : 4);
     private static final int CACHED_IO_CAP = resolveBoundedIntProperty(
         "arclight.prts.chunkIoThreads",
-        CACHED_AVAIL_CORES <= 8 ? 1 : Math.min(3, Math.max(2, CACHED_AVAIL_CORES / 8)),
+        CACHED_AVAIL_CORES <= 8 ? 1 : Math.min(6, Math.max(2, CACHED_AVAIL_CORES / 5)),
         CACHED_AVAIL_CORES);
-    private static final int CACHED_IO_SURGE = 1;
+    private static final int CACHED_IO_SURGE = CACHED_AVAIL_CORES <= 16 ? 1 : 2;
+
+    /** Computes chunk-generation concurrency from spare cores beyond active PRTS workers. */
+    public static int computeChunkColdConcurrency(int availableProcessors, int activeWorkers,
+                                                  int explicitOverride, boolean waveDeferralActive) {
+        if (explicitOverride > 0) {
+            return waveDeferralActive ? Math.max(1, explicitOverride / 2) : explicitOverride;
+        }
+        int cores = Math.max(2, availableProcessors);
+        int spare = Math.max(0, cores - Math.max(0, activeWorkers) - 2);
+        if (waveDeferralActive) {
+            if (cores <= 8 || spare <= 2) {
+                return 1;
+            }
+            return Math.min(6, Math.max(2, spare / 2));
+        }
+        if (cores <= 8) {
+            return 1;
+        }
+        if (cores <= 16) {
+            return Math.max(2, Math.min(4, spare));
+        }
+        return Math.min(12, Math.max(4, spare));
+    }
+
+    private final Object chunkPoolLock = new Object();
+    private volatile java.util.concurrent.ThreadPoolExecutor chunkGenPool;
+    private volatile java.util.concurrent.ThreadPoolExecutor chunkIoPool;
+
+    private static java.util.concurrent.ThreadPoolExecutor createNamedChunkPool(String prefix, int maxThreads) {
+        int size = Math.max(2, maxThreads);
+        java.util.concurrent.atomic.AtomicInteger ids = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+            size, size, 60L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<>(),
+            r -> {
+                Thread t = new Thread(r, prefix + ids.getAndIncrement());
+                t.setDaemon(true);
+                t.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+                return t;
+            });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    private java.util.concurrent.Executor ensureChunkGenExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec = chunkGenPool;
+        if (exec != null && !exec.isShutdown() && !exec.isTerminated()) {
+            return exec;
+        }
+        synchronized (chunkPoolLock) {
+            exec = chunkGenPool;
+            if (exec == null || exec.isShutdown() || exec.isTerminated()) {
+                int cap = computeChunkColdConcurrency(CACHED_AVAIL_CORES, activeWorkerCount(),
+                    EXPLICIT_COLD_CAP, false);
+                exec = createNamedChunkPool("prts-chunk-gen-", Math.min(CACHED_AVAIL_CORES, cap + CACHED_COLD_SURGE));
+                chunkGenPool = exec;
+            }
+            return exec;
+        }
+    }
+
+    private java.util.concurrent.Executor ensureChunkIoExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec = chunkIoPool;
+        if (exec != null && !exec.isShutdown() && !exec.isTerminated()) {
+            return exec;
+        }
+        synchronized (chunkPoolLock) {
+            exec = chunkIoPool;
+            if (exec == null || exec.isShutdown() || exec.isTerminated()) {
+                exec = createNamedChunkPool("prts-chunk-io-", Math.min(CACHED_AVAIL_CORES, CACHED_IO_CAP + CACHED_IO_SURGE));
+                chunkIoPool = exec;
+            }
+            return exec;
+        }
+    }
+
+    private void shutdownChunkExecutors() {
+        synchronized (chunkPoolLock) {
+            if (chunkGenPool != null) {
+                chunkGenPool.shutdown();
+                chunkGenPool = null;
+            }
+            if (chunkIoPool != null) {
+                chunkIoPool.shutdown();
+                chunkIoPool = null;
+            }
+        }
+    }
+
+    private static int activeWorkerCount() {
+        var pool = SharedRuntime.shared().pool();
+        if (pool != null && pool.accepting()) {
+            return pool.count();
+        }
+        return KernelSettings.workerCountDeclared();
+    }
 
     private static int resolveBoundedIntProperty(String prop, int fallback, int maxAllowed) {
         String raw = System.getProperty(prop);
@@ -276,42 +369,18 @@ public final class KernelModule {
 
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkColdExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
-            () -> {
-                try {
-                    java.util.concurrent.ExecutorService bg = net.minecraft.Util.backgroundExecutor();
-                    if (bg != null && !bg.isShutdown() && !bg.isTerminated()) {
-                        return bg;
-                    }
-                } catch (Throwable ignored) {
-                }
-                SharedRuntime runtime = SharedRuntime.shared();
-                var pool = runtime.pool();
-                if (pool == null && runtime.open()) {
-                    pool = runtime.pool();
-                }
-                return pool != null && pool.accepting() ? pool.executor() : null;
-            },
-            () -> io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
-                .hasActiveWaveDeferral() ? 1 : CACHED_COLD_CAP,
+            this::ensureChunkGenExecutor,
+            () -> computeChunkColdConcurrency(
+                CACHED_AVAIL_CORES,
+                activeWorkerCount(),
+                EXPLICIT_COLD_CAP,
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
+                    .hasActiveWaveDeferral()),
             CACHED_COLD_SURGE,
             true);
     private final io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor chunkIoExecutor =
         new io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkColdExecutor(
-            () -> {
-                try {
-                    java.util.concurrent.ExecutorService io = net.minecraft.Util.ioPool();
-                    if (io != null && !io.isShutdown() && !io.isTerminated()) {
-                        return io;
-                    }
-                } catch (Throwable ignored) {
-                }
-                SharedRuntime runtime = SharedRuntime.shared();
-                var pool = runtime.pool();
-                if (pool == null && runtime.open()) {
-                    pool = runtime.pool();
-                }
-                return pool != null && pool.accepting() ? pool.executor() : null;
-            },
+            this::ensureChunkIoExecutor,
             () -> CACHED_IO_CAP,
             CACHED_IO_SURGE,
             true);
@@ -2376,6 +2445,7 @@ public final class KernelModule {
         noteOwnerSettlement();
         chunkColdExecutor.drainInline();
         chunkIoExecutor.drainInline();
+        shutdownChunkExecutors();
         restoreBackgroundExecutorParallelism();
         // The module owns the shared runtime and closes it after the domains released their passes.
         SharedRuntime.shared().close();

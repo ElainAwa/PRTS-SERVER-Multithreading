@@ -36,7 +36,9 @@ public abstract class PrtsPostProcessFluidMixin {
     private void prts$schedulePostProcessFluid(FluidState fluidState, Level level, BlockPos pos,
                                                Operation<Void> original) {
         if (KernelSettings.entityOrChunkParallelFast() && level instanceof ServerLevel) {
-            level.scheduleTick(pos, fluidState.getType(), 0);
+            net.minecraft.world.level.ChunkPos cp = ((LevelChunk) (Object) this).getPos();
+            int delay = 1 + (((cp.x * 31) ^ (cp.z * 17)) & 15);
+            level.scheduleTick(pos, fluidState.getType(), delay);
             return;
         }
         original.call(fluidState, level, pos);

@@ -1,16 +1,25 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.region;
 
-
+import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.world.level.ChunkPos;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Per-world 8-connected macro-region topology registry shared by readouts and schedulers. */
 public final class RegionTopologyWiring {
 
+    private static final class AsyncObserver {
+        final AtomicReference<ChunkHolder[]> pending = new AtomicReference<>();
+        final AtomicBoolean running = new AtomicBoolean();
+    }
+
     private static final ConcurrentHashMap<String, RegionTopology> TOPOLOGIES =
+        new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, AsyncObserver> ASYNC_OBSERVERS =
         new ConcurrentHashMap<>();
 
     private RegionTopologyWiring() {
@@ -46,10 +55,50 @@ public final class RegionTopologyWiring {
         observe(worldId, packed);
     }
 
+    /** Offloads ticking-holder macro-region regrouping onto {@code pool} with single-flight
+     * coalescing so rapid chunk churn during exploration never blocks the server thread. */
+    public static void observeChunkHoldersAsync(WorkerPool pool, String worldId, ChunkHolder[] holders) {
+        if (worldId == null || holders == null) {
+            return;
+        }
+        if (pool == null || !pool.accepting() || pool.count() < 1) {
+            observeChunkHolders(worldId, holders);
+            return;
+        }
+        AsyncObserver obs = ASYNC_OBSERVERS.computeIfAbsent(worldId, ignored -> new AsyncObserver());
+        obs.pending.set(holders);
+        if (!obs.running.compareAndSet(false, true)) {
+            return;
+        }
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    while (true) {
+                        ChunkHolder[] batch = obs.pending.getAndSet(null);
+                        if (batch != null) {
+                            observeChunkHolders(worldId, batch);
+                        }
+                        obs.running.set(false);
+                        if (obs.pending.get() == null || !obs.running.compareAndSet(false, true)) {
+                            return;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    obs.running.set(false);
+                }
+            }
+        };
+        if (!pool.submitFast(task)) {
+            task.run();
+        }
+    }
+
     /** Evicts cached topology state for an unloaded world. */
     public static void evictWorld(String worldId) {
         if (worldId != null) {
             TOPOLOGIES.remove(worldId);
+            ASYNC_OBSERVERS.remove(worldId);
         }
     }
 
@@ -72,5 +121,6 @@ public final class RegionTopologyWiring {
 
     public static void clear() {
         TOPOLOGIES.clear();
+        ASYNC_OBSERVERS.clear();
     }
 }

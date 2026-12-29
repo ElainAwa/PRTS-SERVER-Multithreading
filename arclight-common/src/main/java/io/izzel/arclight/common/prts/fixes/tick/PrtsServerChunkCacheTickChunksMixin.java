@@ -326,7 +326,10 @@ public abstract class PrtsServerChunkCacheTickChunksMixin implements MultiWorldT
             if (tickingHolders != null && tickingHolders != this.prts$lastTopologyHolders) {
                 this.prts$lastTopologyHolders = tickingHolders;
                 io.izzel.arclight.common.prts.kernel.domain.region.RegionTopologyWiring
-                    .observeChunkHolders(this.level.dimension().location().toString(), tickingHolders);
+                    .observeChunkHoldersAsync(
+                        io.izzel.arclight.common.prts.kernel.SharedRuntime.shared().pool(),
+                        this.level.dimension().location().toString(),
+                        tickingHolders);
             }
         }
         NaturalSpawnerParallelRuntime.beginSpawnBatch(this.level);
