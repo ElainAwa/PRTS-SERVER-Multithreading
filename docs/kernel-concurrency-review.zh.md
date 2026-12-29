@@ -40,3 +40,5 @@
 ## 构建与测试工具审查
 
 干净 Gradle 8.13 缓存实际在 :bootstrap:fabricAsyncCatcher 因缺失 mappings-srg.tiny 失败。RenameAsyncCatcherTask 两个平台都读 common 的 SRG 扩展表，但当前 Loom 的 common 只生成含 official、intermediary、named 的 mappings.tiny。NeoForge 需要的已经是 named，直接保留原表。Fabric 显式声明标准 Tiny 文件为任务输入，检查映射后的类、方法描述符和所有原因字符串，禁止用空表跳过异步检查。Windows 上验证工具硬编码冒号类路径、默认相对链接及离线服全网卡监听也影响复现实验，改用平台分隔符、绝对路径、必要时复制和回环绑定。
+
+成品逐项对照又发现 Fabric 表中 ServerLevel.getEntities 仍是 named。Tiny 只在父类 Level 声明映射，实际 intermediary 的 ServerLevel 覆盖方法是 method_31592。仅看构建成功和原因条数会漏掉这一项。为重映射任务显式传入 named 游戏 JAR，按父类查找同签名映射，保持目标类仍是 ServerLevel。对照两端游戏字节码核验全部 Minecraft 方法。保留旧版 Forge 的 NetworkHooks 条目，单独标记为无对应类。
