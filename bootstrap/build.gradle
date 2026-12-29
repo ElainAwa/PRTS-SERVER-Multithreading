@@ -19,6 +19,9 @@ def git = { List<String> args ->
     return stdout.toString().trim()
 }
 def gitCommit = git(['rev-parse', 'HEAD'])
+if (!gitCommit.startsWith(gitHash.toString())) {
+    throw new GradleException("HEAD changed during project configuration ($gitHash -> $gitCommit). Rebuild on a stable checkout.")
+}
 def gitStatus = git(['status', '--porcelain'])
 def gitDirty = !gitStatus.isEmpty()
 def gitChangeCount = gitStatus.isEmpty() ? 0 : gitStatus.readLines().size()

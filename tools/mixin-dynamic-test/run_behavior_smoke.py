@@ -15,6 +15,7 @@ from pathlib import Path
 from extract_mixin_manifest import JAVA_HOME, ROOT
 from run_mixin_audit import (
     CLEAN19_PATTERNS,
+    FLAT_WORLD_PROPERTIES,
     STAGING_LIBS,
     find_spigot_api_jar,
     md5_file,
@@ -54,7 +55,7 @@ def ensure_smoke_plugin_jar() -> Path:
     classes_dir.mkdir(parents=True, exist_ok=True)
     javac = JAVA_HOME / "bin" / "javac"
     subprocess.run(
-        [str(javac), "-cp", str(bukkit_jar), "-d", str(classes_dir), str(plugin_src)],
+        [str(javac), "-encoding", "UTF-8", "-cp", str(bukkit_jar), "-d", str(classes_dir), str(plugin_src)],
         check=True,
     )
     out_jar.parent.mkdir(parents=True, exist_ok=True)
@@ -90,7 +91,7 @@ def run_smoke_profile(
             f"server-ip=127.0.0.1\nonline-mode=false\n"
             f"server-port={port}\n"
             f"level-name=world\n"
-            f"level-type=minecraft\\:flat\n"
+            f"{FLAT_WORLD_PROPERTIES}"
             f"spawn-protection=0\n"
             f"view-distance=6\n"
             f"simulation-distance=6\n"

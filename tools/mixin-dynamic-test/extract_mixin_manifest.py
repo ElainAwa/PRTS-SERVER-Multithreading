@@ -47,7 +47,7 @@ def ensure_tool_compiled() -> tuple[Path, list[str]]:
         javac = JAVA_HOME / "bin" / "javac"
         cp = os.pathsep.join(asm_jars)
         subprocess.run(
-            [str(javac), "-cp", cp, "-d", str(classes_dir), str(src)],
+            [str(javac), "-encoding", "UTF-8", "-cp", cp, "-d", str(classes_dir), str(src)],
             check=True,
         )
     return classes_dir, asm_jars

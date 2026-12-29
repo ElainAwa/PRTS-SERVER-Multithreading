@@ -20,6 +20,13 @@ STAGING_LIBS = Path(os.environ.get("PRTS_STAGING_LIBS", "libraries"))
 STAGING_ARCLIGHT = Path(os.environ.get("PRTS_STAGING_ARCLIGHT", ".arclight"))
 STAGING_MODS = Path(os.environ.get("PRTS_STAGING_MODS", "mods"))
 
+FLAT_WORLD_PROPERTIES = (
+    "level-type=minecraft\\:flat\n"
+    'generator-settings={"layers":[{"block":"minecraft:bedrock","height":1},'
+    '{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],'
+    '"biome":"minecraft:plains"}\n'
+)
+
 CLEAN19_PATTERNS = [
     "create-1.21.1-*.jar",
     "stellarcreateoptimization-*.jar",
@@ -88,12 +95,12 @@ def ensure_harness_plugin_jar() -> Path:
     javac = JAVA_HOME / "bin" / "javac"
     jar_bin = JAVA_HOME / "bin" / "jar"
     subprocess.run(
-        [str(javac), "-cp", str(spigot_api), "-d", str(classes_dir), str(src_java)],
+        [str(javac), "-encoding", "UTF-8", "-cp", str(spigot_api), "-d", str(classes_dir), str(src_java)],
         check=True,
     )
     shutil.copy2(plugin_yml, classes_dir / "plugin.yml")
     subprocess.run(
-        [str(jar_bin), "cfm", str(out_jar), str(manifest_mf), "-C", str(classes_dir), "."],
+        [str(jar_bin), f"-J-Djava.io.tmpdir={out_jar.parent}", "cfm", str(out_jar), str(manifest_mf), "-C", str(classes_dir), "."],
         check=True,
     )
     return out_jar
@@ -166,7 +173,7 @@ def run_track(
             shutil.copytree(STAGING_ARCLIGHT, rundir / ".arclight")
         (rundir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         (rundir / "server.properties").write_text(
-            f"server-ip=127.0.0.1\nonline-mode=false\nserver-port={port}\nlevel-type=minecraft\\:flat\nspawn-protection=0\n",
+            f"server-ip=127.0.0.1\nonline-mode=false\nserver-port={port}\n{FLAT_WORLD_PROPERTIES}spawn-protection=0\n",
             encoding="utf-8",
         )
         plugins_dir = rundir / "plugins"
