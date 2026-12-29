@@ -48,6 +48,9 @@ public abstract class PrtsIncrementalAutoSaveMixin {
     private SaveParallelRuntime.IncrementalAutoSaveSession prts$autoSaveSession;
 
     @Unique
+    private SaveParallelRuntime.ChunkMapIncrementalSaveBridge prts$finalizingMap;
+
+    @Unique
     private int prts$lastAutoSaveStepTick = Integer.MIN_VALUE;
 
     @WrapMethod(method = "saveEverything(ZZZ)Z")
@@ -59,6 +62,10 @@ public abstract class PrtsIncrementalAutoSaveMixin {
             if (this.prts$autoSaveSession != null) {
                 this.prts$autoSaveSession.cancel();
                 this.prts$autoSaveSession = null;
+            }
+            // A WorldSaveEvent listener can request a full save inside the incremental finalizer.
+            if (this.prts$finalizingMap != null) {
+                this.prts$finalizingMap.prts$setSkipChunkPassInIncrementalFinalize(false);
             }
             return original.call(suppressLog, flush, forced);
         }
@@ -129,6 +136,7 @@ public abstract class PrtsIncrementalAutoSaveMixin {
         this.prts$lastAutoSaveStepTick = this.tickCount;
         PlayerList pl = this.getPlayerList();
         SaveParallelRuntime saveRt = SaveParallelRuntime.instance();
+        boolean wasSaving = this.isSaving;
         this.isSaving = true;
         try {
             boolean done = session.step(
@@ -169,6 +177,7 @@ public abstract class PrtsIncrementalAutoSaveMixin {
                         (Object) lvl.getChunkSource().chunkMap
                             instanceof SaveParallelRuntime.ChunkMapIncrementalSaveBridge b
                             ? b : null;
+                    this.prts$finalizingMap = cmBridge;
                     if (cmBridge != null) {
                         cmBridge.prts$setSkipChunkPassInIncrementalFinalize(true);
                     }
@@ -178,17 +187,19 @@ public abstract class PrtsIncrementalAutoSaveMixin {
                         // entityManager.autoSave(), LevelEvent.Save, and multiworld level.dat writes.
                         lvl.save(null, false, false);
                     } finally {
+                        this.prts$finalizingMap = null;
                         if (cmBridge != null) {
                             cmBridge.prts$setSkipChunkPassInIncrementalFinalize(false);
                         }
                     }
                 });
-            if (done) {
+            // A nested forced save cancels this session and may even install a new one.
+            if (done && this.prts$autoSaveSession == session) {
                 this.prts$autoSaveSession = null;
                 saveRt.noteIncrementalAutoSaveCompleted();
             }
         } finally {
-            this.isSaving = false;
+            this.isSaving = wasSaving;
         }
     }
 

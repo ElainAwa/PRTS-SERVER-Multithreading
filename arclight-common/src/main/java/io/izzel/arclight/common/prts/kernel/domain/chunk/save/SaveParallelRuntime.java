@@ -106,7 +106,7 @@ public final class SaveParallelRuntime {
                         Object p = players.pollFirst();
                         if (saveOnePlayer.test(p)) {
                             playerCooldown = PLAYER_SAVE_CADENCE_TICKS - 1;
-                            return false;
+                            return isFinished();
                         }
                     }
                 } else {
@@ -118,7 +118,10 @@ public final class SaveParallelRuntime {
                 if (cur.chunkCursor < cur.chunkKeys.length) {
                     boolean alive = Boolean.TRUE.equals(stepLevelChunks.apply(cur));
                     if (!alive) {
-                        levels.pollFirst();
+                        // An unload callback may have already removed this world.
+                        if (levels.peekFirst() == cur) {
+                            levels.pollFirst();
+                        }
                         continue;
                     }
                     return false;
