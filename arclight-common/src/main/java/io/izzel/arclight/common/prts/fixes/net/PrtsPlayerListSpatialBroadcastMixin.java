@@ -40,7 +40,19 @@ public abstract class PrtsPlayerListSpatialBroadcastMixin
     public void prts$saveSinglePlayer(Object serverPlayer) {
         if (serverPlayer instanceof ServerPlayer sp
                 && sp.connection != null && !sp.hasDisconnected()) {
-            this.save(sp);
+            SaveParallelRuntime.runWithAsyncPlayerSave(sp.getUUID(), () -> this.save(sp));
+        }
+    }
+
+    @Inject(method = "saveAll()V", at = @At("HEAD"))
+    private void prts$drainAsyncPlayerIoBeforeSaveAll(CallbackInfo ci) {
+        SaveParallelRuntime.awaitAllPlayerIo();
+    }
+
+    @Inject(method = "remove(Lnet/minecraft/server/level/ServerPlayer;)V", at = @At("HEAD"))
+    private void prts$drainAsyncPlayerIoBeforeDisconnect(ServerPlayer player, CallbackInfo ci) {
+        if (player != null) {
+            SaveParallelRuntime.awaitPlayerIo(player.getUUID());
         }
     }
 

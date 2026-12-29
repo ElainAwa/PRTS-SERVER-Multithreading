@@ -676,6 +676,30 @@ public final class BlockEntityParallelRuntime {
             }
         }
 
+        void removeDeviceNodesBatch(Collection<BlockPos> positions) {
+            synchronized (deviceNodes) {
+                if (deviceNodes.isEmpty()) {
+                    return;
+                }
+                boolean removedAny = false;
+                for (BlockPos pos : positions) {
+                    if (pos == null) {
+                        continue;
+                    }
+                    long posLong = pos.asLong();
+                    if (deviceNodes.remove(posLong)) {
+                        graph.removeNode(posLong);
+                        removedAny = true;
+                    }
+                }
+                if (removedAny) {
+                    mutationEpoch.incrementAndGet();
+                    deviceMutationEpoch.incrementAndGet();
+                    deviceNodesSnapshot = deviceNodes.isEmpty() ? EMPTY_LONG_SET : new LongOpenHashSet(deviceNodes);
+                }
+            }
+        }
+
         Long2LongOpenHashMap components() {
             synchronized (deviceNodes) {
                 long rev = graph.topologyRevision();
@@ -1175,10 +1199,11 @@ public final class BlockEntityParallelRuntime {
         }
         WorldGraphState state = worldState(serverLevel);
         for (BlockPos pos : positions) {
-            long posLong = pos.asLong();
-            state.bumpGeneration(posLong);
-            state.removeDeviceNode(posLong);
+            if (pos != null) {
+                state.bumpGeneration(pos.asLong());
+            }
         }
+        state.removeDeviceNodesBatch(positions);
         state.trackCompatRemovedBatch(positions);
         state.tickerListEpoch.incrementAndGet();
         state.tickerRemovalObserved.set(true);

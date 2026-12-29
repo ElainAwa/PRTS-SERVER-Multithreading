@@ -6,12 +6,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 
-/**
- * Holds speculative encodings for one save invocation on its calling thread.
- *
- * <p>A chunk can be replaced or dirtied by a callback between serialization and the actual write.
- * A miss leaves the ordinary serializer responsible for the current value.
- */
+/** Holds speculative chunk encodings for one save pass, validating chunk identity and revision. */
 public final class PrebuiltChunkBatch<C, T> {
     private final IdentityHashMap<C, Encoded<T>> tags;
     private List<C> queue = List.of();

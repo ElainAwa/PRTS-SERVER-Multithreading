@@ -18,6 +18,7 @@
     "create.PrtsCreateRnsPlusMixedClaimsMixin",
     "create.PrtsCreateRnsPlusSpawnerMiningMixin",
     "functionalstorage.PrtsFunctionalStorageConnectedDrawersMixin",
+    "rtsbuilding.PrtsRtsBuildingPluginDurabilityMixin",
     "minecolonies.PrtsMineColoniesDiscoverMixin",
     "minecolonies.PrtsMineColoniesColonyTickMixin",
     "minecolonies.PrtsMineColoniesScarecrowMixin",

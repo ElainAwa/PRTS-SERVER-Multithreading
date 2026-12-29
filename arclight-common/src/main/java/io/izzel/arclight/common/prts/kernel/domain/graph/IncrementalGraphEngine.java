@@ -91,14 +91,28 @@ public final class IncrementalGraphEngine {
     }
 
     public synchronized void removeNode(long node) {
-        nodes.remove(node);
-        edges.remove(node);
-        for (Map<Long, Long> neighbours : edges.values()) {
-            neighbours.remove(node);
+        boolean existed = nodes.remove(node);
+        component.remove(node);
+        distance.remove(node);
+        Map<Long, Long> removedNeighbours = edges.remove(node);
+        if (removedNeighbours != null && !removedNeighbours.isEmpty()) {
+            boolean hasLoad = !load.isEmpty();
+            for (Long neighbour : removedNeighbours.keySet()) {
+                Map<Long, Long> reverse = edges.get(neighbour);
+                if (reverse != null) {
+                    reverse.remove(node);
+                }
+                dirty.add(neighbour);
+                if (hasLoad) {
+                    load.remove(node + "->" + neighbour);
+                    load.remove(neighbour + "->" + node);
+                }
+            }
         }
-        load.keySet().removeIf(key -> key.startsWith(node + "->") || key.endsWith("->" + node));
-        topologyRevision++;
-        dirty.add(node);
+        if (existed || removedNeighbours != null) {
+            topologyRevision++;
+            dirty.add(node);
+        }
     }
 
     public synchronized Identity identity(GraphKind kind, String worldId, long worldIncarnation,

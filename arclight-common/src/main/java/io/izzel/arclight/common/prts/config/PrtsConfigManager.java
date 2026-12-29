@@ -130,6 +130,8 @@ public final class PrtsConfigManager {
                 doc("narrow-unlockable-recipes-login-sync", "Send recipe refresh packets only to the logging-in player instead of all online players.")),
             section("Functional Storage",
                 doc("guard-functionalstorage-drawer-rebuild", "Defer re-entrant ConnectedDrawers.rebuild calls during cross-chunk promotion to prevent ConcurrentModificationException.")),
+            section("RTS Building",
+                doc("narrow-rtsbuilding-plugin-checkpoint", "Save only the acting player and shared progression entry during RTS plugin checkpoints without blocking on global IO drains.")),
             section("Superb Warfare (SBW)",
                 doc("shorten-sbw-projectile-life", "Use a shorter default lifetime for SBW projectiles."),
                 doc("spread-sbw-motion-sync", "Use a wider motion-sync interval for fast SBW projectiles."),
@@ -162,6 +164,7 @@ public final class PrtsConfigManager {
         features.put("narrow-unlockable-recipes-login-sync", true);
         features.put("guard-minecolonies-compat-discovery", true);
         features.put("guard-functionalstorage-drawer-rebuild", true);
+        features.put("narrow-rtsbuilding-plugin-checkpoint", true);
         features.put("shorten-sbw-projectile-life", false);
         features.put("spread-sbw-motion-sync", false);
         features.put("narrow-sbw-particle-viewers", false);

@@ -222,6 +222,7 @@
     "prts.owner.PrtsChunkLoadHostEventMixin",
     "prts.owner.PrtsChunkMapHostEventMixin",
     "prts.owner.PrtsChunkSerializerOffThreadMixin",
+    "prts.owner.PrtsLevelCapturedSnapshotsMixin",
     "prts.owner.ServerLevelPrtsOwnerPhaseMixin",
     "neoforge.items.CombinedInvWrapperAccessor",
     "neoforge.items.PrtsBaseContainerBlockEntityEpochMixin",

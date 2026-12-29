@@ -156,7 +156,7 @@ public abstract class PrtsChunkDurableSaveMixin
     private static final int PRTS_SAVE_WAVE_SIZE = 256;
 
     @Unique
-    private static final int PRTS_UNLOAD_WAVE_SIZE = 32;
+    private static final int PRTS_UNLOAD_WAVE_SIZE = 8;
 
     @Unique
     private static final int PRTS_INCREMENTAL_SAVE_CAP = 6;
@@ -396,8 +396,28 @@ public abstract class PrtsChunkDurableSaveMixin
         return original.call(queue);
     }
 
-    // Throttle unloadQueue and incremental-save budget checks: reuse a true result for 31
+    // Throttle toDrop, unloadQueue, and incremental-save budget checks: reuse a true result for 31
     // consecutive iterations so large worlds do not invoke MinecraftServer.haveTime() per holder.
+    @WrapOperation(method = "processUnloads", at = @At(value = "INVOKE",
+        target = "Ljava/util/function/BooleanSupplier;getAsBoolean()Z", ordinal = 0))
+    private boolean prts$throttleToDropBudgetCheck(
+            BooleanSupplier hasMoreTime, Operation<Boolean> original,
+            @Share("prts$toDropTimeBudget") LocalIntRef toDropTimeBudget) {
+        if (!KernelSettings.chunkParallelFast()) {
+            return original.call(hasMoreTime);
+        }
+        int cached = toDropTimeBudget.get();
+        if (cached > 0) {
+            toDropTimeBudget.set(cached - 1);
+            return true;
+        }
+        boolean hasTime = original.call(hasMoreTime);
+        if (hasTime) {
+            toDropTimeBudget.set(31);
+        }
+        return hasTime;
+    }
+
     @WrapOperation(method = "processUnloads", at = @At(value = "INVOKE",
         target = "Ljava/util/function/BooleanSupplier;getAsBoolean()Z", ordinal = 1))
     private boolean prts$throttleUnloadQueueBudgetCheck(
@@ -590,7 +610,7 @@ public abstract class PrtsChunkDurableSaveMixin
                 if (wave.isEmpty()) {
                     break;
                 }
-                this.prts$parallelEncodeBatch(wave, prebuilt, false);
+                this.prts$parallelEncodeBatch(wave, prebuilt, !WorkerPool.hostStealParallelWorkEnabled());
                 tag = prebuilt.take(chunk, revision.prts$dirtyRevision());
             }
         }

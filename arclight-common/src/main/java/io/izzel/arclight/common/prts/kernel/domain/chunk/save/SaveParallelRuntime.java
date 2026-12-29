@@ -3,15 +3,19 @@ package io.izzel.arclight.common.prts.kernel.domain.chunk.save;
 
 import java.io.IOException;
 import java.nio.file.FileSystemException;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /**
  * Coordinates durable chunk saving across worlds: monotonic chunk dirty-revision tracking,
@@ -447,8 +451,157 @@ public final class SaveParallelRuntime {
         return unloadConsistencyPoints.get();
     }
 
+    private static final class PlayerIoLane {
+        final ArrayDeque<Runnable> queue = new ArrayDeque<>();
+        boolean scheduled;
+        boolean running;
+    }
+
+    private static final ThreadLocal<UUID> ASYNC_PLAYER_SAVE_UUID = new ThreadLocal<>();
+    private static final ConcurrentHashMap<UUID, PlayerIoLane> PLAYER_IO_LANES = new ConcurrentHashMap<>();
+    private static final AtomicLong ASYNC_PLAYER_IO_SUBMITTED = new AtomicLong();
+    private static final AtomicLong ASYNC_PLAYER_IO_COMPLETED = new AtomicLong();
+
+    /** Runs {@code action} with incremental off-thread player IO enabled for {@code playerUuid}. */
+    public static void runWithAsyncPlayerSave(UUID playerUuid, Runnable action) {
+        Objects.requireNonNull(action, "action");
+        if (playerUuid == null) {
+            action.run();
+            return;
+        }
+        UUID previous = ASYNC_PLAYER_SAVE_UUID.get();
+        ASYNC_PLAYER_SAVE_UUID.set(playerUuid);
+        try {
+            action.run();
+        } finally {
+            if (previous == null) {
+                ASYNC_PLAYER_SAVE_UUID.remove();
+            } else {
+                ASYNC_PLAYER_SAVE_UUID.set(previous);
+            }
+        }
+    }
+
+    /** Returns the player UUID currently saving asynchronously on this thread, or {@code null}. */
+    public static UUID activeAsyncPlayerSaveUuid() {
+        return ASYNC_PLAYER_SAVE_UUID.get();
+    }
+
+    /** Enqueues a serialized off-thread IO task for {@code playerUuid}; falls back inline if rejected. */
+    public static void submitPlayerIo(UUID playerUuid, Predicate<Runnable> submitter, Runnable task) {
+        Objects.requireNonNull(playerUuid, "playerUuid");
+        Objects.requireNonNull(submitter, "submitter");
+        Objects.requireNonNull(task, "task");
+        ASYNC_PLAYER_IO_SUBMITTED.incrementAndGet();
+        boolean[] shouldSchedule = new boolean[1];
+        PlayerIoLane lane = PLAYER_IO_LANES.compute(playerUuid, (key, existing) -> {
+            PlayerIoLane cur = existing != null ? existing : new PlayerIoLane();
+            synchronized (cur) {
+                cur.queue.addLast(task);
+                if (!cur.scheduled) {
+                    cur.scheduled = true;
+                    shouldSchedule[0] = true;
+                }
+            }
+            return cur;
+        });
+        if (shouldSchedule[0]) {
+            boolean accepted = false;
+            try {
+                accepted = submitter.test(() -> drainPlayerIoLane(playerUuid, lane));
+            } catch (Throwable ignored) {
+                accepted = false;
+            }
+            if (!accepted) {
+                drainPlayerIoLane(playerUuid, lane);
+            }
+        }
+    }
+
+    private static void drainPlayerIoLane(UUID playerUuid, PlayerIoLane lane) {
+        while (true) {
+            Runnable next;
+            synchronized (lane) {
+                next = lane.queue.pollFirst();
+                if (next != null) {
+                    lane.running = true;
+                }
+            }
+            if (next != null) {
+                try {
+                    next.run();
+                } finally {
+                    ASYNC_PLAYER_IO_COMPLETED.incrementAndGet();
+                }
+                continue;
+            }
+            boolean[] finished = new boolean[1];
+            PLAYER_IO_LANES.computeIfPresent(playerUuid, (key, cur) -> {
+                if (cur != lane) {
+                    finished[0] = true;
+                    return cur;
+                }
+                synchronized (cur) {
+                    if (cur.queue.isEmpty()) {
+                        cur.scheduled = false;
+                        cur.running = false;
+                        cur.notifyAll();
+                        finished[0] = true;
+                        return null;
+                    }
+                    return cur;
+                }
+            });
+            if (finished[0]) {
+                return;
+            }
+        }
+    }
+
+    /** Waits until all queued async IO tasks for {@code playerUuid} have finished. */
+    public static void awaitPlayerIo(UUID playerUuid) {
+        if (playerUuid == null) {
+            return;
+        }
+        boolean interrupted = false;
+        while (true) {
+            PlayerIoLane lane = PLAYER_IO_LANES.get(playerUuid);
+            if (lane == null) {
+                break;
+            }
+            synchronized (lane) {
+                while (lane.scheduled || lane.running || !lane.queue.isEmpty()) {
+                    try {
+                        lane.wait(50L);
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Waits until all queued async player IO tasks across every player have finished. */
+    public static void awaitAllPlayerIo() {
+        for (UUID uuid : List.copyOf(PLAYER_IO_LANES.keySet())) {
+            awaitPlayerIo(uuid);
+        }
+    }
+
+    public static long asyncPlayerIoSubmitted() {
+        return ASYNC_PLAYER_IO_SUBMITTED.get();
+    }
+
+    public static long asyncPlayerIoCompleted() {
+        return ASYNC_PLAYER_IO_COMPLETED.get();
+    }
+
     /** Resets all state and counters; test use only. */
     public void reset() {
+        awaitAllPlayerIo();
         worlds.clear();
         savesStarted.set(0L);
         savesPersisted.set(0L);
@@ -460,5 +613,8 @@ public final class SaveParallelRuntime {
         unloadConsistencyPoints.set(0L);
         incrementalAutoSavesCompleted.set(0L);
         closingWorlds.clear();
+        ASYNC_PLAYER_SAVE_UUID.remove();
+        ASYNC_PLAYER_IO_SUBMITTED.set(0L);
+        ASYNC_PLAYER_IO_COMPLETED.set(0L);
     }
 }

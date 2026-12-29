@@ -67,6 +67,7 @@ public abstract class PrtsIncrementalAutoSaveMixin {
             if (this.prts$finalizingMap != null) {
                 this.prts$finalizingMap.prts$setSkipChunkPassInIncrementalFinalize(false);
             }
+            SaveParallelRuntime.awaitAllPlayerIo();
             return original.call(suppressLog, flush, forced);
         }
         if (this.prts$autoSaveSession == null || this.prts$autoSaveSession.isFinished()) {
@@ -89,6 +90,7 @@ public abstract class PrtsIncrementalAutoSaveMixin {
             this.prts$autoSaveSession.cancel();
             this.prts$autoSaveSession = null;
         }
+        SaveParallelRuntime.awaitAllPlayerIo();
     }
 
     @Unique

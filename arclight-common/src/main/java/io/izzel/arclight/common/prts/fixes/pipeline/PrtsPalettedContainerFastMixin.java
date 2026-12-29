@@ -6,8 +6,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.stage.UncheckedPaletteSetter;
+import net.minecraft.core.IdMap;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.world.level.chunk.MissingPaletteEntryException;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -17,9 +20,11 @@ import org.spongepowered.asm.mixin.Unique;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 
-/** Exposes unchecked bulk writes, guards {@link PalettedContainer#onResize} with an even/odd
- * SeqLock stamp, and serves hot {@link PalettedContainer#get(int)} reads via a single volatile
- * Data snapshot with slow-path retry on concurrent resize anomalies. */
+/**
+ * Serializes {@link PalettedContainer} mutators and serialization entry points with a per-section
+ * monitor outside {@code acquire()} so palette updates and {@code pack()} never tear or trip
+ * {@code ThreadingDetector}, while keeping hot {@link PalettedContainer#get(int)} reads lock-free.
+ */
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(PalettedContainer.class)
 public abstract class PrtsPalettedContainerFastMixin<T> implements UncheckedPaletteSetter<T> {
@@ -42,12 +47,58 @@ public abstract class PrtsPalettedContainerFastMixin<T> implements UncheckedPale
 
     @Override
     public void prts$setUnchecked(int x, int y, int z, T value) {
-        this.set(this.strategy.getIndex(x, y, z), value);
+        synchronized (this) {
+            this.set(this.strategy.getIndex(x, y, z), value);
+        }
     }
 
     @Override
     public long prts$seqStamp() {
         return this.prts$seqStamp;
+    }
+
+    @WrapMethod(method = "getAndSet(IIILjava/lang/Object;)Ljava/lang/Object;")
+    private T prts$syncGetAndSet(int x, int y, int z, T value, Operation<T> original) {
+        synchronized (this) {
+            return original.call(x, y, z, value);
+        }
+    }
+
+    @WrapMethod(method = "getAndSetUnchecked(IIILjava/lang/Object;)Ljava/lang/Object;")
+    private T prts$syncGetAndSetUnchecked(int x, int y, int z, T value, Operation<T> original) {
+        synchronized (this) {
+            return original.call(x, y, z, value);
+        }
+    }
+
+    @WrapMethod(method = "set(IIILjava/lang/Object;)V")
+    private void prts$syncSet(int x, int y, int z, T value, Operation<Void> original) {
+        synchronized (this) {
+            original.call(x, y, z, value);
+        }
+    }
+
+    @WrapMethod(method = "pack(Lnet/minecraft/core/IdMap;Lnet/minecraft/world/level/chunk/PalettedContainer$Strategy;)Lnet/minecraft/world/level/chunk/PalettedContainerRO$PackedData;")
+    private PalettedContainerRO.PackedData<T> prts$syncPack(IdMap<T> registry,
+                                                            PalettedContainer.Strategy targetStrategy,
+                                                            Operation<PalettedContainerRO.PackedData<T>> original) {
+        synchronized (this) {
+            return original.call(registry, targetStrategy);
+        }
+    }
+
+    @WrapMethod(method = "write(Lnet/minecraft/network/FriendlyByteBuf;)V")
+    private void prts$syncWrite(FriendlyByteBuf buf, Operation<Void> original) {
+        synchronized (this) {
+            original.call(buf);
+        }
+    }
+
+    @WrapMethod(method = "copy()Lnet/minecraft/world/level/chunk/PalettedContainer;")
+    private PalettedContainer<T> prts$syncCopy(Operation<PalettedContainer<T>> original) {
+        synchronized (this) {
+            return original.call();
+        }
     }
 
     @WrapMethod(method = "onResize(ILjava/lang/Object;)I")
