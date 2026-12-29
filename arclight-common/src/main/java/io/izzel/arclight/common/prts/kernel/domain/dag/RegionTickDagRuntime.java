@@ -655,6 +655,18 @@ public final class RegionTickDagRuntime {
             return false;
         }
 
+        /** Detaches only this graph after a failed overlapping phase and preserves its original error. */
+        public void drainAfterFailure(Throwable original) {
+            ACTIVE_DAGS.remove(worldId, this);
+            try {
+                drainLaunchedOnlyOnHost();
+            } catch (Throwable cleanup) {
+                if (cleanup != original) {
+                    original.addSuppressed(cleanup);
+                }
+            }
+        }
+
         /** Cancels unstarted gated nodes and drains already-launched islands on cache mismatch,
          * merging any partially executed chunk sub-shards before flushing non-empty scopes. */
         public void drainLaunchedOnlyOnHost() {

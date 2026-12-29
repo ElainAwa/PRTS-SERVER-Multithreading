@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.kernel.domain.be;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WaveBarrier;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityAdmissionPolicy;
 import io.izzel.arclight.common.prts.kernel.domain.dag.RegionTickDagRuntime;
@@ -65,7 +66,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1382,54 +1382,50 @@ public final class BlockEntityParallelRuntime {
             vanillaRegionHasDeferred = null;
         }
         AtomicLong compDeque = new AtomicLong(compCount & 0xFFFFFFFFL);
-        AtomicInteger remaining = new AtomicInteger(compCount);
-        CompletableFuture<Void> waveDone = new CompletableFuture<>();
+        WaveBarrier wave = new WaveBarrier(compCount);
+        java.util.function.IntConsumer runComponent = idx -> {
+            boolean hadRetry = runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
+                components.get(idx), scopes[idx], retries);
+            if (vanillaDagRef != null) {
+                notifyVanillaComponentDone(vanillaDagRef, compRegionMasks[idx],
+                    scopes[idx].hasDeferredWork() || hadRetry, vanillaRegionRemaining, vanillaRegionHasDeferred);
+            }
+        };
         int workers = Math.min(pool.count(), compCount);
-        int submitted = pool.submitFastFanout(workers, () -> {
+        int submitted = pool.submitFastFanout(workers, wave.guard(() -> {
             int doneLocal = 0;
             int idx;
-            while ((idx = claimCompHead(compDeque)) >= 0) {
-                boolean hadRetry = runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
-                    components.get(idx), scopes[idx], retries);
-                if (vanillaDagRef != null) {
-                    notifyVanillaComponentDone(vanillaDagRef, compRegionMasks[idx],
-                        scopes[idx].hasDeferredWork() || hadRetry, vanillaRegionRemaining, vanillaRegionHasDeferred);
-                }
+            while (wave.accepting() && (idx = claimCompHead(compDeque)) >= 0) {
+                runComponent.accept(idx);
                 doneLocal++;
             }
-            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                waveDone.complete(null);
-            }
-        });
+            wave.complete(doneLocal);
+        }));
         if (submitted == 0) {
             for (int i = 0, n = parallelEntries.size(); i < n; i++) {
                 parallelEntries.get(i).ticker().tick();
             }
         } else {
-            if (!waveDone.isDone()) {
-                java.util.function.BooleanSupplier stealer = null;
-                if (WorkerPool.hostStealParallelWorkEnabled()) {
-                    RegionTickDagRuntime.PreLaunchedBeDag activeDag =
-                        RegionTickDagRuntime.peekActiveBeDag(worldId);
-                    stealer = () -> {
-                        int stolen = claimCompTail(compDeque);
-                        if (stolen >= 0) {
-                            boolean hadRetry = runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
-                                components.get(stolen), scopes[stolen], retries);
-                            if (vanillaDagRef != null) {
-                                notifyVanillaComponentDone(vanillaDagRef, compRegionMasks[stolen],
-                                    scopes[stolen].hasDeferredWork() || hadRetry, vanillaRegionRemaining, vanillaRegionHasDeferred);
-                            }
-                            if (remaining.decrementAndGet() == 0) {
-                                waveDone.complete(null);
-                            }
-                            return true;
-                        }
-                        return activeDag != null && activeDag.tryStealTailOnHost();
-                    };
+            java.util.function.BooleanSupplier stealer = null;
+            boolean hostSteal = WorkerPool.hostStealParallelWorkEnabled();
+            if (hostSteal || Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread) {
+                stealer = () -> {
+                    int stolen = claimCompTail(compDeque);
+                    if (stolen >= 0) {
+                        runComponent.accept(stolen);
+                        wave.complete(1);
+                        return true;
+                    }
+                    return hostSteal && activeDagForVanilla != null && activeDagForVanilla.tryStealTailOnHost();
+                };
+            }
+            try {
+                wave.awaitAfter(null, true, stealer, 0L);
+            } catch (Throwable failure) {
+                if (activeDagForVanilla != null) {
+                    activeDagForVanilla.drainAfterFailure(failure);
                 }
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    waveDone, true, true, stealer);
+                throw failure;
             }
             for (int i = 0; i < compCount; i++) {
                 scopes[i].flushOnServerThread();

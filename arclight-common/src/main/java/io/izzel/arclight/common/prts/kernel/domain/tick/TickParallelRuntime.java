@@ -6,6 +6,7 @@ import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WaveBarrier;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
@@ -317,8 +318,7 @@ public final class TickParallelRuntime {
         }
     }
 
-    /** Constructs block-update packets for a batch of dirty chunk snapshots in parallel via
-     * lock-free {@link WorkerPool#submitFastFanout}. */
+    /** Builds dirty block updates from detached snapshots before ordered delivery on the host. */
     public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
         int n = snapshots == null ? 0 : snapshots.size();
         if (n == 0) {
@@ -332,48 +332,23 @@ public final class TickParallelRuntime {
         }
         int grain = Math.max(2, (n + pool.count() * 2 - 1) / (pool.count() * 2));
         int slices = (n + grain - 1) / grain;
-        AtomicInteger cursor = new AtomicInteger(0);
-        AtomicInteger remaining = new AtomicInteger(slices);
-        CompletableFuture<Void> done = new CompletableFuture<>();
-        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
-            new java.util.concurrent.atomic.AtomicReference<>();
-        Runnable drain = () -> {
-            int s;
-            while ((s = cursor.getAndIncrement()) < slices) {
-                try {
-                    int from = s * grain;
-                    int to = Math.min(n, from + grain);
-                    for (int i = from; i < to; i++) {
-                        snapshots.get(i).buildBlockPackets();
-                    }
-                } catch (Throwable fault) {
-                    firstFailure.compareAndSet(null, fault);
-                } finally {
-                    if (remaining.decrementAndGet() == 0) {
-                        done.complete(null);
-                    }
-                }
-            }
-        };
-        boolean onWorker = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread;
-        boolean workerOnly = !onWorker && !WorkerPool.hostStealParallelWorkEnabled();
+        boolean workerOnly = !(Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread)
+            && !WorkerPool.hostStealParallelWorkEnabled();
         int workers = Math.min(pool.count(), workerOnly ? slices : Math.max(1, slices - 1));
-        int submitted = pool.submitFastFanout(workers, drain);
-        if (!workerOnly || submitted == 0) {
-            drain.run();
-        }
-        if (submitted > 0 && !done.isDone()) {
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(done, false, false, null);
-        }
-        Throwable failure = firstFailure.get();
-        if (failure != null) {
-            if (failure instanceof RuntimeException re) {
-                throw re;
+        var firstFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var packets = pool.launchRanges(n, grain, workers, (from, to) -> {
+            try {
+                for (int i = from; i < to; i++) {
+                    snapshots.get(i).buildBlockPackets();
+                }
+            } catch (Throwable fault) {
+                // Independent slices must still finish before the host sees the first encoding error.
+                firstFailure.compareAndSet(null, fault);
             }
-            if (failure instanceof Error err) {
-                throw err;
-            }
-            throw new RuntimeException(failure);
+        });
+        packets.awaitAfter(null, false, workerOnly ? null : packets::tryRunOne, 0L);
+        if (firstFailure.get() != null) {
+            rethrow(firstFailure.get());
         }
     }
 
@@ -1057,11 +1032,10 @@ public final class TickParallelRuntime {
         String worldId = level.dimension().location().toString();
         String business = fluid ? "fluid_tick" : "block_tick";
         AtomicInteger cursor = new AtomicInteger(0);
-        AtomicInteger remaining = new AtomicInteger(islandCount);
-        CompletableFuture<Void> waveDone = new CompletableFuture<>();
+        WaveBarrier wave = new WaveBarrier(islandCount);
         int workers = primary ? Math.min(pool.count(), islandCount)
             : Math.min(Math.max(12, pool.count() - 3), islandCount - 1);
-        int submitted = workers <= 0 ? 0 : pool.submitFastFanout(workers, () -> {
+        WorkerPool.DropAware drain = wave.guard(() -> {
             WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
             boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
             boolean enteredPermit = !OwnerUnitPermit.authorized();
@@ -1079,13 +1053,10 @@ public final class TickParallelRuntime {
             int doneLocal = 0;
             try {
                 int idx;
-                while ((idx = cursor.getAndIncrement()) < islandCount) {
-                    try {
-                        runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
-                            ticker, failures, idx);
-                    } finally {
-                        doneLocal++;
-                    }
+                while (wave.accepting() && (idx = cursor.getAndIncrement()) < islandCount) {
+                    runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
+                        ticker, failures, idx);
+                    doneLocal++;
                 }
             } finally {
                 if (wt != null) {
@@ -1098,53 +1069,10 @@ public final class TickParallelRuntime {
                 if (enteredPermit) {
                     OwnerUnitPermit.exit();
                 }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
-                }
+                wave.complete(doneLocal);
             }
         });
-        if (!primary) {
-            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
-            boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
-            boolean enteredPermit = !OwnerUnitPermit.authorized();
-            boolean enteredBody = !OwnerBodyMarker.active();
-            if (enteredPermit) {
-                OwnerUnitPermit.enter(worldId);
-                OwnerUnitPermit.bindLease("tick-wave:" + worldId);
-            }
-            if (enteredBody) {
-                OwnerBodyMarker.enter();
-            }
-            if (wt != null) {
-                wt.chunkDemandActive = true;
-            }
-            int doneLocal = 0;
-            try {
-                int idx;
-                while ((idx = cursor.getAndIncrement()) < islandCount) {
-                    try {
-                        runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
-                            ticker, failures, idx);
-                    } finally {
-                        doneLocal++;
-                    }
-                }
-            } finally {
-                if (wt != null) {
-                    wt.chunkDemandActive = priorChunkDemand;
-                    wt.clearChunkCache();
-                }
-                if (enteredBody) {
-                    OwnerBodyMarker.exit();
-                }
-                if (enteredPermit) {
-                    OwnerUnitPermit.exit();
-                }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
-                }
-            }
-        }
+        int submitted = pool.submitFastFanout(workers, drain);
         if (submitted == 0 && primary) {
             for (int i = 0; i < vanillaTotal; i++) {
                 ScheduledTick<T> t = drained.get(i);
@@ -1155,10 +1083,7 @@ public final class TickParallelRuntime {
             return true;
         }
 
-        if (!waveDone.isDone()) {
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                waveDone, true, true, null);
-        }
+        wave.awaitAfter(primary ? null : drain, true, null, 0L);
 
         for (int i = 0; i < islandCount; i++) {
             if (scopes[i].hasDeferred()) {
