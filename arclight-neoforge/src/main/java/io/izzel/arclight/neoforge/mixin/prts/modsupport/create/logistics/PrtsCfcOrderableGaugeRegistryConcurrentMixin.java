@@ -10,6 +10,7 @@ import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.Coerce;
 
 import java.util.List;
 import java.util.UUID;
@@ -66,6 +67,7 @@ public abstract class PrtsCfcOrderableGaugeRegistryConcurrentMixin {
         }
     }
 
+    @Coerce
     @WrapMethod(method = "locate", remap = false, require = 0)
     private static Object prts$syncLocate(UUID network, UUID gaugeId, long gameTime,
                                           Operation<Object> original) {
