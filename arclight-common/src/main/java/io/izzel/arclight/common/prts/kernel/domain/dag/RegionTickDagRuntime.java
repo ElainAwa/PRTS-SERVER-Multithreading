@@ -578,13 +578,24 @@ public final class RegionTickDagRuntime {
             for (int i = 0; i < allGateIds.length; i++) {
                 execution.releaseGate(allGateIds[i]);
             }
-            if (hostOverlapWork != null) {
-                hostOverlapWork.run();
+            try {
+                if (hostOverlapWork != null) {
+                    hostOverlapWork.run();
+                }
+                execution.await(false, true, () -> {
+                    ModTopologyWaveRuntime.pumpCooperativeHostOnce();
+                    return tryDrainOneDeferredLane(true);
+                });
+            } catch (Throwable failure) {
+                try {
+                    cancelAndDrainOnHost();
+                } catch (Throwable cleanup) {
+                    if (cleanup != failure) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+                throw failure;
             }
-            execution.await(false, true, () -> {
-                ModTopologyWaveRuntime.pumpCooperativeHostOnce();
-                return tryDrainOneDeferredLane(true);
-            });
             long activeWall = Math.max(System.nanoTime() - finishStart, maxExecutedIslandNanos.get());
             RegionBudgetScheduler.recordWaveWallClock(worldId, RegionBudgetScheduler.DOMAIN_BLOCK_ENTITY, activeWall);
             reclaimUnclaimedIslandsOnHost(true);
@@ -651,11 +662,20 @@ public final class RegionTickDagRuntime {
                 return;
             }
             consumed = true;
-            execution.cancelUnstartedAndReleaseGates(allGateIds);
-            execution.await(false, false, () -> tryDrainOneDeferredLane(false));
-            laneWaveActive = false;
-            reclaimUnclaimedIslandsOnHost(false);
-            flushAllScopes();
+            cancelAndDrainOnHost();
+        }
+
+        private void cancelAndDrainOnHost() {
+            try {
+                if (!execution.isDone()) {
+                    execution.cancelUnstartedAndReleaseGates(allGateIds);
+                    execution.await(false, false, () -> tryDrainOneDeferredLane(false));
+                }
+            } finally {
+                laneWaveActive = false;
+                reclaimUnclaimedIslandsOnHost(false);
+                flushAllScopes();
+            }
         }
 
         private void flushAllScopes() {
