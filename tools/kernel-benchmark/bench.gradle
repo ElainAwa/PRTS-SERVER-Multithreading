@@ -17,6 +17,8 @@ gradle.projectsEvaluated {
         options.compilerArgs.add('-proc:none')
     }
     ['benchChunkGraph': 'GraphBench',
+     'checkKernelConcurrency': 'KernelConcurrencyChecks',
+     'checkModShards': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.ModShardChecks',
      'benchLaneGraph': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.LaneGraphBench'].each { name, entry ->
         common.tasks.register(name, JavaExec) {
             dependsOn compile
