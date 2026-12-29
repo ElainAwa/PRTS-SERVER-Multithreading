@@ -6,8 +6,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
@@ -270,6 +272,64 @@ class KernelConcurrencyTest {
             release.countDown();
             pool.shutdown(true, true, 1000);
             assertEquals(0, pool.stock().tokens());
+        }
+    }
+
+    @Test
+    void concurrentThievesPreserveTasksThroughRingReuse() throws Exception {
+        int count = 50_000;
+        WorkStealingDeque<Runnable> deque = new WorkStealingDeque<>(16);
+        AtomicIntegerArray seen = new AtomicIntegerArray(count);
+        AtomicInteger reused = new AtomicInteger();
+        Runnable shared = reused::incrementAndGet;
+        CountDownLatch started = new CountDownLatch(4);
+        CountDownLatch stolen = new CountDownLatch(1);
+        AtomicBoolean stop = new AtomicBoolean();
+        var thieves = Executors.newFixedThreadPool(4);
+        try {
+            var calls = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 4; i++) {
+                calls.add(thieves.submit(() -> {
+                    started.countDown();
+                    while (!stop.get()) {
+                        Runnable task = deque.stealTop();
+                        if (task != null) {
+                            task.run();
+                            stolen.countDown();
+                        } else {
+                            Thread.onSpinWait();
+                        }
+                    }
+                }));
+            }
+            await(started);
+            deque.pushBottom(shared);
+            await(stolen);
+            for (int i = 0; i < count; i++) {
+                int id = i;
+                deque.pushBottom(() -> seen.incrementAndGet(id));
+                deque.pushBottom(shared);
+                Runnable task = deque.popBottom();
+                if (task != null) {
+                    task.run();
+                }
+            }
+            stop.set(true);
+            for (var call : calls) {
+                call.get(5, TimeUnit.SECONDS);
+            }
+            Runnable task;
+            while ((task = deque.popBottom()) != null) {
+                task.run();
+            }
+            assertTrue(deque.isEmpty());
+            assertEquals(count + 1, reused.get());
+            for (int i = 0; i < count; i++) {
+                assertEquals(1, seen.get(i));
+            }
+        } finally {
+            stop.set(true);
+            thieves.shutdownNow();
         }
     }
 
