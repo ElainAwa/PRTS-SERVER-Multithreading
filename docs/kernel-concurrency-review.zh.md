@@ -42,3 +42,28 @@
 干净 Gradle 8.13 缓存实际在 :bootstrap:fabricAsyncCatcher 因缺失 mappings-srg.tiny 失败。RenameAsyncCatcherTask 两个平台都读 common 的 SRG 扩展表，但当前 Loom 的 common 只生成含 official、intermediary、named 的 mappings.tiny。NeoForge 需要的已经是 named，直接保留原表。Fabric 显式声明标准 Tiny 文件为任务输入，检查映射后的类、方法描述符和所有原因字符串，禁止用空表跳过异步检查。Windows 上验证工具硬编码冒号类路径、默认相对链接及离线服全网卡监听也影响复现实验，改用平台分隔符、绝对路径、必要时复制和回环绑定。
 
 成品逐项对照又发现 Fabric 表中 ServerLevel.getEntities 仍是 named。Tiny 只在父类 Level 声明映射，实际 intermediary 的 ServerLevel 覆盖方法是 method_31592。仅看构建成功和原因条数会漏掉这一项。为重映射任务显式传入 named 游戏 JAR，按父类查找同签名映射，保持目标类仍是 ServerLevel。对照两端游戏字节码核验全部 Minecraft 方法。保留旧版 Forge 的 NetworkHooks 条目，单独标记为无对应类。
+
+## 构图基准与复现
+
+工具见 [GraphBench.java](../tools/kernel-benchmark/GraphBench.java)。在 Windows 11、Temurin 21.0.13、fastutil 8.5.12 上以 256 MiB 固定堆交替启动两个版本，每对轮换先后，共六对 JVM。先编译 common，再将基线单个 FlatDagScheduler.java 编译到独立目录并置于相同 classpath 首位，只改变被测构图实现。表内时间取各 JVM 的 61 次测量中位数，再对六次结果取中位数。分配量是 ThreadMXBean 的构图线程平均字节数，跨 JVM 也取中位数。每轮预热 40 次。四组初始队列、每个节点边起点和有序目标的校验值逐组一致。随机小图的逐边比较另由 ChunkGraphTest 执行。
+
+| 4096 个区块 | 基线 ms | 修改后 ms | 耗时降低 | 基线 B/图 | 修改后 B/图 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64×64，统一半径 2 | 2.884 | 1.951 | 32.4% | 564767 | 469301 |
+| 64×64，半径 0–2 | 5.892 | 4.275 | 27.4% | 632808 | 537824 |
+| X 轴间隔 5，半径 0–2 | 4.633 | 3.230 | 30.3% | 428600 | 333104 |
+| 64×64，半径全为 0 | 0.642 | 0.338 | 47.4% | 407328 | 262344 |
+
+以下命令在仓库根目录运行，示例使用 Bash。Windows 的 classpath 使用分号。可多次交换最后两行的运行顺序。计时不含校验、调度、任务、世界读写或 GC 分析。机器负载、JIT 和图形状都会影响结果，无法据此换算整服吞吐量。
+
+```bash
+./gradlew :arclight-common:classes
+tmp=$(mktemp -d)
+fastutil=$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/it.unimi.dsi/fastutil/8.5.12" -name fastutil-8.5.12.jar -print -quit)
+cp="arclight-common/build/classes/java/main:$fastutil"
+git show ae2c836e:arclight-common/src/main/java/io/izzel/arclight/common/prts/kernel/dispatch/FlatDagScheduler.java > "$tmp/FlatDagScheduler.java"
+javac -encoding UTF-8 -cp "$cp" -d "$tmp/base" "$tmp/FlatDagScheduler.java"
+javac -encoding UTF-8 -cp "$cp" -d "$tmp/tool" tools/kernel-benchmark/GraphBench.java
+java -Xms256m -Xmx256m -cp "$tmp/base:$tmp/tool:$cp" GraphBench
+java -Xms256m -Xmx256m -cp "$tmp/tool:$cp" GraphBench
+```
