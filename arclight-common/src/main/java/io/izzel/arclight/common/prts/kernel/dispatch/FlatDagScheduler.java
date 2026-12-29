@@ -617,9 +617,11 @@ public final class FlatDagScheduler {
             }
         }
 
-        /** Cancels all unstarted nodes (including unreleased gates) so {@link #await} drains only
-         * nodes that have already been launched. A partial list from an older caller cannot leave
-         * part of the graph held forever. */
+        /**
+         * Cancels all unstarted nodes so {@link #await} drains only nodes already launched.
+         *
+         * <p>The graph owns its gates even when the caller supplies a partial list.
+         */
         public void cancelUnstartedAndReleaseGates(int... gateNodeIds) {
             cancelledUnstarted = true;
             if (gateNodes != null) {

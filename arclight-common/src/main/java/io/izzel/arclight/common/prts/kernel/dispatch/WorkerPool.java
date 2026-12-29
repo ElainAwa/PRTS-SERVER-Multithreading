@@ -430,8 +430,9 @@ public final class WorkerPool {
     }
 
     /**
-     * Launches fixed-size ranges for a domain that overlaps them with other work. The caller must
-     * join before reusing its inputs. Zero admissions run inline, preserving the same boundaries.
+     * Launches fixed-size ranges that can overlap other work.
+     *
+     * <p>The caller must join before reusing its inputs. Zero admissions run inline with the same boundaries.
      */
     public RangeExecution launchRanges(int count, int grain, int maxWorkers, RangeTask task) {
         if (count <= 0 || grain <= 0 || maxWorkers <= 0 || task == null) {
@@ -447,7 +448,7 @@ public final class WorkerPool {
         return batch;
     }
 
-    /** Counts slices, not drainers. Nested callers can finish without waiting for queued copies. */
+    /** Tracks slices so nested callers can finish with idle helpers still queued. */
     public static final class RangeExecution implements DropAware {
         private final int count;
         private final int chunk;
@@ -482,7 +483,7 @@ public final class WorkerPool {
             return done.isDone();
         }
 
-        /** Returns a dependent notification. Cancelling it cannot end the actual writer barrier. */
+        /** Returns a dependent notification whose cancellation cannot release the writer barrier. */
         public CompletableFuture<Void> future() {
             return done.copy();
         }
@@ -653,8 +654,11 @@ public final class WorkerPool {
         return enqueueFast(1, task, true) != 0;
     }
 
-    /** Registers cleanup for accepted tasks discarded during shutdown. A rejected submission
-     * still belongs to its caller and does not run either callback. */
+    /**
+     * Registers cleanup for accepted tasks discarded during shutdown.
+     *
+     * <p>A rejected submission still belongs to its caller and does not run either callback.
+     */
     public boolean submitFast(Runnable task, Runnable onDrop) {
         if (task == null || onDrop == null) {
             return false;
@@ -705,7 +709,7 @@ public final class WorkerPool {
         return admitted;
     }
 
-    /** Submits {@code copies} identical generic jobs through the lock-free fast fanout path. */
+    /** Submits {@code copies} identical generic jobs through the shared inbox. */
     public int submitGenericFanout(int copies, GenericJob job, GenericCancel token) {
         if (copies <= 0 || job == null || token == null || !accepting.get() || active.get() <= 0) {
             return 0;

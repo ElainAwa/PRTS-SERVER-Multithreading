@@ -100,14 +100,17 @@ def ensure_harness_plugin_jar() -> Path:
     )
     shutil.copy2(plugin_yml, classes_dir / "plugin.yml")
     subprocess.run(
-        [str(jar_bin), f"-J-Djava.io.tmpdir={out_jar.parent}", "cfm", str(out_jar), str(manifest_mf), "-C", str(classes_dir), "."],
+        [
+            str(jar_bin), f"-J-Djava.io.tmpdir={out_jar.parent}", "cfm", str(out_jar),
+            str(manifest_mf), "-C", str(classes_dir), ".",
+        ],
         check=True,
     )
     return out_jar
 
 
 def stage_path(source: Path, dest: Path) -> None:
-    # Relative links resolve against the temporary server, not the launching directory.
+    # The link resolves from the temporary server directory, so it needs an absolute target.
     source = source.resolve(strict=True)
     try:
         dest.symlink_to(source, target_is_directory=source.is_dir())

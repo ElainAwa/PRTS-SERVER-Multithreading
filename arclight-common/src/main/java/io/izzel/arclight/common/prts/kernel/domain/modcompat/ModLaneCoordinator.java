@@ -106,9 +106,10 @@ public final class ModLaneCoordinator {
     }
 
     /**
-     * A rejected DAG node still belongs to its wave. The initial attempt released its keys, so
-     * the host must acquire all of them again before running the original gated body. Never hold
-     * keys while waiting for the host, or block the host while another wave owns a key.
+     * Retains a rejected DAG node in its original wave.
+     *
+     * <p>The initial attempt released its keys. The host must reacquire all of them before
+     * running the gated body and must keep polling if another wave owns a key.
      */
     public static final class DeferredQueue {
         private record Deferred(String[] keys, Runnable body) {
@@ -167,7 +168,7 @@ public final class ModLaneCoordinator {
             return true;
         }
 
-        /** Called only after the owning graph has cancelled unstarted nodes. */
+        /** Discards one deferred node after its graph has cancelled unstarted nodes. */
         public boolean discardOne() {
             Deferred task = poll(false);
             if (task == null) {

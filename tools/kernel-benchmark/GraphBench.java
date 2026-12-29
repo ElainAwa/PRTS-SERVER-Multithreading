@@ -8,9 +8,10 @@ import java.util.Locale;
 import java.util.Random;
 
 /**
- * Standalone construction microbenchmark. Run with a JDK 21 HotSpot VM and the compiled common
- * classes plus fastutil on the classpath. Compare checksums before comparing medians across forks.
- * Only graph construction is timed. No workers, tick bodies or world data are involved.
+ * Measures graph construction in isolation from workers, tick bodies and world data.
+ *
+ * <p>Use JDK 21 HotSpot with the compiled common classes and fastutil on the classpath.
+ * Compare checksums before comparing medians across forks.
  */
 public final class GraphBench {
     private static final int SIDE = 64;
