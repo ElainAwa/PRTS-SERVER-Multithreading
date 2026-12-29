@@ -1119,8 +1119,7 @@ public final class RegionTickDagRuntime {
 
         long gameTime = level != null ? level.getGameTime() : 0L;
         ModWaveScope.WaveClaimBoard claimBoard = attachLane
-            ? new ModWaveScope.WaveClaimBoard(worldId, prepared.declaredOwnerMap(),
-                lanePrepared.declaredOwnerMap(), n)
+            ? ModWaveScope.WaveClaimBoard.forWaves(worldId, prepared, lanePrepared)
             : new ModWaveScope.WaveClaimBoard(worldId, prepared.declaredOwnerMap());
         ModWaveScope[] scopes = new ModWaveScope[n];
         ModWaveScope[][] chunkChildScopes = hasChunkDag ? new ModWaveScope[n][] : null;

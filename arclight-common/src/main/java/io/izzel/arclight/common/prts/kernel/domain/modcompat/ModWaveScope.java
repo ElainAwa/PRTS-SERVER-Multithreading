@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongToIntFunction;
 
 /** Worker execution scope for phase B/C mod compatibility waves. Grants direct native writes inside
  * an island's exclusive chunk footprint, supports lock-free CAS claiming of unowned chunks with
@@ -120,8 +121,8 @@ public final class ModWaveScope {
         public static final int MULTI_OWNER = -2;
 
         private final String worldId;
-        private final Long2IntOpenHashMap declaredOwner;
-        private final Long2IntOpenHashMap secondaryDeclaredOwner;
+        private final LongToIntFunction declaredOwner;
+        private final LongToIntFunction secondaryDeclaredOwner;
         private final int secondaryIdOffset;
         private volatile ConcurrentHashMap<Long, Integer> dynamicClaims;
 
@@ -131,6 +132,19 @@ public final class ModWaveScope {
 
         public WaveClaimBoard(String worldId, Long2IntOpenHashMap declaredOwner,
                               Long2IntOpenHashMap secondaryDeclaredOwner, int secondaryIdOffset) {
+            this(worldId, secondaryIdOffset,
+                declaredOwner == null ? null : key -> declaredOwner.getOrDefault(key, -1),
+                secondaryDeclaredOwner == null ? null : key -> secondaryDeclaredOwner.getOrDefault(key, -1));
+        }
+
+        /** Includes singleton waves, whose owner index lives directly in their island footprint. */
+        public static WaveClaimBoard forWaves(String worldId, ModTopologyWaveRuntime.PreparedWave bounded,
+                                               ModTopologyWaveRuntime.PreparedWave lanes) {
+            return new WaveClaimBoard(worldId, bounded.islandCount(), bounded::ownerIslandOf, lanes::ownerIslandOf);
+        }
+
+        private WaveClaimBoard(String worldId, int secondaryIdOffset, LongToIntFunction declaredOwner,
+                               LongToIntFunction secondaryDeclaredOwner) {
             this.worldId = worldId;
             this.declaredOwner = declaredOwner;
             this.secondaryDeclaredOwner = secondaryDeclaredOwner;
@@ -141,15 +155,9 @@ public final class ModWaveScope {
          * owning island id ({@code islandId} on success; another island id or {@link #MULTI_OWNER}
          * on conflict without allowing dynamic claims to steal declared boundary chunks). */
         int tryAuthorize(int islandId, long chunkKey) {
-            int declared = declaredOwner != null ? declaredOwner.getOrDefault(chunkKey, -1) : -1;
-            if (declared != -1) {
-                return declared;
-            }
-            if (secondaryDeclaredOwner != null) {
-                int sec = secondaryDeclaredOwner.getOrDefault(chunkKey, -1);
-                if (sec != -1) {
-                    return sec == MULTI_OWNER ? MULTI_OWNER : (secondaryIdOffset + sec);
-                }
+            int owner = declaredOwnerOf(chunkKey);
+            if (owner != -1) {
+                return owner;
             }
             ConcurrentHashMap<Long, Integer> claims = dynamicClaims;
             if (claims == null) {
@@ -173,15 +181,26 @@ public final class ModWaveScope {
             return worldId;
         }
 
-        boolean isDeclaredOwnedBy(int islandId, long chunkKey) {
-            if (declaredOwner != null && declaredOwner.getOrDefault(chunkKey, -1) == islandId) {
-                return true;
+        private int declaredOwnerOf(long key) {
+            int owner = declaredOwner == null ? -1 : declaredOwner.applyAsInt(key);
+            if (owner != -1 || secondaryDeclaredOwner == null) {
+                return owner;
             }
-            if (secondaryDeclaredOwner != null) {
-                int sec = secondaryDeclaredOwner.getOrDefault(chunkKey, -1);
-                return sec >= 0 && (sec + secondaryIdOffset) == islandId;
-            }
-            return false;
+            int secondary = secondaryDeclaredOwner.applyAsInt(key);
+            return secondary < 0 ? secondary : secondaryIdOffset + secondary;
+        }
+    }
+
+    private record ShardBounds(int minX, int maxX, int minZ, int maxZ) {
+        boolean contains(long key) {
+            int x = ChunkPos.getX(key);
+            int z = ChunkPos.getZ(key);
+            return x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+        }
+
+        ShardBounds intersect(ShardBounds other) {
+            return new ShardBounds(Math.max(minX, other.minX), Math.min(maxX, other.maxX),
+                Math.max(minZ, other.minZ), Math.min(maxZ, other.maxZ));
         }
     }
 
@@ -200,8 +219,7 @@ public final class ModWaveScope {
     private final ModDomain.Tier tier;
     private final long gameTime;
     private final LongOpenHashSet ownedChunks;
-    private final LongOpenHashSet parentOwnedChunks;
-    private final boolean strictShardScope;
+    private final ShardBounds bounds;
     private LongOpenHashSet extraOwnedChunks;
     private final WaveClaimBoard claimBoard;
     private List<Runnable> committedWorldSyncActions;
@@ -217,13 +235,12 @@ public final class ModWaveScope {
                         String circuitGroup, ModDomain.Kind domain, ModDomain.Tier tier,
                         long gameTime, LongOpenHashSet ownedChunks, WaveClaimBoard claimBoard) {
         this(level, worldId, islandId, footprintKey, circuitGroup, domain, tier, gameTime,
-            ownedChunks, null, claimBoard, false);
+            ownedChunks, claimBoard, null);
     }
 
     private ModWaveScope(ServerLevel level, String worldId, int islandId, String footprintKey,
                          String circuitGroup, ModDomain.Kind domain, ModDomain.Tier tier,
-                         long gameTime, LongOpenHashSet ownedChunks, LongOpenHashSet parentOwnedChunks,
-                         WaveClaimBoard claimBoard, boolean strictShardScope) {
+                         long gameTime, LongOpenHashSet ownedChunks, WaveClaimBoard claimBoard, ShardBounds bounds) {
         this.level = level;
         this.worldId = worldId;
         this.islandId = islandId;
@@ -233,9 +250,8 @@ public final class ModWaveScope {
         this.tier = tier;
         this.gameTime = gameTime;
         this.ownedChunks = ownedChunks;
-        this.parentOwnedChunks = parentOwnedChunks;
         this.claimBoard = claimBoard;
-        this.strictShardScope = strictShardScope;
+        this.bounds = bounds;
     }
 
     /** Returns the active mod wave scope on the calling thread, or null outside phase B/C waves. */
@@ -329,14 +345,24 @@ public final class ModWaveScope {
         return circuitGroup;
     }
 
-    private boolean isIntraIslandSubShardChunk(long chunkKey) {
-        if (!strictShardScope) {
-            return false;
+    private boolean ownsChunk(long key) {
+        return (bounds == null || bounds.contains(key))
+            && ((ownedChunks != null && ownedChunks.contains(key))
+                || (extraOwnedChunks != null && extraOwnedChunks.contains(key)));
+    }
+
+    // A dynamic claim identifies only the island. Two sibling shards could both win it.
+    // Record misses for repartitioning without granting any new rights during a split wave.
+    private int conflictOwner(long key) {
+        if (ownedChunks != null && ownedChunks.contains(key)) {
+            return islandId;
         }
-        if (parentOwnedChunks != null && parentOwnedChunks.contains(chunkKey)) {
-            return true;
+        if (claimBoard == null) {
+            return -1;
         }
-        return claimBoard != null && claimBoard.isDeclaredOwnedBy(islandId, chunkKey);
+        int owner = claimBoard.declaredOwnerOf(key);
+        var claims = claimBoard.dynamicClaims;
+        return owner == -1 && claims != null ? claims.getOrDefault(key, -1) : owner;
     }
 
     /** Non-throwing variant of {@link #authorizeWrite(Level, BlockPos)}: claims unowned chunks
@@ -347,12 +373,11 @@ public final class ModWaveScope {
             return false;
         }
         long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-        if ((ownedChunks != null && ownedChunks.contains(chunkKey))
-            || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
+        if (ownsChunk(chunkKey)) {
             return true;
         }
         String recordKey = effectiveFootprintKey();
-        if (isIntraIslandSubShardChunk(chunkKey)) {
+        if (bounds != null) {
             AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
             return false;
         }
@@ -376,10 +401,8 @@ public final class ModWaveScope {
     public CrossIslandWriteException failClosedCrossIslandWrite(BlockPos pos) {
         long chunkKey = pos != null ? ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4) : 0L;
         AdaptiveFootprintRegistry.recordChunk(worldId, effectiveFootprintKey(), chunkKey);
-        boolean intraIslandSubShard = isIntraIslandSubShardChunk(chunkKey);
-        int owner = intraIslandSubShard ? islandId
-            : (claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1);
-        if (!intraIslandSubShard) {
+        int owner = conflictOwner(chunkKey);
+        if (owner != islandId) {
             ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
         }
         rollbackUncommittedDeferredActions();
@@ -439,14 +462,17 @@ public final class ModWaveScope {
 
     /** Authorizes a write against {@code chunkKey} in this scope's bound world. */
     public boolean authorizeChunkWrite(long chunkKey) {
-        if ((ownedChunks != null && ownedChunks.contains(chunkKey))
-            || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey))) {
+        if (ownsChunk(chunkKey)) {
             return true;
         }
         String recordKey = effectiveFootprintKey();
-        if (isIntraIslandSubShardChunk(chunkKey)) {
+        if (bounds != null) {
             AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
-            throw new CrossIslandWriteException(worldId, chunkKey, islandId, islandId);
+            int owner = conflictOwner(chunkKey);
+            if (owner != islandId) {
+                ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
+            }
+            throw new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
         }
         int winner = claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1;
         if (winner == islandId) {
@@ -474,8 +500,7 @@ public final class ModWaveScope {
             return false;
         }
         long chunkKey = ChunkPos.asLong(entity.getBlockX() >> 4, entity.getBlockZ() >> 4);
-        return (ownedChunks != null && ownedChunks.contains(chunkKey))
-            || (extraOwnedChunks != null && extraOwnedChunks.contains(chunkKey));
+        return ownsChunk(chunkKey);
     }
 
     /** Enqueues {@code action} onto the active worker scope (mod wave, BE wave, tick wave, or
@@ -645,9 +670,8 @@ public final class ModWaveScope {
     /** Creates a thread-private sub-shard scope sharing this island's chunk ownership and claim
      * board for safe intra-island checkerboard parallelism. */
     public ModWaveScope forkSubShard() {
-        LongOpenHashSet rootOwned = parentOwnedChunks != null ? parentOwnedChunks : ownedChunks;
         return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
-            domain, tier, gameTime, ownedChunks, rootOwned, claimBoard, false);
+            domain, tier, gameTime, ownedChunks, claimBoard, bounds);
     }
 
     /** Creates a strict checkerboard sub-shard scope whose write set is narrowed to the 3x3 chunk
@@ -659,41 +683,17 @@ public final class ModWaveScope {
     /** Creates a strict sub-shard scope covering the exact chunk rectangle
      * {@code [minCx..maxCx] x [minCz..maxCz]} for multi-chunk components. */
     public ModWaveScope forkSubShardBox(int minCx, int maxCx, int minCz, int maxCz) {
-        int spanX = Math.max(1, maxCx - minCx + 1);
-        int spanZ = Math.max(1, maxCz - minCz + 1);
-        LongOpenHashSet localBox = new LongOpenHashSet(spanX * spanZ * 2);
-        for (int cx = minCx; cx <= maxCx; cx++) {
-            for (int cz = minCz; cz <= maxCz; cz++) {
-                localBox.add(ChunkPos.asLong(cx, cz));
-            }
-        }
-        LongOpenHashSet rootOwned = parentOwnedChunks != null ? parentOwnedChunks : ownedChunks;
+        ShardBounds child = new ShardBounds(minCx, maxCx, minCz, maxCz);
         return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
-            domain, tier, gameTime, localBox, rootOwned, claimBoard, true);
+            domain, tier, gameTime, ownedChunks, claimBoard, bounds == null ? child : bounds.intersect(child));
     }
 
-    /** Creates a strict sub-shard scope whose write set matches {@code writeRadius} around
-     * {@code ownChunk} (0 = own chunk only, 1 = 3x3 halo, 2 = 5x5 halo). */
+    /** Narrows the parent's declared write set to a square around the shard center. */
     public ModWaveScope forkSubShard(long ownChunk, int writeRadius) {
         int radius = Math.max(0, Math.min(2, writeRadius));
-        LongOpenHashSet localHalo;
-        if (radius == 0) {
-            localHalo = new LongOpenHashSet(2);
-            localHalo.add(ownChunk);
-        } else {
-            int side = radius * 2 + 1;
-            localHalo = new LongOpenHashSet(side * side * 2);
-            int cx = ChunkPos.getX(ownChunk);
-            int cz = ChunkPos.getZ(ownChunk);
-            for (int dx = -radius; dx <= radius; dx++) {
-                for (int dz = -radius; dz <= radius; dz++) {
-                    localHalo.add(ChunkPos.asLong(cx + dx, cz + dz));
-                }
-            }
-        }
-        LongOpenHashSet rootOwned = parentOwnedChunks != null ? parentOwnedChunks : ownedChunks;
-        return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
-            domain, tier, gameTime, localHalo, rootOwned, claimBoard, true);
+        int cx = ChunkPos.getX(ownChunk);
+        int cz = ChunkPos.getZ(ownChunk);
+        return forkSubShardBox(cx - radius, cx + radius, cz - radius, cz + radius);
     }
 
     /** Merges deferred host actions and comparator updates collected by a sub-shard scope into

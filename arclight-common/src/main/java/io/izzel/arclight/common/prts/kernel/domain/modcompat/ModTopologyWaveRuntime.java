@@ -3054,8 +3054,8 @@ public final class ModTopologyWaveRuntime {
         final int[] nodeShard = skeleton.nodeShard;
         final int[] laneIslandAtSlot = skeleton.laneIslandAtSlot;
 
-        ModWaveScope.WaveClaimBoard claimBoard = new ModWaveScope.WaveClaimBoard(
-            worldId, boundedWave.declaredOwner, laneWave.declaredOwner, bn);
+        ModWaveScope.WaveClaimBoard claimBoard = ModWaveScope.WaveClaimBoard.forWaves(
+            worldId, boundedWave, laneWave);
         ModWaveScope[] bScopes = new ModWaveScope[bn];
         AtomicInteger[] islandRemainingNodes = new AtomicInteger[bn];
         AtomicBoolean[] islandReclaimed = new AtomicBoolean[bn];
@@ -3543,7 +3543,7 @@ public final class ModTopologyWaveRuntime {
             lOrder, laneSlotOfIsland, vanillaClusterCount, vanillaClusterChunks, edgeFrom, edgeTo);
 
         ModWaveScope.WaveClaimBoard claimBoard = (boundedWave != null && laneWave != null)
-            ? new ModWaveScope.WaveClaimBoard(worldId, boundedWave.declaredOwner, laneWave.declaredOwner, bn)
+            ? ModWaveScope.WaveClaimBoard.forWaves(worldId, boundedWave, laneWave)
             : new ModWaveScope.WaveClaimBoard(worldId,
                 boundedWave != null ? boundedWave.declaredOwner : laneWave.declaredOwner);
 
@@ -3987,7 +3987,7 @@ public final class ModTopologyWaveRuntime {
         }
         List<WorkUnit> units = island.units();
         boolean checkAdaptive = worldId != null && AdaptiveFootprintRegistry.hasWorld(worldId);
-        Set<String> checkedTopos = checkAdaptive ? new HashSet<>(8) : null;
+        Map<String, long[]> learned = checkAdaptive ? new HashMap<>(8) : null;
         LongOpenHashSet adaptiveScratch = checkAdaptive ? new LongOpenHashSet(4) : null;
         HashMap<String, int[]> localTopoBounds = null;
         Set<String> tailTopoKeys = null;
@@ -4000,6 +4000,14 @@ public final class ModTopologyWaveRuntime {
             String topoKey = u.topologyKey();
             boolean hasTopoKey = topoKey != null && !topoKey.isEmpty();
             int halo = u.haloRadius();
+            if (checkAdaptive) {
+                String key = adaptiveKeyOf(u);
+                if (key != null && !learned.containsKey(key)) {
+                    adaptiveScratch.clear();
+                    AdaptiveFootprintRegistry.copyInto(worldId, key, adaptiveScratch);
+                    learned.put(key, adaptiveScratch.isEmpty() ? null : adaptiveScratch.toLongArray());
+                }
+            }
             if (!hasTopoKey) {
                 if (halo > 2) {
                     return null;
@@ -4010,13 +4018,6 @@ public final class ModTopologyWaveRuntime {
                 continue;
             }
             boolean deferTopo = halo > 1 || !isCheckerboardBoundedTopoKey(topoKey);
-            if (!deferTopo && checkAdaptive && !topoKey.equals(u.circuitGroup()) && checkedTopos.add(topoKey)) {
-                adaptiveScratch.clear();
-                AdaptiveFootprintRegistry.copyInto(worldId, topoKey, adaptiveScratch);
-                if (!adaptiveScratch.isEmpty()) {
-                    deferTopo = true;
-                }
-            }
             if (!deferTopo) {
                 if (localTopoBounds == null) {
                     localTopoBounds = new HashMap<>(64);
@@ -4071,7 +4072,12 @@ public final class ModTopologyWaveRuntime {
             WorkUnit u = units.get(i);
             String topoKey = u.topologyKey();
             boolean hasTopoKey = topoKey != null && !topoKey.isEmpty();
+            long[] extra = checkAdaptive ? learned.get(adaptiveKeyOf(u)) : null;
             if (u.haloRadius() > 1 || (hasTopoKey && tailTopoKeys != null && tailTopoKeys.contains(topoKey))) {
+                if (extra != null) {
+                    // Tail dependency tests only cover the original seeds.
+                    return null;
+                }
                 if (tailUnits == null) {
                     tailUnits = new ArrayList<>(8);
                 }
@@ -4105,6 +4111,36 @@ public final class ModTopologyWaveRuntime {
                     uMaxCz = Math.max(uMaxCz, tb[3] + halo);
                     hasMultiChunkBox = true;
                 }
+            }
+            // A modded entity can span several chunks. Its declared halo applies to
+            // every seed, including the far side of a bounding box or topology group.
+            long[] seeds = u.initialChunks();
+            int halo = Math.max(0, u.haloRadius());
+            for (int j = 1; j < seeds.length; j++) {
+                int x = ChunkPos.getX(seeds[j]);
+                int z = ChunkPos.getZ(seeds[j]);
+                uMinCx = Math.min(uMinCx, x - halo);
+                uMaxCx = Math.max(uMaxCx, x + halo);
+                uMinCz = Math.min(uMinCz, z - halo);
+                uMaxCz = Math.max(uMaxCz, z + halo);
+            }
+            if (extra != null) {
+                for (long key : extra) {
+                    int x = ChunkPos.getX(key);
+                    int z = ChunkPos.getZ(key);
+                    uMinCx = Math.min(uMinCx, x);
+                    uMaxCx = Math.max(uMaxCx, x);
+                    uMinCz = Math.min(uMinCz, z);
+                    uMaxCz = Math.max(uMaxCz, z);
+                }
+            }
+            if (uMinCx < acx - unitWriteRadius || uMaxCx > acx + unitWriteRadius
+                    || uMinCz < acz - unitWriteRadius || uMaxCz > acz + unitWriteRadius) {
+                // Entity seed capture bounds each axis at 16 chunks plus the one-chunk halo.
+                if ((long) uMaxCx - uMinCx > 17 || (long) uMaxCz - uMinCz > 17) {
+                    return null;
+                }
+                hasMultiChunkBox = true;
             }
             int[] box = boxByChunk.get(assignChunk);
             if (box == null) {
