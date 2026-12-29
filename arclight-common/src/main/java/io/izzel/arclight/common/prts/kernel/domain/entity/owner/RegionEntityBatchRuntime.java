@@ -10,6 +10,7 @@ import io.izzel.arclight.common.prts.kernel.dispatch.WaveBarrier;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.dag.RegionTickDagRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModDomain;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModIdentityResolver;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyRuleRegistry;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
@@ -1860,27 +1861,28 @@ public final class RegionEntityBatchRuntime {
     private record SpatialResKey(Class<?> type, long chunkKey, String worldId) {
     }
 
-    private static final class SpatialResolutionCache {
+    static final class SpatialResolutionCache {
         private static final int MAX_SIZE = 4096;
 
-        private record Snapshot(int ruleVer, long circuitVer, long adaptiveVer,
+        private record Snapshot(int ruleVer, long circuitVer, long adaptiveVer, long laneVer,
                                 ConcurrentHashMap<SpatialResKey, ModTopologyRuleRegistry.Resolution> entries) {
-            boolean matches(int rv, long cv, long av) {
-                return ruleVer == rv && circuitVer == cv && adaptiveVer == av;
+            boolean matches(int rv, long cv, long av, long lv) {
+                return ruleVer == rv && circuitVer == cv && adaptiveVer == av && laneVer == lv;
             }
         }
 
         private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(
-            new Snapshot(-1, -1L, -1L, new ConcurrentHashMap<>(256)));
+            new Snapshot(-1, -1L, -1L, -1L, new ConcurrentHashMap<>(256)));
 
-        ModTopologyRuleRegistry.Resolution getOrResolve(Entity entity, Class<?> type, String worldId,
-                                                        BlockPos pos) {
+        ModTopologyRuleRegistry.Resolution getOrResolve(Object entity, String worldId, BlockPos pos) {
+            Class<?> type = entity.getClass();
             int rv = ModTopologyRuleRegistry.version();
+            long lv = ModIdentityResolver.laneVersion();
             long cv = io.izzel.arclight.common.prts.kernel.domain.modcompat.ModCircuitBreaker.version();
             long av = io.izzel.arclight.common.prts.kernel.domain.modcompat.AdaptiveFootprintRegistry.version();
             Snapshot snap = snapshot.get();
-            if (!snap.matches(rv, cv, av)) {
-                Snapshot next = new Snapshot(rv, cv, av, new ConcurrentHashMap<>(256));
+            if (!snap.matches(rv, cv, av, lv)) {
+                Snapshot next = new Snapshot(rv, cv, av, lv, new ConcurrentHashMap<>(256));
                 snapshot.compareAndSet(snap, next);
                 snap = snapshot.get();
             }
@@ -1889,7 +1891,7 @@ public final class RegionEntityBatchRuntime {
             }
             long ck = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
             SpatialResKey key = new SpatialResKey(type, ck, worldId);
-            if (snap.matches(rv, cv, av)) {
+            if (snap.matches(rv, cv, av, lv)) {
                 ModTopologyRuleRegistry.Resolution cached = snap.entries.get(key);
                 if (cached != null) {
                     return cached;
@@ -1899,12 +1901,12 @@ public final class RegionEntityBatchRuntime {
                 entity, worldId, pos, Long.MIN_VALUE, ModDomain.Kind.ENTITY);
             if (res != null && res.processMutexKey().isEmpty()
                     && (res.topologyKey().isEmpty() || res.topologyKey().startsWith("spatial:"))
-                    && snap.matches(rv, cv, av) && snapshot.get() == snap) {
+                    && snap.matches(rv, cv, av, lv) && snapshot.get() == snap) {
                 if (snap.entries.size() >= MAX_SIZE) {
-                    Snapshot rotated = new Snapshot(rv, cv, av, new ConcurrentHashMap<>(256));
+                    Snapshot rotated = new Snapshot(rv, cv, av, lv, new ConcurrentHashMap<>(256));
                     snapshot.compareAndSet(snap, rotated);
                     Snapshot cur = snapshot.get();
-                    if (cur.matches(rv, cv, av)) {
+                    if (cur.matches(rv, cv, av, lv)) {
                         cur.entries.putIfAbsent(key, res);
                     }
                 } else {
@@ -1961,7 +1963,7 @@ public final class RegionEntityBatchRuntime {
             return null;
         }
         ModTopologyRuleRegistry.Resolution res =
-            SPATIAL_ENTITY_RES_CACHE.getOrResolve(entity, type, worldId, entity.blockPosition());
+            SPATIAL_ENTITY_RES_CACHE.getOrResolve(entity, worldId, entity.blockPosition());
         return res.tier().allowsParallelWave() ? res : null;
     }
 

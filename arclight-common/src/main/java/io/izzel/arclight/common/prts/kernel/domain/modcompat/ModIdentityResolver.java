@@ -12,7 +12,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 /** O(1) ClassValue resolver mapping third-party classes to stable mod ids and lane groups, with a
  * curated shared-library whitelist preventing common utility libraries from collapsing unrelated
@@ -60,7 +59,10 @@ public final class ModIdentityResolver {
 
     private static final Set<String> OBSERVED_MODS = ConcurrentHashMap.newKeySet();
     private static final Map<String, Set<String>> MERGE_EDGES = new ConcurrentHashMap<>();
-    private static final AtomicReference<Map<String, String>> GROUP_TABLE = new AtomicReference<>(Map.of());
+    private record LaneGroups(long version, Map<String, String> table) {
+    }
+
+    private static volatile LaneGroups laneGroups = new LaneGroups(0L, Map.of());
 
     private ModIdentityResolver() {
     }
@@ -80,6 +82,11 @@ public final class ModIdentityResolver {
         return laneGroupOfMod(modIdOf(type));
     }
 
+    /** Identifies the immutable group partition used to resolve cached entity lanes. */
+    public static long laneVersion() {
+        return laneGroups.version;
+    }
+
     /** Resolves the merged L1 lane group id for a mod id. */
     public static String laneGroupOfMod(String modId) {
         if (modId == null || modId.isEmpty()) {
@@ -88,7 +95,7 @@ public final class ModIdentityResolver {
         if (!OBSERVED_MODS.contains(modId)) {
             OBSERVED_MODS.add(modId);
         }
-        Map<String, String> table = GROUP_TABLE.get();
+        Map<String, String> table = laneGroups.table;
         return table.isEmpty() ? modId : table.getOrDefault(modId, modId);
     }
 
@@ -170,7 +177,7 @@ public final class ModIdentityResolver {
     /** Produces a diagnostics report flagging any lane group whose mod share exceeds the threshold. */
     public static LaneCollapseReport laneCollapseReport(double collapseThreshold) {
         double threshold = collapseThreshold > 0.0d ? collapseThreshold : DEFAULT_COLLAPSE_THRESHOLD;
-        Map<String, String> groups = GROUP_TABLE.get();
+        Map<String, String> groups = laneGroups.table;
         Map<String, List<String>> members = new HashMap<>();
         for (String mod : OBSERVED_MODS) {
             if ("minecraft".equals(mod) || "arclight".equals(mod) || "neoforge".equals(mod)) {
@@ -207,10 +214,10 @@ public final class ModIdentityResolver {
     }
 
     /** Resets dynamic merge edges and observed mod telemetry (intended for tests). */
-    public static void resetForTests() {
+    public static synchronized void resetForTests() {
         OBSERVED_MODS.clear();
         MERGE_EDGES.clear();
-        GROUP_TABLE.set(Map.of());
+        laneGroups = new LaneGroups(laneGroups.version + 1L, Map.of());
     }
 
     // A slower rebuild must not publish an older partition after another writer merged lanes.
@@ -231,7 +238,7 @@ public final class ModIdentityResolver {
         for (String mod : parent.keySet()) {
             resolved.put(mod, find(parent, mod));
         }
-        GROUP_TABLE.set(Map.copyOf(resolved));
+        laneGroups = new LaneGroups(laneGroups.version + 1L, Map.copyOf(resolved));
     }
 
     private static String find(Map<String, String> parent, String x) {
