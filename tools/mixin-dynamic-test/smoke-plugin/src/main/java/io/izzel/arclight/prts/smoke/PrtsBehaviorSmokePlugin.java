@@ -14,6 +14,9 @@ import org.bukkit.entity.Item;
 import org.bukkit.entity.Mob;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Zombie;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.world.WorldSaveEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -46,7 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Out-of-tree real-tick behavior regression smoke harness.
  * Strictly driven by Bukkit's real server tick scheduler (never invokes MinecraftServer.tickServer).
  */
-public final class PrtsBehaviorSmokePlugin extends JavaPlugin {
+public final class PrtsBehaviorSmokePlugin extends JavaPlugin implements Listener {
 
     private String profile;
     private Path outputPath;
@@ -98,6 +101,14 @@ public final class PrtsBehaviorSmokePlugin extends JavaPlugin {
     private final List<Villager> s6Villagers = new ArrayList<>();
     private long s6DagBefore = 0;
 
+    private Object saveRuntime;
+    private Object minecraftServer;
+    private Method saveEverything;
+    private long initialCompletions;
+    private int periodicTicks;
+    private boolean nestedSave;
+    private Throwable nestedFailure;
+
     @Override
     public void onEnable() {
         this.profile = System.getProperty("prts.smoke.profile", "vanilla-enabled");
@@ -105,6 +116,9 @@ public final class PrtsBehaviorSmokePlugin extends JavaPlugin {
         this.outputPath = Path.of(outProp).toAbsolutePath();
 
         getLogger().info("[PrtsBehaviorSmoke] Enabled profile=" + profile + " output=" + outputPath);
+        if ("incremental-save".equals(profile)) {
+            Bukkit.getPluginManager().registerEvents(this, this);
+        }
         this.driverTask = Bukkit.getScheduler().runTaskTimer(this, this::onServerTick, 1L, 1L);
     }
 
@@ -126,6 +140,7 @@ public final class PrtsBehaviorSmokePlugin extends JavaPlugin {
                 case "vanilla-enabled" -> tickVanillaEnabled();
                 case "modded-enabled" -> tickModdedEnabled();
                 case "vanilla-disabled" -> tickVanillaDisabled();
+                case "incremental-save" -> tickIncrementalSave();
                 default -> throw new IllegalArgumentException("Unknown prts.smoke.profile: " + profile);
             }
         } catch (Throwable t) {
@@ -1123,6 +1138,67 @@ public final class PrtsBehaviorSmokePlugin extends JavaPlugin {
         }
         scenarios.add(rec);
         getLogger().info("[PrtsBehaviorSmoke] S-6 result: " + rec);
+    }
+
+    private long completedSaves() throws Throwable {
+        return (long) invokeNoArg(saveRuntime, "incrementalAutoSavesCompleted");
+    }
+
+    private void tickIncrementalSave() throws Throwable {
+        if (tickStep < 10) {
+            return;
+        }
+        if (tickStep > 300) {
+            throw new AssertionError("Incremental save stalled at stage " + stage);
+        }
+        if (nestedFailure != null) {
+            throw nestedFailure;
+        }
+        if (stage == 0) {
+            var type = Class.forName("io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime",
+                true, nmsLoader);
+            saveRuntime = type.getMethod("instance").invoke(null);
+            minecraftServer = invokeNoArg(serverLevel, "getServer");
+            saveEverything = Class.forName("net.minecraft.server.MinecraftServer", true, nmsLoader)
+                .getMethod("saveEverything", boolean.class, boolean.class, boolean.class);
+            initialCompletions = completedSaves();
+            stageTick = tickStep;
+            stage = 1;
+            saveEverything.invoke(minecraftServer, true, false, false);
+            if (completedSaves() != initialCompletions) {
+                throw new AssertionError("Periodic save completed inline");
+            }
+        } else if (stage == 1 && completedSaves() > initialCompletions) {
+            periodicTicks = tickStep - stageTick;
+            stage = 2;
+            saveEverything.invoke(minecraftServer, true, false, false);
+        } else if (stage == 3 && tickStep - stageTick >= 40) {
+            long delta = completedSaves() - initialCompletions;
+            Map<String, Object> rec = new LinkedHashMap<>();
+            rec.put("id", "S-7");
+            rec.put("name", "Forced save during incremental WorldSaveEvent");
+            rec.put("pass", periodicTicks > 0 && nestedSave && delta == 1);
+            rec.put("periodicTicks", periodicTicks);
+            rec.put("nestedSave", nestedSave);
+            rec.put("completedSessions", delta);
+            scenarios.add(rec);
+            finishAndShutdown();
+        }
+    }
+
+    @EventHandler
+    public void onWorldSave(WorldSaveEvent event) {
+        if (stage != 2 || !event.getWorld().equals(world)) {
+            return;
+        }
+        // The nested call itself emits world saves. Disarm the listener before entering it.
+        stage = 3;
+        stageTick = tickStep;
+        try {
+            nestedSave = Boolean.TRUE.equals(saveEverything.invoke(minecraftServer, false, false, true));
+        } catch (Throwable error) {
+            nestedFailure = error;
+        }
     }
 
     // ==================== Output & Shutdown ====================

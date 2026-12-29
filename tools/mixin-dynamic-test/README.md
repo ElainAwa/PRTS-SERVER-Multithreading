@@ -42,3 +42,11 @@ python3 tools/mixin-dynamic-test/run_behavior_smoke.py \
   --jar bootstrap/build/artifacts/PRTS-neoforge-1.21.1-0.1.0-<sha>.jar \
   --out-dir tools/mixin-dynamic-test/reports/smoke
 ```
+
+Append `--incremental-save` to run S-7 on a fourth temporary server. It checks that a periodic save
+spans ticks, then requests a forced save inside the next `WorldSaveEvent`. Only the first periodic
+session may count as complete. The default three profiles retain S-1 through S-6.
+
+Each run reads the report produced inside its own temporary directory. The runner checks the
+profile and scenario IDs before accepting the result. Run `python3 tools/mixin-dynamic-test/test_behavior_reports.py`
+to check stale, incomplete and mismatched reports without starting Minecraft.
