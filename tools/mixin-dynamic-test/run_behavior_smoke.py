@@ -15,10 +15,12 @@ from pathlib import Path
 from extract_mixin_manifest import JAVA_HOME, ROOT
 from run_mixin_audit import (
     CLEAN19_PATTERNS,
+    FLAT_WORLD_PROPERTIES,
     STAGING_LIBS,
     find_spigot_api_jar,
     md5_file,
     populate_mods,
+    stage_path,
 )
 
 KERNEL_ENABLED_YML = """# PRTS Phase 3 smoke test sandbox config (enabled)
@@ -37,6 +39,14 @@ NEOFORGE_REMOVE_ERRORING_BE_TOML = """removeErroringBlockEntities = true
 """
 
 
+PROFILE_SCENARIOS = {
+    "vanilla-enabled": ["S-1", "S-2", "S-4"],
+    "modded-enabled": ["S-3", "S-5"],
+    "vanilla-disabled": ["S-6"],
+    "incremental-save": ["S-7"],
+}
+
+
 def ensure_smoke_plugin_jar() -> Path:
     plugin_src = ROOT / "smoke-plugin" / "src" / "main" / "java" / "io/izzel/arclight/prts/smoke/PrtsBehaviorSmokePlugin.java"
     plugin_yml = ROOT / "smoke-plugin" / "src" / "main" / "resources" / "plugin.yml"
@@ -53,7 +63,7 @@ def ensure_smoke_plugin_jar() -> Path:
     classes_dir.mkdir(parents=True, exist_ok=True)
     javac = JAVA_HOME / "bin" / "javac"
     subprocess.run(
-        [str(javac), "-cp", str(bukkit_jar), "-d", str(classes_dir), str(plugin_src)],
+        [str(javac), "-encoding", "UTF-8", "-cp", str(bukkit_jar), "-d", str(classes_dir), str(plugin_src)],
         check=True,
     )
     out_jar.parent.mkdir(parents=True, exist_ok=True)
@@ -79,17 +89,18 @@ def run_smoke_profile(
     sandbox = Path(tempfile.mkdtemp(prefix=f"prts-smoke-{profile_id}-"))
     prof_out = out_dir / profile_id
     prof_out.mkdir(parents=True, exist_ok=True)
-    report_json = prof_out / "smoke-report.json"
+    # A prior run may have left a passing report in the persistent output directory.
+    report_json = sandbox / "smoke-report.json"
     server_log = prof_out / "server.log"
 
     try:
-        (sandbox / "libraries").symlink_to(STAGING_LIBS)
+        stage_path(STAGING_LIBS, sandbox / "libraries")
         (sandbox / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         (sandbox / "server.properties").write_text(
-            f"online-mode=false\n"
+            f"server-ip=127.0.0.1\nonline-mode=false\n"
             f"server-port={port}\n"
             f"level-name=world\n"
-            f"level-type=minecraft\\:flat\n"
+            f"{FLAT_WORLD_PROPERTIES}"
             f"spawn-protection=0\n"
             f"view-distance=6\n"
             f"simulation-distance=6\n"
@@ -141,7 +152,17 @@ def run_smoke_profile(
         md5_after = md5_file(prts_jar)
         elapsed = round(time.monotonic() - t0, 2)
 
-        report_data = json.loads(report_json.read_text(encoding="utf-8")) if report_json.exists() else {"allPass": False, "scenarios": []}
+        if report_json.is_file():
+            report_data = json.loads(report_json.read_text(encoding="utf-8"))
+        else:
+            report_data = {"profile": profile_id, "allPass": False, "scenarios": [], "error": "Missing report"}
+        (prof_out / report_json.name).write_text(json.dumps(report_data, indent=2), encoding="utf-8")
+        scenarios = report_data.get("scenarios", [])
+        complete = (
+            report_data.get("profile") == profile_id
+            and sorted(item.get("id", "") for item in scenarios) == PROFILE_SCENARIOS[profile_id]
+            and all(item.get("pass") is True for item in scenarios)
+        )
         log_text = server_log.read_text(encoding="utf-8", errors="replace")
         has_watchdog = "Watching Server" in log_text or "A single server tick took" in log_text
         has_done = "Done (" in log_text
@@ -162,7 +183,8 @@ def run_smoke_profile(
                 and has_done
                 and not has_watchdog
                 and md5_before == md5_after
-                and bool(report_data.get("allPass"))
+                and complete
+                and report_data.get("allPass") is True
             ),
         }
     finally:
@@ -171,7 +193,7 @@ def run_smoke_profile(
 
 def write_markdown(summary: dict, md_path: Path) -> None:
     lines = [
-        "# PRTS Phase 3 Behavior Smoke Regression Report (S-1 .. S-6)",
+        "# PRTS Real-Tick Behavior Regression Report",
         "",
         f"- Artifact: `{summary['jar']}`",
         f"- Artifact MD5: `{summary['md5']}` (integrity preserved across all runs: `{summary['allMd5Match']}`)",
@@ -192,7 +214,7 @@ def write_markdown(summary: dict, md_path: Path) -> None:
 
     lines.extend([
         "",
-        "## Scenario Results (S-1 .. S-6)",
+        "## Scenario Results",
         "",
         "| Scenario | Profile | Description | Verdict | Key Readings |",
         "|---|---|---|---|---|",
@@ -214,6 +236,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run real-tick behavior regression smoke suite")
     ap.add_argument("--jar", required=True, help="Path to PRTS-neoforge-*.jar")
     ap.add_argument("--out-dir", required=True, help="Output directory for smoke reports")
+    ap.add_argument("--incremental-save", action="store_true", help="Test forced saves inside WorldSaveEvent")
     args = ap.parse_args()
 
     prts_jar = Path(args.jar).resolve()
@@ -228,9 +251,13 @@ def main() -> int:
         run_smoke_profile("vanilla-disabled", prts_jar, smoke_jar, [], False, False, 35713, out_dir),
     ]
 
+    if args.incremental_save:
+        runs.append(run_smoke_profile("incremental-save", prts_jar, smoke_jar, [], True, False, 35714, out_dir))
+
     all_scenarios = [sc for r in runs for sc in r["report"].get("scenarios", [])]
     passed_scenarios = sum(1 for sc in all_scenarios if sc.get("pass"))
-    all_pass = all(r["pass"] for r in runs) and len(all_scenarios) >= 6 and passed_scenarios == len(all_scenarios)
+    expected = sum(len(PROFILE_SCENARIOS[r["profile"]]) for r in runs)
+    all_pass = all(r["pass"] for r in runs) and expected == passed_scenarios == len(all_scenarios)
 
     summary = {
         "jar": str(prts_jar),

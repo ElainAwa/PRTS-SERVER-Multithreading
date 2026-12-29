@@ -20,8 +20,8 @@ public abstract class PrtsChunkLoadHostEventMixin {
 
     @WrapOperation(
         method = "lambda$full$2",
-        at = @At(value = "INVOKE",
-            target = "Lnet/neoforged/bus/api/IEventBus;post(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;"))
+        at = @At(value = "INVOKE", remap = false, target =
+            "Lnet/neoforged/bus/api/IEventBus;post(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;"))
     private static <T extends Event> T prts$postChunkLoadOnHost(IEventBus bus, T event,
                                                                 Operation<T> original) {
         if (event instanceof ChunkEvent chunkEvent

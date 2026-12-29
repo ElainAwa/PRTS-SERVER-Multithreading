@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.CallerAssistedBatch;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.stage.ExplosionFastMath;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -47,8 +48,6 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -328,42 +327,8 @@ public abstract class PrtsExplosionFastMixin {
             AtomicInteger cursor = new AtomicInteger();
             int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
             int workers = Math.min(size - 1, Math.min(16, Math.max(2, cpus / 2)));
-            ExecutorService pool = Util.backgroundExecutor();
-            CountDownLatch latch = new CountDownLatch(workers);
-            int launched = 0;
-            if (pool != null && !pool.isShutdown() && !pool.isTerminated()) {
-                for (int w = 0; w < workers; w++) {
-                    try {
-                        pool.execute(() -> {
-                            try {
-                                prts$drainSeenBatch(serverLevel, origin, list, valid, results, cursor, size);
-                            } finally {
-                                latch.countDown();
-                            }
-                        });
-                        launched++;
-                    } catch (Throwable rejected) {
-                        latch.countDown();
-                        break;
-                    }
-                }
-            }
-            for (int rem = launched; rem < workers; rem++) {
-                latch.countDown();
-            }
-            prts$drainSeenBatch(serverLevel, origin, list, valid, results, cursor, size);
-            boolean interrupted = false;
-            while (true) {
-                try {
-                    latch.await();
-                    break;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
+            CallerAssistedBatch.run(Util.backgroundExecutor(), workers,
+                () -> prts$drainSeenBatch(serverLevel, origin, list, valid, results, cursor, size));
             for (int i = 0; i < size; i++) {
                 if (valid[i] && results[i] >= 0.0F) {
                     cache.put(list.get(i), results[i]);

@@ -45,9 +45,9 @@ def ensure_tool_compiled() -> tuple[Path, list[str]]:
     if not cls.exists() or cls.stat().st_mtime < src.stat().st_mtime:
         classes_dir.mkdir(parents=True, exist_ok=True)
         javac = JAVA_HOME / "bin" / "javac"
-        cp = ":".join(asm_jars)
+        cp = os.pathsep.join(asm_jars)
         subprocess.run(
-            [str(javac), "-cp", cp, "-d", str(classes_dir), str(src)],
+            [str(javac), "-encoding", "UTF-8", "-cp", cp, "-d", str(classes_dir), str(src)],
             check=True,
         )
     return classes_dir, asm_jars
@@ -56,7 +56,7 @@ def ensure_tool_compiled() -> tuple[Path, list[str]]:
 def extract_manifest(prts_jar: Path, out_json: Path) -> None:
     classes_dir, asm_jars = ensure_tool_compiled()
     java_bin = JAVA_HOME / "bin" / "java"
-    cp = ":".join([str(classes_dir)] + asm_jars)
+    cp = os.pathsep.join([str(classes_dir)] + asm_jars)
     subprocess.run(
         [str(java_bin), "-cp", cp, "ManifestAndVerifyTool", "manifest", str(prts_jar), str(out_json)],
         check=True,

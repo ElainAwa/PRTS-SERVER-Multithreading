@@ -12,7 +12,7 @@ import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.RegisteredListener;
 
 import java.util.Collection;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -47,6 +47,17 @@ public final class ModEventAndPluginRouter {
 
     private static final Logger FALLBACK_LOGGER = Logger.getLogger("Minecraft");
     private static final Set<String> ADMITTED_PLUGINS = ConcurrentHashMap.newKeySet();
+    private static volatile Set<String> configuredPlugins = Set.of();
+
+    static synchronized void replaceConfiguredPlugins(Collection<String> plugins) {
+        Set<String> normalized = new HashSet<>();
+        for (String name : plugins) {
+            if (name != null && !name.isBlank()) {
+                normalized.add(name.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        configuredPlugins = Set.copyOf(normalized);
+    }
     private static final AtomicLong PLUGIN_LANE_DISPATCHED = new AtomicLong();
     private static final AtomicLong PLUGIN_HOST_FALLBACKS = new AtomicLong();
     private static final AtomicLong NEOFORGE_LANE_DISPATCHED = new AtomicLong();
@@ -63,9 +74,15 @@ public final class ModEventAndPluginRouter {
     }
 
     /** Revokes a plugin's single-plugin lane admission. */
-    public static void revokePlugin(String pluginName) {
+    public static synchronized void revokePlugin(String pluginName) {
         if (pluginName != null) {
-            ADMITTED_PLUGINS.remove(pluginName.trim().toLowerCase(Locale.ROOT));
+            String norm = pluginName.trim().toLowerCase(Locale.ROOT);
+            ADMITTED_PLUGINS.remove(norm);
+            if (configuredPlugins.contains(norm)) {
+                Set<String> remaining = new HashSet<>(configuredPlugins);
+                remaining.remove(norm);
+                configuredPlugins = Set.copyOf(remaining);
+            }
         }
     }
 
@@ -75,7 +92,7 @@ public final class ModEventAndPluginRouter {
             return false;
         }
         String norm = pluginName.trim().toLowerCase(Locale.ROOT);
-        if (!ADMITTED_PLUGINS.contains(norm)) {
+        if (!ADMITTED_PLUGINS.contains(norm) && !configuredPlugins.contains(norm)) {
             return false;
         }
         ModDomain.Tier tier = ModCircuitBreaker.effectiveTier(
@@ -152,11 +169,15 @@ public final class ModEventAndPluginRouter {
     /** Classifies a Bukkit event listener chain without executing it. Only chains whose enabled
      * listeners all belong to one explicitly admitted plugin qualify for plugin-lane dispatch. */
     public static ChainVerdict classifyBukkitEvent(Event event) {
-        if (event == null) {
-            return new ChainVerdict(ChainDisposition.EMPTY, "", 0);
-        }
-        HandlerList handlers = event.getHandlers();
-        RegisteredListener[] listeners = handlers == null ? null : handlers.getRegisteredListeners();
+        return classifyListeners(listenersOf(event), null);
+    }
+
+    private static RegisteredListener[] listenersOf(Event event) {
+        HandlerList handlers = event == null ? null : event.getHandlers();
+        return handlers == null ? null : handlers.getRegisteredListeners();
+    }
+
+    private static ChainVerdict classifyListeners(RegisteredListener[] listeners, RegisteredListener[] admitted) {
         if (listeners == null || listeners.length == 0) {
             return new ChainVerdict(ChainDisposition.EMPTY, "", 0);
         }
@@ -166,6 +187,9 @@ public final class ModEventAndPluginRouter {
             Plugin plugin = reg.getPlugin();
             if (plugin == null || !plugin.isEnabled()) {
                 continue;
+            }
+            if (admitted != null) {
+                admitted[activeCount] = reg;
             }
             activeCount++;
             String name = plugin.getName();
@@ -192,7 +216,11 @@ public final class ModEventAndPluginRouter {
         if (event == null || !OwnerUnitPermit.authorized()) {
             return false;
         }
-        ChainVerdict verdict = classifyBukkitEvent(event);
+        // A registration or enable between classification and dispatch must never add an
+        // unvetted listener. Preserve the enabled subset in Bukkit registration order.
+        RegisteredListener[] listeners = listenersOf(event);
+        RegisteredListener[] admitted = listeners == null ? null : new RegisteredListener[listeners.length];
+        ChainVerdict verdict = classifyListeners(listeners, admitted);
         if (verdict.disposition() == ChainDisposition.EMPTY) {
             return true;
         }
@@ -204,52 +232,57 @@ public final class ModEventAndPluginRouter {
             PLUGIN_HOST_FALLBACKS.incrementAndGet();
             return false;
         }
-        String priorWorld = OwnerUnitPermit.worldId();
         String priorLease = OwnerUnitPermit.leasedDomain();
-        OwnerUnitPermit.bindLease("plugin-lane:" + verdict.laneKey());
         try {
-            HandlerList handlers = event.getHandlers();
-            if (handlers != null) {
-                for (RegisteredListener reg : handlers.getRegisteredListeners()) {
-                    Plugin plugin = reg.getPlugin();
-                    if (plugin == null || !plugin.isEnabled()) {
-                        continue;
-                    }
-                    try {
-                        reg.callEvent(event);
-                    } catch (AuthorNagException nag) {
-                        logNag(plugin, nag);
-                    } catch (Throwable failure) {
-                        ModCircuitBreaker.recordFailure(
-                            verdict.laneKey(), ModDomain.Kind.CENTRAL_HUB, ModDomain.Tier.L1_LANE, failure);
-                        logger().log(Level.SEVERE, "Could not pass event " + event.getEventName()
-                            + " to " + pluginName(plugin), failure);
-                    }
+            if (!isPluginAdmitted(verdict.laneKey().substring("plugin:".length()))) {
+                PLUGIN_HOST_FALLBACKS.incrementAndGet();
+                return false;
+            }
+            OwnerUnitPermit.bindLease("plugin-lane:" + verdict.laneKey());
+            for (int i = 0; i < verdict.listenerCount(); i++) {
+                RegisteredListener reg = admitted[i];
+                Plugin plugin = reg.getPlugin();
+                if (plugin == null || !plugin.isEnabled()) {
+                    continue;
+                }
+                try {
+                    reg.callEvent(event);
+                } catch (AuthorNagException nag) {
+                    logNag(plugin, nag);
+                } catch (Throwable failure) {
+                    ModCircuitBreaker.recordFailure(
+                        verdict.laneKey(), ModDomain.Kind.CENTRAL_HUB, ModDomain.Tier.L1_LANE, failure);
+                    logger().log(Level.SEVERE, "Could not pass event " + event.getEventName()
+                        + " to " + pluginName(plugin), failure);
                 }
             }
             PLUGIN_LANE_DISPATCHED.incrementAndGet();
             return true;
         } finally {
-            if (priorWorld != null && !priorWorld.isEmpty()) {
+            try {
                 OwnerUnitPermit.bindLease(priorLease);
+            } finally {
+                ModLaneCoordinator.release(verdict.laneKey());
             }
-            ModLaneCoordinator.release(verdict.laneKey());
         }
     }
 
     /** Returns read-only event and plugin routing telemetry. */
     public static Stats stats() {
+        Set<String> admitted = new HashSet<>(ADMITTED_PLUGINS);
+        admitted.addAll(configuredPlugins);
         return new Stats(
             PLUGIN_LANE_DISPATCHED.get(),
             PLUGIN_HOST_FALLBACKS.get(),
             NEOFORGE_LANE_DISPATCHED.get(),
             NEOFORGE_HOST_FALLBACKS.get(),
-            Collections.unmodifiableSet(Set.copyOf(ADMITTED_PLUGINS)));
+            Set.copyOf(admitted));
     }
 
     /** Clears admitted plugin entries and counters (intended for tests). */
     public static void resetForTests() {
         ADMITTED_PLUGINS.clear();
+        configuredPlugins = Set.of();
         PLUGIN_LANE_DISPATCHED.set(0);
         PLUGIN_HOST_FALLBACKS.set(0);
         NEOFORGE_LANE_DISPATCHED.set(0);

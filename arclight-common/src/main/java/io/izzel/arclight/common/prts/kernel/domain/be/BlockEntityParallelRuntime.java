@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.kernel.domain.be;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WaveBarrier;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityAdmissionPolicy;
 import io.izzel.arclight.common.prts.kernel.domain.dag.RegionTickDagRuntime;
@@ -65,7 +66,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1908,54 +1908,50 @@ public final class BlockEntityParallelRuntime {
             vanillaRegionHasDeferred = null;
         }
         AtomicLong compDeque = new AtomicLong(compCount & 0xFFFFFFFFL);
-        AtomicInteger remaining = new AtomicInteger(compCount);
-        CompletableFuture<Void> waveDone = new CompletableFuture<>();
+        WaveBarrier wave = new WaveBarrier(compCount);
+        java.util.function.IntConsumer runComponent = idx -> {
+            boolean hadRetry = runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
+                components.get(idx), scopes[idx], retries);
+            if (vanillaDagRef != null) {
+                notifyVanillaComponentDone(vanillaDagRef, compRegionMasks[idx],
+                    scopes[idx].hasDeferredWork() || hadRetry, vanillaRegionRemaining, vanillaRegionHasDeferred);
+            }
+        };
         int workers = Math.min(pool.count(), compCount);
-        int submitted = pool.submitFastFanout(workers, () -> {
+        int submitted = pool.submitFastFanout(workers, wave.guard(() -> {
             int doneLocal = 0;
             int idx;
-            while ((idx = claimCompHead(compDeque)) >= 0) {
-                boolean hadRetry = runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
-                    components.get(idx), scopes[idx], retries);
-                if (vanillaDagRef != null) {
-                    notifyVanillaComponentDone(vanillaDagRef, compRegionMasks[idx],
-                        scopes[idx].hasDeferredWork() || hadRetry, vanillaRegionRemaining, vanillaRegionHasDeferred);
-                }
+            while (wave.accepting() && (idx = claimCompHead(compDeque)) >= 0) {
+                runComponent.accept(idx);
                 doneLocal++;
             }
-            if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                waveDone.complete(null);
-            }
-        });
+            wave.complete(doneLocal);
+        }));
         if (submitted == 0) {
             for (int i = 0, n = parallelEntries.size(); i < n; i++) {
                 parallelEntries.get(i).ticker().tick();
             }
         } else {
-            if (!waveDone.isDone()) {
-                java.util.function.BooleanSupplier stealer = null;
-                if (WorkerPool.hostStealParallelWorkEnabled()) {
-                    RegionTickDagRuntime.PreLaunchedBeDag activeDag =
-                        RegionTickDagRuntime.peekActiveBeDag(worldId);
-                    stealer = () -> {
-                        int stolen = claimCompTail(compDeque);
-                        if (stolen >= 0) {
-                            boolean hadRetry = runComponentOnWorker(level, worldId, state, vanillaWaveEpoch,
-                                components.get(stolen), scopes[stolen], retries);
-                            if (vanillaDagRef != null) {
-                                notifyVanillaComponentDone(vanillaDagRef, compRegionMasks[stolen],
-                                    scopes[stolen].hasDeferredWork() || hadRetry, vanillaRegionRemaining, vanillaRegionHasDeferred);
-                            }
-                            if (remaining.decrementAndGet() == 0) {
-                                waveDone.complete(null);
-                            }
-                            return true;
-                        }
-                        return activeDag != null && activeDag.tryStealTailOnHost();
-                    };
+            java.util.function.BooleanSupplier stealer = null;
+            boolean hostSteal = WorkerPool.hostStealParallelWorkEnabled();
+            if (hostSteal || Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread) {
+                stealer = () -> {
+                    int stolen = claimCompTail(compDeque);
+                    if (stolen >= 0) {
+                        runComponent.accept(stolen);
+                        wave.complete(1);
+                        return true;
+                    }
+                    return hostSteal && activeDagForVanilla != null && activeDagForVanilla.tryStealTailOnHost();
+                };
+            }
+            try {
+                wave.awaitAfter(null, true, stealer, 0L);
+            } catch (Throwable failure) {
+                if (activeDagForVanilla != null) {
+                    activeDagForVanilla.drainAfterFailure(failure);
                 }
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    waveDone, true, true, stealer);
+                throw failure;
             }
             for (int i = 0; i < compCount; i++) {
                 scopes[i].flushOnServerThread();
@@ -2409,42 +2405,19 @@ public final class BlockEntityParallelRuntime {
             }
             final List<ModTopologyWaveRuntime.WorkUnit> boundedFinal = boundedUnits;
             final List<ModTopologyWaveRuntime.WorkUnit> laneFinal = separateLane ? laneUnits : null;
-            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> boundedFuture = new CompletableFuture<>();
-            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> laneFuture =
-                laneFinal != null ? new CompletableFuture<>() : null;
-            boolean boundedSubmitted = pool.submitFast(() -> {
-                try {
-                    boundedFuture.complete(ModTopologyWaveRuntime.prepareWave(worldId, boundedFinal));
-                } catch (Throwable t) {
-                    boundedFuture.completeExceptionally(t);
+            var built = new ModTopologyWaveRuntime.PreparedWave[2];
+            var build = pool.launchRanges(laneFinal != null ? 2 : 1, 1, 2, (from, to) -> {
+                for (int i = from; i < to; i++) {
+                    built[i] = ModTopologyWaveRuntime.prepareWave(worldId, i == 0 ? boundedFinal : laneFinal);
                 }
             });
-            boolean laneSubmitted = laneFuture != null && pool.submitFast(() -> {
-                try {
-                    laneFuture.complete(ModTopologyWaveRuntime.prepareWave(worldId, laneFinal));
-                } catch (Throwable t) {
-                    laneFuture.completeExceptionally(t);
-                }
-            });
-            if (overlapArr != null) {
-                runOverlapInlineTickers(level, overlapArr, beWaveSeq);
-                overlapRanDuringBuild = true;
-            }
-            if (!boundedSubmitted) {
-                boundedWave = ModTopologyWaveRuntime.prepareWave(worldId, boundedFinal);
-            } else {
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    boundedFuture, true, false, null);
-                boundedWave = boundedFuture.join();
-            }
+            TickingBlockEntity[] disjoint = overlapArr;
+            build.awaitAfter(disjoint == null ? null : () -> runOverlapInlineTickers(level, disjoint, beWaveSeq),
+                false, Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread ? build::tryRunOne : null, 0L);
+            overlapRanDuringBuild = disjoint != null;
+            boundedWave = built[0];
             if (laneFinal != null) {
-                if (!laneSubmitted) {
-                    laneWave = ModTopologyWaveRuntime.prepareWave(worldId, laneFinal);
-                } else {
-                    io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                        laneFuture, true, false, null);
-                    laneWave = laneFuture.join();
-                }
+                laneWave = built[1];
                 if (boundedWave != null && !boundedWave.allMutexFree()) {
                     List<ModTopologyWaveRuntime.WorkUnit> deferredLane = new ArrayList<>(laneFinal.size());
                     boundedWave = ModTopologyWaveRuntime.mergeNonBridgingLaneUnits(
@@ -3126,42 +3099,19 @@ public final class BlockEntityParallelRuntime {
             + (lanePlan != null ? lanePlan.rebuildUnits.size() : 0);
         if (totalRebuildUnits >= 32 && pool != null && pool.accepting() && pool.count() >= 2
                 && !ModWaveScope.active()) {
-            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> bFut =
-                boundedPlan != null ? new CompletableFuture<>() : null;
-            CompletableFuture<ModTopologyWaveRuntime.PreparedWave> lFut =
-                lanePlan != null ? new CompletableFuture<>() : null;
-            boolean bSub = bFut != null && pool.submitFast(() -> {
-                try {
-                    bFut.complete(executeRecomposePlan(worldId, boundedPlan));
-                } catch (Throwable t) {
-                    bFut.completeExceptionally(t);
+            var built = new ModTopologyWaveRuntime.PreparedWave[2];
+            var build = pool.launchRanges(2, 1, 2, (from, to) -> {
+                for (int i = from; i < to; i++) {
+                    RecomposePlan plan = i == 0 ? boundedPlan : lanePlan;
+                    if (plan != null) {
+                        built[i] = executeRecomposePlan(worldId, plan);
+                    }
                 }
             });
-            boolean lSub = lFut != null && pool.submitFast(() -> {
-                try {
-                    lFut.complete(executeRecomposePlan(worldId, lanePlan));
-                } catch (Throwable t) {
-                    lFut.completeExceptionally(t);
-                }
-            });
-            if (bFut == null) {
-                boundedWave = null;
-            } else if (!bSub) {
-                boundedWave = executeRecomposePlan(worldId, boundedPlan);
-            } else {
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    bFut, true, false, null);
-                boundedWave = bFut.join();
-            }
-            if (lFut == null) {
-                laneWave = null;
-            } else if (!lSub) {
-                laneWave = executeRecomposePlan(worldId, lanePlan);
-            } else {
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    lFut, true, false, null);
-                laneWave = lFut.join();
-            }
+            build.awaitAfter(null, false,
+                Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread ? build::tryRunOne : null, 0L);
+            boundedWave = built[0];
+            laneWave = built[1];
         } else {
             boundedWave = boundedPlan != null ? executeRecomposePlan(worldId, boundedPlan) : null;
             laneWave = lanePlan != null ? executeRecomposePlan(worldId, lanePlan) : null;

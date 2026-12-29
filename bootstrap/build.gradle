@@ -19,6 +19,10 @@ def git = { List<String> args ->
     return stdout.toString().trim()
 }
 def gitCommit = git(['rev-parse', 'HEAD'])
+if (!gitCommit.startsWith(gitHash.toString())) {
+    throw new GradleException("HEAD changed during project configuration ($gitHash -> $gitCommit). " +
+        "Rebuild on a stable checkout.")
+}
 def gitStatus = git(['status', '--porcelain'])
 def gitDirty = !gitStatus.isEmpty()
 def gitChangeCount = gitStatus.isEmpty() ? 0 : gitStatus.readLines().size()
@@ -302,6 +306,9 @@ project.sourceSets.neoforge.output.dir file('build/neoforge_async_catcher'), bui
 project.sourceSets.fabric.output.dir file('build/fabric_async_catcher'), builtBy: tasks.register('fabricAsyncCatcher', RenameAsyncCatcherTask) {
     inputFile.set project.file('async_catcher.json')
     mapping.set 'intermediary'
+    def commonLoom = net.fabricmc.loom.LoomGradleExtension.get(project.project(':arclight-common'))
+    tinyMappings.set(commonLoom.mappingConfiguration.tinyMappings.toFile())
+    namedMinecraftJar.set(commonLoom.namedMinecraftProvider.minecraftJarPaths.first().toFile())
     outputs.file('build/fabric_async_catcher/async_catcher.json')
 }
 

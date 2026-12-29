@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.modcompat;
 
+import com.google.common.collect.MapMaker;
 import io.izzel.arclight.common.prts.kernel.KernelModule;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.ChunkPos;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -21,7 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -89,85 +91,98 @@ public final class ModTopologyRuleRegistry {
     }
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ModTopologyRuleRegistry.class);
-    private static final CopyOnWriteArrayList<Rule> RULES = new CopyOnWriteArrayList<>();
+    // Mutated only during initialization or under the registry lock. Readers use immutable bindings.
+    private static final List<Rule> RULES = new ArrayList<>();
     private static final Set<String> SPATIAL_AUTO_PREFIXES = ConcurrentHashMap.newKeySet();
-    private static final Set<String> CUSTOM_L0_PINNED_PACKAGES = ConcurrentHashMap.newKeySet();
+    private static List<Rule> configuredRules = List.of();
+    private static int configuredRuleOffset;
+    private static Set<String> configuredPrefixes = Set.of();
+    private static Set<String> configuredPins = Set.of();
+    private static volatile Bindings bindings;
     private static final AtomicLong IDENTITY_SEQ = new AtomicLong(1L);
-    private static final java.util.WeakHashMap<Object, Long> OBJECT_IDS = new java.util.WeakHashMap<>();
+    // Guava weak keys use identity, so lookup never calls mod-defined equality on mutable networks.
+    private static final ConcurrentMap<Object, Long> OBJECT_IDS = new MapMaker().weakKeys().makeMap();
     private static final AtomicInteger VERSION = new AtomicInteger(1);
     private static volatile int builtInRuleCount;
     private static volatile int customRuleCount;
     private static volatile int customPinnedL0Count;
     private static volatile boolean customYamlLoaded;
+    private static Path loadedPath;
 
     /** Read-only startup summary of built-in and operator-supplied topology rules. */
     public record StartupSummary(int builtInRules, int customRules, boolean customYamlLoaded, int pinnedL0Mods) {
     }
 
-    private static final class CachedEntry {
-        final int version;
-        final CompiledBinding binding;
+    // Each generation owns its ClassValue. A racing old computation cannot fill the new cache.
+    private static final class Bindings extends ClassValue<CompiledBinding> {
+        final List<Rule> rules;
+        final Set<String> prefixes;
+        final Set<String> pins;
 
-        CachedEntry(int version, CompiledBinding binding) {
-            this.version = version;
-            this.binding = binding;
+        Bindings() {
+            List<Rule> merged = new ArrayList<>(RULES);
+            merged.addAll(configuredRuleOffset, configuredRules);
+            rules = List.copyOf(merged);
+            Set<String> allPrefixes = new java.util.HashSet<>(configuredPrefixes);
+            allPrefixes.addAll(SPATIAL_AUTO_PREFIXES);
+            prefixes = Set.copyOf(allPrefixes);
+            pins = configuredPins;
+        }
+
+        @Override
+        protected CompiledBinding computeValue(Class<?> type) {
+            return compileBinding(type, this);
         }
     }
 
-    private static final ClassValue<CachedEntry> BINDING_CACHE = new ClassValue<>() {
-        @Override
-        protected CachedEntry computeValue(Class<?> type) {
-            return new CachedEntry(VERSION.get(), compileBinding(type));
-        }
-    };
+    private static void publishBindings() {
+        bindings = new Bindings();
+        VERSION.incrementAndGet();
+    }
 
     public static final Path DEFAULT_TOPOLOGY_YAML = Paths.get("prts-config", "mod-topology.yml");
 
     static {
         registerBuiltInRules();
         builtInRuleCount = RULES.size();
+        bindings = new Bindings();
         reloadFromYaml(DEFAULT_TOPOLOGY_YAML);
         KernelModule.registerPolicyRefreshHook(() -> reloadFromYaml(DEFAULT_TOPOLOGY_YAML));
     }
 
     /** Returns a startup-safe summary of built-in and custom topology rules. */
-    public static StartupSummary startupSummary() {
+    public static synchronized StartupSummary startupSummary() {
         return new StartupSummary(builtInRuleCount, customRuleCount, customYamlLoaded, customPinnedL0Count);
     }
 
     /** Loads optional operator-supplied topology rules, safe shared libraries, spatial-auto prefixes,
      * and hard L0 mod/package pins from {@code yamlPath} when present; never creates or modifies files. */
-    public static void reloadFromYaml(Path yamlPath) {
+    public static synchronized void reloadFromYaml(Path yamlPath) {
         if (yamlPath == null || !Files.isRegularFile(yamlPath)) {
-            if (DEFAULT_TOPOLOGY_YAML.equals(yamlPath)) {
-                boolean hadPinnedPkgs = !CUSTOM_L0_PINNED_PACKAGES.isEmpty();
-                CUSTOM_L0_PINNED_PACKAGES.clear();
-                customYamlLoaded = false;
-                customRuleCount = 0;
-                customPinnedL0Count = 0;
-                if (hadPinnedPkgs) {
-                    VERSION.incrementAndGet();
-                }
+            if (yamlPath != null && yamlPath.equals(loadedPath) && Files.notExists(yamlPath)) {
+                clearConfiguration();
+                publishBindings();
             }
             return;
         }
         try {
             YamlConfiguration yaml = new YamlConfiguration();
             yaml.load(yamlPath.toFile());
-            int loadedRules = 0;
+            List<Rule> parsed = new ArrayList<>();
+            List<String> pinnedMods = new ArrayList<>();
+            Set<String> prefixes = new java.util.HashSet<>();
             int loadedPins = 0;
-            for (String lib : yaml.getStringList("safe-shared-libraries")) {
-                ModIdentityResolver.addSafeLibrary(lib);
-            }
             for (String prefix : yaml.getStringList("spatial-auto-prefixes")) {
-                registerSpatialAutoPrefix(prefix);
+                if (prefix != null && !prefix.isBlank()) {
+                    prefixes.add(prefix.trim());
+                }
             }
             for (String pinned : yaml.getStringList("l0-pinned-mods")) {
                 if (pinned == null || pinned.isBlank()) {
                     LOGGER.warn("[PRTS-modcompat] Ignoring blank entry in l0-pinned-mods ({})", yamlPath);
                     continue;
                 }
-                ModCircuitBreaker.pinToMainThread(pinned);
+                pinnedMods.add(pinned);
                 loadedPins++;
             }
             Set<String> reloadedPackages = new java.util.LinkedHashSet<>();
@@ -179,12 +194,6 @@ public final class ModTopologyRuleRegistry {
                 }
                 reloadedPackages.add(normalized);
                 loadedPins++;
-            }
-            CUSTOM_L0_PINNED_PACKAGES.clear();
-            CUSTOM_L0_PINNED_PACKAGES.addAll(reloadedPackages);
-            VERSION.incrementAndGet();
-            for (String plugin : yaml.getStringList("admitted-plugins")) {
-                ModEventAndPluginRouter.admitPlugin(plugin);
             }
             ConfigurationSection rulesSec = yaml.getConfigurationSection("rules");
             if (rulesSec != null) {
@@ -208,19 +217,44 @@ public final class ModTopologyRuleRegistry {
                     boolean crossDim = rs.getBoolean("cross-dimension", false);
                     String fixedKey = rs.getString("fixed-key", "");
                     ModDomain.Tier tier = parseTier(rs.getString("tier", "L1_5_TOPOLOGY"), ruleId, yamlPath);
-                    registerRule(new Rule(ruleId, baseClass, pkgPrefix,
+                    parsed.add(new Rule(ruleId, baseClass, pkgPrefix,
                         chainList.toArray(new String[0]), keyPrefix, radius, crossDim, fixedKey, tier));
-                    loadedRules++;
                 }
             }
-            if (DEFAULT_TOPOLOGY_YAML.equals(yamlPath)) {
-                customYamlLoaded = true;
-                customRuleCount = loadedRules;
-                customPinnedL0Count = loadedPins;
+            // Preserve last-declared priority without accumulating duplicate rules on refresh.
+            java.util.Collections.reverse(parsed);
+            List<String> libraries = yaml.getStringList("safe-shared-libraries");
+            List<String> plugins = yaml.getStringList("admitted-plugins");
+            for (String pinned : pinnedMods) {
+                ModCircuitBreaker.pinToMainThread(pinned);
             }
+            configuredRules = List.copyOf(parsed);
+            configuredRuleOffset = 0;
+            configuredPrefixes = Set.copyOf(prefixes);
+            configuredPins = Set.copyOf(reloadedPackages);
+            ModIdentityResolver.replaceConfiguredLibraries(libraries);
+            ModEventAndPluginRouter.replaceConfiguredPlugins(plugins);
+            loadedPath = yamlPath;
+            customYamlLoaded = true;
+            customRuleCount = parsed.size();
+            customPinnedL0Count = loadedPins;
+            publishBindings();
         } catch (Throwable t) {
             LOGGER.warn("[PRTS-modcompat] Failed to load topology YAML {}: {}", yamlPath, t.getMessage());
         }
+    }
+
+    private static void clearConfiguration() {
+        configuredRules = List.of();
+        configuredRuleOffset = 0;
+        configuredPrefixes = Set.of();
+        configuredPins = Set.of();
+        ModIdentityResolver.replaceConfiguredLibraries(List.of());
+        ModEventAndPluginRouter.replaceConfiguredPlugins(List.of());
+        loadedPath = null;
+        customYamlLoaded = false;
+        customRuleCount = 0;
+        customPinnedL0Count = 0;
     }
 
     private static ModDomain.Tier parseTier(String raw, String ruleId, Path yamlPath) {
@@ -249,10 +283,14 @@ public final class ModTopologyRuleRegistry {
 
     /** Returns true when {@code className} falls under any operator-configured L0 package pin. */
     public static boolean isPinnedL0Package(String className) {
-        if (className == null || className.isEmpty() || CUSTOM_L0_PINNED_PACKAGES.isEmpty()) {
+        return isPinnedL0Package(className, bindings.pins);
+    }
+
+    private static boolean isPinnedL0Package(String className, Set<String> pins) {
+        if (className == null || className.isEmpty() || pins.isEmpty()) {
             return false;
         }
-        for (String prefix : CUSTOM_L0_PINNED_PACKAGES) {
+        for (String prefix : pins) {
             if (className.equals(prefix)
                     || (className.startsWith(prefix) && className.length() > prefix.length()
                         && className.charAt(prefix.length()) == '.')) {
@@ -575,31 +613,33 @@ public final class ModTopologyRuleRegistry {
         if (type == null) {
             return false;
         }
-        CachedEntry cached = BINDING_CACHE.get(type);
-        CompiledBinding binding = cached.version == VERSION.get() ? cached.binding : compileBinding(type);
+        CompiledBinding binding = bindings.get(type);
         return binding.chain.length == 0 && binding.fallbackChain.length == 0;
     }
 
     /** Returns the current number of registered topology rules (built-in plus custom). */
     public static int ruleCount() {
-        return RULES.size();
+        return bindings.rules.size();
     }
 
     /** Registers a custom declarative topology rule (for operator configs, adapters, or tests). */
-    public static void registerRule(Rule rule) {
+    public static synchronized void registerRule(Rule rule) {
         if (rule == null) {
             return;
         }
         RULES.add(0, rule);
-        VERSION.incrementAndGet();
+        // New adapters precede the active YAML until the next successful reload.
+        configuredRuleOffset++;
+        publishBindings();
     }
 
     /** Marks a package/class prefix as proven free of cross-instance mutable static writes so its
      * block entities qualify for tier A zero-adapter spatial auto-partitioning. */
-    public static void registerSpatialAutoPrefix(String classOrPackagePrefix) {
+    public static synchronized void registerSpatialAutoPrefix(String classOrPackagePrefix) {
         if (classOrPackagePrefix != null && !classOrPackagePrefix.isBlank()) {
-            SPATIAL_AUTO_PREFIXES.add(classOrPackagePrefix.trim());
-            VERSION.incrementAndGet();
+            if (SPATIAL_AUTO_PREFIXES.add(classOrPackagePrefix.trim())) {
+                publishBindings();
+            }
         }
     }
 
@@ -610,8 +650,7 @@ public final class ModTopologyRuleRegistry {
             return "unknown";
         }
         Class<?> type = instance.getClass();
-        CachedEntry cached = BINDING_CACHE.get(type);
-        CompiledBinding binding = cached.version == VERSION.get() ? cached.binding : compileBinding(type);
+        CompiledBinding binding = bindings.get(type);
         return binding.classCircuitKey;
     }
 
@@ -622,8 +661,7 @@ public final class ModTopologyRuleRegistry {
             return new Resolution(ModDomain.Tier.L0_MAIN, "unknown", "unknown", "unknown", "", "", 0, false);
         }
         Class<?> type = instance.getClass();
-        CachedEntry cached = BINDING_CACHE.get(type);
-        CompiledBinding binding = cached.version == VERSION.get() ? cached.binding : compileBinding(type);
+        CompiledBinding binding = bindings.get(type);
 
         String modId = binding.modId;
         String laneGroup = ModIdentityResolver.laneGroupOfMod(modId);
@@ -723,13 +761,13 @@ public final class ModTopologyRuleRegistry {
         lines.add(TAG + "§b=== Mod Parallel Compatibility ===");
         if (!active) {
             lines.add(TAG + "§7Status: §eDisabled §7(set §ffeatures.mod-parallel: true §7in prts-config/kernel.yml)");
-            lines.add(TAG + "§7Built-in Rules: §f" + RULES.size()
+            lines.add(TAG + "§7Built-in Rules: §f" + builtInRuleCount
                 + " §7rules ready (Create, MineColonies, AE2, Mekanism, RS, ...)");
             return lines;
         }
 
         lines.add(TAG + "§7Status: §aActive §7| §f" + collapse.totalMods()
-            + " §7mods active (" + RULES.size() + " built-in rules)");
+            + " §7mods active (" + builtInRuleCount + " built-in rules)");
 
         long waves = wave.wavesExecuted();
         long avgIslands = waves > 0L ? Math.round((double) wave.islandsExecuted() / waves) : 0L;
@@ -846,15 +884,13 @@ public final class ModTopologyRuleRegistry {
     }
 
     /** Restores built-in rules and clears dynamic prefixes (intended for tests). */
-    public static void resetForTests() {
+    public static synchronized void resetForTests() {
         RULES.clear();
         SPATIAL_AUTO_PREFIXES.clear();
-        CUSTOM_L0_PINNED_PACKAGES.clear();
+        clearConfiguration();
         registerBuiltInRules();
-        synchronized (OBJECT_IDS) {
-            OBJECT_IDS.clear();
-        }
-        VERSION.incrementAndGet();
+        OBJECT_IDS.clear();
+        publishBindings();
     }
 
     private static String extractKey(Object root, CompiledAccessor[] chain) {
@@ -882,7 +918,8 @@ public final class ModTopologyRuleRegistry {
         if (cur instanceof BlockPos bp) {
             return Long.toString(bp.asLong());
         }
-        if (cur instanceof Number || cur instanceof CharSequence) {
+        if (cur instanceof Number || cur instanceof CharSequence
+                || cur instanceof java.util.UUID || cur instanceof ResourceLocation) {
             String s = cur.toString();
             return s.isEmpty() ? null : s;
         }
@@ -891,25 +928,18 @@ public final class ModTopologyRuleRegistry {
 
     /** Assigns a stable non-colliding numeric id per live network object (e.g. AE2 IGrid). */
     public static long stableObjectId(Object obj) {
-        synchronized (OBJECT_IDS) {
-            Long id = OBJECT_IDS.get(obj);
-            if (id == null) {
-                id = IDENTITY_SEQ.getAndIncrement();
-                OBJECT_IDS.put(obj, id);
-            }
-            return id;
-        }
+        return obj == null ? 0L : OBJECT_IDS.computeIfAbsent(obj, ignored -> IDENTITY_SEQ.getAndIncrement());
     }
 
-    private static CompiledBinding compileBinding(Class<?> type) {
+    private static CompiledBinding compileBinding(Class<?> type, Bindings policy) {
         String modId = ModIdentityResolver.modIdOf(type);
         String name = type.getName();
         String classCircuitKey = "cls:" + name;
-        if (isPinnedL0Package(name)) {
+        if (isPinnedL0Package(name, policy.pins)) {
             return new CompiledBinding(null, modId, classCircuitKey, false, true,
                 new CompiledAccessor[0], new CompiledAccessor[0]);
         }
-        for (Rule r : RULES) {
+        for (Rule r : policy.rules) {
             if (matchesRule(type, name, r)) {
                 if (requiresCrossModSubclassAudit(name, r)) {
                     RuntimeClassSafetyAnalyzer.Profile subSafety =
@@ -932,7 +962,7 @@ public final class ModTopologyRuleRegistry {
             }
         }
         boolean spatial = false;
-        for (String prefix : SPATIAL_AUTO_PREFIXES) {
+        for (String prefix : policy.prefixes) {
             if (name.startsWith(prefix)) {
                 spatial = true;
                 break;
@@ -996,14 +1026,6 @@ public final class ModTopologyRuleRegistry {
         return className.substring(0, d3);
     }
 
-    private static boolean isClassPresent(ClassLoader loader, String className) {
-        try {
-            Class.forName(className, false, loader);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
 
     private static boolean matchesRule(Class<?> type, String className, Rule rule) {
         boolean hasPkg = !rule.packagePrefix().isEmpty();

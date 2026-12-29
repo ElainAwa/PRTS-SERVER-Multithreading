@@ -2,6 +2,7 @@
 """Multi-profile offline Mixin compatibility matrix, static preflight, and Lambda health audit."""
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -53,7 +54,7 @@ def run_preflight(manifest_json: Path, prts_jar: Path, mods_dir: Path | None, ou
         for p in sorted(STAGING_LIBS.glob("org/apache/logging/log4j/log4j-api/*/log4j-api-*.jar"))
         + sorted(STAGING_LIBS.glob("org/apache/logging/log4j/log4j-core/*/log4j-core-*.jar"))
     ]
-    cp = ":".join([str(classes_dir)] + asm_jars + extra_jars)
+    cp = os.pathsep.join([str(classes_dir)] + asm_jars + extra_jars)
     subprocess.run(
         [
             str(java_bin),

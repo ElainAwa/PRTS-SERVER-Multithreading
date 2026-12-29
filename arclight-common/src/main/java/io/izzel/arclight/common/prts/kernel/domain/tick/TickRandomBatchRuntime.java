@@ -38,7 +38,6 @@ import net.minecraft.world.level.material.FluidState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Parallel random-tick sampling and chunk-neighborhood DAG execution backing TickParallelRuntime. */
@@ -131,6 +130,13 @@ final class TickRandomBatchRuntime {
         return true;
     }
 
+    static void discardRandomTickBatch(ServerLevel level) {
+        TickParallelRuntime.RandomTickBatch batch = ACTIVE_RANDOM_BATCH.get();
+        if (batch != null && batch.level == level) {
+            ACTIVE_RANDOM_BATCH.remove();
+        }
+    }
+
     /** Enqueues a chunk into the active random-tick batch instead of running tickChunk serially. */
     static boolean enqueueRandomTickChunk(ServerLevel level, LevelChunk chunk, int randomTickSpeed) {
         TickParallelRuntime.RandomTickBatch batch = ACTIVE_RANDOM_BATCH.get();
@@ -170,21 +176,8 @@ final class TickRandomBatchRuntime {
         ChunkSample[] samples = new ChunkSample[count];
         FluidState emptyFluid = net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
 
-        int grain = 32;
-        int totalSlices = (count + grain - 1) / grain;
-        AtomicInteger cursor = new AtomicInteger(0);
-        AtomicInteger remaining = new AtomicInteger(totalSlices);
-        CompletableFuture<Void> samplingDone = new CompletableFuture<>();
-        final TickParallelRuntime.PreparedRandomBatch[] batchHolder =
-            new TickParallelRuntime.PreparedRandomBatch[1];
-        java.util.function.BooleanSupplier sliceStealer = () -> {
-            int s = cursor.getAndIncrement();
-            if (s >= totalSlices) {
-                return false;
-            }
-            int from = s * grain;
-            int to = Math.min(count, from + grain);
-            try {
+        WorkerPool.RangeExecution sampling = pool.launchRanges(count, 32, Math.max(1, pool.count() / 2),
+            (from, to) -> {
                 for (int i = from; i < to; i++) {
                     ChunkSample hit = sampleChunk(chunkArr[i], worldStreams, seed, worldId, speed,
                         raining, thundering, thunderChance, emptyFluid);
@@ -192,41 +185,23 @@ final class TickRandomBatchRuntime {
                         samples[i] = hit;
                     }
                 }
-            } catch (Throwable t) {
-                samplingDone.completeExceptionally(t);
-                throw t;
-            } finally {
-                if (remaining.decrementAndGet() == 0) {
-                    if (!samplingDone.isCompletedExceptionally()) {
-                        try {
-                            PrebuiltRandomDag prebuilt = buildRandomDagFromSamples(samples, count);
-                            TickParallelRuntime.PreparedRandomBatch holder = batchHolder[0];
-                            if (holder != null) {
-                                holder.prebuiltDag = prebuilt;
-                            }
-                        } catch (Throwable ignored) {
-                            // Fall back to host-side graph construction if prebuild fails.
-                        }
-                    }
-                    samplingDone.complete(null);
-                }
-            }
-            return true;
-        };
+            });
+        CompletableFuture<Void> samplingDone = new CompletableFuture<>();
         TickParallelRuntime.PreparedRandomBatch prepared =
-            new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone, sliceStealer);
-        batchHolder[0] = prepared;
-        int workers = Math.min(Math.max(1, pool.count() / 2), totalSlices);
-        int submitted = pool.submitFastFanout(workers, () -> {
-            while (sliceStealer.getAsBoolean()) {
-                // Drain slices until exhausted.
+            new TickParallelRuntime.PreparedRandomBatch(level, worldId, samples, count, samplingDone,
+                sampling::tryRunOne);
+        sampling.future().whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                samplingDone.completeExceptionally(failure);
+                return;
             }
+            try {
+                prepared.prebuiltDag = buildRandomDagFromSamples(samples, count);
+            } catch (Throwable unavailable) {
+                // Graph construction can still fall back to the host after successful sampling.
+            }
+            samplingDone.complete(null);
         });
-        if (submitted == 0) {
-            while (sliceStealer.getAsBoolean()) {
-                // Run inline when worker pool cannot accept tasks.
-            }
-        }
         return prepared;
     }
 
@@ -235,14 +210,7 @@ final class TickRandomBatchRuntime {
         if (prepared == null || prepared.level != level) {
             return;
         }
-        if (!prepared.samplingDone.isDone()) {
-            java.util.function.BooleanSupplier stealer =
-                WorkerPool.hostStealParallelWorkEnabled() ? prepared.stealer : null;
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                prepared.samplingDone, true, true, stealer);
-        } else {
-            prepared.samplingDone.join();
-        }
+        prepared.awaitSampling();
         WorkerPool pool = SharedRuntime.shared().ensurePool();
         executeSampledRandomBatch(level, prepared.worldId, prepared.samples, prepared.count, pool,
             prepared.prebuiltDag);

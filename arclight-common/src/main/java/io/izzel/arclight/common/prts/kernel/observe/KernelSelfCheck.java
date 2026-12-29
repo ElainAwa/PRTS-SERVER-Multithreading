@@ -291,6 +291,7 @@ public final class KernelSelfCheck {
         intents.bindPayload(guard);
         CommitSegment segment = segment(intents, () -> true, intents::capacity);
         guard.bindServerThread(Thread.currentThread(), "host:server-thread");
+        guard.noteLiveWorlds(List.of("world"));
         guard.refresh(true, false, false, tick);
         Object levelRef = new Object();
 
@@ -1282,11 +1283,12 @@ public final class KernelSelfCheck {
             failures.add("the plan store did not resolve a planned key or resolved an unknown one");
         }
 
-        CommitLog log = new CommitLog(() -> 4, (lineWorld, domain, key) -> {
+        CommitLog.OrderSource order = (lineWorld, domain, key) -> {
             TickPlanStore.StepRef step = store.resolve(lineWorld, domain, key);
             return step == null ? null
                 : new CommitLog.Resolved(step.planSequence(), step.position(), step.intent());
-        });
+        };
+        CommitLog log = new CommitLog(() -> 4, order);
         log.beginTick(tick);
         CommitLog.Verdict accepted = log.reach(new CommitLog.Batch(world, "entity", "a/0",
             CommitLog.Batch.Kind.APPLY, 1L, 11L, 2));
@@ -1318,32 +1320,14 @@ public final class KernelSelfCheck {
             failures.add("the commit log did not judge an out-of-order or unplanned commit");
         }
 
-        CommitLog bounded = new CommitLog(() -> 1, (lineWorld, domain, key) ->
-            new CommitLog.Resolved(1L, 0, false));
-        bounded.beginTick(tick);
-        bounded.reach(new CommitLog.Batch(world, "entity", "a/0", CommitLog.Batch.Kind.APPLY, 1L, 1L, 1));
-        CommitLog.Verdict full = bounded.reach(new CommitLog.Batch(world, "entity", "a/0",
-            CommitLog.Batch.Kind.APPLY, 1L, 2L, 1));
-        lines.add("selftest.commit_ring_full=" + full.code() + " capacity="
-            + bounded.ringCapacity() + " depth=" + bounded.ringDepth());
-        if (full.code() != RejectCode.QUEUE_CAP_EXCEEDED || bounded.refusedFull() != 1L) {
-            failures.add("a full commit ring did not refuse instead of growing");
-        }
+        checkBoundedRing(order, world, tick, lines, failures);
 
-        CommitLog replayed = new CommitLog(() -> 8, (lineWorld, domain, key) -> {
-            TickPlanStore.StepRef step = store.resolve(lineWorld, domain, key);
-            return step == null ? null
-                : new CommitLog.Resolved(step.planSequence(), step.position(), step.intent());
-        });
+        CommitLog replayed = new CommitLog(() -> 8, order);
         replayed.beginTick(tick);
         replayed.reach(new CommitLog.Batch(world, "entity", "a/0", CommitLog.Batch.Kind.APPLY, 1L, 11L, 2));
         replayed.reach(new CommitLog.Batch(world, "entity", "a/2", CommitLog.Batch.Kind.APPLY, 1L, 12L, 2));
         CommitLog.Replay sameRun = replayed.closeTick();
-        CommitLog perturbed = new CommitLog(() -> 8, (lineWorld, domain, key) -> {
-            TickPlanStore.StepRef step = store.resolve(lineWorld, domain, key);
-            return step == null ? null
-                : new CommitLog.Resolved(step.planSequence(), step.position(), step.intent());
-        });
+        CommitLog perturbed = new CommitLog(() -> 8, order);
         perturbed.beginTick(tick);
         perturbed.reach(new CommitLog.Batch(world, "entity", "a/0", CommitLog.Batch.Kind.APPLY, 1L, 11L, 2));
         perturbed.reach(new CommitLog.Batch(world, "entity", "a/2", CommitLog.Batch.Kind.APPLY, 1L, 999L, 2));
@@ -1417,6 +1401,29 @@ public final class KernelSelfCheck {
 
     private static String fmt(double value) {
         return String.format(Locale.ROOT, "%.3f", value);
+    }
+
+    private static void checkBoundedRing(CommitLog.OrderSource order, String world, long tick,
+                                         List<String> lines, List<String> failures) {
+        CommitLog bounded = new CommitLog(() -> 1, order);
+        bounded.beginTick(tick);
+        CommitLog.Batch first = new CommitLog.Batch(world, "entity", "a/0",
+            CommitLog.Batch.Kind.APPLY, 1L, 1L, 1);
+        CommitLog.Verdict stored = bounded.reach(first);
+        CommitLog.Verdict duplicate = bounded.reach(first);
+        lines.add("selftest.commit_ring_duplicate=" + duplicate.code());
+        if (!stored.logged() || duplicate.code() != RejectCode.COMMIT_ORDER_VIOLATION
+            || bounded.orderViolations() != 1L || bounded.refusedFull() != 0L) {
+            failures.add("a repeated position was not refused before the capacity check");
+        }
+        CommitLog.Verdict full = bounded.reach(new CommitLog.Batch(world, "entity", "a/2",
+            CommitLog.Batch.Kind.APPLY, 1L, 2L, 1));
+        lines.add("selftest.commit_ring_full=" + full.code() + " capacity="
+            + bounded.ringCapacity() + " depth=" + bounded.ringDepth());
+        if (full.code() != RejectCode.QUEUE_CAP_EXCEEDED || bounded.refusedFull() != 1L
+            || bounded.ringDepth() != 1 || bounded.ringCapacity() != 1) {
+            failures.add("a full commit ring did not refuse instead of growing");
+        }
     }
 
     /** Runs the self checks the installed domains contribute; a domain that is not installed

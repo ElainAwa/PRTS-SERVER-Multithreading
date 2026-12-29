@@ -20,6 +20,13 @@ STAGING_LIBS = Path(os.environ.get("PRTS_STAGING_LIBS", "libraries"))
 STAGING_ARCLIGHT = Path(os.environ.get("PRTS_STAGING_ARCLIGHT", ".arclight"))
 STAGING_MODS = Path(os.environ.get("PRTS_STAGING_MODS", "mods"))
 
+FLAT_WORLD_PROPERTIES = (
+    "level-type=minecraft\\:flat\n"
+    'generator-settings={"layers":[{"block":"minecraft:bedrock","height":1},'
+    '{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],'
+    '"biome":"minecraft:plains"}\n'
+)
+
 CLEAN19_PATTERNS = [
     "create-1.21.1-*.jar",
     "stellarcreateoptimization-*.jar",
@@ -88,15 +95,30 @@ def ensure_harness_plugin_jar() -> Path:
     javac = JAVA_HOME / "bin" / "javac"
     jar_bin = JAVA_HOME / "bin" / "jar"
     subprocess.run(
-        [str(javac), "-cp", str(spigot_api), "-d", str(classes_dir), str(src_java)],
+        [str(javac), "-encoding", "UTF-8", "-cp", str(spigot_api), "-d", str(classes_dir), str(src_java)],
         check=True,
     )
     shutil.copy2(plugin_yml, classes_dir / "plugin.yml")
     subprocess.run(
-        [str(jar_bin), "cfm", str(out_jar), str(manifest_mf), "-C", str(classes_dir), "."],
+        [
+            str(jar_bin), f"-J-Djava.io.tmpdir={out_jar.parent}", "cfm", str(out_jar),
+            str(manifest_mf), "-C", str(classes_dir), ".",
+        ],
         check=True,
     )
     return out_jar
+
+
+def stage_path(source: Path, dest: Path) -> None:
+    # The link resolves from the temporary server directory, so it needs an absolute target.
+    source = source.resolve(strict=True)
+    try:
+        dest.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError:
+        if source.is_dir():
+            shutil.copytree(source, dest)
+        else:
+            shutil.copy2(source, dest)
 
 
 def populate_mods(mods_dir: Path, patterns: list[str]) -> list[str]:
@@ -107,7 +129,7 @@ def populate_mods(mods_dir: Path, patterns: list[str]) -> list[str]:
             src = Path(match)
             dst = mods_dir / src.name
             if not dst.exists():
-                dst.symlink_to(src)
+                stage_path(src, dst)
                 linked.append(src.name)
     return linked
 
@@ -149,12 +171,12 @@ def run_track(
     rundir = Path(tempfile.mkdtemp(prefix=f"prts-dyn-{track_name}-"))
     t0 = time.time()
     try:
-        (rundir / "libraries").symlink_to(STAGING_LIBS)
+        stage_path(STAGING_LIBS, rundir / "libraries")
         if STAGING_ARCLIGHT.exists():
             shutil.copytree(STAGING_ARCLIGHT, rundir / ".arclight")
         (rundir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         (rundir / "server.properties").write_text(
-            f"online-mode=false\nserver-port={port}\nlevel-type=minecraft\\:flat\nspawn-protection=0\n",
+            f"server-ip=127.0.0.1\nonline-mode=false\nserver-port={port}\n{FLAT_WORLD_PROPERTIES}spawn-protection=0\n",
             encoding="utf-8",
         )
         plugins_dir = rundir / "plugins"

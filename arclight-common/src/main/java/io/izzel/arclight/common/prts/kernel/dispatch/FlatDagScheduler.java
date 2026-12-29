@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.dispatch;
 
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -44,8 +47,15 @@ public final class FlatDagScheduler {
         final int[] edgeHead;
         final int[] edgeTo;
         final int[] initialReady;
+        final int[] heldGates;
 
         Graph(int nodeCount, int[] initialInDegree, int[] edgeHead, int[] edgeTo, int[] initialReady) {
+            this(nodeCount, initialInDegree, edgeHead, edgeTo, initialReady, null);
+        }
+
+        private Graph(int nodeCount, int[] initialInDegree, int[] edgeHead, int[] edgeTo,
+                      int[] initialReady, int[] heldGates) {
+            this.heldGates = heldGates;
             this.nodeCount = nodeCount;
             this.initialInDegree = initialInDegree;
             this.edgeHead = edgeHead;
@@ -106,6 +116,14 @@ public final class FlatDagScheduler {
             for (int r : initialReady) {
                 queue[tail++] = r;
                 depth[r] = 1;
+            }
+            if (heldGates != null) {
+                for (int i = 0; i < nodeCount; i++) {
+                    if (heldGates[i] != 0 && --inDeg[i] == 0) {
+                        queue[tail++] = i;
+                        depth[i] = 1;
+                    }
+                }
             }
             int maxDepth = 0;
             while (head < tail) {
@@ -178,12 +196,12 @@ public final class FlatDagScheduler {
             }
             // Sort nodes by weight descending (ties by write radius descending, then chunk key)
             // for Welsh-Powell greedy coloring.
-            Integer[] order = new Integer[n];
+            int[] order = new int[n];
             for (int i = 0; i < n; i++) {
                 order[i] = i;
             }
             final int[] radiiRef = radii;
-            Arrays.sort(order, (a, b) -> {
+            IntArrays.quickSort(order, (int a, int b) -> {
                 int wa = weights != null ? weights[a] : 1;
                 int wb = weights != null ? weights[b] : 1;
                 int cmp = Integer.compare(wb, wa);
@@ -202,8 +220,18 @@ public final class FlatDagScheduler {
             Long2IntOpenHashMap byKey = new Long2IntOpenHashMap(Math.max(16, n * 2));
             byKey.defaultReturnValue(-1);
             for (int i = 0; i < n; i++) {
-                byKey.put(chunkKeys[i], i);
+                if (byKey.put(chunkKeys[i], i) != -1) {
+                    // Multiple shards can share a cell. A single index would hide earlier writers.
+                    return buildSharedCellGraph(chunkKeys, weights, radii, uniformExclusionRadius);
+                }
             }
+            if (heterogeneous && maxShardRadius == 0) {
+                return new Graph(n, new int[n], new int[n + 1], new int[0], order);
+            }
+
+            int[] outCount = new int[n];
+            int[] inDeg = new int[n];
+            IntArrayList prior = new IntArrayList(32);
 
             // Greedy graph coloring in descending weight order.
             int[] color = new int[n];
@@ -222,6 +250,7 @@ public final class FlatDagScheduler {
                 int cz = (int) (ck >>> 32);
                 int ru = heterogeneous ? radii[u] : 0;
                 markEpoch++;
+                prior.clear();
                 for (int dx = -searchR; dx <= searchR; dx++) {
                     int adx = Math.abs(dx);
                     for (int dz = -searchR; dz <= searchR; dz++) {
@@ -245,6 +274,7 @@ public final class FlatDagScheduler {
                             usedMark = Arrays.copyOf(usedMark, Math.max(cv + 1, usedMark.length << 1));
                         }
                         usedMark[cv] = markEpoch;
+                        prior.add(v);
                     }
                 }
                 int chosen = 0;
@@ -252,47 +282,25 @@ public final class FlatDagScheduler {
                     chosen++;
                 }
                 color[u] = chosen;
-            }
-
-            // Orient every undirected conflict edge {u, v} strictly from lower color to higher color.
-            int[] outCount = new int[n];
-            int[] inDeg = new int[n];
-            int totalEdges = 0;
-            for (int u = 0; u < n; u++) {
-                int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
-                if (searchR <= 0) {
-                    continue;
-                }
-                long ck = chunkKeys[u];
-                int cx = (int) ck;
-                int cz = (int) (ck >>> 32);
-                int ru = heterogeneous ? radii[u] : 0;
-                int cu = color[u];
-                int deg = 0;
-                for (int dx = -searchR; dx <= searchR; dx++) {
-                    int adx = Math.abs(dx);
-                    for (int dz = -searchR; dz <= searchR; dz++) {
-                        if (dx == 0 && dz == 0) {
-                            continue;
-                        }
-                        int dist = Math.max(adx, Math.abs(dz));
-                        long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
-                        int v = byKey.get(nk);
-                        if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
-                            deg++;
-                            inDeg[v]++;
-                        }
+                // Each edge is seen once with an already colored neighbor. Reuse that lookup
+                // to size the CSR rows, keeping the fill pass in the original coordinate order.
+                for (int j = 0; j < prior.size(); j++) {
+                    int v = prior.getInt(j);
+                    if (chosen < color[v]) {
+                        outCount[u]++;
+                        inDeg[v]++;
+                    } else {
+                        outCount[v]++;
+                        inDeg[u]++;
                     }
                 }
-                outCount[u] = deg;
-                totalEdges += deg;
             }
+
             int[] edgeHead = new int[n + 1];
             for (int i = 0; i < n; i++) {
                 edgeHead[i + 1] = edgeHead[i] + outCount[i];
             }
-            int[] edgeTo = new int[totalEdges];
-            int[] cursor = Arrays.copyOf(edgeHead, n);
+            int[] edgeTo = new int[edgeHead[n]];
             for (int u = 0; u < n; u++) {
                 int searchR = heterogeneous ? (radii[u] + maxShardRadius) : uniformExclusionRadius;
                 if (searchR <= 0) {
@@ -303,6 +311,7 @@ public final class FlatDagScheduler {
                 int cz = (int) (ck >>> 32);
                 int ru = heterogeneous ? radii[u] : 0;
                 int cu = color[u];
+                int cursor = edgeHead[u];
                 for (int dx = -searchR; dx <= searchR; dx++) {
                     int adx = Math.abs(dx);
                     for (int dz = -searchR; dz <= searchR; dz++) {
@@ -313,7 +322,7 @@ public final class FlatDagScheduler {
                         long nk = ((long) (cx + dx) & 0xFFFFFFFFL) | (((long) (cz + dz) & 0xFFFFFFFFL) << 32);
                         int v = byKey.get(nk);
                         if (v >= 0 && cu < color[v] && (!heterogeneous || dist <= ru + radii[v])) {
-                            edgeTo[cursor[u]++] = v;
+                            edgeTo[cursor++] = v;
                         }
                     }
                 }
@@ -335,6 +344,27 @@ public final class FlatDagScheduler {
             return new Graph(n, inDeg, edgeHead, edgeTo, initialReady);
         }
 
+        private static Graph buildSharedCellGraph(long[] keys, int[] weights, int[] radii, int radius) {
+            int n = keys.length;
+            int[] minX = new int[n];
+            int[] maxX = new int[n];
+            int[] minZ = new int[n];
+            int[] maxZ = new int[n];
+            for (int i = 0; i < n; i++) {
+                // Uniform exclusion uses a one-sided interval of width radius. Heterogeneous
+                // exclusion compares the sum of the two write radii around their centers.
+                int left = radii == null ? 0 : radii[i];
+                int right = radii == null ? radius : radii[i];
+                int x = (int) keys[i];
+                int z = (int) (keys[i] >>> 32);
+                minX[i] = x - left;
+                maxX[i] = x + right;
+                minZ[i] = z - left;
+                maxZ[i] = z + right;
+            }
+            return buildBoundingBoxConflictGraph(minX, maxX, minZ, maxZ, weights);
+        }
+
         /** Builds an exact axis-aligned bounding-box conflict DAG for heterogeneous single-chunk
          * and multi-chunk components. Two nodes {@code u != v} conflict iff their expanded chunk
          * rectangles {@code [minX[u]..maxX[u]] x [minZ[u]..maxZ[u]]} intersect. */
@@ -345,11 +375,11 @@ public final class FlatDagScheduler {
             if (n == 0) {
                 return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
             }
-            Integer[] order = new Integer[n];
+            int[] order = new int[n];
             for (int i = 0; i < n; i++) {
                 order[i] = i;
             }
-            Arrays.sort(order, (a, b) -> {
+            IntArrays.quickSort(order, (int a, int b) -> {
                 int wa = weights != null ? weights[a] : 1;
                 int wb = weights != null ? weights[b] : 1;
                 int cmp = Integer.compare(wb, wa);
@@ -469,7 +499,7 @@ public final class FlatDagScheduler {
         }
 
         /** Builds a general CSR graph where each node listed in {@code gateNodes} starts held at
-         * in-degree 1 until explicitly opened via {@link Execution#releaseGate(int)}. */
+         * one additional in-degree until explicitly opened via {@link Execution#releaseGate(int)}. */
         public static Graph buildWithGates(int nodeCount, int[] from, int[] to, int edgeCount,
                                            int[] gateNodes) {
             if (nodeCount <= 0) {
@@ -481,10 +511,15 @@ public final class FlatDagScheduler {
                 outCount[from[e]]++;
                 inDeg[to[e]]++;
             }
-            if (gateNodes != null) {
+            int[] held = null;
+            if (gateNodes != null && gateNodes.length != 0) {
                 for (int i = 0; i < gateNodes.length; i++) {
                     int g = gateNodes[i];
-                    if (g >= 0 && g < nodeCount) {
+                    if (g >= 0 && g < nodeCount && (held == null || held[g] == 0)) {
+                        if (held == null) {
+                            held = new int[nodeCount];
+                        }
+                        held[g] = 1;
                         inDeg[g]++;
                     }
                 }
@@ -511,7 +546,7 @@ public final class FlatDagScheduler {
                     initialReady[rp++] = i;
                 }
             }
-            return new Graph(nodeCount, inDeg, edgeHead, edgeTo, initialReady);
+            return new Graph(nodeCount, inDeg, edgeHead, edgeTo, initialReady, held);
         }
     }
 
@@ -530,23 +565,16 @@ public final class FlatDagScheduler {
         private final AtomicInteger activeWorkers = new AtomicInteger();
         private final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
         private final AtomicReference<Thread> waiter = new AtomicReference<>();
-        private final boolean[] gateNodes;
+        // 0 is an ordinary node, 1 is held, 2 has consumed the external permit.
+        private final int[] gateNodes;
         private final Runnable onAllNodesComplete;
         private final AtomicBoolean completionHookRan = new AtomicBoolean();
         private volatile boolean done;
+        private volatile CompletableFuture<Void> completion;
         private volatile boolean cancelledUnstarted;
 
-        Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers) {
-            this(pool, graph, runner, laneGate, maxWorkers, null, null);
-        }
-
-        Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers,
-                  int[] gateIds) {
-            this(pool, graph, runner, laneGate, maxWorkers, gateIds, null);
-        }
-
-        Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers,
-                  int[] gateIds, Runnable onAllNodesComplete) {
+        private Execution(WorkerPool pool, Graph graph, IntConsumer runner, LaneGate laneGate, int maxWorkers,
+                          int[] gateIds, Runnable onAllNodesComplete) {
             this.pool = pool;
             this.graph = graph;
             this.runner = runner;
@@ -558,59 +586,49 @@ public final class FlatDagScheduler {
             this.readyBuf = new int[n];
             Arrays.fill(this.readyBuf, EMPTY_SLOT);
             this.remaining = new AtomicInteger(n);
-            if (gateIds != null && gateIds.length > 0) {
-                boolean[] marks = new boolean[n];
-                for (int g : gateIds) {
-                    if (g >= 0 && g < n) {
-                        marks[g] = true;
+            int[] gates = graph.heldGates == null ? null : graph.heldGates.clone();
+            // The graph owns the external permits. Older launch callers can also mark ordinary
+            // nodes as no-op barriers, but these markers must never consume a real dependency.
+            if (gateIds != null) {
+                for (int id : gateIds) {
+                    if (id >= 0 && id < n) {
+                        if (gates == null) {
+                            gates = new int[n];
+                        }
+                        if (gates[id] == 0) {
+                            gates[id] = 2;
+                        }
                     }
                 }
-                this.gateNodes = marks;
-            } else {
-                this.gateNodes = null;
             }
+            this.gateNodes = gates;
             this.done = n == 0;
         }
 
         /** Releases a held gate node (idempotent), immediately unlocking downstream successors whose
          * in-degree reaches zero and waking workers in a single batch. */
         public void releaseGate(int gateNodeId) {
-            if (done || gateNodeId < 0 || gateNodeId >= graph.nodeCount) {
+            if (done || gateNodes == null || gateNodeId < 0 || gateNodeId >= graph.nodeCount
+                    || !INT_ARRAY.compareAndSet(gateNodes, gateNodeId, 1, 2)) {
                 return;
             }
             if (((int) INT_ARRAY.getAndAdd(inDegree, gateNodeId, -1)) == 1) {
-                releaseGateBatch(gateNodeId);
+                releaseSuccessorsAndFinish(gateNodeId, false);
             }
         }
 
-        private void releaseGateBatch(int gateNodeId) {
-            int start = graph.edgeHead[gateNodeId];
-            int end = graph.edgeHead[gateNodeId + 1];
-            int pushed = 0;
-            for (int e = start; e < end; e++) {
-                int succ = graph.edgeTo[e];
-                if (((int) INT_ARRAY.getAndAdd(inDegree, succ, -1)) == 1) {
-                    if (cancelledUnstarted) {
-                        releaseSuccessorsAndFinish(succ, false);
-                    } else if (scheduleReadyNode(succ, false)) {
-                        pushed++;
-                    }
-                }
-            }
-            if (pushed > 0) {
-                spawnWorkersUpTo(Math.min(pushed, maxWorkers));
-            }
-            int left = remaining.decrementAndGet();
-            completeIfZero(left);
-        }
-
-        /** Cancels all unstarted nodes (including unreleased gates) so {@link #await} drains only
-         * nodes that have already been launched. */
+        /**
+         * Cancels all unstarted nodes so {@link #await} drains only nodes already launched.
+         *
+         * <p>The graph owns its gates even when the caller supplies a partial list.
+         */
         public void cancelUnstartedAndReleaseGates(int... gateNodeIds) {
             cancelledUnstarted = true;
-            if (gateNodeIds != null) {
-                for (int g : gateNodeIds) {
-                    releaseGate(g);
+            if (gateNodes != null) {
+                for (int i = 0; i < gateNodes.length; i++) {
+                    if ((int) INT_ARRAY.getAcquire(gateNodes, i) == 1) {
+                        releaseGate(i);
+                    }
                 }
             }
         }
@@ -630,7 +648,8 @@ public final class FlatDagScheduler {
             int[] roots = graph.initialReady;
             int pushed = 0;
             for (int i = 0; i < roots.length; i++) {
-                if (scheduleReadyNode(roots[i], false)) {
+                if (!offerToLane(roots[i])) {
+                    enqueueReady(roots[i]);
                     pushed++;
                 }
             }
@@ -642,6 +661,33 @@ public final class FlatDagScheduler {
         /** Returns true once every node in the DAG has finished. */
         public boolean isDone() {
             return done;
+        }
+
+        /** Returns an independent notification of node and completion-hook termination. */
+        public CompletableFuture<Void> future() {
+            CompletableFuture<Void> signal = completion;
+            if (signal == null) {
+                synchronized (this) {
+                    signal = completion;
+                    if (signal == null) {
+                        completion = signal = new CompletableFuture<>();
+                    }
+                }
+                // Registration and completion may race. Each publishes before checking the other.
+                if (done) {
+                    signalCompletion(signal);
+                }
+            }
+            return signal.copy();
+        }
+
+        private void signalCompletion(CompletableFuture<Void> signal) {
+            Throwable cause = firstFailure.get();
+            if (cause == null) {
+                signal.complete(null);
+            } else {
+                signal.completeExceptionally(cause);
+            }
         }
 
         /** Steals and executes at most one ready node on the calling thread, releasing its
@@ -717,19 +763,55 @@ public final class FlatDagScheduler {
             }
         }
 
-        private boolean scheduleReadyNode(int nodeId, boolean allowWake) {
-            if (laneGate != null) {
-                Runnable gatedBody = () -> runNodeAndRelease(nodeId, false);
-                if (laneGate.tryGate(pool, nodeId, gatedBody)) {
-                    return false;
+        private final class GatedNode implements WorkerPool.DropAware {
+            private final int id;
+            private final AtomicBoolean claimed = new AtomicBoolean();
+
+            GatedNode(int id) {
+                this.id = id;
+            }
+
+            @Override
+            public void run() {
+                if (claimed.compareAndSet(false, true)) {
+                    runNodeAndRelease(id, false);
                 }
             }
+
+            @Override
+            public void dropped() {
+                if (claimed.compareAndSet(false, true)) {
+                    cancelOnShutdown();
+                    releaseSuccessorsAndFinish(id, false);
+                }
+            }
+        }
+
+        private boolean offerToLane(int nodeId) {
+            if (laneGate == null || cancelledUnstarted || (gateNodes != null && gateNodes[nodeId] != 0)) {
+                return false;
+            }
+            GatedNode body = null;
+            try {
+                if (!laneGate.isGatedNode(nodeId)) {
+                    return false;
+                }
+                body = new GatedNode(nodeId);
+                if (laneGate.tryGate(pool, nodeId, body)) {
+                    return true;
+                }
+            } catch (Throwable failure) {
+                firstFailure.compareAndSet(null, failure);
+                cancelUnstartedAndReleaseGates();
+            }
+            // A failed submitter may already have passed its callback to another thread.
+            // Transfer ownership back to the ready queue only if the callback has not run.
+            return body != null && !body.claimed.compareAndSet(false, true);
+        }
+
+        private void enqueueReady(int nodeId) {
             int slot = readyWrite.getAndIncrement();
             INT_ARRAY.setRelease(readyBuf, slot, nodeId);
-            if (allowWake) {
-                maybeWakeWorker();
-            }
-            return true;
         }
 
         private int pollReady() {
@@ -749,26 +831,38 @@ public final class FlatDagScheduler {
             }
         }
 
-        private void maybeWakeWorker() {
-            if (done || pool == null || !pool.accepting()) {
+        private void cancelOnShutdown() {
+            if (done || cancelledUnstarted) {
                 return;
             }
-            while (!done) {
-                int pending = readyWrite.get() - readyRead.get();
-                if (pending <= 0) {
-                    return;
-                }
-                int current = activeWorkers.get();
-                if (current >= maxWorkers) {
-                    return;
-                }
-                if (activeWorkers.compareAndSet(current, current + 1)) {
-                    if (!pool.submitFast(this::workerLoop)) {
-                        activeWorkers.decrementAndGet();
-                    }
-                    return;
-                }
+            firstFailure.compareAndSet(null, new java.util.concurrent.CancellationException("worker pool shut down"));
+            cancelUnstartedAndReleaseGates();
+        }
+
+        private final WorkerPool.DropAware drainer = new WorkerPool.DropAware() {
+            @Override
+            public void run() {
+                workerLoop();
             }
+
+            @Override
+            public void dropped() {
+                activeWorkers.decrementAndGet();
+                // A stolen last root leaves an empty drainer. Only abandoned ready work needs cancellation.
+                drainAbandonedNodes();
+            }
+        };
+
+        private void drainAbandonedNodes() {
+            int node = pollReady();
+            if (node < 0) {
+                return;
+            }
+            cancelOnShutdown();
+            while (node >= 0) {
+                node = runNodeAndRelease(node, true);
+            }
+            drainReadyLoop();
         }
 
         private void spawnWorkersUpTo(int desired) {
@@ -788,7 +882,7 @@ public final class FlatDagScheduler {
             if (count <= 0) {
                 return;
             }
-            int submitted = pool.submitFastFanout(count, this::workerLoop);
+            int submitted = pool.submitFastFanout(count, drainer);
             if (submitted < count) {
                 activeWorkers.addAndGet(submitted - count);
             }
@@ -835,7 +929,7 @@ public final class FlatDagScheduler {
         }
 
         private int runNodeAndRelease(int nodeId, boolean allowInlineNext) {
-            if (!cancelledUnstarted && (gateNodes == null || !gateNodes[nodeId])) {
+            if (!cancelledUnstarted && (gateNodes == null || gateNodes[nodeId] == 0)) {
                 try {
                     runner.accept(nodeId);
                 } catch (Throwable failure) {
@@ -853,12 +947,13 @@ public final class FlatDagScheduler {
             for (int e = start; e < end; e++) {
                 int succ = graph.edgeTo[e];
                 if (((int) INT_ARRAY.getAndAdd(inDegree, succ, -1)) == 1) {
-                    if (cancelledUnstarted) {
-                        releaseSuccessorsAndFinish(succ, false);
-                    } else if (allowInlineNext && nextInline == EMPTY_SLOT
-                            && (laneGate == null || !laneGate.isGatedNode(succ))) {
+                    if (offerToLane(succ)) {
+                        continue;
+                    }
+                    if (allowInlineNext && nextInline == EMPTY_SLOT) {
                         nextInline = succ;
-                    } else if (scheduleReadyNode(succ, false)) {
+                    } else {
+                        enqueueReady(succ);
                         pushed++;
                     }
                 }
@@ -868,6 +963,10 @@ public final class FlatDagScheduler {
             }
             int left = remaining.decrementAndGet();
             completeIfZero(left);
+            // External gate callbacks have no worker loop to consume their newly ready successors.
+            if (!allowInlineNext && pushed > 0 && pool != null && !pool.accepting()) {
+                drainAbandonedNodes();
+            }
             return nextInline;
         }
 
@@ -882,6 +981,10 @@ public final class FlatDagScheduler {
                     }
                 }
                 done = true;
+                CompletableFuture<Void> signal = completion;
+                if (signal != null) {
+                    signalCompletion(signal);
+                }
                 Thread w = waiter.get();
                 if (w != null) {
                     LockSupport.unpark(w);
@@ -926,6 +1029,9 @@ public final class FlatDagScheduler {
                                boolean deferLifecycle, boolean allowHostSteal) {
         if (graph == null || graph.nodeCount == 0) {
             return;
+        }
+        if (graph.heldGates != null) {
+            throw new IllegalArgumentException("Held gates require launchAsync and explicit release");
         }
         if (pool == null || !pool.accepting() || pool.count() <= 1 || graph.nodeCount == 1) {
             runSequential(graph, runner);

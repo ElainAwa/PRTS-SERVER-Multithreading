@@ -26,8 +26,8 @@ public abstract class PrtsChunkMapHostEventMixin {
 
     @WrapOperation(
         method = {"lambda$scheduleUnload$12", "save(Lnet/minecraft/world/level/chunk/ChunkAccess;)Z"},
-        at = @At(value = "INVOKE",
-            target = "Lnet/neoforged/bus/api/IEventBus;post(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;"))
+        at = @At(value = "INVOKE", remap = false, target =
+            "Lnet/neoforged/bus/api/IEventBus;post(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;"))
     private <T extends Event> T prts$postChunkLifecycleOnHost(IEventBus bus, T event,
                                                               Operation<T> original) {
         if (event instanceof ChunkEvent.Unload

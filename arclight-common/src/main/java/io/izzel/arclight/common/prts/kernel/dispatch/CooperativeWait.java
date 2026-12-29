@@ -3,7 +3,6 @@ package io.izzel.arclight.common.prts.kernel.dispatch;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 
@@ -18,6 +17,7 @@ public final class CooperativeWait {
     private static final long INITIAL_PARK_NANOS = 25_000L;
     private static final long MAX_PARK_NANOS = 125_000L;
     private static final int SPIN_BEFORE_PARK = 64;
+    private static final int PUMPS_BEFORE_STEAL = 8;
 
     private static volatile BooleanSupplier hostPump;
     private static volatile BooleanSupplier workerPump;
@@ -118,21 +118,33 @@ public final class CooperativeWait {
         awaitCondition(future::isDone, stealWork, deferLifecycle, stealYieldNanos, stealCooldownNanos);
         if (propagateFailure) {
             future.join();
-        } else {
-            try {
-                future.join();
-            } catch (CompletionException ignored) {
-            }
         }
     }
 
     /** Awaits every future in {@code futures} cooperatively while pumping host/worker demands. */
-    public static void joinAll(List<CompletableFuture<Void>> futures) {
+    public static void joinAll(List<? extends CompletableFuture<?>> futures) {
         if (futures == null || futures.isEmpty()) {
             return;
         }
-        for (int i = 0, n = futures.size(); i < n; i++) {
-            awaitFuture(futures.get(i), true, false, null, 0L, 0L);
+        Throwable failure = null;
+        for (CompletableFuture<?> future : futures) {
+            try {
+                awaitFuture(future, true, false, null, 0L, 0L);
+            } catch (RuntimeException | Error ex) {
+                if (failure == null) {
+                    failure = ex;
+                }
+            }
+        }
+        rethrow(failure);
+    }
+
+    private static void rethrow(Throwable failure) {
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException ex) {
+            throw ex;
         }
     }
 
@@ -150,27 +162,56 @@ public final class CooperativeWait {
         if (done.getAsBoolean()) {
             return;
         }
-        boolean deferred = deferLifecycle && enterWaveDeferral();
+        // A failed support callback must not release a barrier while workers can still write.
+        Throwable failure = null;
+        boolean deferred = false;
+        if (deferLifecycle) {
+            try {
+                deferred = enterWaveDeferral();
+            } catch (RuntimeException | Error ex) {
+                failure = ex;
+            }
+        }
         try {
             boolean primary = isPrimaryHostThread();
             BooleanSupplier pump = primary ? hostPump : workerPump;
             long stealAfter = (stealWork != null && stealYieldNanos > 0L)
                 ? System.nanoTime() + stealYieldNanos : 0L;
             int spins = 0;
+            int busyPumps = 0;
             long parkNanos = INITIAL_PARK_NANOS;
             while (!done.getAsBoolean()) {
-                boolean served = pump != null && pump.getAsBoolean();
+                boolean served = false;
+                try {
+                    served = pump != null && pump.getAsBoolean();
+                } catch (RuntimeException | Error ex) {
+                    if (failure == null) {
+                        failure = ex;
+                    }
+                }
                 if (done.getAsBoolean()) {
                     break;
                 }
                 if (served) {
                     spins = 0;
                     parkNanos = INITIAL_PARK_NANOS;
-                    Thread.onSpinWait();
-                    continue;
+                    // Sustained read traffic must also let the host advance deferred lane work.
+                    if (stealWork == null || ++busyPumps < PUMPS_BEFORE_STEAL) {
+                        Thread.onSpinWait();
+                        continue;
+                    }
                 }
+                busyPumps = 0;
                 if (stealWork != null && (stealAfter == 0L || System.nanoTime() >= stealAfter)) {
-                    if (stealWork.getAsBoolean()) {
+                    boolean stolen = false;
+                    try {
+                        stolen = stealWork.getAsBoolean();
+                    } catch (RuntimeException | Error ex) {
+                        if (failure == null) {
+                            failure = ex;
+                        }
+                    }
+                    if (stolen) {
                         if (stealCooldownNanos > 0L) {
                             stealAfter = System.nanoTime() + stealCooldownNanos;
                         }
@@ -182,7 +223,7 @@ public final class CooperativeWait {
                 if (done.getAsBoolean()) {
                     break;
                 }
-                if (++spins < SPIN_BEFORE_PARK) {
+                if (served || ++spins < SPIN_BEFORE_PARK) {
                     Thread.onSpinWait();
                 } else {
                     LockSupport.parkNanos(parkNanos);
@@ -192,12 +233,25 @@ public final class CooperativeWait {
                 }
             }
             if (pump != null) {
-                pump.getAsBoolean();
+                try {
+                    pump.getAsBoolean();
+                } catch (RuntimeException | Error ex) {
+                    if (failure == null) {
+                        failure = ex;
+                    }
+                }
             }
         } finally {
             if (deferred) {
-                exitWaveDeferral();
+                try {
+                    exitWaveDeferral();
+                } catch (RuntimeException | Error ex) {
+                    if (failure == null) {
+                        failure = ex;
+                    }
+                }
             }
         }
+        rethrow(failure);
     }
 }

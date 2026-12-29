@@ -294,7 +294,7 @@ public final class OwnerReadDemand {
         URGENT_CHUNK_UNMARK = unmarkUrgent;
     }
 
-    private static boolean submitBoundedUrgentPreheat(Runnable task) {
+    private static boolean submitBoundedUrgentPreheat(Runnable task, Runnable onDrop) {
         var pool = SharedRuntime.shared().pool();
         if (pool == null || !pool.accepting()) {
             return false;
@@ -313,6 +313,9 @@ public final class OwnerReadDemand {
                     } finally {
                         PREHEAT_IN_FLIGHT.decrementAndGet();
                     }
+                }, () -> {
+                    PREHEAT_IN_FLIGHT.decrementAndGet();
+                    onDrop.run();
                 });
                 if (!ok) {
                     PREHEAT_IN_FLIGHT.decrementAndGet();
@@ -356,9 +359,12 @@ public final class OwnerReadDemand {
                 notifyUrgentMark(worldId, key, false);
             }
         };
-        if (!submitBoundedUrgentPreheat(schedule)) {
+        Runnable abandon = () -> {
             inFlight.remove(key);
             notifyUrgentMark(worldId, key, false);
+        };
+        if (!submitBoundedUrgentPreheat(schedule, abandon)) {
+            abandon.run();
         }
     }
 

@@ -6,6 +6,8 @@ import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.auth.OwnerUnitPermit;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.WaveBarrier;
+import io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerBodyMarker;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
@@ -48,6 +50,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
@@ -376,94 +379,69 @@ public final class TickParallelRuntime {
         }
     }
 
-    /** Asynchronous handle for pre-launched broadcast packet construction. */
+    /** Joins the detached packet builders before the host sends updates in capture order. */
     public static final class BroadcastAsyncHandle {
-        private static final BroadcastAsyncHandle COMPLETED = new BroadcastAsyncHandle(
-            CompletableFuture.completedFuture(null), null);
+        private static final BroadcastAsyncHandle COMPLETED = new BroadcastAsyncHandle(null, null);
 
-        private final CompletableFuture<Void> done;
-        private final java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure;
+        private final WorkerPool.RangeExecution packets;
+        private final AtomicReference<Throwable> firstFailure;
 
-        private BroadcastAsyncHandle(CompletableFuture<Void> done,
-                                     java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure) {
-            this.done = done;
+        private BroadcastAsyncHandle(WorkerPool.RangeExecution packets, AtomicReference<Throwable> firstFailure) {
+            this.packets = packets;
             this.firstFailure = firstFailure;
         }
 
-        /** Awaits completion of all packet-encoding workers and rethrows any worker fault. */
+        /** Waits for every claimed slice before reporting an encoding error. */
         public void await() {
-            if (done != null && !done.isDone()) {
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    done, false, false, null);
-            }
-            Throwable failure = firstFailure != null ? firstFailure.get() : null;
-            if (failure != null) {
-                if (failure instanceof RuntimeException re) {
-                    throw re;
+            if (packets != null) {
+                boolean assist = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread
+                    || WorkerPool.hostStealParallelWorkEnabled();
+                packets.awaitAfter(null, false, assist ? packets::tryRunOne : null, 0L);
+                if (firstFailure.get() != null) {
+                    rethrow(firstFailure.get());
                 }
-                if (failure instanceof Error err) {
-                    throw err;
-                }
-                throw new RuntimeException(failure);
             }
         }
 
         public boolean isDone() {
-            return done == null || done.isDone();
+            return packets == null || packets.isDone();
         }
     }
 
-    /** Launches block-update packet construction asynchronously on {@link WorkerPool} so it can
-     * overlap read-only random-tick/spawner sampling without waiting behind FIFO queues. */
+    /** Overlaps packet construction with random tick sampling and spawn preparation. */
     public static BroadcastAsyncHandle startBroadcastPacketsAsync(WorkerPool pool,
                                                                   List<BroadcastSnapshot> snapshots) {
         int n = snapshots == null ? 0 : snapshots.size();
         if (n == 0) {
             return BroadcastAsyncHandle.COMPLETED;
         }
-        if (n < 4 || pool == null || !pool.accepting() || pool.count() < 2) {
+        int available = pool == null || !pool.accepting() ? 0 : pool.count();
+        if (n < 4 || available < 2) {
             for (int i = 0; i < n; i++) {
                 snapshots.get(i).buildBlockPackets();
             }
             return BroadcastAsyncHandle.COMPLETED;
         }
-        int grain = Math.max(2, (n + pool.count() * 2 - 1) / (pool.count() * 2));
+        int grain = Math.max(2, (n + available * 2 - 1) / (available * 2));
         int slices = (n + grain - 1) / grain;
-        AtomicInteger cursor = new AtomicInteger(0);
-        AtomicInteger remaining = new AtomicInteger(slices);
-        CompletableFuture<Void> done = new CompletableFuture<>();
-        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
-            new java.util.concurrent.atomic.AtomicReference<>();
-        Runnable drain = () -> {
-            int s;
-            while ((s = cursor.getAndIncrement()) < slices) {
-                try {
-                    int from = s * grain;
-                    int to = Math.min(n, from + grain);
-                    for (int i = from; i < to; i++) {
-                        snapshots.get(i).buildBlockPackets();
-                    }
-                } catch (Throwable fault) {
-                    firstFailure.compareAndSet(null, fault);
-                } finally {
-                    if (remaining.decrementAndGet() == 0) {
-                        done.complete(null);
-                    }
+        boolean workerOnly = !(Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread)
+            && !WorkerPool.hostStealParallelWorkEnabled();
+        int workers = Math.min(available, workerOnly ? slices : Math.max(1, slices - 1));
+        var firstFailure = new AtomicReference<Throwable>();
+        var packets = pool.launchRanges(n, grain, workers, (from, to) -> {
+            try {
+                for (int i = from; i < to; i++) {
+                    snapshots.get(i).buildBlockPackets();
                 }
+            } catch (Throwable fault) {
+                // Independent slices must still finish before the host sees the first encoding error.
+                firstFailure.compareAndSet(null, fault);
             }
-        };
-        boolean onWorker = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread;
-        boolean workerOnly = !onWorker && !WorkerPool.hostStealParallelWorkEnabled();
-        int workers = Math.min(pool.count(), workerOnly ? slices : Math.max(1, slices - 1));
-        int submitted = pool.submitFastFanout(workers, drain);
-        if (!workerOnly || submitted == 0) {
-            drain.run();
-        }
-        return new BroadcastAsyncHandle(done, firstFailure);
+        });
+        return new BroadcastAsyncHandle(packets, firstFailure);
     }
 
-    /** Constructs block-update packets for a batch of dirty chunk snapshots in parallel via
-     * lock-free {@link WorkerPool#submitFastFanout}. */
+    /** Builds dirty block updates from detached snapshots before ordered delivery on the host. */
     public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
         startBroadcastPacketsAsync(pool, snapshots).await();
     }
@@ -1148,11 +1126,10 @@ public final class TickParallelRuntime {
         String worldId = level.dimension().location().toString();
         String business = fluid ? "fluid_tick" : "block_tick";
         AtomicInteger cursor = new AtomicInteger(0);
-        AtomicInteger remaining = new AtomicInteger(islandCount);
-        CompletableFuture<Void> waveDone = new CompletableFuture<>();
+        WaveBarrier wave = new WaveBarrier(islandCount);
         int workers = primary ? Math.min(pool.count(), islandCount)
             : Math.min(Math.max(12, pool.count() - 3), islandCount - 1);
-        int submitted = workers <= 0 ? 0 : pool.submitFastFanout(workers, () -> {
+        WorkerPool.DropAware drain = wave.guard(() -> {
             WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
             boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
             boolean enteredPermit = !OwnerUnitPermit.authorized();
@@ -1170,13 +1147,10 @@ public final class TickParallelRuntime {
             int doneLocal = 0;
             try {
                 int idx;
-                while ((idx = cursor.getAndIncrement()) < islandCount) {
-                    try {
-                        runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
-                            ticker, failures, idx);
-                    } finally {
-                        doneLocal++;
-                    }
+                while (wave.accepting() && (idx = cursor.getAndIncrement()) < islandCount) {
+                    runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
+                        ticker, failures, idx);
+                    doneLocal++;
                 }
             } finally {
                 if (wt != null) {
@@ -1189,53 +1163,10 @@ public final class TickParallelRuntime {
                 if (enteredPermit) {
                     OwnerUnitPermit.exit();
                 }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
-                }
+                wave.complete(doneLocal);
             }
         });
-        if (!primary) {
-            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t ? t : null;
-            boolean priorChunkDemand = wt != null && wt.chunkDemandActive;
-            boolean enteredPermit = !OwnerUnitPermit.authorized();
-            boolean enteredBody = !OwnerBodyMarker.active();
-            if (enteredPermit) {
-                OwnerUnitPermit.enter(worldId);
-                OwnerUnitPermit.bindLease("tick-wave:" + worldId);
-            }
-            if (enteredBody) {
-                OwnerBodyMarker.enter();
-            }
-            if (wt != null) {
-                wt.chunkDemandActive = true;
-            }
-            int doneLocal = 0;
-            try {
-                int idx;
-                while ((idx = cursor.getAndIncrement()) < islandCount) {
-                    try {
-                        runIslandBody(level, business, finalIslands.get(idx), scopes[idx],
-                            ticker, failures, idx);
-                    } finally {
-                        doneLocal++;
-                    }
-                }
-            } finally {
-                if (wt != null) {
-                    wt.chunkDemandActive = priorChunkDemand;
-                    wt.clearChunkCache();
-                }
-                if (enteredBody) {
-                    OwnerBodyMarker.exit();
-                }
-                if (enteredPermit) {
-                    OwnerUnitPermit.exit();
-                }
-                if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                    waveDone.complete(null);
-                }
-            }
-        }
+        int submitted = pool.submitFastFanout(workers, drain);
         if (submitted == 0 && primary) {
             for (int i = 0; i < vanillaTotal; i++) {
                 ScheduledTick<T> t = drained.get(i);
@@ -1246,10 +1177,7 @@ public final class TickParallelRuntime {
             return true;
         }
 
-        if (!waveDone.isDone()) {
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                waveDone, true, true, null);
-        }
+        wave.awaitAfter(primary ? null : drain, true, null, 0L);
 
         for (int i = 0; i < islandCount; i++) {
             if (scopes[i].hasDeferred()) {
@@ -1577,10 +1505,76 @@ public final class TickParallelRuntime {
             this.stealer = stealer;
         }
 
+        void awaitSampling() {
+            boolean assist = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread
+                || WorkerPool.hostStealParallelWorkEnabled();
+            CooperativeWait.awaitFuture(samplingDone, true, true, assist ? stealer : null);
+        }
+
         /** Returns a lock-free read-only slice stealer so the host can help sample while awaiting spawn waves. */
         public java.util.function.BooleanSupplier stealer() {
             return this.stealer;
         }
+    }
+
+    // A prebuilt batch must always be joined. A late scan is only needed when spawning
+    // actually offers overlap time, since the ordinary broadcast phase still runs afterwards.
+    static final class PendingBroadcast implements Runnable, AutoCloseable {
+        private final Runnable prepared;
+        private final Runnable fallback;
+        private boolean finished;
+
+        PendingBroadcast(Runnable prepared, Runnable fallback) {
+            this.prepared = prepared;
+            this.fallback = fallback;
+        }
+
+        @Override
+        public void run() {
+            if (!finished) {
+                finished = true;
+                (prepared != null ? prepared : fallback).run();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (prepared != null) {
+                run();
+            }
+        }
+    }
+
+    /** Overlaps packet encoding, random sampling and spawning before random ticks can mutate the world. */
+    public static void finishChunkBatches(ServerLevel level, Runnable preparedBroadcast, Runnable fallback) {
+        PreparedRandomBatch random = null;
+        try (PendingBroadcast broadcast = new PendingBroadcast(preparedBroadcast, fallback)) {
+            random = startRandomTickSamplingAsync(level);
+            NaturalSpawnerParallelRuntime.finishSpawnBatch(level, broadcast,
+                random == null ? null : random.stealer());
+        } catch (Throwable failure) {
+            if (random != null) {
+                try {
+                    random.awaitSampling();
+                } catch (Throwable cleanup) {
+                    if (cleanup != failure) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+            }
+            throw failure;
+        }
+        if (random != null) {
+            finishPreparedRandomTickBatch(level, random);
+        } else {
+            finishRandomTickBatch(level);
+        }
+    }
+
+    /** Releases unsubmitted input after a failed chunk tick without executing more world mutations. */
+    public static void discardChunkBatches(ServerLevel level) {
+        NaturalSpawnerParallelRuntime.discardSpawnBatch(level);
+        TickRandomBatchRuntime.discardRandomTickBatch(level);
     }
 
     /** Launches the read-only random-tick sampling pass asynchronously so it overlaps with

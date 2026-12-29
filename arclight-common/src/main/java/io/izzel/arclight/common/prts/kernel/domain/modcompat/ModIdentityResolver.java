@@ -12,7 +12,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 /** O(1) ClassValue resolver mapping third-party classes to stable mod ids and lane groups, with a
  * curated shared-library whitelist preventing common utility libraries from collapsing unrelated
@@ -32,6 +31,10 @@ public final class ModIdentityResolver {
     private static final double DEFAULT_COLLAPSE_THRESHOLD = 0.20d;
 
     private static final Set<String> SAFE_LIBRARY_PREFIXES = ConcurrentHashMap.newKeySet();
+    private record LibraryPolicy(Set<String> mods, Set<String> prefixes) {
+    }
+
+    private static volatile LibraryPolicy configured = new LibraryPolicy(Set.of(), Set.of());
     private static final Set<String> SAFE_LIBRARY_MODS = ConcurrentHashMap.newKeySet();
 
     static {
@@ -56,7 +59,10 @@ public final class ModIdentityResolver {
 
     private static final Set<String> OBSERVED_MODS = ConcurrentHashMap.newKeySet();
     private static final Map<String, Set<String>> MERGE_EDGES = new ConcurrentHashMap<>();
-    private static final AtomicReference<Map<String, String>> GROUP_TABLE = new AtomicReference<>(Map.of());
+    private record LaneGroups(long version, Map<String, String> table) {
+    }
+
+    private static volatile LaneGroups laneGroups = new LaneGroups(0L, Map.of());
 
     private ModIdentityResolver() {
     }
@@ -76,6 +82,11 @@ public final class ModIdentityResolver {
         return laneGroupOfMod(modIdOf(type));
     }
 
+    /** Identifies the immutable group partition used to resolve cached entity lanes. */
+    public static long laneVersion() {
+        return laneGroups.version;
+    }
+
     /** Resolves the merged L1 lane group id for a mod id. */
     public static String laneGroupOfMod(String modId) {
         if (modId == null || modId.isEmpty()) {
@@ -84,16 +95,25 @@ public final class ModIdentityResolver {
         if (!OBSERVED_MODS.contains(modId)) {
             OBSERVED_MODS.add(modId);
         }
-        Map<String, String> table = GROUP_TABLE.get();
+        Map<String, String> table = laneGroups.table;
         return table.isEmpty() ? modId : table.getOrDefault(modId, modId);
     }
 
     /** Whether a class or mod id belongs to the curated stateless/utility shared-library whitelist. */
     public static boolean isWhitelistedSharedLibrary(String modId, String className) {
-        if (modId != null && SAFE_LIBRARY_MODS.contains(modId.toLowerCase(Locale.ROOT))) {
-            return true;
+        LibraryPolicy policy = configured;
+        if (modId != null) {
+            String id = modId.toLowerCase(Locale.ROOT);
+            if (SAFE_LIBRARY_MODS.contains(id) || policy.mods().contains(id)) {
+                return true;
+            }
         }
         if (className != null) {
+            for (String prefix : policy.prefixes()) {
+                if (className.startsWith(prefix)) {
+                    return true;
+                }
+            }
             for (String prefix : SAFE_LIBRARY_PREFIXES) {
                 if (className.startsWith(prefix)) {
                     return true;
@@ -101,6 +121,22 @@ public final class ModIdentityResolver {
             }
         }
         return false;
+    }
+
+    static void replaceConfiguredLibraries(List<String> entries) {
+        Set<String> mods = new java.util.HashSet<>();
+        Set<String> prefixes = new java.util.HashSet<>();
+        for (String entry : entries) {
+            if (entry != null && !entry.isBlank()) {
+                String value = entry.trim();
+                if (value.contains(".")) {
+                    prefixes.add(value);
+                } else {
+                    mods.add(value.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        configured = new LibraryPolicy(Set.copyOf(mods), Set.copyOf(prefixes));
     }
 
     /** Adds a safe shared-library mod id or class prefix to prevent unnecessary lane merging. */
@@ -141,7 +177,7 @@ public final class ModIdentityResolver {
     /** Produces a diagnostics report flagging any lane group whose mod share exceeds the threshold. */
     public static LaneCollapseReport laneCollapseReport(double collapseThreshold) {
         double threshold = collapseThreshold > 0.0d ? collapseThreshold : DEFAULT_COLLAPSE_THRESHOLD;
-        Map<String, String> groups = GROUP_TABLE.get();
+        Map<String, String> groups = laneGroups.table;
         Map<String, List<String>> members = new HashMap<>();
         for (String mod : OBSERVED_MODS) {
             if ("minecraft".equals(mod) || "arclight".equals(mod) || "neoforge".equals(mod)) {
@@ -178,13 +214,14 @@ public final class ModIdentityResolver {
     }
 
     /** Resets dynamic merge edges and observed mod telemetry (intended for tests). */
-    public static void resetForTests() {
+    public static synchronized void resetForTests() {
         OBSERVED_MODS.clear();
         MERGE_EDGES.clear();
-        GROUP_TABLE.set(Map.of());
+        laneGroups = new LaneGroups(laneGroups.version + 1L, Map.of());
     }
 
-    private static void rebuildGroupTable() {
+    // A slower rebuild must not publish an older partition after another writer merged lanes.
+    private static synchronized void rebuildGroupTable() {
         Map<String, String> parent = new HashMap<>();
         for (String mod : OBSERVED_MODS) {
             parent.put(mod, mod);
@@ -201,7 +238,7 @@ public final class ModIdentityResolver {
         for (String mod : parent.keySet()) {
             resolved.put(mod, find(parent, mod));
         }
-        GROUP_TABLE.set(Map.copyOf(resolved));
+        laneGroups = new LaneGroups(laneGroups.version + 1L, Map.copyOf(resolved));
     }
 
     private static String find(Map<String, String> parent, String x) {

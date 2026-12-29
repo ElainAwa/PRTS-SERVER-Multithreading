@@ -49,7 +49,7 @@ public final class SharedRuntime {
             return false;
         }
         if (pool != null) {
-            return true;
+            return pool.accepting();
         }
         DispatchPass.DispatchSettings.Policy policy = DispatchPass.DispatchSettings.resolve();
         try {

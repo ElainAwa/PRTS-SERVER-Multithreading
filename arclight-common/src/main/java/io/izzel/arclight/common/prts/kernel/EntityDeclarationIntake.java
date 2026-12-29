@@ -7,15 +7,16 @@ import io.izzel.arclight.common.prts.kernel.commit.FrozenDeclarations;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityDueCapture;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityObjectGenerations;
-import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.jobs.JobDeclaration;
 import io.izzel.arclight.common.prts.kernel.shares.ShareClass;
+import it.unimi.dsi.fastutil.ints.IntArrays;
+import it.unimi.dsi.fastutil.ints.IntComparator;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Hands the real due rows of one level into the same freeze that builds the tick plan: the row's
  * own entity-state object becomes the declared node, its chunk is only the spatial context the
@@ -26,12 +27,6 @@ public final class EntityDeclarationIntake {
     private static final int PARALLEL_MIN = 256;
     private static final java.util.concurrent.ConcurrentHashMap<String, int[]> CACHED_PERMS =
         new java.util.concurrent.ConcurrentHashMap<>(4);
-    private static final GenericCancel NO_CANCEL = new GenericCancel() {
-        @Override public boolean cancelled() { return false; }
-        @Override public boolean cancel() { return false; }
-        @Override public void markEffectPossible() { }
-        @Override public boolean effectPossible() { return false; }
-    };
 
     private record Armed(String levelId, List<Entity> selected) {
     }
@@ -81,162 +76,123 @@ public final class EntityDeclarationIntake {
         FrozenDeclarations.Candidate[] candidates = new FrozenDeclarations.Candidate[count];
         WorkerPool pool = SharedRuntime.shared().pool();
         if (count >= PARALLEL_MIN && pool != null && pool.accepting() && pool.count() > 1) {
-            int dynChunk = Math.max(256, (count + 47) / 48);
-            int[] perm = CACHED_PERMS.get(worldId);
-            if (perm != null && perm.length == count) {
-                JobDeclaration[] sortedDecls = new JobDeclaration[count];
-                FrozenDeclarations.Candidate[] sortedCands = new FrozenDeclarations.Candidate[count];
-                java.util.concurrent.atomic.AtomicBoolean ordered =
-                    new java.util.concurrent.atomic.AtomicBoolean(true);
-                pool.parallelFor(count, 256, (start, end) ->
-                    buildPermutedRange(selected, perm, worldId, siteId, worldEpoch, worldScope,
-                        entityRef, generations, sortedDecls, sortedCands, ordered, start, end));
-                if (ordered.get()) {
-                    boolean boundariesOk = true;
-                    for (int b = dynChunk; b < count; b += dynChunk) {
-                        if (sortedDecls[b - 1].key().compareTo(sortedDecls[b].key()) >= 0) {
-                            boundariesOk = false;
-                            break;
-                        }
-                    }
-                    if (boundariesOk) {
-                        return new AiPlanFreezeHook.Capture(Arrays.asList(sortedDecls),
-                            Arrays.asList(sortedCands));
-                    }
-                }
+            int[] cached = CACHED_PERMS.get(worldId);
+            int[] previous = cached != null && cached.length == count ? cached : null;
+            AtomicBoolean ordered = new AtomicBoolean(previous != null);
+            int grain = Math.max(256, Math.ceilDiv(count, 48));
+            pool.parallelFor(count, grain, (start, end) ->
+                buildRange(selected, previous, worldId, siteId, worldEpoch, worldScope,
+                    entityRef, generations, declarations, candidates, ordered, start, end));
+            if (ordered.get() && orderedBoundaries(declarations, grain)) {
+                return new AiPlanFreezeHook.Capture(Arrays.asList(declarations), Arrays.asList(candidates));
             }
-            pool.parallelFor(count, 256, (start, end) ->
-                buildRange(selected, worldId, siteId, worldEpoch, worldScope, entityRef,
-                    generations, declarations, candidates, start, end));
-            int[] freshPerm = sortIndicesParallel(declarations, count, pool);
-            CACHED_PERMS.put(worldId, freshPerm);
+            // Reorder the rows already captured, even when the previous permutation went stale.
+            int[] fresh = sortIndicesParallel(declarations, previous, pool);
             JobDeclaration[] sortedDecls = new JobDeclaration[count];
             FrozenDeclarations.Candidate[] sortedCands = new FrozenDeclarations.Candidate[count];
             for (int i = 0; i < count; i++) {
-                int idx = freshPerm[i];
+                int idx = fresh[i];
                 sortedDecls[i] = declarations[idx];
                 sortedCands[i] = candidates[idx];
+                if (previous != null) {
+                    fresh[i] = previous[idx];
+                }
             }
+            CACHED_PERMS.put(worldId, fresh);
             return new AiPlanFreezeHook.Capture(Arrays.asList(sortedDecls), Arrays.asList(sortedCands));
-        } else {
-            buildRange(selected, worldId, siteId, worldEpoch, worldScope, entityRef,
-                generations, declarations, candidates, 0, count);
         }
+        buildRange(selected, null, worldId, siteId, worldEpoch, worldScope, entityRef,
+            generations, declarations, candidates, null, 0, count);
         return new AiPlanFreezeHook.Capture(Arrays.asList(declarations), Arrays.asList(candidates));
     }
 
-    private static int[] sortIndicesParallel(JobDeclaration[] declarations, int count,
-                                             WorkerPool pool) {
-        int slices = Math.min(pool.count(), Math.max(2, count / 512));
-        int chunk = (count + slices - 1) / slices;
-        Integer[][] runs = new Integer[(count + chunk - 1) / chunk][];
-        List<WorkerPool.GenericHandle> sortHandles = new ArrayList<>(runs.length);
-        for (int r = 0, from = 0; from < count; r++, from += chunk) {
-            int runIndex = r;
-            int start = from;
-            int end = Math.min(count, from + chunk);
-            WorkerPool.GenericHandle h = pool.submitGeneric(ignored -> {
-                Integer[] slice = new Integer[end - start];
-                for (int i = 0; i < slice.length; i++) {
-                    slice[i] = start + i;
-                }
-                Arrays.sort(slice, (a, b) -> declarations[a].key().compareTo(declarations[b].key()));
-                runs[runIndex] = slice;
-            }, NO_CANCEL);
-            if (h != null) {
-                sortHandles.add(h);
+    static int[] sortIndicesParallel(JobDeclaration[] declarations, int[] previous, WorkerPool pool) {
+        int count = declarations.length;
+        int[] indices = new int[count];
+        if (count < 2) {
+            return indices;
+        }
+        // Equal keys must retain selection order, even when the capture used a prior permutation.
+        IntComparator compare = (a, b) -> {
+            int result = declarations[a].key().compareTo(declarations[b].key());
+            return result != 0 || previous == null ? result : Integer.compare(previous[a], previous[b]);
+        };
+        int[] scratch = new int[count];
+        int runs = Math.max(1, Math.min(pool.count(), count / 512));
+        int width = Math.ceilDiv(count, runs);
+        WorkerPool.RangeTask sort = (from, to) -> {
+            // The stable primitive sort swaps its source and scratch arrays at each recursion level.
+            for (int i = from; i < to; i++) {
+                indices[i] = i;
+                scratch[i] = i;
+            }
+            IntArrays.mergeSort(indices, from, to, compare, scratch);
+        };
+        if (runs == 1) {
+            sort.run(0, count);
+            return indices;
+        }
+        forEachRun(pool, count, width, sort);
+        int[] source = indices;
+        while (width < count) {
+            int[] input = source;
+            int[] output = input == indices ? scratch : indices;
+            int half = width;
+            width = half + Math.min(count - half, half);
+            if (width == count) {
+                merge(input, output, 0, half, count, compare);
             } else {
-                Integer[] slice = new Integer[end - start];
-                for (int i = 0; i < slice.length; i++) {
-                    slice[i] = start + i;
-                }
-                Arrays.sort(slice, (a, b) -> declarations[a].key().compareTo(declarations[b].key()));
-                runs[runIndex] = slice;
+                forEachRun(pool, count, width, (from, to) ->
+                    merge(input, output, from, from + Math.min(half, to - from), to, compare));
             }
+            source = output;
         }
-        for (WorkerPool.GenericHandle h : sortHandles) {
-            try {
-                h.await(5L, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (Exception failure) {
-                throw new IllegalStateException("entity declaration sort slice failed", failure);
-            }
-        }
-        List<Integer[]> current = Arrays.asList(runs);
-        while (current.size() > 1) {
-            int pairs = (current.size() + 1) / 2;
-            Integer[][] merged = new Integer[pairs][];
-            List<WorkerPool.GenericHandle> mergeHandles = new ArrayList<>(pairs);
-            for (int p = 0; p < pairs; p++) {
-                int idx = p;
-                Integer[] left = current.get(p * 2);
-                if (p * 2 + 1 >= current.size()) {
-                    merged[idx] = left;
-                    continue;
-                }
-                Integer[] right = current.get(p * 2 + 1);
-                WorkerPool.GenericHandle h = pool.submitGeneric(
-                    ignored -> merged[idx] = mergeRuns(declarations, left, right), NO_CANCEL);
-                if (h != null) {
-                    mergeHandles.add(h);
-                } else {
-                    merged[idx] = mergeRuns(declarations, left, right);
-                }
-            }
-            for (WorkerPool.GenericHandle h : mergeHandles) {
-                try {
-                    h.await(5L, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (Exception failure) {
-                    throw new IllegalStateException("entity declaration merge slice failed", failure);
-                }
-            }
-            current = Arrays.asList(merged);
-        }
-        Integer[] finalOrder = current.get(0);
-        int[] perm = new int[count];
-        for (int i = 0; i < count; i++) {
-            perm[i] = finalOrder[i];
-        }
-        return perm;
+        return source;
     }
 
-    private static Integer[] mergeRuns(JobDeclaration[] declarations, Integer[] left,
-                                       Integer[] right) {
-        Integer[] out = new Integer[left.length + right.length];
-        int i = 0;
-        int j = 0;
-        int k = 0;
-        while (i < left.length && j < right.length) {
-            if (declarations[left[i]].key().compareTo(declarations[right[j]].key()) <= 0) {
-                out[k++] = left[i++];
-            } else {
-                out[k++] = right[j++];
+    private static void forEachRun(WorkerPool pool, int count, int width, WorkerPool.RangeTask body) {
+        // Inline fallback can coalesce slices. Merge boundaries belong to the runs, not the scheduler.
+        pool.parallelFor(Math.ceilDiv(count, width), 1, (first, limit) -> {
+            for (int run = first; run < limit; run++) {
+                int start = run * width;
+                body.run(start, start + Math.min(width, count - start));
             }
-        }
-        while (i < left.length) {
-            out[k++] = left[i++];
-        }
-        while (j < right.length) {
-            out[k++] = right[j++];
-        }
-        return out;
+        });
     }
 
-    private static void buildPermutedRange(List<Entity> selected, int[] perm, String worldId,
-                                           String siteId, long worldEpoch, String worldScope,
-                                           List<JobDeclaration.DomainRef> entityRef,
-                                           EntityObjectGenerations generations,
-                                           JobDeclaration[] declarations,
-                                           FrozenDeclarations.Candidate[] candidates,
-                                           java.util.concurrent.atomic.AtomicBoolean ordered,
-                                           int start, int end) {
-        int count = selected.size();
+    private static void merge(int[] input, int[] output, int from, int middle, int to, IntComparator compare) {
+        if (middle == to || compare.compare(input[middle - 1], input[middle]) <= 0) {
+            System.arraycopy(input, from, output, from, to - from);
+            return;
+        }
+        int left = from;
+        int right = middle;
+        for (int i = from; i < to; i++) {
+            if (right == to || (left < middle && compare.compare(input[left], input[right]) <= 0)) {
+                output[i] = input[left++];
+            } else {
+                output[i] = input[right++];
+            }
+        }
+    }
+
+    private static boolean orderedBoundaries(JobDeclaration[] rows, int grain) {
+        for (int i = grain; i < rows.length; i += grain) {
+            if (rows[i - 1].key().compareTo(rows[i].key()) >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void buildRange(List<Entity> selected, int[] previous, String worldId,
+                                   String siteId, long worldEpoch, String worldScope,
+                                   List<JobDeclaration.DomainRef> entityRef, EntityObjectGenerations generations,
+                                   JobDeclaration[] declarations, FrozenDeclarations.Candidate[] candidates,
+                                   AtomicBoolean ordered, int start, int end) {
         String prevKey = null;
         for (int i = start; i < end; i++) {
-            int idx = perm[i];
-            if (idx < 0 || idx >= count) {
-                ordered.set(false);
-                return;
-            }
+            int idx = previous == null ? i : previous[i];
             Entity entity = selected.get(idx);
             java.util.UUID uuid = entity.getUUID();
             EntityObjectGenerations.Entry entry = generations.entryForEntity(worldId,
@@ -244,41 +200,11 @@ public final class EntityDeclarationIntake {
             String domain = entry != null ? entry.entityStateKey()
                 : FrozenDeclarations.ENTITY_STATE_PREFIX + uuid.getMostSignificantBits() + ":"
                     + uuid.getLeastSignificantBits() + ":0";
-            if (prevKey != null && prevKey.compareTo(domain) >= 0) {
+            if (previous != null && prevKey != null && prevKey.compareTo(domain) >= 0) {
                 ordered.set(false);
             }
             prevKey = domain;
-            domain.hashCode();
-            int chunkX = ((int) Math.floor(entity.getX())) >> 4;
-            int chunkZ = ((int) Math.floor(entity.getZ())) >> 4;
-            long packedChunk = net.minecraft.world.level.ChunkPos.asLong(chunkX, chunkZ);
-            declarations[i] = new JobDeclaration(domain, 0L, worldId, "entity", 0, List.of(), 0,
-                worldScope, worldScope, entityRef, entityRef,
-                ShareClass.ENTITY, JobDeclaration.SiteClass.PARALLEL, 0, 1,
-                List.of(new JobDeclaration.OwnerDemand(worldId, WriteLevel.OBJECT, domain,
-                    HolderKind.REGISTERED, siteId, 2)),
-                entity.tickCount);
-            candidates[i] = new FrozenDeclarations.Candidate(worldId, "entity", domain,
-                new FrozenDeclarations.DeclaredChunk(packedChunk), domain, 0L, worldEpoch,
-                FrozenDeclarations.TargetKind.ENTITY);
-        }
-    }
-
-    private static void buildRange(List<Entity> selected, String worldId, String siteId,
-                                   long worldEpoch, String worldScope,
-                                   List<JobDeclaration.DomainRef> entityRef,
-                                   EntityObjectGenerations generations,
-                                   JobDeclaration[] declarations,
-                                   FrozenDeclarations.Candidate[] candidates, int start, int end) {
-        for (int i = start; i < end; i++) {
-            Entity entity = selected.get(i);
-            java.util.UUID uuid = entity.getUUID();
-            EntityObjectGenerations.Entry entry = generations.entryForEntity(worldId,
-                entity.getId(), uuid);
-            String domain = entry != null ? entry.entityStateKey()
-                : FrozenDeclarations.ENTITY_STATE_PREFIX + uuid.getMostSignificantBits() + ":"
-                    + uuid.getLeastSignificantBits() + ":0";
-            // Warm String.hash across workers so single-threaded planner/account maps avoid hashing.
+            // Warm the hash before planner and accounting lookups on the host.
             domain.hashCode();
             int chunkX = ((int) Math.floor(entity.getX())) >> 4;
             int chunkZ = ((int) Math.floor(entity.getZ())) >> 4;

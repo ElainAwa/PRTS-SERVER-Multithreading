@@ -201,7 +201,7 @@ public final class MultiWorldTickRuntime {
                     } finally {
                         worldDone.complete(null);
                     }
-                });
+                }, () -> worldDone.cancel(false));
                 if (accepted) {
                     state.futures[i] = worldDone;
                 } else {
@@ -268,10 +268,8 @@ public final class MultiWorldTickRuntime {
 
     private static void awaitAllAndCheck(MinecraftServer server, LaunchState state) {
         int n = state.active.size();
-        for (int i = 0; i < n; i++) {
-            io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                state.futures[i], true, false, null);
-        }
+        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.joinAll(
+            java.util.Arrays.asList(state.futures));
         OwnerReadDemand.service();
         OwnerHostEventDispatch.service();
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase

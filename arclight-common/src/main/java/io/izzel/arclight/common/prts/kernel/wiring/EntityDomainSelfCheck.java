@@ -14,6 +14,8 @@ import io.izzel.arclight.common.prts.kernel.dispatch.TaskLedger;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityCandidateView;
 import io.izzel.arclight.common.prts.kernel.domain.entity.EntityIntegrator;
+import io.izzel.arclight.common.prts.kernel.domain.entity.EntityRowIdentity;
+import io.izzel.arclight.common.prts.kernel.domain.entity.WorkBody;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkPlan;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkPlan.WorkBatch;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkPlan.WorkTask;
@@ -21,12 +23,15 @@ import io.izzel.arclight.common.prts.kernel.intent.CommitSegment;
 import io.izzel.arclight.common.prts.kernel.intent.IntentPayload;
 import io.izzel.arclight.common.prts.kernel.intent.IntentQueue;
 import io.izzel.arclight.common.prts.kernel.intent.WriteIntent;
+import io.izzel.arclight.common.prts.support.EntityEligibility;
 import io.izzel.arclight.common.prts.support.PrtsWorldWriteTaps;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** The self checks of the entity domain: it drives its own pipeline on scratch objects, so the
@@ -196,15 +201,20 @@ final class EntityDomainSelfCheck {
         WorkPlan plan = WorkPlan.freeze(tick, 1L, List.of(slow), 4, 1L);
         WorkerPool pool = WorkerPool.open(new WorkerPool.Spec(1, "prts-worker-", Thread.NORM_PRIORITY,
             1, 4), 1, readings, arena);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        long dropsBefore;
         try {
             DispatchPass first = DispatchPass.dispatch(plan, pool, (batch, target, token) -> {
-                try {
-                    Thread.sleep(120L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                started.countDown();
+                if (!await(release)) {
+                    throw new WorkBody.CancelledFault();
                 }
                 return EntityIntegrator.INSTANCE.run(batch, target, token);
             }, arena, readings, ledger);
+            if (!await(started)) {
+                failures.add("the late-result worker did not start before the deadline test");
+            }
             WorkPlan extra = WorkPlan.freeze(tick, 1L, List.of(fixture("dispatch-full")), 4, 2L);
             DispatchPass refused = DispatchPass.dispatch(extra, pool, EntityIntegrator.INSTANCE,
                 arena, readings, ledger);
@@ -214,20 +224,23 @@ final class EntityDomainSelfCheck {
                 failures.add("a full worker queue did not fall back");
             }
             first.awaitAll(System.nanoTime() + 1_000_000L);
-            long dropsBefore = readings.lateResultDropped();
-            joinQuietly(180L);
-            lines.add("selftest.dispatch_late_dropped="
-                + (readings.lateResultDropped() > dropsBefore ? 1 : 0));
-            if (readings.lateResultDropped() <= dropsBefore) {
-                failures.add("a result that arrived after the deadline was not dropped and counted");
-            }
-            lines.add("selftest.dispatch_timeouts=" + readings.timeouts());
-            if (readings.timeouts() <= 0) {
-                failures.add("the deadline did not cancel a batch that did not answer");
-            }
+            dropsBefore = readings.lateResultDropped();
         } finally {
-            pool.shutdown(true, true, 500L);
+            // Release the producer only after the timeout owns the handle and join before sampling.
+            release.countDown();
+            if (!pool.shutdown(true, true, 2_000L).terminated()) {
+                failures.add("the late-result worker did not exit");
+            }
             arena.reset();
+        }
+        lines.add("selftest.dispatch_late_dropped="
+            + (readings.lateResultDropped() > dropsBefore ? 1 : 0));
+        if (readings.lateResultDropped() <= dropsBefore) {
+            failures.add("a result that arrived after the deadline was not dropped and counted");
+        }
+        lines.add("selftest.dispatch_timeouts=" + readings.timeouts());
+        if (readings.timeouts() <= 0) {
+            failures.add("the deadline did not cancel a batch that did not answer");
         }
         List<StateHasher.Slice> one = List.of(slice(1.0));
         List<StateHasher.Slice> same = List.of(slice(1.0));
@@ -308,16 +321,19 @@ final class EntityDomainSelfCheck {
     private static EntityCandidateView fixture(String worldId) {
         EntityCandidateView.Builder builder = EntityCandidateView.builder(worldId, 1L);
         for (int i = 0; i < 8; i++) {
-            builder.add(i, 0, 0, i, 64.0, 0.0, 0.1, 0.0, 0.0, 0.01, 0.0, 0L);
+            EntityRowIdentity row = new EntityRowIdentity(worldId, 1L, 1L, i + 1L, i, 0);
+            builder.add(row, EntityEligibility.Reason.UNKNOWN, 1L, 0L, 0, 0,
+                i, 64.0, 0.0, 0.1, 0.0, 0.0, 0.01, 0.0, 0L);
         }
         return builder.build();
     }
 
-    private static void joinQuietly(long millis) {
+    private static boolean await(CountDownLatch latch) {
         try {
-            Thread.sleep(millis);
+            return latch.await(2, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return false;
         }
     }
 }

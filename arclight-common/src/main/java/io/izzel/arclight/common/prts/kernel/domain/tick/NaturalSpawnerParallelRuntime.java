@@ -37,7 +37,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
@@ -572,18 +571,26 @@ public final class NaturalSpawnerParallelRuntime {
 
     /** Opens a per-tick natural spawn batch for one ServerLevel. */
     public static void beginSpawnBatch(ServerLevel level) {
-        if (!KernelSettings.entityParallel() || level == null) {
-            ACTIVE_BATCH.remove();
+        if (!KernelSettings.entityParallel() || level == null || ACTIVE_BATCH.get() != null) {
             return;
         }
         SpawnBatch batch = REUSABLE_BATCH.get();
         if (batch == null) {
             batch = new SpawnBatch(level);
-            REUSABLE_BATCH.set(batch);
         } else {
+            REUSABLE_BATCH.remove();
             batch.reset(level);
         }
         ACTIVE_BATCH.set(batch);
+    }
+
+    static void discardSpawnBatch(ServerLevel level) {
+        SpawnBatch batch = ACTIVE_BATCH.get();
+        if (batch != null && batch.level == level) {
+            ACTIVE_BATCH.remove();
+            batch.reset(null);
+            REUSABLE_BATCH.set(batch);
+        }
     }
 
     /** Enqueues one eligible chunk for parallel NaturalSpawner.spawnForChunk execution. */
@@ -623,6 +630,17 @@ public final class NaturalSpawnerParallelRuntime {
             return;
         }
         ACTIVE_BATCH.remove();
+        try {
+            finishCollectedSpawns(level, batch, hostOverlapWork, secondaryStealer);
+        } finally {
+            // A nested world tick must not reuse chunks while this batch is still being read.
+            batch.reset(null);
+            REUSABLE_BATCH.set(batch);
+        }
+    }
+
+    private static void finishCollectedSpawns(ServerLevel level, SpawnBatch batch, Runnable hostOverlapWork,
+                                               java.util.function.BooleanSupplier secondaryStealer) {
         int count = batch.chunks.size();
         if (count == 0 || batch.spawnState == null) {
             return;
@@ -652,6 +670,7 @@ public final class NaturalSpawnerParallelRuntime {
         }
         String worldId = level.dimension().location().toString();
         ConcurrentLinkedQueue<Entity> pendingSpawns = new ConcurrentLinkedQueue<>();
+        SpawnRetries retries = new SpawnRetries(count);
         WorkerPool.RangeTask sliceRunner = (start, end) -> {
             WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread t
                 ? t : null;
@@ -665,27 +684,37 @@ public final class NaturalSpawnerParallelRuntime {
             if (wt != null) {
                 wt.chunkDemandActive = true;
             }
+            ConcurrentLinkedQueue<Entity> priorSpawns = WORKER_DEFERRED_SPAWNS.get();
             WORKER_DEFERRED_SPAWNS.set(pendingSpawns);
-            long sliceSeed = batch.chunks.get(start).getPos().toLong()
-                ^ (((long) start) * 0x9E3779B97F4A7C15L);
-            io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext
-                .enter(level, "natural_spawn", sliceSeed);
+            int next = start;
             try {
-                for (int i = start; i < end; i++) {
-                    try {
-                        NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
-                            batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
-                    } catch (Throwable thrown) {
-                        if (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand
-                                .unwrapColdChunkPending(thrown) != null) {
-                            continue;
+                long sliceSeed = batch.chunks.get(start).getPos().toLong()
+                    ^ (((long) start) * 0x9E3779B97F4A7C15L);
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext
+                    .enter(level, "natural_spawn", sliceSeed);
+                try {
+                    for (; next < end; next++) {
+                        try {
+                            NaturalSpawner.spawnForChunk(level, batch.chunks.get(next), batch.spawnState,
+                                batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
+                        } catch (Throwable thrown) {
+                            if (OwnerReadDemand.unwrapColdChunkPending(thrown) == null) {
+                                throw thrown;
+                            }
                         }
-                        throw thrown;
                     }
+                } finally {
+                    io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext.exit();
                 }
+            } catch (Throwable thrown) {
+                // Dynamic ranges need not align with the host's four-chunk slices.
+                retries.failed(next, end, thrown);
             } finally {
-                io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerRandomContext.exit();
-                WORKER_DEFERRED_SPAWNS.remove();
+                if (priorSpawns == null) {
+                    WORKER_DEFERRED_SPAWNS.remove();
+                } else {
+                    WORKER_DEFERRED_SPAWNS.set(priorSpawns);
+                }
                 if (enteredPermit) {
                     OwnerBodyMarker.exit();
                     OwnerUnitPermit.exit();
@@ -696,84 +725,20 @@ public final class NaturalSpawnerParallelRuntime {
                 }
             }
         };
-        java.util.concurrent.atomic.AtomicReference<Throwable> firstFailure =
-            new java.util.concurrent.atomic.AtomicReference<>();
         int grain = 4;
-        int totalSlices = (count + grain - 1) / grain;
-        boolean[] failedSlices = new boolean[totalSlices];
         if (!ArclightServer.isPrimaryThread()) {
-            pool.parallelFor(count, grain, (start, end) -> {
-                try {
-                    sliceRunner.run(start, end);
-                } catch (Throwable thrown) {
-                    int sFrom = start / grain;
-                    int sTo = Math.min(totalSlices - 1, Math.max(sFrom, (end - 1) / grain));
-                    for (int s = sFrom; s <= sTo; s++) {
-                        failedSlices[s] = true;
-                    }
-                    firstFailure.compareAndSet(null, thrown);
-                }
-            });
+            pool.parallelFor(count, grain, sliceRunner);
         } else {
-            java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
-            java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(totalSlices);
-            CompletableFuture<Void> waveDone = new CompletableFuture<>();
-            int workers = Math.min(pool.count(), totalSlices);
-            int submitted = pool.submitFastFanout(workers, () -> {
-                int doneLocal = 0;
-                try {
-                    int s;
-                    while ((s = cursor.getAndIncrement()) < totalSlices) {
-                        int from = s * grain;
-                        try {
-                            sliceRunner.run(from, Math.min(count, from + grain));
-                        } catch (Throwable thrown) {
-                            failedSlices[s] = true;
-                            firstFailure.compareAndSet(null, thrown);
-                        } finally {
-                            doneLocal++;
-                        }
-                    }
-                } finally {
-                    if (doneLocal > 0 && remaining.addAndGet(-doneLocal) == 0) {
-                        waveDone.complete(null);
-                    }
-                }
-            });
-            if (submitted == 0) {
-                sliceRunner.run(0, count);
-            } else {
-                net.minecraft.server.MinecraftServer server = level.getServer();
-                boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
-                boolean allowSteal = !onHost || WorkerPool.hostStealParallelWorkEnabled();
-                long yieldNanos = (allowSteal && onHost && submitted >= 2) ? 40_000L : 20_000L;
-                long cooldownNanos = 0L;
-                long launchNanos = System.nanoTime();
-                if (onHost && hostOverlapWork != null && !waveDone.isDone()) {
-                    hostOverlapWork.run();
-                }
-                long remainingYield = allowSteal ? Math.max(0L, yieldNanos - (System.nanoTime() - launchNanos)) : 0L;
-                java.util.function.BooleanSupplier hostStealer = allowSteal ? () -> {
-                    int s = cursor.getAndIncrement();
-                    if (s >= totalSlices) {
-                        return secondaryStealer != null && secondaryStealer.getAsBoolean();
-                    }
-                    int from = s * grain;
-                    try {
-                        sliceRunner.run(from, Math.min(count, from + grain));
-                    } catch (Throwable thrown) {
-                        failedSlices[s] = true;
-                        firstFailure.compareAndSet(null, thrown);
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) {
-                            waveDone.complete(null);
-                        }
-                    }
-                    return true;
-                } : null;
-                io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitFuture(
-                    waveDone, true, true, hostStealer, remainingYield, cooldownNanos);
-            }
+            WorkerPool.RangeExecution wave = pool.launchRanges(count, grain, Math.max(1, pool.count()), sliceRunner);
+            net.minecraft.server.MinecraftServer server = level.getServer();
+            boolean onHost = server != null && Thread.currentThread() == server.getRunningThread();
+            boolean allowSteal = !onHost || WorkerPool.hostStealParallelWorkEnabled();
+            long yieldNanos = allowSteal ? (onHost && wave.submitted() >= 2 ? 40_000L : 20_000L) : 0L;
+            java.util.function.BooleanSupplier helper = allowSteal
+                ? () -> wave.tryRunOne() || (secondaryStealer != null && secondaryStealer.getAsBoolean())
+                : null;
+            Runnable overlap = onHost && !wave.isDone() ? hostOverlapWork : null;
+            wave.awaitAfter(overlap, true, helper, yieldNanos);
         }
         PARALLEL_WAVES.incrementAndGet();
         CHUNKS_PROBED_PARALLEL.addAndGet(count);
@@ -806,21 +771,12 @@ public final class NaturalSpawnerParallelRuntime {
         if (commitLocalCap != null) {
             commitLocalCap.prts$syncFlatCapsFromCommit();
         }
-        Throwable workerFailure = firstFailure.get();
+        Throwable workerFailure = retries.failure();
         if (workerFailure != null) {
             ArclightServer.LOGGER.warn("Parallel natural spawn slice fell back to serial after worker exception",
                 workerFailure);
-            for (int s = 0; s < totalSlices; s++) {
-                if (!failedSlices[s]) {
-                    continue;
-                }
-                int from = s * grain;
-                int to = Math.min(count, from + grain);
-                for (int i = from; i < to; i++) {
-                    NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
-                        batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives);
-                }
-            }
+            retries.replay(i -> NaturalSpawner.spawnForChunk(level, batch.chunks.get(i), batch.spawnState,
+                batch.spawnFriendlies, batch.spawnEnemies, batch.spawnPassives));
         }
     }
 

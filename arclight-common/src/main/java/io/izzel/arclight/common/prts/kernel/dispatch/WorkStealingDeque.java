@@ -11,6 +11,11 @@ import java.lang.invoke.VarHandle;
  */
 final class WorkStealingDeque<T> {
 
+    // A thief can be suspended after advancing top until the owner wraps the ring.
+    // The same Runnable may be resubmitted, so its identity cannot identify the old slot.
+    private record Entry<T>(T task) {
+    }
+
     private static final VarHandle TOP;
     private static final VarHandle BOTTOM;
     private static final VarHandle ELEM = MethodHandles.arrayElementVarHandle(Object[].class);
@@ -52,7 +57,7 @@ final class WorkStealingDeque<T> {
         if (b - t >= a.length - 1) {
             a = grow(a, b, t);
         }
-        ELEM.setRelease(a, (int) (b & (a.length - 1)), task);
+        ELEM.setRelease(a, (int) (b & (a.length - 1)), new Entry<>(task));
         BOTTOM.setRelease(this, b + 1);
     }
 
@@ -69,18 +74,18 @@ final class WorkStealingDeque<T> {
             return null;
         }
         int idx = (int) (b & (a.length - 1));
-        T task = (T) ELEM.getAcquire(a, idx);
+        Entry<T> entry = (Entry<T>) ELEM.getAcquire(a, idx);
         if (size > 0) {
             ELEM.setOpaque(a, idx, null);
-            return task;
+            return entry.task();
         }
         if (!TOP.compareAndSet(this, t, t + 1)) {
-            task = null;
+            entry = null;
         } else {
             ELEM.setOpaque(a, idx, null);
         }
         BOTTOM.setOpaque(this, t + 1);
-        return task;
+        return entry == null ? null : entry.task();
     }
 
     /** Steals the oldest task FIFO from the top; safe to call concurrently from any thief thread. */
@@ -94,15 +99,15 @@ final class WorkStealingDeque<T> {
         }
         Object[] a = this.buffer;
         int idx = (int) (t & (a.length - 1));
-        T task = (T) ELEM.getAcquire(a, idx);
-        if (task == null) {
+        Entry<T> entry = (Entry<T>) ELEM.getAcquire(a, idx);
+        if (entry == null) {
             return null;
         }
         if (!TOP.compareAndSet(this, t, t + 1)) {
             return null;
         }
-        ELEM.setOpaque(a, idx, null);
-        return task;
+        ELEM.compareAndSet(a, idx, entry, null);
+        return entry.task();
     }
 
     /** Returns true when the deque appears empty (approximate). */
@@ -111,10 +116,14 @@ final class WorkStealingDeque<T> {
     }
 
     /** Clears remaining references during pool shutdown. */
-    int clearAll() {
+    int drainTo(java.util.function.Consumer<? super T> consumer) {
         int dropped = 0;
-        while (stealTop() != null) {
-            dropped++;
+        while (!isEmpty()) {
+            T task = stealTop();
+            if (task != null) {
+                consumer.accept(task);
+                dropped++;
+            }
         }
         return dropped;
     }
