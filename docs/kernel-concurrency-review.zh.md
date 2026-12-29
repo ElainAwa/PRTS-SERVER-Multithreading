@@ -117,3 +117,7 @@ java -Xms256m -Xmx256m -cp "$tmp/tool:$cp" GraphBench
 - **P0，实体波丢失回调或提前返回。** RegionEntityBatchRuntime.executeParallelWave 提交后才启动模组和预发 BE 工作。postSubmitLaunch 或 hostOverlapPrep 抛错时 finally 只解除延迟，仍有实体写者。主线程零接单时顺序执行后直接返回，外层随即清空 serialOverlapWork，导致已经移出串行列表的宿主实体漏跑。回退也应完成进度通知和一次宿主工作。启动后的异常需汇合所有写者、独立模组波及本轮预发的 BE 图，不得从世界表中误删下一轮的图。
 - **P0，动态后继和原版组件失去终态。** 实体 runActorChain 可以继续派发新的分支，工作数不能用初始提交数代替。原版 BE 的 runComponentOnWorker 或开门回调抛错会跳过本地完成计数。计划 tick 的工作线程和世界拥有者还各自维护一份权限、领取、还原和完成协议。关池丢弃这些路径的已接单任务也不会通知等待者。保留原来的根顺序、批量领取、后继方向、区域开门和宿主偷取限制。统一记录未完成业务项及已进入的写者，关门后拒绝迟到任务，等最后的写者还原上下文再退出。关池只丢弃空助手时不应误报失败。用派生子项、清理延迟、拒绝、重叠回调失败、已领取任务及晚到空助手做回归。
 - **P1，广播包构建也有独立的计数器。** TickParallelRuntime.buildBroadcastPacketsParallel 的输入已是独立快照，适合使用固定区间执行器。保留小批量串行、原分片粒度、其他分片继续构造和首错上报语义，发送仍在全部成功后由宿主顺序执行。
+
+## 第九轮审查，非游戏调用点的映射边界
+
+NeoForge 单独运行 remapJar 时报告 5 次 Cannot resolve class，指向两个 Netty Channel 调用和三处 NeoForge IEventBus 调用。核对实际编译类路径及沙箱中的 netty-transport 4.1.97.Final、bus 8.0.5，Channel 从 ChannelOutboundInvoker 继承的 write 与 writeAndFlush 和 IEventBus.post 的描述符均与源代码相符。只有 Minecraft 方法需要按平台转换。将外部 API 的五个 @At 目标显式保留原名，继续转换宿主方法，不更改注入数量约束。比较成品两端宿主选择器、外部签名及动态导出。合成 lambda 名称用真实平台预检验证，不能为压掉警告而取消游戏侧重映射。
