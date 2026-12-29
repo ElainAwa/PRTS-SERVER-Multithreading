@@ -32,6 +32,10 @@ public final class ModIdentityResolver {
     private static final double DEFAULT_COLLAPSE_THRESHOLD = 0.20d;
 
     private static final Set<String> SAFE_LIBRARY_PREFIXES = ConcurrentHashMap.newKeySet();
+    private record LibraryPolicy(Set<String> mods, Set<String> prefixes) {
+    }
+
+    private static volatile LibraryPolicy configured = new LibraryPolicy(Set.of(), Set.of());
     private static final Set<String> SAFE_LIBRARY_MODS = ConcurrentHashMap.newKeySet();
 
     static {
@@ -90,10 +94,19 @@ public final class ModIdentityResolver {
 
     /** Whether a class or mod id belongs to the curated stateless/utility shared-library whitelist. */
     public static boolean isWhitelistedSharedLibrary(String modId, String className) {
-        if (modId != null && SAFE_LIBRARY_MODS.contains(modId.toLowerCase(Locale.ROOT))) {
-            return true;
+        LibraryPolicy policy = configured;
+        if (modId != null) {
+            String id = modId.toLowerCase(Locale.ROOT);
+            if (SAFE_LIBRARY_MODS.contains(id) || policy.mods().contains(id)) {
+                return true;
+            }
         }
         if (className != null) {
+            for (String prefix : policy.prefixes()) {
+                if (className.startsWith(prefix)) {
+                    return true;
+                }
+            }
             for (String prefix : SAFE_LIBRARY_PREFIXES) {
                 if (className.startsWith(prefix)) {
                     return true;
@@ -101,6 +114,22 @@ public final class ModIdentityResolver {
             }
         }
         return false;
+    }
+
+    static void replaceConfiguredLibraries(List<String> entries) {
+        Set<String> mods = new java.util.HashSet<>();
+        Set<String> prefixes = new java.util.HashSet<>();
+        for (String entry : entries) {
+            if (entry != null && !entry.isBlank()) {
+                String value = entry.trim();
+                if (value.contains(".")) {
+                    prefixes.add(value);
+                } else {
+                    mods.add(value.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        configured = new LibraryPolicy(Set.copyOf(mods), Set.copyOf(prefixes));
     }
 
     /** Adds a safe shared-library mod id or class prefix to prevent unnecessary lane merging. */
@@ -184,7 +213,8 @@ public final class ModIdentityResolver {
         GROUP_TABLE.set(Map.of());
     }
 
-    private static void rebuildGroupTable() {
+    // A slower rebuild must not publish an older partition after another writer merged lanes.
+    private static synchronized void rebuildGroupTable() {
         Map<String, String> parent = new HashMap<>();
         for (String mod : OBSERVED_MODS) {
             parent.put(mod, mod);

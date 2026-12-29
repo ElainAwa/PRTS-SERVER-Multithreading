@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /** Domain-wide circuit breaker separating cross-island footprint expansion from severe concurrency
  * faults. Cross-island write conflicts escalate through halo boost, local topology fallback, and
@@ -65,7 +66,7 @@ public final class ModCircuitBreaker {
         Collections.addAll(HARD_L0_MODS, "rtsbuilding");
     }
 
-    private static final ConcurrentHashMap<String, Entry[]> ENTRIES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, AtomicReferenceArray<Entry>> ENTRIES = new ConcurrentHashMap<>();
     private static final AtomicLong VERSION = new AtomicLong(1L);
     private static final AtomicLong SERVER_TICK_CLOCK = new AtomicLong(0L);
     private static final AtomicLong LAST_OBSERVED_TICK = new AtomicLong(0L);
@@ -89,17 +90,17 @@ public final class ModCircuitBreaker {
             SERVER_TICK_CLOCK.lazySet(tickSeq);
             LAST_OBSERVED_TICK.lazySet(tickSeq);
         }
-        if (!HAS_PENDING_PROBES.get() || ENTRIES.isEmpty()) {
+        if (!HAS_PENDING_PROBES.compareAndSet(true, false)) {
             return;
         }
         boolean anyPending = false;
         boolean recoveredAny = false;
         ModDomain.Kind[] kinds = ModDomain.Kind.values();
-        for (Map.Entry<String, Entry[]> mapEntry : ENTRIES.entrySet()) {
+        for (Map.Entry<String, AtomicReferenceArray<Entry>> mapEntry : ENTRIES.entrySet()) {
             String groupId = mapEntry.getKey();
-            Entry[] perDomain = mapEntry.getValue();
-            for (int d = 0; d < perDomain.length; d++) {
-                Entry entry = perDomain[d];
+            AtomicReferenceArray<Entry> perDomain = mapEntry.getValue();
+            for (int d = 0; d < perDomain.length(); d++) {
+                Entry entry = perDomain.get(d);
                 if (entry == null) {
                     continue;
                 }
@@ -132,8 +133,9 @@ public final class ModCircuitBreaker {
                 }
             }
         }
-        if (!anyPending) {
-            HAS_PENDING_PROBES.set(false);
+        // A worker can enqueue a new probe while the host scans another entry.
+        if (anyPending) {
+            HAS_PENDING_PROBES.set(true);
         }
         if (recoveredAny) {
             VERSION.incrementAndGet();
@@ -182,8 +184,8 @@ public final class ModCircuitBreaker {
         if (groupId == null || groupId.isEmpty() || domain == null || ENTRIES.isEmpty()) {
             return null;
         }
-        Entry[] perDomain = ENTRIES.get(groupId);
-        return perDomain != null ? perDomain[domain.ordinal()] : null;
+        AtomicReferenceArray<Entry> perDomain = ENTRIES.get(groupId);
+        return perDomain != null ? perDomain.get(domain.ordinal()) : null;
     }
 
     /** Resolves the effective tier for {@code (groupId, domain)} capped by any active demotion. */
@@ -204,18 +206,16 @@ public final class ModCircuitBreaker {
     }
 
     private static Entry getOrCreateEntry(String groupId, ModDomain.Kind domain, ModDomain.Tier initial) {
-        Entry[] perDomain = ENTRIES.computeIfAbsent(groupId, ignored -> new Entry[DOMAIN_COUNT]);
+        AtomicReferenceArray<Entry> perDomain = ENTRIES.computeIfAbsent(groupId,
+            ignored -> new AtomicReferenceArray<>(DOMAIN_COUNT));
         int idx = domain.ordinal();
-        Entry existing = perDomain[idx];
+        Entry existing = perDomain.get(idx);
         if (existing != null) {
             return existing;
         }
-        synchronized (perDomain) {
-            if (perDomain[idx] == null) {
-                perDomain[idx] = new Entry(initial);
-            }
-            return perDomain[idx];
-        }
+        Entry candidate = new Entry(initial);
+        Entry winner = perDomain.compareAndExchange(idx, null, candidate);
+        return winner == null ? candidate : winner;
     }
 
     /** Returns true for structural concurrency faults requiring immediate single-strike demotion. */
@@ -415,8 +415,7 @@ public final class ModCircuitBreaker {
             if (entry.conflictWindowCount == L3_LANE_CONFLICTS_PER_WINDOW) {
                 entry.sustainedConflictWindows++;
                 if (entry.sustainedConflictWindows >= L3_LANE_SUSTAINED_WINDOWS) {
-                    ModDomain.Tier effective = entry.tier.ordinal() < base.ordinal() ? entry.tier : base;
-                    ModDomain.Tier next = effective == ModDomain.Tier.L1_LANE ? ModDomain.Tier.L1_LANE : ModDomain.Tier.L1_LANE;
+                    ModDomain.Tier next = ModDomain.Tier.L1_LANE;
                     if (entry.tier != next) {
                         entry.tier = next;
                         TOTAL_DEMOTIONS.incrementAndGet();
@@ -447,10 +446,10 @@ public final class ModCircuitBreaker {
     public static Snapshot snapshot() {
         Map<String, ModDomain.Tier> overrides = new HashMap<>(ENTRIES.size() * 2);
         ModDomain.Kind[] kinds = ModDomain.Kind.values();
-        for (Map.Entry<String, Entry[]> e : ENTRIES.entrySet()) {
-            Entry[] arr = e.getValue();
-            for (int i = 0; i < arr.length; i++) {
-                Entry entry = arr[i];
+        for (Map.Entry<String, AtomicReferenceArray<Entry>> e : ENTRIES.entrySet()) {
+            AtomicReferenceArray<Entry> arr = e.getValue();
+            for (int i = 0; i < arr.length(); i++) {
+                Entry entry = arr.get(i);
                 if (entry != null) {
                     overrides.put(e.getKey() + ":" + kinds[i], entry.tier);
                 }
