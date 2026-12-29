@@ -147,6 +147,16 @@ public final class SaveParallelRuntime {
         long prts$dirtyRevision();
 
         long prts$markDirtyRevision();
+
+        /** Restores the dirty flag if a newer edit raced the clear. */
+        default void prts$clearIfCurrent(long expected, java.util.function.Consumer<Boolean> setUnsaved) {
+            if (prts$dirtyRevision() == expected) {
+                setUnsaved.accept(false);
+                if (prts$dirtyRevision() != expected) {
+                    setUnsaved.accept(true);
+                }
+            }
+        }
     }
 
     /** Multi-region concurrent write bridge implemented by {@code RegionFileStorageMixin}. */
