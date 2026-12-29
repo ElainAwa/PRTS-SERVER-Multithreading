@@ -20,7 +20,7 @@ def verify_exports(
 ) -> None:
     classes_dir, asm_jars = ensure_tool_compiled()
     java_bin = JAVA_HOME / "bin" / "java"
-    cp = ":".join([str(classes_dir)] + asm_jars)
+    cp = os.pathsep.join([str(classes_dir)] + asm_jars)
     subprocess.run(
         [
             str(java_bin),

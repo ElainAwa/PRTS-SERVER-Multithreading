@@ -19,6 +19,7 @@ from run_mixin_audit import (
     find_spigot_api_jar,
     md5_file,
     populate_mods,
+    stage_path,
 )
 
 KERNEL_ENABLED_YML = """# PRTS Phase 3 smoke test sandbox config (enabled)
@@ -83,10 +84,10 @@ def run_smoke_profile(
     server_log = prof_out / "server.log"
 
     try:
-        (sandbox / "libraries").symlink_to(STAGING_LIBS)
+        stage_path(STAGING_LIBS, sandbox / "libraries")
         (sandbox / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         (sandbox / "server.properties").write_text(
-            f"online-mode=false\n"
+            f"server-ip=127.0.0.1\nonline-mode=false\n"
             f"server-port={port}\n"
             f"level-name=world\n"
             f"level-type=minecraft\\:flat\n"

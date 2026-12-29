@@ -99,6 +99,18 @@ def ensure_harness_plugin_jar() -> Path:
     return out_jar
 
 
+def stage_path(source: Path, dest: Path) -> None:
+    # Relative links resolve against the temporary server, not the launching directory.
+    source = source.resolve(strict=True)
+    try:
+        dest.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError:
+        if source.is_dir():
+            shutil.copytree(source, dest)
+        else:
+            shutil.copy2(source, dest)
+
+
 def populate_mods(mods_dir: Path, patterns: list[str]) -> list[str]:
     mods_dir.mkdir(parents=True, exist_ok=True)
     linked = []
@@ -107,7 +119,7 @@ def populate_mods(mods_dir: Path, patterns: list[str]) -> list[str]:
             src = Path(match)
             dst = mods_dir / src.name
             if not dst.exists():
-                dst.symlink_to(src)
+                stage_path(src, dst)
                 linked.append(src.name)
     return linked
 
@@ -149,12 +161,12 @@ def run_track(
     rundir = Path(tempfile.mkdtemp(prefix=f"prts-dyn-{track_name}-"))
     t0 = time.time()
     try:
-        (rundir / "libraries").symlink_to(STAGING_LIBS)
+        stage_path(STAGING_LIBS, rundir / "libraries")
         if STAGING_ARCLIGHT.exists():
             shutil.copytree(STAGING_ARCLIGHT, rundir / ".arclight")
         (rundir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         (rundir / "server.properties").write_text(
-            f"online-mode=false\nserver-port={port}\nlevel-type=minecraft\\:flat\nspawn-protection=0\n",
+            f"server-ip=127.0.0.1\nonline-mode=false\nserver-port={port}\nlevel-type=minecraft\\:flat\nspawn-protection=0\n",
             encoding="utf-8",
         )
         plugins_dir = rundir / "plugins"
