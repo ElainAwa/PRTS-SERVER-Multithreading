@@ -210,9 +210,9 @@ public final class ChunkColdExecutor {
             try {
                 backing.execute(() -> runEntry(work));
             } catch (Throwable rejected) {
-                // Backing pool closed concurrently: execute inline so futures never hang at stop.
+                // Rejection produces no completion callback. Keep pumping after the inline
+                // fallback so the last active slot cannot strand an already accepted backlog.
                 runEntryInlineAfterReject(work);
-                return;
             }
         }
     }

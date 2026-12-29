@@ -519,17 +519,26 @@ public final class SaveParallelRuntime {
     }
 
     private static void drainPlayerIoLane(UUID playerUuid, PlayerIoLane lane) {
+        synchronized (lane) {
+            // A submitter may run inline and still report rejection. Only one callback
+            // can claim this lane, even if fallback races a previously queued callback.
+            if (!lane.scheduled || lane.running) {
+                return;
+            }
+            lane.running = true;
+        }
         while (true) {
             Runnable next;
             synchronized (lane) {
                 next = lane.queue.pollFirst();
-                if (next != null) {
-                    lane.running = true;
-                }
             }
             if (next != null) {
                 try {
                     next.run();
+                } catch (Throwable failure) {
+                    // A failing save must not strand later saves or leave login waiting forever.
+                    System.getLogger(SaveParallelRuntime.class.getName()).log(System.Logger.Level.ERROR,
+                        "Player I/O failed for " + playerUuid, failure);
                 } finally {
                     ASYNC_PLAYER_IO_COMPLETED.incrementAndGet();
                 }
