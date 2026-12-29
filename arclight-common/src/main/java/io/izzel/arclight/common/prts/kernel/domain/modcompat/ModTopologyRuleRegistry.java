@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.modcompat;
 
+import com.google.common.collect.MapMaker;
 import io.izzel.arclight.common.prts.kernel.KernelModule;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.ChunkPos;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -21,7 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -89,14 +91,17 @@ public final class ModTopologyRuleRegistry {
     }
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ModTopologyRuleRegistry.class);
-    private static final CopyOnWriteArrayList<Rule> RULES = new CopyOnWriteArrayList<>();
+    // Mutated only during initialization or under the registry lock. Readers use immutable bindings.
+    private static final List<Rule> RULES = new ArrayList<>();
     private static final Set<String> SPATIAL_AUTO_PREFIXES = ConcurrentHashMap.newKeySet();
     private static List<Rule> configuredRules = List.of();
+    private static int configuredRuleOffset;
     private static Set<String> configuredPrefixes = Set.of();
     private static Set<String> configuredPins = Set.of();
     private static volatile Bindings bindings;
     private static final AtomicLong IDENTITY_SEQ = new AtomicLong(1L);
-    private static final java.util.WeakHashMap<Object, Long> OBJECT_IDS = new java.util.WeakHashMap<>();
+    // Guava weak keys use identity, so lookup never calls mod-defined equality on mutable networks.
+    private static final ConcurrentMap<Object, Long> OBJECT_IDS = new MapMaker().weakKeys().makeMap();
     private static final AtomicInteger VERSION = new AtomicInteger(1);
     private static volatile int builtInRuleCount;
     private static volatile int customRuleCount;
@@ -115,8 +120,8 @@ public final class ModTopologyRuleRegistry {
         final Set<String> pins;
 
         Bindings() {
-            List<Rule> merged = new ArrayList<>(configuredRules);
-            merged.addAll(RULES);
+            List<Rule> merged = new ArrayList<>(RULES);
+            merged.addAll(configuredRuleOffset, configuredRules);
             rules = List.copyOf(merged);
             Set<String> allPrefixes = new java.util.HashSet<>(configuredPrefixes);
             allPrefixes.addAll(SPATIAL_AUTO_PREFIXES);
@@ -224,6 +229,7 @@ public final class ModTopologyRuleRegistry {
                 ModCircuitBreaker.pinToMainThread(pinned);
             }
             configuredRules = List.copyOf(parsed);
+            configuredRuleOffset = 0;
             configuredPrefixes = Set.copyOf(prefixes);
             configuredPins = Set.copyOf(reloadedPackages);
             ModIdentityResolver.replaceConfiguredLibraries(libraries);
@@ -240,6 +246,7 @@ public final class ModTopologyRuleRegistry {
 
     private static void clearConfiguration() {
         configuredRules = List.of();
+        configuredRuleOffset = 0;
         configuredPrefixes = Set.of();
         configuredPins = Set.of();
         ModIdentityResolver.replaceConfiguredLibraries(List.of());
@@ -590,6 +597,8 @@ public final class ModTopologyRuleRegistry {
             return;
         }
         RULES.add(0, rule);
+        // New adapters precede the active YAML until the next successful reload.
+        configuredRuleOffset++;
         publishBindings();
     }
 
@@ -721,13 +730,13 @@ public final class ModTopologyRuleRegistry {
         lines.add(TAG + "§b=== Mod Parallel Compatibility ===");
         if (!active) {
             lines.add(TAG + "§7Status: §eDisabled §7(set §ffeatures.mod-parallel: true §7in prts-config/kernel.yml)");
-            lines.add(TAG + "§7Built-in Rules: §f" + RULES.size()
+            lines.add(TAG + "§7Built-in Rules: §f" + builtInRuleCount
                 + " §7rules ready (Create, MineColonies, AE2, Mekanism, RS, ...)");
             return lines;
         }
 
         lines.add(TAG + "§7Status: §aActive §7| §f" + collapse.totalMods()
-            + " §7mods active (" + RULES.size() + " built-in rules)");
+            + " §7mods active (" + builtInRuleCount + " built-in rules)");
 
         long waves = wave.wavesExecuted();
         long avgIslands = waves > 0L ? Math.round((double) wave.islandsExecuted() / waves) : 0L;
@@ -849,9 +858,7 @@ public final class ModTopologyRuleRegistry {
         SPATIAL_AUTO_PREFIXES.clear();
         clearConfiguration();
         registerBuiltInRules();
-        synchronized (OBJECT_IDS) {
-            OBJECT_IDS.clear();
-        }
+        OBJECT_IDS.clear();
         publishBindings();
     }
 
@@ -880,7 +887,8 @@ public final class ModTopologyRuleRegistry {
         if (cur instanceof BlockPos bp) {
             return Long.toString(bp.asLong());
         }
-        if (cur instanceof Number || cur instanceof CharSequence) {
+        if (cur instanceof Number || cur instanceof CharSequence
+                || cur instanceof java.util.UUID || cur instanceof ResourceLocation) {
             String s = cur.toString();
             return s.isEmpty() ? null : s;
         }
@@ -889,14 +897,7 @@ public final class ModTopologyRuleRegistry {
 
     /** Assigns a stable non-colliding numeric id per live network object (e.g. AE2 IGrid). */
     public static long stableObjectId(Object obj) {
-        synchronized (OBJECT_IDS) {
-            Long id = OBJECT_IDS.get(obj);
-            if (id == null) {
-                id = IDENTITY_SEQ.getAndIncrement();
-                OBJECT_IDS.put(obj, id);
-            }
-            return id;
-        }
+        return obj == null ? 0L : OBJECT_IDS.computeIfAbsent(obj, ignored -> IDENTITY_SEQ.getAndIncrement());
     }
 
     private static CompiledBinding compileBinding(Class<?> type, Bindings policy) {

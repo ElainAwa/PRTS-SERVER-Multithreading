@@ -16,6 +16,7 @@ import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -67,6 +68,90 @@ class ModPolicyTest {
         } finally {
             ModTopologyRuleRegistry.resetForTests();
         }
+    }
+
+    @Test
+    void networkIdsTrackIdentityAcrossMutations() {
+        var first = new java.util.ArrayList<Integer>();
+        var other = new java.util.ArrayList<Integer>();
+        long id = ModTopologyRuleRegistry.stableObjectId(first);
+        long otherId = ModTopologyRuleRegistry.stableObjectId(other);
+        first.add(42);
+        assertAll(
+            () -> assertNotEquals(id, otherId),
+            () -> assertEquals(id, ModTopologyRuleRegistry.stableObjectId(first)));
+    }
+
+    @Test
+    void firstConcurrentNetworkLookupPublishesOneId() throws Exception {
+        Object network = new Object() {
+            @Override
+            public int hashCode() {
+                throw new AssertionError("Network lookup must not call mod code");
+            }
+        };
+        var barrier = new java.util.concurrent.CyclicBarrier(8);
+        try (var executor = Executors.newFixedThreadPool(8)) {
+            var calls = new java.util.ArrayList<java.util.concurrent.Future<Long>>();
+            for (int i = 0; i < 8; i++) {
+                calls.add(executor.submit(() -> {
+                    barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    return ModTopologyRuleRegistry.stableObjectId(network);
+                }));
+            }
+            long expected = calls.getFirst().get();
+            for (var call : calls) {
+                assertEquals(expected, call.get().longValue());
+            }
+        }
+    }
+
+    public UUID getFrequency() {
+        return new UUID(0, 7);
+    }
+
+    @Test
+    void crossDimensionValueKeysUseTheSameMutex() {
+        ModTopologyRuleRegistry.registerRule(new ModTopologyRuleRegistry.Rule(
+            "frequency", getClass().getName(), "", new String[]{"getFrequency()"},
+            "test", 1, true, "", L1_5_TOPOLOGY));
+        try {
+            String key = ModTopologyRuleRegistry.resolve(this, "world", null, 0, CENTRAL_HUB).processMutexKey();
+            assertEquals("topo:test:" + getFrequency(), key);
+            assertEquals(key, ModTopologyRuleRegistry.resolve(this, "nether", null, 0, CENTRAL_HUB).processMutexKey());
+        } finally {
+            ModTopologyRuleRegistry.resetForTests();
+        }
+    }
+
+    @Test
+    void mostRecentlyRegisteredRuleWinsAcrossReloads(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("topology.yml");
+        Files.writeString(file, """
+            rules:
+              test:
+                base-class: %s
+                fixed-key: yaml
+                tier: L1_LANE
+            """.formatted(getClass().getName()));
+        try {
+            ModTopologyRuleRegistry.reloadFromYaml(file);
+            assertEquals("lane:yaml", lane());
+            ModTopologyRuleRegistry.registerRule(new ModTopologyRuleRegistry.Rule(
+                "manual", getClass().getName(), "", new String[0], "test", 1, true, "manual", L1_LANE));
+            assertEquals("lane:manual", lane());
+            ModTopologyRuleRegistry.reloadFromYaml(file);
+            assertEquals("lane:yaml", lane());
+            Files.delete(file);
+            ModTopologyRuleRegistry.reloadFromYaml(file);
+            assertEquals("lane:manual", lane());
+        } finally {
+            ModTopologyRuleRegistry.resetForTests();
+        }
+    }
+
+    private String lane() {
+        return ModTopologyRuleRegistry.resolve(this, "world", null, 0, CENTRAL_HUB).topologyKey();
     }
 
     @Test
