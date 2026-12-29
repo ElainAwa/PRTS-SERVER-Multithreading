@@ -258,8 +258,16 @@ public final class WorkerPool {
         }
         this.workerArray = started;
         active.set(spec.count());
-        for (int index = 0; index < started.length; index++) {
-            started[index].start();
+        try {
+            for (PrtsWorkerThread thread : started) {
+                thread.start();
+            }
+        } catch (Throwable failure) {
+            // A partially started pool is never published to its caller.
+            accepting.set(false);
+            shuttingDown.set(true);
+            wakeAllWorkers();
+            throw failure;
         }
     }
 
@@ -1142,7 +1150,7 @@ public final class WorkerPool {
         PrtsWorkerThread prtsSelf = self instanceof PrtsWorkerThread wt ? wt : null;
         int availCores = Runtime.getRuntime().availableProcessors();
         boolean recentlyActive = false;
-        while (!shuttingDown.get()) {
+        while (!shuttingDown.get() && (prtsSelf == null || !prtsSelf.retired)) {
             // Interrupts belong to the preceding job. Shutdown and retirement have explicit flags.
             Thread.interrupted();
             Runnable fast = pollFastTask(prtsSelf);
@@ -1364,8 +1372,23 @@ public final class WorkerPool {
             LockSupport.unpark(wt);
         }
         if (threads.remove(thread)) {
-            active.decrementAndGet();
+            int left = active.decrementAndGet();
             readings.noteThreadRetired();
+            if (left == 0) {
+                // No successor can drain items already accepted for this generation.
+                stopAdmission();
+                drainQueued();
+            }
+        }
+    }
+
+    private void stopAdmission() {
+        drainLock.writeLock().lock();
+        try {
+            accepting.set(false);
+            shuttingDown.set(true);
+        } finally {
+            drainLock.writeLock().unlock();
         }
     }
 
@@ -1375,12 +1398,8 @@ public final class WorkerPool {
      * shutdown always refuses new work. */
     public ShutdownReport shutdown(boolean stopDispatch, boolean awaitInFlight,
                                    long awaitTerminationMs) {
-        drainLock.writeLock().lock();
-        try {
-            accepting.set(false);
-        } finally {
-            drainLock.writeLock().unlock();
-        }
+        stopAdmission();
+        wakeAllWorkers();
         int cancelled = 0;
         for (GenericCancel token : tokens.keySet()) {
             if (token.cancel()) {
@@ -1388,33 +1407,44 @@ public final class WorkerPool {
             }
         }
         int queuedDropped = drainQueued();
-        if (awaitInFlight) {
-            long deadline = System.nanoTime() + Math.max(0L, awaitTerminationMs) * 1_000_000L;
-            while (running.get() > 0 && System.nanoTime() < deadline) {
-                try {
-                    Thread.sleep(2L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
+        long budget = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, awaitTerminationMs));
+        long start = System.nanoTime();
+        Thread self = Thread.currentThread();
+        boolean selfWorker = self instanceof PrtsWorkerThread wt && wt.ownerPool == this;
+        // Retirement removes workers from dispatch before their final context cleanup returns.
+        // Use the original roster and share a single wait budget across all of its threads.
+        for (Thread thread : workerArray) {
+            if (thread == self || !thread.isAlive()) {
+                continue;
+            }
+            long left = budget - (System.nanoTime() - start);
+            if (left <= 0L) {
+                break;
+            }
+            try {
+                TimeUnit.NANOSECONDS.timedJoin(thread, left);
+            } catch (InterruptedException e) {
+                self.interrupt();
+                break;
             }
         }
-        int runningPending = running.get();
-        shuttingDown.set(true);
-        wakeAllWorkers();
-        boolean terminated = true;
-        for (Thread thread : threads) {
-            try {
-                thread.join(Math.max(1L, awaitTerminationMs));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+        // A host may still be servicing a frozen batch outside the worker roster.
+        while (awaitInFlight && !selfWorker && running.get() > 0 && !self.isInterrupted()) {
+            long left = budget - (System.nanoTime() - start);
+            if (left <= 0L) {
+                break;
             }
+            LockSupport.parkNanos(Math.min(2_000_000L, left));
+        }
+        boolean terminated = true;
+        for (Thread thread : workerArray) {
             if (thread.isAlive()) {
                 terminated = false;
+                break;
             }
         }
         return new ShutdownReport(stopDispatch, cancelled, inFlight.get(), terminated,
-            queuedDropped, runningPending);
+            queuedDropped, running.get());
     }
 
     private static void notifyReleased(Item item) {
@@ -1503,12 +1533,12 @@ public final class WorkerPool {
     }
 
     /** Retires one worker after a hard fault and shrinks the pool. */
-    public synchronized boolean shrink(int index) {
-        if (index < 0 || index >= threads.size()) {
-            return active.get() > 0;
+    public boolean shrink(int index) {
+        // A fault can retire a worker concurrently with an explicit shrink.
+        Thread[] snapshot = threads.toArray(Thread[]::new);
+        if (index >= 0 && index < snapshot.length) {
+            retire(snapshot[index]);
         }
-        Thread thread = threads.get(index);
-        retire(thread);
         return active.get() > 0;
     }
 

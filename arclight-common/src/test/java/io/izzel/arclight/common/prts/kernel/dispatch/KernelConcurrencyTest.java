@@ -245,6 +245,81 @@ class KernelConcurrencyTest {
     }
 
     @Test
+    void lastRetirementClosesAdmissionAndDropsBothQueues() {
+        var pool = open(1, 8);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var released = new AtomicInteger();
+        var token = new io.izzel.arclight.common.prts.kernel.generic.GenericCancel() {
+            public boolean cancelled() {
+                return false;
+            }
+
+            public boolean cancel() {
+                return false;
+            }
+        };
+        try {
+            assertTrue(pool.submitFast(() -> {
+                started.countDown();
+                await(release);
+            }));
+            await(started);
+            var ranges = pool.launchRanges(4, 1, 1, (from, to) -> fail());
+            var generic = pool.submitGeneric(t -> fail(), token, released::incrementAndGet);
+            assertNotNull(generic);
+            assertFalse(pool.shrink(0));
+            assertAll(
+                () -> assertFalse(pool.accepting()),
+                () -> assertTrue(ranges.future().isCompletedExceptionally()),
+                () -> assertTrue(generic.future().isCancelled()),
+                () -> assertEquals(1, released.get()),
+                () -> assertEquals(0, pool.stock().tokens()));
+        } finally {
+            release.countDown();
+            assertTrue(pool.shutdown(true, true, 1000).terminated());
+        }
+    }
+
+    @Test
+    void retiredWriterIsStillPartOfShutdown() {
+        var pool = open(1, 4);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try {
+            assertTrue(pool.submitFast(() -> {
+                started.countDown();
+                await(release);
+            }));
+            await(started);
+            assertFalse(pool.shrink(0));
+            var report = pool.shutdown(true, false, 1);
+            assertFalse(report.terminated());
+            assertEquals(1, report.runningPending());
+        } finally {
+            release.countDown();
+            var report = pool.shutdown(true, true, 1000);
+            assertTrue(report.terminated());
+            assertEquals(0, report.remainingInFlight());
+        }
+    }
+
+    @Test
+    void partialRetirementLeavesOtherWorkersAvailable() {
+        var pool = open(2, 4);
+        var ran = new CountDownLatch(1);
+        try {
+            assertTrue(pool.shrink(0));
+            assertEquals(1, pool.alive());
+            assertTrue(pool.accepting());
+            assertTrue(pool.submitFast(ran::countDown));
+            await(ran);
+        } finally {
+            assertTrue(pool.shutdown(true, true, 1000).terminated());
+        }
+    }
+
+    @Test
     void sharedTokenRemainsRegisteredUntilLastJobExits() {
         WorkerPool pool = open(2, 4);
         CountDownLatch first = new CountDownLatch(1);
