@@ -112,10 +112,12 @@ class ModPolicyTest {
 
     @Test
     void crossDimensionValueKeysUseTheSameMutex() {
+        assertTrue(ModTopologyRuleRegistry.hasZeroAccessorChain(getClass()));
         ModTopologyRuleRegistry.registerRule(new ModTopologyRuleRegistry.Rule(
             "frequency", getClass().getName(), "", new String[]{"getFrequency()"},
             "test", 1, true, "", L1_5_TOPOLOGY));
         try {
+            assertFalse(ModTopologyRuleRegistry.hasZeroAccessorChain(getClass()));
             String key = ModTopologyRuleRegistry.resolve(this, "world", null, 0, CENTRAL_HUB).processMutexKey();
             assertEquals("topo:test:" + getFrequency(), key);
             assertEquals(key, ModTopologyRuleRegistry.resolve(this, "nether", null, 0, CENTRAL_HUB).processMutexKey());
@@ -140,6 +142,7 @@ class ModPolicyTest {
             ModTopologyRuleRegistry.registerRule(new ModTopologyRuleRegistry.Rule(
                 "manual", getClass().getName(), "", new String[0], "test", 1, true, "manual", L1_LANE));
             assertEquals("lane:manual", lane());
+            assertTrue(ModTopologyRuleRegistry.hasZeroAccessorChain(getClass()));
             ModTopologyRuleRegistry.reloadFromYaml(file);
             assertEquals("lane:yaml", lane());
             Files.delete(file);

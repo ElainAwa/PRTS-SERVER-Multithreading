@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -104,6 +106,61 @@ class DeferredLaneTest {
         } finally {
             release.countDown();
             pool.shutdown(true, true, 1000);
+        }
+    }
+
+    @Test
+    void unifiedEntityDagReacquiresRejectedKeyAndFlushesAfterAdjacentCluster() {
+        WorkerPool pool = WorkerPool.open(new WorkerPool.Spec(1, "unified-lane-", 5, 1, 1),
+            0, new DispatchReadings(), null);
+        CountDownLatch release = new CountDownLatch(1);
+        String key = "test:unified";
+        ConcurrentLinkedQueue<String> trace = new ConcurrentLinkedQueue<>();
+        try {
+            assertTrue(pool.submitFast(() -> {
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            var lane = ModTopologyWaveRuntime.prepareWave("test", List.of(new ModTopologyWaveRuntime.WorkUnit(
+                "test", key, ModDomain.Kind.ENTITY, ModDomain.Tier.L1_LANE, key, key, new long[]{0L}, 0, () -> {
+                    if (ModLaneCoordinator.tryAcquire(key)) {
+                        trace.add("unprotected");
+                        ModLaneCoordinator.release(key);
+                    }
+                    trace.add("lane");
+                    ModWaveScope.current().deferPostAction(() -> trace.add("flush"));
+                })));
+            var active = ModTopologyWaveRuntime.launchUnifiedEntityDagAsync(
+                pool, null, null, lane, false, null, null, 1L, 1, new long[][]{{1L, 0L}},
+                new ModTopologyWaveRuntime.UnifiedEntityClusterCallbacks() {
+                    @Override
+                    public void runCluster(int clusterIdx) {
+                        trace.add("cluster-" + clusterIdx);
+                    }
+
+                    @Override
+                    public void onModIslandComplete(boolean isLane, int index, boolean pending) {
+                        trace.add("pending-" + pending);
+                    }
+                });
+            assertNotNull(active);
+            assertTrue(ModLaneCoordinator.tryAcquire(key));
+            try {
+                assertFalse(active.tryStealTailOnHost());
+                assertTrue(trace.isEmpty());
+            } finally {
+                ModLaneCoordinator.release(key);
+            }
+            active.awaitAndFinishOnHost();
+            assertEquals(List.of("lane", "pending-true", "cluster-0", "flush"), List.copyOf(trace));
+            assertTrue(active.isDone());
+        } finally {
+            release.countDown();
+            pool.shutdown(true, true, 1_000);
+            ModLaneCoordinator.resetForTests();
         }
     }
 
