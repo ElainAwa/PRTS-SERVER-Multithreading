@@ -2,7 +2,11 @@
 package io.izzel.arclight.common.prts.kernel.domain.region;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMaps;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -81,14 +85,16 @@ public final class RegionTopology {
     }
 
     private final String worldId;
-    private final Map<Long, Long> regionOfChunk = new LinkedHashMap<>();
-    private final Map<Long, Long> generations = new LinkedHashMap<>();
-    private final Set<Long> chunks = new LinkedHashSet<>();
+    private final Long2LongOpenHashMap regionOfChunk = new Long2LongOpenHashMap();
+    private final Long2LongOpenHashMap generations = new Long2LongOpenHashMap();
+    private final LongOpenHashSet chunks = new LongOpenHashSet();
     private long snapshotGeneration;
     private volatile MacroRegionSnapshot snapshot;
 
     public RegionTopology(String worldId) {
         this.worldId = worldId;
+        this.regionOfChunk.defaultReturnValue(Long.MIN_VALUE);
+        this.generations.defaultReturnValue(0L);
         Long2IntOpenHashMap empty = new Long2IntOpenHashMap(4);
         empty.defaultReturnValue(-1);
         this.snapshot = new MacroRegionSnapshot(worldId, empty, 0, 0L);
@@ -104,15 +110,12 @@ public final class RegionTopology {
         if (!chunks.add(chunkPos)) {
             return Change.NONE;
         }
-        Map<Long, Long> before = new LinkedHashMap<>(regionOfChunk);
-        Set<Long> distinctBefore = new LinkedHashSet<>(before.values());
+        LongOpenHashSet distinctBefore = collectDistinctRegions();
         regroup();
-        Set<Long> distinctAfter = new LinkedHashSet<>(regionOfChunk.values());
+        LongOpenHashSet distinctAfter = collectDistinctRegions();
         Change change = distinctAfter.size() < distinctBefore.size() ? Change.MERGED : Change.GREW;
         if (change == Change.MERGED || change == Change.SPLIT || change == Change.GREW) {
-            for (long region : distinctAfter) {
-                generations.merge(region, 1L, Long::sum);
-            }
+            bumpGenerations(distinctAfter);
         }
         return change;
     }
@@ -122,39 +125,39 @@ public final class RegionTopology {
         if (!chunks.remove(chunkPos)) {
             return Change.NONE;
         }
-        Set<Long> distinctBefore = new LinkedHashSet<>(regionOfChunk.values());
+        LongOpenHashSet distinctBefore = collectDistinctRegions();
         regroup();
-        Set<Long> distinctAfter = new LinkedHashSet<>(regionOfChunk.values());
+        LongOpenHashSet distinctAfter = collectDistinctRegions();
         Change change = distinctAfter.size() > distinctBefore.size() ? Change.SPLIT : Change.SHRANK;
         if (change == Change.SPLIT || change == Change.SHRANK) {
-            for (long region : distinctAfter) {
-                generations.merge(region, 1L, Long::sum);
-            }
+            bumpGenerations(distinctAfter);
         }
         return change;
     }
 
     /** The region of one chunk, or null when the chunk is not loaded. */
     public synchronized Long regionOf(long chunkPos) {
-        return regionOfChunk.get(chunkPos);
+        return regionOfChunk.containsKey(chunkPos) ? Long.valueOf(regionOfChunk.get(chunkPos)) : null;
     }
 
     /** The topology generation of one region; a reset of readings does not change it. */
     public synchronized long generationOf(long regionId) {
-        return generations.getOrDefault(regionId, 0L);
+        return generations.get(regionId);
     }
 
     /** The current components. */
     public synchronized List<Region> regions() {
         Map<Long, Set<Long>> groups = new LinkedHashMap<>();
-        for (Map.Entry<Long, Long> entry : regionOfChunk.entrySet()) {
-            groups.computeIfAbsent(entry.getValue(), key -> new LinkedHashSet<>())
-                .add(entry.getKey());
+        var it = Long2LongMaps.fastIterator(regionOfChunk);
+        while (it.hasNext()) {
+            Long2LongMap.Entry entry = it.next();
+            groups.computeIfAbsent(entry.getLongValue(), key -> new LinkedHashSet<>())
+                .add(entry.getLongKey());
         }
-        List<Region> regions = new ArrayList<>();
+        List<Region> regions = new ArrayList<>(groups.size());
         for (Map.Entry<Long, Set<Long>> group : groups.entrySet()) {
             regions.add(new Region(worldId, group.getKey(), Set.copyOf(group.getValue()),
-                generations.getOrDefault(group.getKey(), 0L)));
+                generations.get(group.getKey().longValue())));
         }
         return List.copyOf(regions);
     }
@@ -168,8 +171,9 @@ public final class RegionTopology {
         }
         if (desired.size() == chunks.size()) {
             boolean same = true;
-            for (long existing : chunks) {
-                if (!desired.contains(existing)) {
+            LongIterator it = chunks.iterator();
+            while (it.hasNext()) {
+                if (!desired.contains(it.nextLong())) {
                     same = false;
                     break;
                 }
@@ -179,21 +183,30 @@ public final class RegionTopology {
             }
         }
         chunks.clear();
-        for (long chunk : desiredChunks) {
-            chunks.add(chunk);
-        }
+        chunks.addAll(desired);
         regroup();
-        LongOpenHashSet distinctAfter = new LongOpenHashSet();
-        for (long region : regionOfChunk.values()) {
-            distinctAfter.add(region);
-        }
-        for (long region : distinctAfter) {
-            generations.merge(region, 1L, Long::sum);
-        }
+        bumpGenerations(collectDistinctRegions());
     }
 
     /** A readout reset is a plain observation and never a topology change. */
     public synchronized void resetReadout() {
+    }
+
+    private LongOpenHashSet collectDistinctRegions() {
+        LongOpenHashSet distinct = new LongOpenHashSet(Math.max(4, Math.min(64, regionOfChunk.size())));
+        var it = Long2LongMaps.fastIterator(regionOfChunk);
+        while (it.hasNext()) {
+            distinct.add(it.next().getLongValue());
+        }
+        return distinct;
+    }
+
+    private void bumpGenerations(LongOpenHashSet regions) {
+        LongIterator it = regions.iterator();
+        while (it.hasNext()) {
+            long region = it.nextLong();
+            generations.put(region, generations.get(region) + 1L);
+        }
     }
 
     private void regroup() {
@@ -205,16 +218,15 @@ public final class RegionTopology {
             this.snapshot = new MacroRegionSnapshot(worldId, empty, 0, ++snapshotGeneration);
             return;
         }
-        LongOpenHashSet unvisited = new LongOpenHashSet(n);
-        for (long c : chunks) {
-            unvisited.add(c);
-        }
+        LongOpenHashSet unvisited = new LongOpenHashSet(chunks);
         Long2IntOpenHashMap chunkToMacro = new Long2IntOpenHashMap(Math.max(16, n * 2));
         chunkToMacro.defaultReturnValue(-1);
         int macroIdx = 0;
         LongArrayFIFOQueue queue = new LongArrayFIFOQueue(Math.min(n, 256));
         long[] compBuf = new long[Math.min(n, 256)];
-        for (long seed : chunks) {
+        LongIterator seedIt = chunks.iterator();
+        while (seedIt.hasNext()) {
+            long seed = seedIt.nextLong();
             if (!unvisited.remove(seed)) {
                 continue;
             }
@@ -244,28 +256,13 @@ public final class RegionTopology {
                     }
                 }
             }
-            Long boxedRegion = Long.valueOf(regionId);
             for (int i = 0; i < compSize; i++) {
-                regionOfChunk.put(compBuf[i], boxedRegion);
-                chunkToMacro.put(compBuf[i], macroIdx);
+                long member = compBuf[i];
+                regionOfChunk.put(member, regionId);
+                chunkToMacro.put(member, macroIdx);
             }
             macroIdx++;
         }
         this.snapshot = new MacroRegionSnapshot(worldId, chunkToMacro, macroIdx, ++snapshotGeneration);
-    }
-
-    private static List<Long> neighbours(long chunkPos) {
-        int x = (int) (chunkPos >> 32);
-        int z = (int) chunkPos;
-        List<Long> neighbours = new ArrayList<>(8);
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                if (dx == 0 && dz == 0) {
-                    continue;
-                }
-                neighbours.add((((long) (x + dx)) << 32) | ((z + dz) & 0xFFFFFFFFL));
-            }
-        }
-        return neighbours;
     }
 }

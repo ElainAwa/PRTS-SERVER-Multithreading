@@ -88,6 +88,14 @@ public final class PlayerPickupWiring {
         return Admission.COMMITTED;
     }
 
+    /** Releases a previously admitted pickup id when downstream vanilla/mod checks decline or only
+     * partially consume the item entity so the remaining ground stack stays pickable. */
+    public static synchronized void release(String pickupId) {
+        if (pickupId != null) {
+            CONSUMED.remove(pickupId);
+        }
+    }
+
     /** The number of consumed pickup ids retained; test and evidence code only. */
     public static synchronized int consumed() {
         return CONSUMED.size();

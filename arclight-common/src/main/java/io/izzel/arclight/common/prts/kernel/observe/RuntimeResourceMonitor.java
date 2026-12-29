@@ -430,7 +430,7 @@ public final class RuntimeResourceMonitor {
         }
     }
 
-    private static int classifyThread(String name) {
+    static int classifyThread(String name) {
         if (name == null) {
             return 4;
         }
@@ -438,12 +438,13 @@ public final class RuntimeResourceMonitor {
             return 0;
         }
         String lower = name.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("prts-") || lower.contains("prts-worker")) {
-            return 1;
-        }
-        if (lower.startsWith("worker-main") || lower.startsWith("io-worker")
+        if (lower.startsWith("prts-chunk-") || lower.startsWith("prts-light-")
+            || lower.startsWith("worker-main") || lower.startsWith("io-worker")
             || lower.contains("chunk") || lower.contains("light") || lower.contains("region")) {
             return 2;
+        }
+        if (lower.startsWith("prts-") || lower.contains("prts-worker")) {
+            return 1;
         }
         if (lower.contains("netty")) {
             return 3;

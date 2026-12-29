@@ -57,7 +57,8 @@ import java.util.function.BooleanSupplier;
  */
 @OnlyInPlatform(ArclightPlatform.NEOFORGE)
 @Mixin(ChunkMap.class)
-public abstract class PrtsChunkDurableSaveMixin {
+public abstract class PrtsChunkDurableSaveMixin
+        implements SaveParallelRuntime.ChunkMapIncrementalSaveBridge {
 
     @Unique
     private record ActiveSave(String worldId, ChunkAccess chunk, long targetRevision, long saveKey) {
@@ -81,6 +82,74 @@ public abstract class PrtsChunkDurableSaveMixin {
     @Shadow
     @Final
     private Long2LongMap chunkSaveCooldowns;
+
+    @Shadow
+    protected abstract boolean saveChunkIfNeeded(ChunkHolder holder);
+
+    @Unique
+    private boolean prts$skipChunkPassInIncrementalFinalize;
+
+    @Override
+    public void prts$setSkipChunkPassInIncrementalFinalize(boolean skip) {
+        this.prts$skipChunkPassInIncrementalFinalize = skip;
+    }
+
+    @Override
+    public long[] prts$snapshotChunkKeysForIncrementalSave() {
+        return this.visibleChunkMap.keySet().toLongArray();
+    }
+
+    @Override
+    public int prts$stepIncrementalAutoSave(long[] chunkKeys, int startIndex,
+                                            int maxScan, int maxDirtyEncode) {
+        if (chunkKeys == null || startIndex >= chunkKeys.length) {
+            return chunkKeys == null ? 0 : chunkKeys.length;
+        }
+        int endScan = Math.min(chunkKeys.length, startIndex + Math.max(1, maxScan));
+        int dirtyLimit = Math.max(1, maxDirtyEncode);
+        long now = System.currentTimeMillis();
+        List<ChunkHolder> readyHolders = new ArrayList<>(32);
+        List<ChunkAccess> dirtyChunks = new ArrayList<>(dirtyLimit);
+        int cursor = startIndex;
+        for (; cursor < endScan && dirtyChunks.size() < dirtyLimit; cursor++) {
+            long pos = chunkKeys[cursor];
+            ChunkHolder holder = this.visibleChunkMap.get(pos);
+            if (holder == null || !holder.wasAccessibleSinceLastSave() || !holder.isReadyForSaving()) {
+                continue;
+            }
+            ChunkAccess chunk = holder.getLatestChunk();
+            if (!(chunk instanceof ImposterProtoChunk || chunk instanceof LevelChunk)) {
+                continue;
+            }
+            if (now < this.chunkSaveCooldowns.getOrDefault(pos, -1L)) {
+                continue;
+            }
+            readyHolders.add(holder);
+            if (chunk.isUnsaved() && chunk.getPersistedStatus().getChunkType() == ChunkType.LEVELCHUNK) {
+                dirtyChunks.add(chunk);
+            }
+        }
+        if (readyHolders.isEmpty()) {
+            return cursor;
+        }
+        boolean ownedCache = false;
+        if (dirtyChunks.size() >= 2 && PRTS_PREBUILT_NBT.get() == null) {
+            Map<Long, CompoundTag> cache = new HashMap<>(dirtyChunks.size() * 2);
+            this.prts$parallelEncodeBatch(dirtyChunks, cache, true);
+            PRTS_PREBUILT_NBT.set(cache);
+            ownedCache = true;
+        }
+        try {
+            for (int i = 0, rn = readyHolders.size(); i < rn; i++) {
+                this.saveChunkIfNeeded(readyHolders.get(i));
+            }
+        } finally {
+            if (ownedCache) {
+                PRTS_PREBUILT_NBT.remove();
+            }
+        }
+        return cursor;
+    }
 
     @Unique
     private String prts$saveWorldId;
@@ -233,17 +302,26 @@ public abstract class PrtsChunkDurableSaveMixin {
         SaveParallelRuntime.instance().noteParallelSerializeBatch();
     }
 
-    @Inject(method = "saveAllChunks", at = @At("HEAD"), require = 1)
+    @Inject(method = "saveAllChunks", at = @At("HEAD"), cancellable = true, require = 1)
     private void prts$parallelEncodeDirtyChunks(boolean flush, CallbackInfo ci) {
         this.prts$nextIncScanGameTime = 0L;
         this.prts$skipVanillaIncLoop = false;
         this.prts$incRemainingSaves = -1;
+        if (!flush && this.prts$skipChunkPassInIncrementalFinalize) {
+            ci.cancel();
+            return;
+        }
         if (!KernelSettings.chunkParallelFast()) {
             return;
         }
+        long now = flush ? 0L : System.currentTimeMillis();
         List<ChunkAccess> dirty = new ArrayList<>();
         for (ChunkHolder holder : this.visibleChunkMap.values()) {
             if (!holder.wasAccessibleSinceLastSave()) {
+                continue;
+            }
+            if (!flush && (!holder.isReadyForSaving()
+                    || now < this.chunkSaveCooldowns.getOrDefault(holder.getPos().toLong(), -1L))) {
                 continue;
             }
             ChunkAccess chunk = holder.getLatestChunk();
@@ -623,6 +701,7 @@ public abstract class PrtsChunkDurableSaveMixin {
 
     @Inject(method = "close", at = @At("HEAD"), require = 1)
     private void prts$unloadConsistencyBeforeClose(CallbackInfo ci) {
+        SaveParallelRuntime.instance().noteWorldClosing(this.prts$saveWorldId());
         if (!KernelSettings.chunkParallel()) {
             return;
         }

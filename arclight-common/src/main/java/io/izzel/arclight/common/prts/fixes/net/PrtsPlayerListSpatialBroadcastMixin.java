@@ -2,6 +2,7 @@
 package io.izzel.arclight.common.prts.fixes.net;
 
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.SpatialTrackerGrid;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.resources.ResourceKey;
@@ -25,11 +26,23 @@ import java.util.List;
 /** Replaces the O(allPlayers) scan in PlayerList.broadcast with O(local) 128-block spatial grid
  * lookups when the server has many online players and the broadcast radius is local (<= 256). */
 @Mixin(PlayerList.class)
-public abstract class PrtsPlayerListSpatialBroadcastMixin {
+public abstract class PrtsPlayerListSpatialBroadcastMixin
+        implements SaveParallelRuntime.SinglePlayerSaveBridge {
 
     @Shadow
     @Final
     private MinecraftServer server;
+
+    @Shadow
+    protected abstract void save(ServerPlayer player);
+
+    @Override
+    public void prts$saveSinglePlayer(Object serverPlayer) {
+        if (serverPlayer instanceof ServerPlayer sp
+                && sp.connection != null && !sp.hasDisconnected()) {
+            this.save(sp);
+        }
+    }
 
     @Shadow
     @Final

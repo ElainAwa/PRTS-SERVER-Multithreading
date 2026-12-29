@@ -194,6 +194,8 @@ public final class ModWaveScope {
     private final String footprintKey;
     private String activeFootprintKey;
     private final String circuitGroup;
+    private String activeCircuitGroup;
+    private ModTopologyWaveRuntime.WorkUnit activeUnit;
     private final ModDomain.Kind domain;
     private final ModDomain.Tier tier;
     private final long gameTime;
@@ -284,15 +286,47 @@ public final class ModWaveScope {
         }
     }
 
+    /** Sets the currently executing work unit so footprint and circuit keys resolve lazily on conflict. */
+    public void setActiveUnit(ModTopologyWaveRuntime.WorkUnit unit) {
+        this.activeUnit = unit;
+    }
+
     /** Sets the per-unit topology key currently executing inside this scope so adaptive
      * footprint expansion attributes remote writes to the exact colliding unit. */
     public void setActiveFootprintKey(String key) {
         this.activeFootprintKey = key;
     }
 
+    /** Sets the per-unit circuit group currently executing inside this scope so cross-island
+     * conflicts in coalesced micro-islands blame only the offending unit's class. */
+    public void setActiveCircuitGroup(String group) {
+        this.activeCircuitGroup = group;
+    }
+
     private String effectiveFootprintKey() {
-        return activeFootprintKey != null && !activeFootprintKey.isEmpty()
-            ? activeFootprintKey : footprintKey;
+        if (activeFootprintKey != null && !activeFootprintKey.isEmpty()) {
+            return activeFootprintKey;
+        }
+        if (activeUnit != null) {
+            String key = ModTopologyWaveRuntime.adaptiveKeyOf(activeUnit);
+            if (key != null && !key.isEmpty()) {
+                return key;
+            }
+        }
+        return footprintKey;
+    }
+
+    private String effectiveCircuitGroup() {
+        if (activeCircuitGroup != null && !activeCircuitGroup.isEmpty()) {
+            return activeCircuitGroup;
+        }
+        if (activeUnit != null) {
+            String cg = activeUnit.circuitGroup();
+            if (cg != null && !cg.isEmpty()) {
+                return cg;
+            }
+        }
+        return circuitGroup;
     }
 
     private boolean isIntraIslandSubShardChunk(long chunkKey) {
@@ -346,7 +380,7 @@ public final class ModWaveScope {
         int owner = intraIslandSubShard ? islandId
             : (claimBoard != null ? claimBoard.tryAuthorize(islandId, chunkKey) : -1);
         if (!intraIslandSubShard) {
-            ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+            ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
         }
         rollbackUncommittedDeferredActions();
         return new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
@@ -424,7 +458,7 @@ public final class ModWaveScope {
             return true;
         }
         AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
-        ModCircuitBreaker.recordCrossIslandConflict(circuitGroup, domain, tier, gameTime);
+        ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
         throw new CrossIslandWriteException(worldId, chunkKey, islandId, winner);
     }
 

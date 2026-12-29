@@ -32,6 +32,14 @@ public abstract class PrtsLevelTickBlockEntitiesParallelMixin {
     @Final
     protected List<TickingBlockEntity> blockEntityTickers;
 
+    @Inject(method = "addBlockEntityTicker(Lnet/minecraft/world/level/block/entity/TickingBlockEntity;)V",
+        at = @At("HEAD"))
+    private void prts$trackBlockEntityTickerAdded(TickingBlockEntity ticker, CallbackInfo ci) {
+        if ((Object) this instanceof ServerLevel serverLevel) {
+            BlockEntityParallelRuntime.notifyTickerAdded(serverLevel);
+        }
+    }
+
     @WrapOperation(method = "tickBlockEntities()V", at = @At(value = "INVOKE",
         target = "Ljava/util/List;iterator()Ljava/util/Iterator;"))
     private Iterator<TickingBlockEntity> prts$runBlockEntitiesParallel(

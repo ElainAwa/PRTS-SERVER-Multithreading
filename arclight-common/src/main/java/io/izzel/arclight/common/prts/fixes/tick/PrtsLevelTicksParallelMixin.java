@@ -22,6 +22,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -75,6 +76,18 @@ public abstract class PrtsLevelTicksParallelMixin<T> implements TickParallelRunt
     public void prts$bindOwner(ServerLevel level, boolean fluid) {
         this.prts$ownerLevel = level;
         this.prts$fluid = fluid;
+    }
+
+    @Unique
+    private static final int PRTS_FLUID_TICKS_PER_TICK_CAP = 4096;
+
+    @ModifyVariable(method = "tick(JILjava/util/function/BiConsumer;)V",
+        at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    private int prts$smoothFluidTickBurstBudget(int maxTicks) {
+        if (this.prts$fluid && KernelSettings.entityParallelFast() && maxTicks > PRTS_FLUID_TICKS_PER_TICK_CAP) {
+            return PRTS_FLUID_TICKS_PER_TICK_CAP;
+        }
+        return maxTicks;
     }
 
     @Inject(method = "sortContainersToTick(J)V", at = @At("HEAD"), cancellable = true)

@@ -11,18 +11,20 @@ import org.bukkit.event.block.BlockBreakEvent;
 
 public class BlockBreakEventDispatcher {
 
-    // todo
+    // Only push a drop-capture context when ServerPlayerGameMode#destroyBlock opened a capture
+    // scope; standalone mod break events (e.g. wrenches, deployers, permission probes) never pop
+    // the stack and would otherwise swallow subsequent Block#popResource drops.
     @SubscribeEvent(receiveCanceled = true)
     public void onBreakBlock(BlockEvent.BreakEvent event) {
         if (DistValidate.isValid(event.getLevel())) {
             CraftBlock craftBlock = CraftBlock.at(event.getLevel(), event.getPos());
             BlockBreakEvent breakEvent = new BlockBreakEvent(craftBlock, ((ServerPlayerBridge) event.getPlayer()).bridge$getBukkitEntity());
-            ArclightCaptures.captureBlockBreakPlayer(breakEvent);
+            if (ArclightCaptures.isCapturingBlockBreak()) {
+                ArclightCaptures.captureBlockBreakPlayer(breakEvent);
+            }
             breakEvent.setCancelled(event.isCanceled());
-            //breakEvent.setExpToDrop(event.getExpToDrop());
             Bukkit.getPluginManager().callEvent(breakEvent);
             event.setCanceled(breakEvent.isCancelled());
-            //event.setExpToDrop(breakEvent.getExpToDrop());
         }
     }
 }

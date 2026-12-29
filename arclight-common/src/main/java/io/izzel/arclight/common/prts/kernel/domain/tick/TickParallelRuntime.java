@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
@@ -218,6 +219,8 @@ public final class TickParallelRuntime {
         public List<net.minecraft.network.protocol.Packet<?>> blockPackets;
         public List<BlockPos> bePositions;
         public List<BlockState> beStates;
+        public net.minecraft.network.protocol.Packet<?>[] preparedBePackets;
+        public boolean[] deferBeToHost;
 
         public BroadcastSnapshot(net.minecraft.server.level.ChunkHolder holder,
                                  LevelChunk chunk,
@@ -315,27 +318,115 @@ public final class TickParallelRuntime {
             this.blockPackets = packets;
             this.bePositions = bePos;
             this.beStates = beSt;
+            if (bePos != null && !bePos.isEmpty()) {
+                prebuildBlockEntityUpdatePackets(bePos);
+            }
+        }
+
+        private void prebuildBlockEntityUpdatePackets(List<BlockPos> bePos) {
+            int count = bePos.size();
+            net.minecraft.network.protocol.Packet<?>[] pkts = new net.minecraft.network.protocol.Packet<?>[count];
+            boolean[] defer = new boolean[count];
+            prebuildBlockEntityUpdatePackets(this.chunk.getLevel(), this.chunk.getBlockEntities(),
+                bePos, pkts, defer);
+            this.preparedBePackets = pkts;
+            this.deferBeToHost = defer;
+        }
+
+        /** Pre-builds BE update packets from a loaded BE map without triggering chunk materialization. */
+        public static void prebuildBlockEntityUpdatePackets(
+                Level level, java.util.Map<BlockPos, BlockEntity> loadedBes,
+                List<BlockPos> bePos, net.minecraft.network.protocol.Packet<?>[] pkts, boolean[] defer) {
+            int count = bePos.size();
+            WorkerPool.PrtsWorkerThread wt = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread w ? w : null;
+            boolean prevDemand = wt != null && wt.chunkDemandActive;
+            Scope prevScope = null;
+            boolean enteredScope = false;
+            try {
+                if (wt != null) {
+                    wt.chunkDemandActive = true;
+                }
+                if (level instanceof ServerLevel sl) {
+                    prevScope = bind(new Scope(sl, null, null, null, null));
+                    enteredScope = true;
+                }
+                for (int i = 0; i < count; i++) {
+                    BlockEntity be = loadedBes != null ? loadedBes.get(bePos.get(i)) : null;
+                    if (be == null) {
+                        defer[i] = true;
+                        continue;
+                    }
+                    if (be.isRemoved()) {
+                        continue;
+                    }
+                    try {
+                        pkts[i] = be.getUpdatePacket();
+                    } catch (Throwable ignored) {
+                        pkts[i] = null;
+                        defer[i] = true;
+                    }
+                }
+            } finally {
+                if (enteredScope) {
+                    unbind(prevScope);
+                }
+                if (wt != null) {
+                    wt.chunkDemandActive = prevDemand;
+                    wt.clearChunkCache();
+                }
+            }
         }
     }
 
-    /** Builds dirty block updates from detached snapshots before ordered delivery on the host. */
-    public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
+    /** Joins the detached packet builders before the host sends updates in capture order. */
+    public static final class BroadcastAsyncHandle {
+        private static final BroadcastAsyncHandle COMPLETED = new BroadcastAsyncHandle(null, null);
+
+        private final WorkerPool.RangeExecution packets;
+        private final AtomicReference<Throwable> firstFailure;
+
+        private BroadcastAsyncHandle(WorkerPool.RangeExecution packets, AtomicReference<Throwable> firstFailure) {
+            this.packets = packets;
+            this.firstFailure = firstFailure;
+        }
+
+        /** Waits for every claimed slice before reporting an encoding error. */
+        public void await() {
+            if (packets != null) {
+                boolean assist = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread
+                    || WorkerPool.hostStealParallelWorkEnabled();
+                packets.awaitAfter(null, false, assist ? packets::tryRunOne : null, 0L);
+                if (firstFailure.get() != null) {
+                    rethrow(firstFailure.get());
+                }
+            }
+        }
+
+        public boolean isDone() {
+            return packets == null || packets.isDone();
+        }
+    }
+
+    /** Overlaps packet construction with random tick sampling and spawn preparation. */
+    public static BroadcastAsyncHandle startBroadcastPacketsAsync(WorkerPool pool,
+                                                                  List<BroadcastSnapshot> snapshots) {
         int n = snapshots == null ? 0 : snapshots.size();
         if (n == 0) {
-            return;
+            return BroadcastAsyncHandle.COMPLETED;
         }
-        if (n < 4 || pool == null || !pool.accepting() || pool.count() < 2) {
+        int available = pool == null || !pool.accepting() ? 0 : pool.count();
+        if (n < 4 || available < 2) {
             for (int i = 0; i < n; i++) {
                 snapshots.get(i).buildBlockPackets();
             }
-            return;
+            return BroadcastAsyncHandle.COMPLETED;
         }
-        int grain = Math.max(2, (n + pool.count() * 2 - 1) / (pool.count() * 2));
+        int grain = Math.max(2, (n + available * 2 - 1) / (available * 2));
         int slices = (n + grain - 1) / grain;
         boolean workerOnly = !(Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread)
             && !WorkerPool.hostStealParallelWorkEnabled();
-        int workers = Math.min(pool.count(), workerOnly ? slices : Math.max(1, slices - 1));
-        var firstFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        int workers = Math.min(available, workerOnly ? slices : Math.max(1, slices - 1));
+        var firstFailure = new AtomicReference<Throwable>();
         var packets = pool.launchRanges(n, grain, workers, (from, to) -> {
             try {
                 for (int i = from; i < to; i++) {
@@ -346,10 +437,12 @@ public final class TickParallelRuntime {
                 firstFailure.compareAndSet(null, fault);
             }
         });
-        packets.awaitAfter(null, false, workerOnly ? null : packets::tryRunOne, 0L);
-        if (firstFailure.get() != null) {
-            rethrow(firstFailure.get());
-        }
+        return new BroadcastAsyncHandle(packets, firstFailure);
+    }
+
+    /** Builds dirty block updates from detached snapshots before ordered delivery on the host. */
+    public static void buildBroadcastPacketsParallel(WorkerPool pool, List<BroadcastSnapshot> snapshots) {
+        startBroadcastPacketsAsync(pool, snapshots).await();
     }
 
     /** Bridge on ChunkHolder exposing dirty-broadcast state, enqueue latch, and live broadcast chunk. */

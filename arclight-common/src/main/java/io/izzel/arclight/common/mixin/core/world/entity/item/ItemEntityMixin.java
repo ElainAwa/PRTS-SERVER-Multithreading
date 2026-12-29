@@ -54,6 +54,9 @@ public abstract class ItemEntityMixin extends EntityMixin implements ItemEntityB
     @Unique
     private boolean arclight$canMobPickup = true;
 
+    @Unique
+    private String prts$pendingPickupId;
+
     @Override
     public int bridge$getHealth() {
         return this.health;
@@ -122,16 +125,21 @@ public abstract class ItemEntityMixin extends EntityMixin implements ItemEntityB
             }
             // PRTS pickup admission: a stale or duplicate pickup is cancelled before vanilla writes;
             // the host's own events and its single writer stay unchanged.
-            if (KernelSettings.enabled()) {
+            if (KernelSettings.enabled()
+                && (this.target == null || this.target.equals(entity.getUUID()))) {
                 String playerKey = entity.getUUID().toString();
                 long generation = PlayerPickupWiring.generation(playerKey);
+                String pickupId = ((ItemEntity) (Object) this).getUUID() + ":" + count;
                 PlayerPickupWiring.Admission admission = PlayerPickupWiring.admit(playerKey,
                     generation, PlayerPickupConservation.Kind.ITEM,
-                    ((ItemEntity) (Object) this).getUUID() + ":" + count, canHold, true);
+                    pickupId, canHold, true);
                 if (admission != PlayerPickupWiring.Admission.COMMITTED
                     && admission != PlayerPickupWiring.Admission.DISABLED) {
                     itemstack.setCount(canHold + remaining);
                     return (int) DecorationOps.cancel().invoke();
+                }
+                if (admission == PlayerPickupWiring.Admission.COMMITTED) {
+                    this.prts$pendingPickupId = pickupId;
                 }
             }
             ItemStack current = this.getItem();
@@ -151,6 +159,18 @@ public abstract class ItemEntityMixin extends EntityMixin implements ItemEntityB
     @Inject(method = "playerTouch", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/item/ItemEntity;discard()V"))
     private void arclight$discardReason(Player player, CallbackInfo ci) {
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.PICKUP);
+    }
+
+    @Inject(method = "playerTouch", at = @At("RETURN"))
+    private void prts$releaseUnconsumedPickup(Player player, CallbackInfo ci) {
+        String pending = this.prts$pendingPickupId;
+        if (pending != null) {
+            this.prts$pendingPickupId = null;
+            ItemEntity self = (ItemEntity) (Object) this;
+            if (!self.isRemoved() && !this.getItem().isEmpty()) {
+                PlayerPickupWiring.release(pending);
+            }
+        }
     }
 
     @Decorate(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/item/ItemEntity;discard()V"),
