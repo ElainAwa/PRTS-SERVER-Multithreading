@@ -10,6 +10,7 @@ import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.kernel.SharedRuntime;
 import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.dispatch.CallerAssistedBatch;
 import io.izzel.arclight.common.prts.kernel.dispatch.WorkerPool;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.domain.chunk.save.SaveManifestVector;
@@ -44,8 +45,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -215,56 +214,16 @@ public abstract class PrtsChunkDurableSaveMixin {
             int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
             int workerCap = Math.max(2, Math.min(16, cpus / 2));
             int workers = Math.min(count - 1, workerCap);
-            ExecutorService ioPool = Util.ioPool();
-            int launched = 0;
-            CountDownLatch latch = new CountDownLatch(workers);
-            if (ioPool != null && !ioPool.isShutdown() && !ioPool.isTerminated()) {
-                for (int w = 0; w < workers; w++) {
+            CallerAssistedBatch.run(Util.ioPool(), workers, () -> {
+                int idx;
+                while ((idx = cursor.getAndIncrement()) < count) {
                     try {
-                        ioPool.execute(() -> {
-                            try {
-                                int idx;
-                                while ((idx = cursor.getAndIncrement()) < count) {
-                                    try {
-                                        encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
-                                    } catch (Throwable ignored) {
-                                        // Main-thread save() falls back cleanly for mod block entities.
-                                    }
-                                }
-                            } finally {
-                                latch.countDown();
-                            }
-                        });
-                        launched++;
-                    } catch (Throwable rejected) {
-                        latch.countDown();
-                        break;
+                        encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
+                    } catch (Throwable ignored) {
+                        // Main-thread save handles serialization and error reporting.
                     }
                 }
-            }
-            for (int remaining = launched; remaining < workers; remaining++) {
-                latch.countDown();
-            }
-            int idx;
-            while ((idx = cursor.getAndIncrement()) < count) {
-                try {
-                    encoded[idx] = ChunkSerializer.write(this.level, dirty.get(idx));
-                } catch (Throwable ignored) {
-                    // Main-thread save() handles serialization and error reporting.
-                }
-            }
-            boolean interrupted = false;
-            while (true) {
-                try {
-                    latch.await();
-                    break;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
+            });
         }
         for (int i = 0; i < count; i++) {
             if (encoded[i] != null) {
