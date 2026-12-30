@@ -149,6 +149,8 @@ public final class PrtsConfigManager {
                 doc("chunk-parallel", "Parallel chunk generation, light solving, and concurrent region I/O / saving."),
                 doc("mod-parallel", "Parallel mod/plugin compatibility lanes and topology-partitioned execution under entity-parallel."),
                 doc("worker-count", "Worker pool size (0 = auto from CPU count, range 0..32).")),
+            section("Overload Protection",
+                doc("region-budget-slicing", "Skip ticks in overloaded 128x128 sectors when MSPT exceeds threshold (may slow or desync mod timers; off by default).")),
             section("Diagnostics",
                 doc("diagnostics-logging", "Enable periodic kernel diagnostics, stall attribution, and sampler telemetry.")));
     }
@@ -197,6 +199,7 @@ public final class PrtsConfigManager {
         features.put("entity-parallel", false);
         features.put("chunk-parallel", false);
         features.put("mod-parallel", false);
+        features.put("region-budget-slicing", false);
         features.put("tick-plan", false);
         features.put("write-version-slots", false);
         features.put("write-owner-grants", false);

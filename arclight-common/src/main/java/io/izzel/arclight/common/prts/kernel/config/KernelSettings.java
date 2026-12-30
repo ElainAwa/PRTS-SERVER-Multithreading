@@ -18,6 +18,9 @@ public final class KernelSettings {
     /** Enables phase B/C third-party mod compatibility lanes and L1.5 topology waves; off by default. */
     public static final String MOD_PARALLEL = "mod-parallel";
 
+    /** Enables safe-point 128x128 sector tick slicing under overload; off by default to preserve exact mod timers. */
+    public static final String REGION_BUDGET_SLICING = "region-budget-slicing";
+
     public static final String SELF_TIMERS = "self-timers";
 
     public static final String SHARE_TABLE = "share-table";
@@ -282,13 +285,14 @@ public final class KernelSettings {
                             boolean degradeActions, boolean waitActions, boolean writePathGuard,
                             boolean commitIntents, boolean routeUnregisteredWrites,
                             boolean entityParallel, boolean chunkParallel, boolean modParallel,
-                            int waitBoundMs) {
+                            boolean regionBudgetSlicing, int waitBoundMs) {
     }
 
     private static volatile HotFlags hotFlagsCache;
     private static volatile boolean chunkParallelLive;
     private static volatile boolean entityParallelLive;
     private static volatile boolean modParallelLive;
+    private static volatile boolean regionBudgetSlicingLive;
     private static volatile boolean selfTimersLive;
 
     private static HotFlags hotFlags() {
@@ -315,11 +319,13 @@ public final class KernelSettings {
             feature(ENTITY_PARALLEL),
             feature(CHUNK_PARALLEL),
             feature(MOD_PARALLEL),
+            feature(REGION_BUDGET_SLICING),
             number(WAIT_BOUND_MS));
         hotFlagsCache = fresh;
         entityParallelLive = kernelOn && fresh.entityParallel;
         chunkParallelLive = kernelOn && fresh.chunkParallel;
         modParallelLive = entityParallelLive && (fresh.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
+        regionBudgetSlicingLive = (entityParallelLive || chunkParallelLive) && fresh.regionBudgetSlicing;
         selfTimersLive = kernelOn && fresh.selfTimers && (fresh.diagnosticsLogging || fresh.degradeActions);
         return fresh;
     }
@@ -375,6 +381,19 @@ public final class KernelSettings {
     /** Lock-free cached view of {@link #modParallel()} for hot per-tick mod wave checks. */
     public static boolean modParallelFast() {
         return modParallelLive;
+    }
+
+    /** Whether safe-point 128x128 sector overload tick slicing is active in kernel.yml. */
+    public static boolean regionBudgetSlicing() {
+        HotFlags flags = hotFlags();
+        boolean active = enabled() && (flags.entityParallel || flags.chunkParallel) && flags.regionBudgetSlicing;
+        regionBudgetSlicingLive = active;
+        return active;
+    }
+
+    /** Lock-free cached view of {@link #regionBudgetSlicing()} for hot per-tick admission checks. */
+    public static boolean regionBudgetSlicingFast() {
+        return regionBudgetSlicingLive;
     }
 
     public static boolean enforceUnregisteredWrites() {

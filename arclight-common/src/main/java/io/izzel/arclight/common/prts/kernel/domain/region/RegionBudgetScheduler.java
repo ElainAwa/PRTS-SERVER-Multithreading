@@ -74,12 +74,17 @@ public final class RegionBudgetScheduler {
     private RegionBudgetScheduler() {
     }
 
-    /** Returns true when safe-point region budget slicing is active under parallel execution. */
+    /** Returns true when safe-point region budget slicing is explicitly enabled via system property
+     * or {@code prts-config/kernel.yml} ({@code features.region-budget-slicing}, off by default). */
     public static boolean enabled() {
         if (!KernelSettings.entityOrChunkParallelFast()) {
             return false;
         }
-        return !isExplicitlyDisabled();
+        String raw = System.getProperty(SLICING_ENABLED_PROPERTY);
+        if (raw != null && !raw.isBlank()) {
+            return Boolean.parseBoolean(raw.trim());
+        }
+        return KernelSettings.regionBudgetSlicingFast();
     }
 
     private static boolean isExplicitlyDisabled() {
