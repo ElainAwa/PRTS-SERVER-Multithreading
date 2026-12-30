@@ -17,6 +17,12 @@ gradle.projectsEvaluated {
         options.compilerArgs.add('-proc:none')
     }
     ['benchChunkGraph': 'GraphBench',
+     'benchMixedDispatch': 'io.izzel.arclight.common.prts.kernel.dispatch.MixedDispatchBench',
+     'checkMixedDispatch': 'io.izzel.arclight.common.prts.kernel.dispatch.MixedDispatchChecks',
+     'checkKernelConcurrency': 'KernelConcurrencyChecks',
+     'benchWaveGraph': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.WaveGraphBench',
+     'checkWaveGraph': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.WaveGraphChecks',
+     'checkModShards': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.ModShardChecks',
      'benchLaneGraph': 'io.izzel.arclight.common.prts.kernel.domain.modcompat.LaneGraphBench'].each { name, entry ->
         common.tasks.register(name, JavaExec) {
             dependsOn compile

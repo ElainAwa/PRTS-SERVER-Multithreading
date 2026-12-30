@@ -285,7 +285,7 @@ public final class NaturalSpawnerParallelRuntime {
         Set<EntityType<?>> spawnCostTypes = spawnCostTypesFor(level);
         boolean anySpawnCost = spawnCostTypes == null || !spawnCostTypes.isEmpty();
         int catLen = MOB_CATEGORIES.length;
-        int maxSlots = Math.min(24, pool.count());
+        int maxSlots = pool.scanSlots(count, 128);
         int[][] slotCats = new int[maxSlots][catLen];
         long[][] slotCkKeys = new long[maxSlots][];
         Object[][] slotCkVals = new Object[maxSlots][];

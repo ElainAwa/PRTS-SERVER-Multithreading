@@ -1409,13 +1409,12 @@ public final class BlockEntityParallelRuntime {
                     gen = BE_CLASSIFY_GEN.incrementAndGet();
                 }
                 final int waveGen = gen;
-                int workerSlots = Math.max(1, Math.min(8, pool.count()));
+                int workerSlots = pool.scanSlots(total, 64);
                 LongOpenHashSet[] slotChunks = new LongOpenHashSet[workerSlots];
                 int[] slotMatched = parallelCheckActive ? new int[workerSlots] : null;
                 int[] slotFallback = parallelCheckActive ? new int[workerSlots] : null;
-                @SuppressWarnings("unchecked")
-                List<TickingBlockEntity>[] slotDelta = parallelCheckActive && parallelAllowDelta
-                    ? (List<TickingBlockEntity>[]) new List<?>[workerSlots] : null;
+                // A slot may claim noncontiguous slices. Merge delta tickers in snapshot order.
+                final int deltaFlag = 8;
                 AtomicInteger totalDeltaCount = parallelCheckActive && parallelAllowDelta ? new AtomicInteger() : null;
                 try {
                     pool.parallelForIndexed(total, 64, workerSlots, (slotIdx, from, to) -> {
@@ -1430,7 +1429,6 @@ public final class BlockEntityParallelRuntime {
                         }
                         int localMatched = 0;
                         int localFallback = 0;
-                        List<TickingBlockEntity> localDelta = null;
                         for (int i = from; i < to; i++) {
                             TickingBlockEntity ticker = snap[i];
                             if (ticker == null || ticker.isRemoved()) {
@@ -1493,10 +1491,7 @@ public final class BlockEntityParallelRuntime {
                                         if (totalDeltaCount.incrementAndGet() > parallelMaxDelta) {
                                             parallelMatchAborted.set(true);
                                         } else {
-                                            if (localDelta == null) {
-                                                localDelta = new ArrayList<>(Math.min(parallelMaxDelta, 16));
-                                            }
-                                            localDelta.add(ticker);
+                                            flags[i] |= deltaFlag;
                                         }
                                     } else {
                                         parallelMatchAborted.set(true);
@@ -1508,10 +1503,7 @@ public final class BlockEntityParallelRuntime {
                                     if (totalDeltaCount.incrementAndGet() > parallelMaxDelta) {
                                         parallelMatchAborted.set(true);
                                     } else {
-                                        if (localDelta == null) {
-                                            localDelta = new ArrayList<>(Math.min(parallelMaxDelta, 16));
-                                        }
-                                        localDelta.add(ticker);
+                                        flags[i] |= deltaFlag;
                                     }
                                 } else {
                                     parallelMatchAborted.set(true);
@@ -1521,14 +1513,6 @@ public final class BlockEntityParallelRuntime {
                         if (parallelCheckActive) {
                             slotMatched[slotIdx] += localMatched;
                             slotFallback[slotIdx] += localFallback;
-                            if (localDelta != null) {
-                                List<TickingBlockEntity> existing = slotDelta[slotIdx];
-                                if (existing == null) {
-                                    slotDelta[slotIdx] = localDelta;
-                                } else {
-                                    existing.addAll(localDelta);
-                                }
-                            }
                         }
                     });
                     for (int s = 0; s < workerSlots; s++) {
@@ -1537,8 +1521,16 @@ public final class BlockEntityParallelRuntime {
                             allTrackedBeChunks.addAll(sc);
                         }
                     }
+                    List<TickingBlockEntity> mergedDelta = null;
                     for (int i = 0; i < total; i++) {
                         byte f = flags[i];
+                        if ((f & deltaFlag) != 0) {
+                            f &= ~deltaFlag;
+                            if (mergedDelta == null) {
+                                mergedDelta = new ArrayList<>(Math.min(parallelMaxDelta, 16));
+                            }
+                            mergedDelta.add(snap[i]);
+                        }
                         if (f == 0) {
                             continue;
                         }
@@ -1575,17 +1567,9 @@ public final class BlockEntityParallelRuntime {
                     if (parallelCheckActive && !parallelMatchAborted.get()) {
                         int totalMatched = 0;
                         int totalFallback = 0;
-                        List<TickingBlockEntity> mergedDelta = null;
                         for (int s = 0; s < workerSlots; s++) {
                             totalMatched += slotMatched[s];
                             totalFallback += slotFallback[s];
-                            if (slotDelta != null && slotDelta[s] != null) {
-                                if (mergedDelta == null) {
-                                    mergedDelta = slotDelta[s];
-                                } else {
-                                    mergedDelta.addAll(slotDelta[s]);
-                                }
-                            }
                         }
                         int deltaSize = mergedDelta != null ? mergedDelta.size() : 0;
                         int compatSize = compatTickers.size();
@@ -2248,7 +2232,7 @@ public final class BlockEntityParallelRuntime {
             for (int i = 0; i < count; i++) {
                 snapshot[i] = compatTickers.get(i);
             }
-            pool.parallelForIndexed(count, 64, Math.min(8, pool.count()), (slot, from, to) -> {
+            pool.parallelFor(count, 64, (from, to) -> {
                 for (int i = from; i < to; i++) {
                     TickingBlockEntity ticker = snapshot[i];
                     if (ticker == null || ticker.isRemoved()) {
@@ -2676,7 +2660,7 @@ public final class BlockEntityParallelRuntime {
         int seenFromPrev = 0;
         boolean prevHasFallback = prev.fallbackResolvedCache != null;
         if (useParallelScan) {
-            int slots = Math.min(8, pool.count());
+            int slots = pool.scanSlots(count, 64);
             int[] slotSeen = new int[slots];
             long[] slotDirtyMask = new long[slots];
             LongOpenHashSet[] slotUnknown = new LongOpenHashSet[slots];
@@ -2762,7 +2746,7 @@ public final class BlockEntityParallelRuntime {
         if (seenFromPrev != prev.liveCount) {
             TickingBlockEntity[] prevTickers = prev.tickers;
             if (useParallelScan && !prevHasFallback && prevTickers.length >= 512) {
-                int slots = Math.min(8, pool.count());
+                int slots = pool.scanSlots(prevTickers.length, 64);
                 long[] slotDirtyMask = new long[slots];
                 LongOpenHashSet[] slotUnknown = new LongOpenHashSet[slots];
                 final long prevWaveId = prev.waveId;
@@ -2855,21 +2839,13 @@ public final class BlockEntityParallelRuntime {
         int liveCount = 0;
 
         if (useParallelScan && !prevHasFallback) {
-            int slots = Math.min(8, pool.count());
-            int[] slotReused = new int[slots];
-            int[] slotLive = new int[slots];
-            @SuppressWarnings("unchecked")
-            List<TickingBlockEntity>[] slotInline = (List<TickingBlockEntity>[]) new List<?>[slots];
-            @SuppressWarnings("unchecked")
-            List<TickingBlockEntity>[] slotDirty = (List<TickingBlockEntity>[]) new List<?>[slots];
+            // Preserve the serial path's ordering even when slices finish out of order.
+            final byte dirty = 1, reused = 2, inline = 3;
+            byte[] decisions = new byte[count];
             final long finalDirtyMask = dirtyRegionMask;
             final LongOpenHashSet finalDirtyUnknown = dirtyUnknownChunks;
             final long prevWaveId = prev.waveId;
-            pool.parallelForIndexed(count, 64, slots, (slot, from, to) -> {
-                int localReused = 0;
-                int localLive = 0;
-                List<TickingBlockEntity> localInline = slotInline[slot];
-                List<TickingBlockEntity> localDirty = slotDirty[slot];
+            pool.parallelFor(count, 64, (from, to) -> {
                 for (int i = from; i < to; i++) {
                     TickingBlockEntity ticker = snapshot[i];
                     if (ticker == null || ticker.isRemoved()) {
@@ -2886,42 +2862,30 @@ public final class BlockEntityParallelRuntime {
                             clean = finalDirtyUnknown == null || !finalDirtyUnknown.contains(old.chunkKey);
                         }
                     }
-                    localLive++;
                     if (clean) {
-                        if (ticker instanceof TickerBridge tb) {
-                            tb.prts$setCachedWave(nextWaveId, old);
-                        }
-                        localReused++;
-                        if (old.kind == 1) {
-                            if (localInline == null) {
-                                localInline = new ArrayList<>(8);
-                                slotInline[slot] = localInline;
-                            }
-                            localInline.add(ticker);
-                        }
+                        ((TickerBridge) ticker).prts$setCachedWave(nextWaveId, old);
+                        decisions[i] = old.kind == 1 ? inline : reused;
                     } else {
-                        if (localDirty == null) {
-                            localDirty = new ArrayList<>(16);
-                            slotDirty[slot] = localDirty;
-                        }
-                        localDirty.add(ticker);
+                        decisions[i] = dirty;
                     }
                 }
-                slotReused[slot] += localReused;
-                slotLive[slot] += localLive;
             });
-            for (int s = 0; s < slots; s++) {
-                reusedCount += slotReused[s];
-                liveCount += slotLive[s];
-                if (slotInline[s] != null) {
-                    if (inlineTickers == null) {
-                        inlineTickers = slotInline[s];
-                    } else {
-                        inlineTickers.addAll(slotInline[s]);
-                    }
+            for (int i = 0; i < count; i++) {
+                byte decision = decisions[i];
+                if (decision == 0) {
+                    continue;
                 }
-                if (slotDirty[s] != null) {
-                    dirtyTickers.addAll(slotDirty[s]);
+                liveCount++;
+                if (decision == dirty) {
+                    dirtyTickers.add(snapshot[i]);
+                    continue;
+                }
+                reusedCount++;
+                if (decision == inline) {
+                    if (inlineTickers == null) {
+                        inlineTickers = new ArrayList<>(8);
+                    }
+                    inlineTickers.add(snapshot[i]);
                 }
             }
         } else {
@@ -2973,7 +2937,7 @@ public final class BlockEntityParallelRuntime {
             final ModTopologyWaveRuntime.WorkUnit[] resolvedUnits = new ModTopologyWaveRuntime.WorkUnit[dirtyCount];
             final long[] resolvedChunkKeys = new long[dirtyCount];
             final byte[] kinds = new byte[dirtyCount];
-            pool.parallelForIndexed(dirtyCount, 32, Math.min(8, pool.count()), (slot, from, to) -> {
+            pool.parallelFor(dirtyCount, 32, (from, to) -> {
                 for (int i = from; i < to; i++) {
                     TickingBlockEntity ticker = dirtyArr[i];
                     BlockPos pos = ticker.getPos();

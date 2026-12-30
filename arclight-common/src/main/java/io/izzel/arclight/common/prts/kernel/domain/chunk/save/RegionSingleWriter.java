@@ -6,6 +6,8 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 
 /** The single writer of one region file: writes of one region are serialized, an encoding whose
  * target revision is older than the written one is refused without touching the file, the same
@@ -60,13 +62,13 @@ public final class RegionSingleWriter {
     }
 
     private final Map<String, Region> regions = new LinkedHashMap<>();
-    private long staleRejected;
-    private long idempotent;
-    private long shortWrites;
-    private long diskFull;
-    private long ioErrors;
-    private int activeWriters;
-    private int maxActiveWriters;
+    private final LongAdder staleRejected = new LongAdder();
+    private final LongAdder idempotent = new LongAdder();
+    private final LongAdder shortWrites = new LongAdder();
+    private final LongAdder diskFull = new LongAdder();
+    private final LongAdder ioErrors = new LongAdder();
+    private final AtomicInteger activeWriters = new AtomicInteger();
+    private final AtomicInteger maxActiveWriters = new AtomicInteger();
 
     /** One serialized write of one region file under one target revision. */
     public Result write(String regionFile, long targetRevision, Write write) {
@@ -83,36 +85,36 @@ public final class RegionSingleWriter {
         try {
             synchronized (region) {
                 if (targetRevision < region.writtenRevision) {
-                    staleRejected++;
+                    staleRejected.increment();
                     return new Result(Outcome.STALE_REVISION, targetRevision, region.writtenRevision,
                         Failure.NONE);
                 }
                 if (targetRevision == region.writtenRevision) {
-                    idempotent++;
+                    idempotent.increment();
                     return new Result(Outcome.IDEMPOTENT, targetRevision, region.writtenRevision,
                         Failure.NONE);
                 }
-                activeWriters++;
-                maxActiveWriters = Math.max(maxActiveWriters, activeWriters);
+                int active = activeWriters.incrementAndGet();
+                maxActiveWriters.accumulateAndGet(active, Math::max);
                 try {
                     write.write();
                 } catch (ShortWriteException shortWrite) {
                     region.failedObligation = true;
-                    shortWrites++;
+                    shortWrites.increment();
                     return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
                         Failure.SHORT_WRITE);
                 } catch (java.nio.file.FileSystemException full) {
                     region.failedObligation = true;
-                    diskFull++;
+                    diskFull.increment();
                     return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
                         Failure.DISK_FULL);
                 } catch (IOException io) {
                     region.failedObligation = true;
-                    ioErrors++;
+                    ioErrors.increment();
                     return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
                         Failure.IO_ERROR);
                 } finally {
-                    activeWriters--;
+                    activeWriters.decrementAndGet();
                 }
                 region.writtenRevision = targetRevision;
                 region.failedObligation = false;
@@ -154,27 +156,27 @@ public final class RegionSingleWriter {
         }
     }
 
-    public synchronized long staleRejected() {
-        return staleRejected;
+    public long staleRejected() {
+        return staleRejected.sum();
     }
 
-    public synchronized long idempotent() {
-        return idempotent;
+    public long idempotent() {
+        return idempotent.sum();
     }
 
-    public synchronized long shortWrites() {
-        return shortWrites;
+    public long shortWrites() {
+        return shortWrites.sum();
     }
 
-    public synchronized long diskFull() {
-        return diskFull;
+    public long diskFull() {
+        return diskFull.sum();
     }
 
-    public synchronized long ioErrors() {
-        return ioErrors;
+    public long ioErrors() {
+        return ioErrors.sum();
     }
 
-    public synchronized int maxActiveWriters() {
-        return maxActiveWriters;
+    public int maxActiveWriters() {
+        return maxActiveWriters.get();
     }
 }
