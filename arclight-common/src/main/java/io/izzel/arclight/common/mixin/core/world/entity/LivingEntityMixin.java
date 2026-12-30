@@ -151,6 +151,7 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Shadow @org.jetbrains.annotations.Nullable public abstract MobEffectInstance removeEffectNoUpdate(Holder<MobEffect> holder);
     @Shadow public abstract EquipmentSlot getEquipmentSlotForItem(ItemStack itemStack);
     @Shadow protected abstract void dropAllDeathLoot(ServerLevel serverLevel, DamageSource damageSource);
+    @Shadow protected abstract void dropExperience(@Nullable Entity entity);
     @Shadow public abstract void onEquipItem(EquipmentSlot slot, ItemStack original, ItemStack newStack);
     @Shadow protected boolean jumping;
     @Shadow protected int useItemRemaining;
@@ -217,26 +218,32 @@ public abstract class LivingEntityMixin extends EntityMixin implements LivingEnt
     @Invoker("detectEquipmentUpdates")
     public abstract void detectEquipmentUpdatesPublic();
 
-    /**
-     * @author IzzelAliz
-     * @reason
-     */
-    @Overwrite
-    protected void dropExperience(Entity entity) {
-        // if (!this.world.isRemote && (this.isPlayer() || this.recentlyHit > 0 && this.canDropLoot() && this.world.getGameRules().getBoolean(GameRules.DO_MOB_LOOT))) {
-        if (!((Object) this instanceof EnderDragon)) {
+    // Avoid @Overwrite so mod injectors targeting vanilla dropExperience bytecode (e.g. redirecting
+    // lastHurtByPlayerTime) remain valid; fall through to vanilla when expToDrop == 0 on non-player
+    // kills so mod-qualified XP sources still drop orbs.
+    @Inject(method = "dropExperience", at = @At("HEAD"), cancellable = true)
+    private void arclight$dropExperience(Entity entity, CallbackInfo ci) {
+        if ((Object) this instanceof EnderDragon) {
+            ci.cancel();
+            return;
+        }
+        if (!(this.level() instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        if (this.expToDrop > 0 || this.lastHurtByPlayerTime > 0 || this.isAlwaysExperienceDropper()) {
             int reward = this.bridge$forge$getExperienceDrop((LivingEntity) (Object) this, this.lastHurtByPlayer, this.expToDrop);
             org.bukkit.entity.ExperienceOrb.SpawnReason reason = (Object) this instanceof ServerPlayer
                 ? org.bukkit.entity.ExperienceOrb.SpawnReason.PLAYER_DEATH
                 : org.bukkit.entity.ExperienceOrb.SpawnReason.ENTITY_DEATH;
             io.izzel.arclight.common.prts.papersupport.PaperExperienceOrbSpawns.award(
-                (ServerLevel) this.level(),
+                serverLevel,
                 this.position(),
                 reward,
                 reason,
                 entity,
                 (LivingEntity) (Object) this);
             bridge$setExpToDrop(0);
+            ci.cancel();
         }
     }
 

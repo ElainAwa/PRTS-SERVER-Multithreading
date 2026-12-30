@@ -26,6 +26,8 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import org.bukkit.craftbukkit.v.generator.CustomChunkGenerator;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -62,8 +64,8 @@ public abstract class ChunkMapMixin implements ChunkMapBridge {
         this.bridge$setChunkGenerator(chunkGenerator);
     }
 
-    @Redirect(method = "upgradeChunkTag", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;dimension()Lnet/minecraft/resources/ResourceKey;"))
-    private ResourceKey<LevelStem> arclight$useTypeKey(ServerLevel serverWorld) {
+    @WrapOperation(method = "upgradeChunkTag", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;dimension()Lnet/minecraft/resources/ResourceKey;"))
+    private ResourceKey<LevelStem> arclight$useTypeKey(ServerLevel serverWorld, Operation<ResourceKey<?>> original) {
         return ((WorldBridge) serverWorld).bridge$getTypeKey();
     }
 

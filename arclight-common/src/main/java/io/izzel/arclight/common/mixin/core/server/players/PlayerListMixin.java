@@ -14,6 +14,8 @@ import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.common.mod.server.world.border.ArclightBorderChangeListener;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.mod.util.Blackhole;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Eject;
@@ -150,8 +152,9 @@ public abstract class PlayerListMixin implements PlayerListBridge {
         ((ServerPlayerBridge) player).bridge$setLastLogin(System.currentTimeMillis());
     }
 
-    @Redirect(method = "placeNewPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getLevel(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;"))
-    private ServerLevel arclight$spawnLocationEvent(MinecraftServer minecraftServer, ResourceKey<Level> dimension, Connection netManager, ServerPlayer playerIn) {
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getLevel(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;"))
+    private ServerLevel arclight$spawnLocationEvent(MinecraftServer minecraftServer, ResourceKey<Level> dimension, Operation<ServerLevel> original,
+                                                    @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) ServerPlayer playerIn) {
         CraftPlayer player = ((ServerPlayerBridge) playerIn).bridge$getBukkitEntity();
         PlayerSpawnLocationEvent event = new PlayerSpawnLocationEvent(player, player.getLocation());
         cserver.getPluginManager().callEvent(event);
@@ -162,13 +165,15 @@ public abstract class PlayerListMixin implements PlayerListBridge {
         return world;
     }
 
-    @Redirect(method = "placeNewPlayer", at = @At(value = "FIELD", target = "Lnet/minecraft/server/players/PlayerList;viewDistance:I"))
-    private int arclight$spigotViewDistance(PlayerList playerList, Connection netManager, ServerPlayer playerIn) {
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "FIELD", opcode = org.objectweb.asm.Opcodes.GETFIELD, target = "Lnet/minecraft/server/players/PlayerList;viewDistance:I"))
+    private int arclight$spigotViewDistance(PlayerList playerList, Operation<Integer> original,
+                                            @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) ServerPlayer playerIn) {
         return ((WorldBridge) playerIn.serverLevel()).bridge$spigotConfig().viewDistance;
     }
 
-    @Redirect(method = "placeNewPlayer", at = @At(value = "FIELD", target = "Lnet/minecraft/server/players/PlayerList;simulationDistance:I"))
-    private int arclight$spigotSimDistance(PlayerList instance, Connection netManager, ServerPlayer playerIn) {
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "FIELD", opcode = org.objectweb.asm.Opcodes.GETFIELD, target = "Lnet/minecraft/server/players/PlayerList;simulationDistance:I"))
+    private int arclight$spigotSimDistance(PlayerList instance, Operation<Integer> original,
+                                           @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) ServerPlayer playerIn) {
         return ((WorldBridge) playerIn.serverLevel()).bridge$spigotConfig().simulationDistance;
     }
 
@@ -191,10 +196,10 @@ public abstract class PlayerListMixin implements PlayerListBridge {
         }
     }
 
-    @Redirect(method = "placeNewPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;addNewPlayer(Lnet/minecraft/server/level/ServerPlayer;)V"))
-    private void arclight$addNewPlayer(ServerLevel instance, ServerPlayer player) {
+    @WrapOperation(method = "placeNewPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;addNewPlayer(Lnet/minecraft/server/level/ServerPlayer;)V"))
+    private void arclight$addNewPlayer(ServerLevel instance, ServerPlayer player, Operation<Void> original) {
         if (player.level() == instance && !instance.players().contains(player)) {
-            instance.addNewPlayer(player);
+            original.call(instance, player);
         }
     }
 
@@ -453,8 +458,8 @@ public abstract class PlayerListMixin implements PlayerListBridge {
         ((ServerPlayerBridge) player).bridge$getBukkitEntity().recalculatePermissions();
     }
 
-    @Redirect(method = "sendAllPlayerInfo", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerPlayer;resetSentInfo()V"))
-    private void arclight$useScaledHealth(ServerPlayer playerEntity) {
+    @WrapOperation(method = "sendAllPlayerInfo", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerPlayer;resetSentInfo()V"))
+    private void arclight$useScaledHealth(ServerPlayer playerEntity, Operation<Void> original) {
         ((ServerPlayerBridge) playerEntity).bridge$getBukkitEntity().updateScaledHealth();
         ((SynchedEntityDataBridge) playerEntity.getEntityData()).bridge$refresh(playerEntity);
         int i = playerEntity.level().getGameRules().getBoolean(GameRules.RULE_REDUCEDDEBUGINFO) ? 22 : 23;

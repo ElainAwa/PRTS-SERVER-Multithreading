@@ -1,5 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.level.levelgen.structure;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.bridge.core.world.level.levelgen.structure.StructureStartBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -12,7 +14,6 @@ import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
-import net.minecraft.world.level.levelgen.structure.pieces.PiecesContainer;
 import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext;
 import org.bukkit.craftbukkit.v.persistence.CraftPersistentDataContainer;
 import org.bukkit.craftbukkit.v.persistence.CraftPersistentDataTypeRegistry;
@@ -22,21 +23,19 @@ import org.bukkit.craftbukkit.v.util.TransformerGeneratorAccess;
 import org.bukkit.event.world.AsyncStructureGenerateEvent;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-
-import java.util.List;
 
 @Mixin(StructureStart.class)
 public class StructureStartMixin implements StructureStartBridge {
 
-    @Shadow @Final private PiecesContainer pieceContainer;
     @Shadow @Final private Structure structure;
 
+    @Unique private static final ThreadLocal<TransformerGeneratorAccess> ARCLIGHT$TRANSFORMER = new ThreadLocal<>();
     @Unique private AsyncStructureGenerateEvent.Cause arclight$cause = AsyncStructureGenerateEvent.Cause.WORLD_GENERATION;
 
     @Override
@@ -44,36 +43,38 @@ public class StructureStartMixin implements StructureStartBridge {
         this.arclight$cause = cause;
     }
 
-    /**
-     * @author IzzelAliz
-     * @reason
-     */
-    @Overwrite
-    public void placeInChunk(WorldGenLevel p_226851_, StructureManager p_226852_, ChunkGenerator p_226853_, RandomSource p_226854_, BoundingBox p_226855_, ChunkPos p_226856_) {
-        List<StructurePiece> list = this.pieceContainer.pieces();
-        if (!list.isEmpty()) {
-            BoundingBox boundingbox = (list.get(0)).getBoundingBox();
-            BlockPos blockpos = boundingbox.getCenter();
-            BlockPos blockpos1 = new BlockPos(blockpos.getX(), boundingbox.minY(), blockpos.getZ());
+    // Avoid @Overwrite so vanilla placeInChunk LVT remains intact for LocalCapture mixins.
+    @Inject(method = "placeInChunk", at = @At("HEAD"))
+    private void arclight$clearStaleTransformer(CallbackInfo ci) {
+        ARCLIGHT$TRANSFORMER.remove();
+    }
 
-            //for (StructurePiece structurepiece : list) {
-            //    if (structurepiece.getBoundingBox().intersects(p_226855_)) {
-            //        structurepiece.postProcess(p_226851_, p_226852_, p_226853_, p_226854_, p_226855_, p_226856_, blockpos1);
-            //    }
-            //}
+    @WrapOperation(
+        method = "placeInChunk",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/levelgen/structure/StructurePiece;postProcess(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/StructureManager;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/world/level/levelgen/structure/BoundingBox;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/core/BlockPos;)V"))
+    private void arclight$postProcessWithTransformer(StructurePiece piece, WorldGenLevel level,
+                                                     StructureManager structureManager, ChunkGenerator generator,
+                                                     RandomSource random, BoundingBox box, ChunkPos chunkPos,
+                                                     BlockPos pos, Operation<Void> original) {
+        TransformerGeneratorAccess transformerAccess = ARCLIGHT$TRANSFORMER.get();
+        if (transformerAccess == null) {
+            transformerAccess = new TransformerGeneratorAccess();
+            transformerAccess.setHandle(level);
+            transformerAccess.setStructureTransformer(
+                new CraftStructureTransformer(this.arclight$cause, level, structureManager, this.structure, box, chunkPos));
+            ARCLIGHT$TRANSFORMER.set(transformerAccess);
+        }
+        original.call(piece, transformerAccess, structureManager, generator, random, box, chunkPos, pos);
+    }
 
-            List<StructurePiece> pieces = list.stream().filter(piece -> piece.getBoundingBox().intersects(p_226855_)).toList();
-            if (!pieces.isEmpty()) {
-                var transformerAccess = new TransformerGeneratorAccess();
-                transformerAccess.setHandle(p_226851_);
-                transformerAccess.setStructureTransformer(new CraftStructureTransformer(arclight$cause, p_226851_, p_226852_, structure, p_226855_, p_226856_));
-                for (StructurePiece piece : pieces) {
-                    piece.postProcess(transformerAccess, p_226852_, p_226853_, p_226854_, p_226855_, p_226856_, blockpos1);
-                }
-                transformerAccess.getStructureTransformer().discard();
-            }
-
-            this.structure.afterPlace(p_226851_, p_226852_, p_226853_, p_226854_, p_226855_, p_226856_, this.pieceContainer);
+    @Inject(
+        method = "placeInChunk",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/levelgen/structure/Structure;afterPlace(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/StructureManager;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/world/level/levelgen/structure/BoundingBox;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/levelgen/structure/pieces/PiecesContainer;)V"))
+    private void arclight$discardTransformer(CallbackInfo ci) {
+        TransformerGeneratorAccess transformerAccess = ARCLIGHT$TRANSFORMER.get();
+        if (transformerAccess != null) {
+            ARCLIGHT$TRANSFORMER.remove();
+            transformerAccess.getStructureTransformer().discard();
         }
     }
 

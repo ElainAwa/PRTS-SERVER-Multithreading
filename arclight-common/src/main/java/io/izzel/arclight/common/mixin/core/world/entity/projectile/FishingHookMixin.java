@@ -2,6 +2,8 @@ package io.izzel.arclight.common.mixin.core.world.entity.projectile;
 
 import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.projectile.FishingHookBridge;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;
@@ -118,34 +120,34 @@ public abstract class FishingHookMixin extends ProjectileMixin implements Fishin
         }
     }
 
-    @Redirect(method = "catchingFish", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;isRainingAt(Lnet/minecraft/core/BlockPos;)Z"))
-    private boolean arclight$rainInfluenced(Level level, BlockPos pos) {
-        return this.rainInfluenced && level.isRainingAt(pos);
+    @WrapOperation(method = "catchingFish", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;isRainingAt(Lnet/minecraft/core/BlockPos;)Z"))
+    private boolean arclight$rainInfluenced(Level level, BlockPos pos, Operation<Boolean> original) {
+        return this.rainInfluenced && original.call(level, pos);
     }
 
-    @Redirect(method = "catchingFish", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;canSeeSky(Lnet/minecraft/core/BlockPos;)Z"))
-    private boolean arclight$skyInfluenced(Level instance, BlockPos blockPos) {
-        return this.skyInfluenced && instance.canSeeSky(blockPos);
+    @WrapOperation(method = "catchingFish", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;canSeeSky(Lnet/minecraft/core/BlockPos;)Z"))
+    private boolean arclight$skyInfluenced(Level instance, BlockPos blockPos, Operation<Boolean> original) {
+        return this.skyInfluenced && original.call(instance, blockPos);
     }
 
-    @Redirect(method = "catchingFish", at = @At(value = "INVOKE", ordinal = 2, target = "Lnet/minecraft/util/Mth;nextFloat(Lnet/minecraft/util/RandomSource;FF)F"))
-    private float arclight$lureAngleParam(RandomSource random, float p_216269_, float p_216270_) {
-        return Mth.nextFloat(random, this.minLureAngle, this.maxLureAngle);
+    @WrapOperation(method = "catchingFish", at = @At(value = "INVOKE", ordinal = 2, target = "Lnet/minecraft/util/Mth;nextFloat(Lnet/minecraft/util/RandomSource;FF)F"))
+    private float arclight$lureAngleParam(RandomSource random, float p_216269_, float p_216270_, Operation<Float> original) {
+        return original.call(random, this.minLureAngle, this.maxLureAngle);
     }
 
-    @Redirect(method = "catchingFish", at = @At(value = "INVOKE", ordinal = 1, target = "Lnet/minecraft/util/Mth;nextInt(Lnet/minecraft/util/RandomSource;II)I"))
-    private int arclight$lureTimeParam(RandomSource random, int p_216273_, int p_216274_) {
-        return Mth.nextInt(random, this.minLureTime, this.maxLureTime);
+    @WrapOperation(method = "catchingFish", at = @At(value = "INVOKE", ordinal = 1, target = "Lnet/minecraft/util/Mth;nextInt(Lnet/minecraft/util/RandomSource;II)I"))
+    private int arclight$lureTimeParam(RandomSource random, int p_216273_, int p_216274_, Operation<Integer> original) {
+        return original.call(random, this.minLureTime, this.maxLureTime);
     }
 
-    @Redirect(method = "catchingFish", at = @At(value = "INVOKE", ordinal = 2, target = "Lnet/minecraft/util/Mth;nextInt(Lnet/minecraft/util/RandomSource;II)I"))
-    private int arclight$waitTimeParam(RandomSource random, int p_216273_, int p_216274_) {
-        return Mth.nextInt(random, this.minWaitTime, this.maxWaitTime);
+    @WrapOperation(method = "catchingFish", at = @At(value = "INVOKE", ordinal = 2, target = "Lnet/minecraft/util/Mth;nextInt(Lnet/minecraft/util/RandomSource;II)I"))
+    private int arclight$waitTimeParam(RandomSource random, int p_216273_, int p_216274_, Operation<Integer> original) {
+        return original.call(random, this.minWaitTime, this.maxWaitTime);
     }
 
-    @Redirect(method = "catchingFish", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/projectile/FishingHook;lureSpeed:I"))
-    private int arclight$waitTimeParam2(FishingHook instance) {
-        return this.applyLure ? this.lureSpeed : 0;
+    @WrapOperation(method = "catchingFish", at = @At(value = "FIELD", opcode = org.objectweb.asm.Opcodes.GETFIELD, target = "Lnet/minecraft/world/entity/projectile/FishingHook;lureSpeed:I"))
+    private int arclight$waitTimeParam2(FishingHook instance, Operation<Integer> original) {
+        return this.applyLure ? original.call(instance) : 0;
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/projectile/FishingHook;discard()V"))

@@ -10,6 +10,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.bukkit.event.entity.EntityRemoveEvent;
 import org.objectweb.asm.Opcodes;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -30,9 +32,9 @@ public abstract class LightningBoltMixin extends EntityMixin implements Lightnin
         this.bridge$pushEntityRemoveCause(EntityRemoveEvent.Cause.DESPAWN);
     }
 
-    @Redirect(method = "tick", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD, ordinal = 0, target = "Lnet/minecraft/world/entity/LightningBolt;life:I"))
-    private int arclight$silent(LightningBolt lightningBolt) {
-        return isSilent ? 0 : this.life;
+    @WrapOperation(method = "tick", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD, ordinal = 0, target = "Lnet/minecraft/world/entity/LightningBolt;life:I"))
+    private int arclight$silent(LightningBolt lightningBolt, Operation<Integer> original) {
+        return isSilent ? 0 : original.call(lightningBolt);
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;thunderHit(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LightningBolt;)V"))
@@ -45,10 +47,10 @@ public abstract class LightningBoltMixin extends EntityMixin implements Lightnin
         ArclightCaptures.captureDamageEventEntity(null);
     }
 
-    @Redirect(method = "spawnFire", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;setBlockAndUpdate(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z"))
-    private boolean arclight$blockIgnite(Level world, BlockPos pos, BlockState state) {
+    @WrapOperation(method = "spawnFire", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;setBlockAndUpdate(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z"))
+    private boolean arclight$blockIgnite(Level world, BlockPos pos, BlockState state, Operation<Boolean> original) {
         if (!CraftEventFactory.callBlockIgniteEvent(world, pos, (LightningBolt) (Object) this).isCancelled()) {
-            return world.setBlockAndUpdate(pos, state);
+            return original.call(world, pos, state);
         } else {
             return false;
         }

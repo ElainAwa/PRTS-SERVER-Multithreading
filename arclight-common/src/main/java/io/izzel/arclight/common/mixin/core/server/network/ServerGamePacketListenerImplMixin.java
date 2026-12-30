@@ -14,6 +14,8 @@ import io.izzel.arclight.common.prts.papersupport.PaperAsyncChat;
 import io.izzel.arclight.common.mod.server.ArclightServer;
 import io.izzel.arclight.common.mod.util.thread.RunnableInPlace;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;
@@ -348,8 +350,8 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
         }
     }
 
-    @Redirect(method = "removePlayerFromWorld", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/players/PlayerList;broadcastSystemMessage(Lnet/minecraft/network/chat/Component;Z)V"))
-    public void arclight$captureQuit(PlayerList instance, Component p_240618_, boolean p_240644_) {
+    @WrapOperation(method = "removePlayerFromWorld", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/players/PlayerList;broadcastSystemMessage(Lnet/minecraft/network/chat/Component;Z)V"))
+    public void arclight$captureQuit(PlayerList instance, Component p_240618_, boolean p_240644_, Operation<Void> original) {
         // do nothing
     }
 
@@ -1688,9 +1690,9 @@ public abstract class ServerGamePacketListenerImplMixin extends ServerCommonPack
         CraftEventFactory.callRecipeBookSettingsEvent(this.player, packet.getBookType(), packet.isOpen(), packet.isFiltering());
     }
 
-    @Redirect(method = "handlePlaceRecipe", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/game/ServerboundPlaceRecipePacket;getRecipe()Lnet/minecraft/resources/ResourceLocation;"))
-    private ResourceLocation arclight$recipeBookClick(ServerboundPlaceRecipePacket instance) {
-        var location = instance.getRecipe();
+    @WrapOperation(method = "handlePlaceRecipe", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/game/ServerboundPlaceRecipePacket;getRecipe()Lnet/minecraft/resources/ResourceLocation;"))
+    private ResourceLocation arclight$recipeBookClick(ServerboundPlaceRecipePacket instance, Operation<ResourceLocation> original) {
+        var location = original.call(instance);
         org.bukkit.inventory.Recipe recipe = this.cserver.getRecipe(CraftNamespacedKey.fromMinecraft(location));
         if (recipe == null) {
             return location;

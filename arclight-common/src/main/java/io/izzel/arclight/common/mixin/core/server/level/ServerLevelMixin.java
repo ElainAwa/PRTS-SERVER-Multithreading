@@ -234,8 +234,8 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         return raw;
     }
 
-    @Redirect(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getWorldData()Lnet/minecraft/world/level/storage/WorldData;"))
-    private WorldData arclight$useRespective(MinecraftServer server) {
+    @WrapOperation(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;getWorldData()Lnet/minecraft/world/level/storage/WorldData;"))
+    private WorldData arclight$useRespective(MinecraftServer server, Operation<WorldData> original) {
         return K;
     }
 
@@ -338,9 +338,9 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
      * The redirect targets only this call site; the existing postTick injection at the same call
      * remains after it, so no manual Post/portal is added and call-site redirects must not be
      * combined without rechecking this order. */
-    @Redirect(method = "tickNonPassenger", at = @At(value = "INVOKE",
+    @WrapOperation(method = "tickNonPassenger", at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/entity/Entity;tick()V"))
-    private void prts$ownerBodyAtTickCall(Entity entityIn) {
+    private void prts$ownerBodyAtTickCall(Entity entityIn, Operation<Void> original) {
         if (ServerThreadOwnerPhase.hasPending(entityIn)
             && ServerThreadOwnerPhase.runPendingAtBody(entityIn)) {
             ServerThreadOwnerPhase.traceHostEntry(entityIn, false);
@@ -350,7 +350,7 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
             EntityTickOwnership.noteHostEntityExecuted(true, entityIn instanceof Villager);
         }
         ServerThreadOwnerPhase.traceHostEntry(entityIn, true);
-        entityIn.tick();
+        original.call(entityIn);
     }
 
     @Inject(method = "tickNonPassenger", at = @At(value = "INVOKE", shift = At.Shift.AFTER, target = "Lnet/minecraft/world/entity/Entity;tick()V"))
@@ -826,22 +826,22 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
         return this.getBlockEntity(pos);
     }
 
-    @Redirect(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;setDayTime(J)V"))
-    private void arclight$timeSkip(ServerLevel world, long time) {
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;setDayTime(J)V"))
+    private void arclight$timeSkip(ServerLevel world, long time, Operation<Void> original) {
         TimeSkipEvent event = new TimeSkipEvent(this.getWorld(), TimeSkipEvent.SkipReason.NIGHT_SKIP, (time - time % 24000L) - this.getDayTime());
         Bukkit.getPluginManager().callEvent(event);
         arclight$timeSkipCancelled = event.isCancelled();
         if (!event.isCancelled()) {
-            world.setDayTime(this.getDayTime() + event.getSkipAmount());
+            original.call(world, this.getDayTime() + event.getSkipAmount());
         }
     }
 
     private transient boolean arclight$timeSkipCancelled;
 
-    @Redirect(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;wakeUpAllPlayers()V"))
-    private void arclight$notWakeIfCancelled(ServerLevel world) {
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerLevel;wakeUpAllPlayers()V"))
+    private void arclight$notWakeIfCancelled(ServerLevel world, Operation<Void> original) {
         if (!arclight$timeSkipCancelled) {
-            this.wakeUpAllPlayers();
+            original.call(world);
         }
         arclight$timeSkipCancelled = false;
     }

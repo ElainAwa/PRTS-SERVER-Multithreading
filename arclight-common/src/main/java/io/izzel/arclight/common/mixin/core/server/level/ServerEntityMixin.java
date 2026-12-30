@@ -36,6 +36,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.player.PlayerVelocityEvent;
 import org.bukkit.util.Vector;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -268,11 +270,12 @@ public abstract class ServerEntityMixin implements ServerEntityBridge {
         }
     }
 
-    @Redirect(method = "sendPairingData", require = 0, at = @At(value = "INVOKE", target = "Ljava/util/Collection;isEmpty()Z"))
-    private boolean arclight$injectScaledHealth(Collection<AttributeInstance> instance, ServerPlayer player) {
+    @WrapOperation(method = "sendPairingData", require = 0, at = @At(value = "INVOKE", target = "Ljava/util/Collection;isEmpty()Z"))
+    private boolean arclight$injectScaledHealth(Collection<AttributeInstance> instance, Operation<Boolean> original,
+                                                @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) ServerPlayer player) {
         if (this.entity.getId() == player.getId()) {
             ((ServerPlayerBridge) this.entity).bridge$getBukkitEntity().injectScaledMaxHealth(instance, false);
         }
-        return instance.isEmpty();
+        return original.call(instance);
     }
 }

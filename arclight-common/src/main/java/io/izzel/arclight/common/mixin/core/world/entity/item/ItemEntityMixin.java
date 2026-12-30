@@ -11,6 +11,8 @@ import io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge;
 import io.izzel.arclight.common.bridge.core.network.syncher.SynchedEntityDataBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mixin.core.world.entity.EntityMixin;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import io.izzel.arclight.mixin.Local;
@@ -189,9 +191,9 @@ public abstract class ItemEntityMixin extends EntityMixin implements ItemEntityB
         ((SynchedEntityDataBridge) this.getEntityData()).bridge$markDirty(DATA_ITEM);
     }
 
-    @Redirect(method = "mergeWithNeighbours", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/phys/AABB;inflate(DDD)Lnet/minecraft/world/phys/AABB;"))
-    private AABB arclight$mergeRadius(AABB instance, double pX, double pY, double pZ) {
+    @WrapOperation(method = "mergeWithNeighbours", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/phys/AABB;inflate(DDD)Lnet/minecraft/world/phys/AABB;"))
+    private AABB arclight$mergeRadius(AABB instance, double pX, double pY, double pZ, Operation<AABB> original) {
         double radius = ((WorldBridge) level()).bridge$spigotConfig().itemMerge;
-        return instance.inflate(radius);
+        return original.call(instance, radius, radius, radius);
     }
 }

@@ -5,6 +5,8 @@ import io.izzel.arclight.common.bridge.core.world.entity.MobBridge;
 import io.izzel.arclight.common.bridge.core.world.entity.monster.AbstractSkeletonBridge;
 import io.izzel.arclight.common.bridge.core.world.level.WorldBridge;
 import io.izzel.arclight.common.mod.server.ArclightServer;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.mixin.Decorate;
 import io.izzel.arclight.mixin.DecorationOps;
 import net.minecraft.nbt.CompoundTag;
@@ -182,9 +184,9 @@ public abstract class MobMixin extends LivingEntityMixin implements MobBridge {
         }
     }
 
-    @Redirect(method = "readAdditionalSaveData", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Mob;setCanPickUpLoot(Z)V"))
-    public void arclight$setIfTrue(Mob mobEntity, boolean canPickup) {
-        if (canPickup) mobEntity.setCanPickUpLoot(true);
+    @WrapOperation(method = "readAdditionalSaveData", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Mob;setCanPickUpLoot(Z)V"))
+    public void arclight$setIfTrue(Mob mobEntity, boolean canPickup, Operation<Void> original) {
+        if (canPickup) original.call(mobEntity, true);
     }
 
     @Inject(method = "serverAiStep", cancellable = true, at = @At("HEAD"))

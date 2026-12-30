@@ -23,7 +23,11 @@ public interface BlockGetterMixin extends BlockGetterBridge {
     @Shadow @Nullable BlockHitResult clipWithInteractionOverride(Vec3 startVec, Vec3 endVec, BlockPos pos, VoxelShape shape, BlockState state);
     // @formatter:on
 
-    default BlockHitResult clip(ClipContext context, BlockPos pos) {
+    // Keep the CraftBukkit 2-arg block raytrace on bridge$rayTraceBlock rather than adding an
+    // unprefixed clip(ClipContext, BlockPos) overload on BlockGetter, which would break third-party
+    // @Inject(method = "clip") mixins targeting vanilla clip(ClipContext).
+    @Override
+    default BlockHitResult bridge$rayTraceBlock(ClipContext context, BlockPos pos) {
         BlockState blockstate = this.getBlockState(pos);
         FluidState ifluidstate = this.getFluidState(pos);
         Vec3 vec3d = context.getFrom();
@@ -35,10 +39,5 @@ public interface BlockGetterMixin extends BlockGetterBridge {
         double d0 = blockraytraceresult == null ? Double.MAX_VALUE : context.getFrom().distanceToSqr(blockraytraceresult.getLocation());
         double d1 = blockraytraceresult1 == null ? Double.MAX_VALUE : context.getFrom().distanceToSqr(blockraytraceresult1.getLocation());
         return d0 <= d1 ? blockraytraceresult : blockraytraceresult1;
-    }
-
-    @Override
-    default BlockHitResult bridge$rayTraceBlock(ClipContext context, BlockPos pos) {
-        return clip(context, pos);
     }
 }

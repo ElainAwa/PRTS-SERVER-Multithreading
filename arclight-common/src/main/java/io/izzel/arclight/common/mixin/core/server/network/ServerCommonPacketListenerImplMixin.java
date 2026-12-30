@@ -39,6 +39,8 @@ import org.bukkit.craftbukkit.v.util.Waitable;
 import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerResourcePackStatusEvent;
 import org.slf4j.Logger;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -115,14 +117,14 @@ public abstract class ServerCommonPacketListenerImplMixin implements ServerCommo
     // that mixin first. Keep the Bukkit minimum instead at the decision point: the vanilla branch
     // still fires at PacketFixer's threshold, and the timeout disconnect is deferred until the
     // 25000ms Bukkit minimum has elapsed. Alone this is 25s; combined it is max(peer threshold, 25s).
-    @Redirect(method = "keepConnectionAlive",
+    @WrapOperation(method = "keepConnectionAlive",
         at = @At(value = "INVOKE",
             target = "Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;disconnect(Lnet/minecraft/network/chat/Component;)V"))
-    private void arclight$delayKeepaliveDisconnect(ServerCommonPacketListenerImpl instance, Component message) {
+    private void arclight$delayKeepaliveDisconnect(ServerCommonPacketListenerImpl instance, Component message, Operation<Void> original) {
         if (Util.getMillis() - this.keepAliveTime < 25000L) {
             return;
         }
-        this.disconnect(message);
+        original.call(instance, message);
     }
 
     @Override

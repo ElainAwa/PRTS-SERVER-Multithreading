@@ -14,6 +14,8 @@ import org.bukkit.craftbukkit.v.event.CraftEventFactory;
 import org.bukkit.event.entity.CreatureSpawnEvent;
 import org.bukkit.event.entity.EntityRemoveEvent;
 import org.objectweb.asm.Opcodes;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -66,10 +68,10 @@ public abstract class FallingBlockEntityMixin extends EntityMixin implements Fal
         this.arclight$autoExpire = autoExpire;
     }
 
-    @Redirect(method = "tick", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
+    @WrapOperation(method = "tick", at = @At(value = "FIELD", opcode = Opcodes.GETFIELD,
         target = "Lnet/minecraft/world/level/Level;isClientSide:Z", ordinal = 1))
-    private boolean arclight$autoExpire(Level level) {
-        return level.isClientSide || !this.arclight$autoExpire;
+    private boolean arclight$autoExpire(Level level, Operation<Boolean> original) {
+        return original.call(level) || !this.arclight$autoExpire;
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/minecraft/world/entity/item/FallingBlockEntity;discard()V"))

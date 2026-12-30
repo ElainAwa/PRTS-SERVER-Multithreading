@@ -1,5 +1,7 @@
 package io.izzel.arclight.common.mixin.core.world.inventory;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.bridge.core.world.entity.player.PlayerBridge;
 import io.izzel.arclight.common.bridge.core.world.inventory.AnvilMenuBridge;
 import io.izzel.arclight.common.bridge.core.world.inventory.ContainerLevelAccessBridge;
@@ -55,13 +57,15 @@ public abstract class AnvilMenuMixin extends ItemCombinerMenuMixin implements An
         this.arclight$bypassEnchantmentLevelRestriction = bypass;
     }
 
-    @Redirect(method = "createResult", at = @At(value = "INVOKE",
+    // Optional @WrapOperation so CoreMods replacing Enchantment.getMaxLevel() (e.g. Apothic
+    // Enchanting) do not fail AnvilMenu injection.
+    @WrapOperation(method = "createResult", require = 0, at = @At(value = "INVOKE",
         target = "Lnet/minecraft/world/item/enchantment/Enchantment;getMaxLevel()I"))
-    private int arclight$bypassMaxLevel(Enchantment enchantment) {
+    private int arclight$bypassMaxLevel(Enchantment enchantment, Operation<Integer> original) {
         if (this.arclight$bypassEnchantmentLevelRestriction) {
             return Integer.MAX_VALUE;
         }
-        return enchantment.getMaxLevel();
+        return original.call(enchantment);
     }
 
     @Override
