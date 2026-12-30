@@ -17,8 +17,6 @@ import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.List;
 import java.util.function.Predicate;
@@ -33,16 +31,15 @@ public abstract class PrtsCreateContraptionFastMixin {
     @Unique
     private static final ThreadLocal<Object[]> prts$activeContraption = PrtsModConcurrency.newThreadLocalSlot();
 
-    @Inject(
+    @WrapMethod(
         method = "collide(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/world/phys/Vec3;",
-        at = @At("HEAD"),
-        cancellable = true,
         remap = false)
-    private static void prts$skipZeroMotionCollide(
-        Vec3 motion, Entity entity, CallbackInfoReturnable<Vec3> cir) {
+    private static Vec3 prts$skipZeroMotionCollide(
+        Vec3 motion, Entity entity, Operation<Vec3> original) {
         if (KernelSettings.modParallel() && (motion == null || motion.lengthSqr() == 0.0D)) {
-            cir.setReturnValue(motion);
+            return motion;
         }
+        return original.call(motion, entity);
     }
 
     @WrapMethod(
@@ -84,10 +81,17 @@ public abstract class PrtsCreateContraptionFastMixin {
             return original.call(level, entityClass, envelope, predicate);
         }
         AABB sweptBounds = PrtsModConcurrency.ContraptionSweptHelper.computeSweptWorldBounds(contraptionEntity);
+        AABB queryBox = envelope;
+        if (sweptBounds != null && envelope != null) {
+            if (!envelope.intersects(sweptBounds)) {
+                return List.of();
+            }
+            queryBox = envelope.intersect(sweptBounds);
+        }
         Predicate<Entity> filtered = candidate ->
             candidate != null
                 && !serverLevel.tickRateManager().isEntityFrozen(candidate)
                 && PrtsModConcurrency.ContraptionSweptHelper.filterServerCandidate(candidate, sweptBounds, predicate);
-        return original.call(level, entityClass, envelope, filtered);
+        return original.call(level, entityClass, queryBox, filtered);
     }
 }

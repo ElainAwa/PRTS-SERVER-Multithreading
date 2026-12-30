@@ -3493,4 +3493,313 @@ public final class PrtsModConcurrency {
             }
         }
     }
+
+    /** Copy-on-write staging list whose mutations and atomic drain serialize on a shared mutex so
+     * concurrent iterators never throw ConcurrentModificationException and drains never lose items. */
+    public static final class LockedSnapshotStagingList<E> extends CopyOnWriteArrayList<E> {
+
+        private final Object lock;
+
+        public LockedSnapshotStagingList(Object lock, Collection<? extends E> initial) {
+            this.lock = lock;
+            if (initial != null && !initial.isEmpty()) {
+                super.addAll(initial);
+            }
+        }
+
+        public List<E> drainAtomically() {
+            if (super.isEmpty()) {
+                return null;
+            }
+            synchronized (this.lock) {
+                if (super.isEmpty()) {
+                    return null;
+                }
+                List<E> drained = new ArrayList<>(this);
+                super.clear();
+                return drained;
+            }
+        }
+
+        @Override
+        public boolean add(E e) {
+            synchronized (this.lock) {
+                return super.add(e);
+            }
+        }
+
+        @Override
+        public void add(int index, E element) {
+            synchronized (this.lock) {
+                super.add(index, element);
+            }
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends E> c) {
+            synchronized (this.lock) {
+                return super.addAll(c);
+            }
+        }
+
+        @Override
+        public boolean addAll(int index, Collection<? extends E> c) {
+            synchronized (this.lock) {
+                return super.addAll(index, c);
+            }
+        }
+
+        @Override
+        public E set(int index, E element) {
+            synchronized (this.lock) {
+                return super.set(index, element);
+            }
+        }
+
+        @Override
+        public E remove(int index) {
+            synchronized (this.lock) {
+                return super.remove(index);
+            }
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            synchronized (this.lock) {
+                return super.remove(o);
+            }
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            synchronized (this.lock) {
+                return super.removeAll(c);
+            }
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            synchronized (this.lock) {
+                return super.retainAll(c);
+            }
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super E> filter) {
+            synchronized (this.lock) {
+                return super.removeIf(filter);
+            }
+        }
+
+        @Override
+        public void clear() {
+            synchronized (this.lock) {
+                super.clear();
+            }
+        }
+    }
+
+    /** Mutable item list whose mutations and iterator removals serialize on a shared mutex while
+     * offering lock-free-callback snapshots for concurrent readers and forEach callers. */
+    public static final class LockedBeltItemsList<E> extends ArrayList<E> {
+
+        private final Object lock;
+
+        public LockedBeltItemsList(Object lock, Collection<? extends E> initial) {
+            this.lock = lock;
+            if (initial != null && !initial.isEmpty()) {
+                super.addAll(initial);
+            }
+        }
+
+        public Iterator<E> snapshotIterator() {
+            synchronized (this.lock) {
+                if (super.isEmpty()) {
+                    return Collections.emptyIterator();
+                }
+                return new ArrayList<>(this).iterator();
+            }
+        }
+
+        @Override
+        public void forEach(Consumer<? super E> action) {
+            Object[] snapshot;
+            synchronized (this.lock) {
+                if (super.isEmpty()) {
+                    return;
+                }
+                snapshot = super.toArray();
+            }
+            for (Object item : snapshot) {
+                @SuppressWarnings("unchecked")
+                E typed = (E) item;
+                action.accept(typed);
+            }
+        }
+
+        @Override
+        public boolean add(E e) {
+            synchronized (this.lock) {
+                return super.add(e);
+            }
+        }
+
+        @Override
+        public void add(int index, E element) {
+            synchronized (this.lock) {
+                super.add(index, element);
+            }
+        }
+
+        @Override
+        public boolean addAll(Collection<? extends E> c) {
+            synchronized (this.lock) {
+                return super.addAll(c);
+            }
+        }
+
+        @Override
+        public boolean addAll(int index, Collection<? extends E> c) {
+            synchronized (this.lock) {
+                return super.addAll(index, c);
+            }
+        }
+
+        @Override
+        public E set(int index, E element) {
+            synchronized (this.lock) {
+                return super.set(index, element);
+            }
+        }
+
+        @Override
+        public E remove(int index) {
+            synchronized (this.lock) {
+                return super.remove(index);
+            }
+        }
+
+        @Override
+        public boolean remove(Object o) {
+            synchronized (this.lock) {
+                return super.remove(o);
+            }
+        }
+
+        @Override
+        public boolean removeAll(Collection<?> c) {
+            synchronized (this.lock) {
+                return super.removeAll(c);
+            }
+        }
+
+        @Override
+        public boolean retainAll(Collection<?> c) {
+            synchronized (this.lock) {
+                return super.retainAll(c);
+            }
+        }
+
+        @Override
+        public boolean removeIf(Predicate<? super E> filter) {
+            synchronized (this.lock) {
+                return super.removeIf(filter);
+            }
+        }
+
+        @Override
+        public void clear() {
+            synchronized (this.lock) {
+                super.clear();
+            }
+        }
+
+        @Override
+        public Iterator<E> iterator() {
+            Iterator<E> delegate = super.iterator();
+            return new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return delegate.hasNext();
+                }
+
+                @Override
+                public E next() {
+                    return delegate.next();
+                }
+
+                @Override
+                public void remove() {
+                    synchronized (lock) {
+                        delegate.remove();
+                    }
+                }
+            };
+        }
+
+        @Override
+        public ListIterator<E> listIterator() {
+            return wrapListIterator(super.listIterator());
+        }
+
+        @Override
+        public ListIterator<E> listIterator(int index) {
+            return wrapListIterator(super.listIterator(index));
+        }
+
+        private ListIterator<E> wrapListIterator(ListIterator<E> delegate) {
+            return new ListIterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return delegate.hasNext();
+                }
+
+                @Override
+                public E next() {
+                    return delegate.next();
+                }
+
+                @Override
+                public boolean hasPrevious() {
+                    return delegate.hasPrevious();
+                }
+
+                @Override
+                public E previous() {
+                    return delegate.previous();
+                }
+
+                @Override
+                public int nextIndex() {
+                    return delegate.nextIndex();
+                }
+
+                @Override
+                public int previousIndex() {
+                    return delegate.previousIndex();
+                }
+
+                @Override
+                public void remove() {
+                    synchronized (lock) {
+                        delegate.remove();
+                    }
+                }
+
+                @Override
+                public void set(E e) {
+                    synchronized (lock) {
+                        delegate.set(e);
+                    }
+                }
+
+                @Override
+                public void add(E e) {
+                    synchronized (lock) {
+                        delegate.add(e);
+                    }
+                }
+            };
+        }
+    }
 }
