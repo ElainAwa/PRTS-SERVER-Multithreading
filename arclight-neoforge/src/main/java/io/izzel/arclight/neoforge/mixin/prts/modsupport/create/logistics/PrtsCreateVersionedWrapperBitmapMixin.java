@@ -43,7 +43,17 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
     private final Object prts$mutex = new Object();
 
     @Unique
-    private final boolean prts$exactClass = PRTS_EXACT_CLASS_NAME.equals(this.getClass().getName());
+    private byte prts$exactClassState;
+
+    @Unique
+    private boolean prts$isExactClass() {
+        byte state = this.prts$exactClassState;
+        if (state == 0) {
+            state = PRTS_EXACT_CLASS_NAME.equals(this.getClass().getName()) ? (byte) 1 : (byte) -1;
+            this.prts$exactClassState = state;
+        }
+        return state > 0;
+    }
 
     @Override
     public Object prts$inventoryMutex() {
@@ -104,7 +114,7 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Override
     public boolean prts$isEpochAuthoritative() {
-        return this.prts$exactClass;
+        return this.prts$isExactClass();
     }
 
     @Override
@@ -114,14 +124,14 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Override
     public boolean prts$bitmapReady() {
-        return this.prts$exactClass
+        return this.prts$isExactClass()
             && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp
             && bmp.prts$bitmapReady();
     }
 
     @Override
     public int prts$nextNonEmptySlot(int fromSlot) {
-        if (this.prts$exactClass && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
+        if (this.prts$isExactClass() && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
             return bmp.prts$nextNonEmptySlot(fromSlot);
         }
         return -1;
@@ -129,7 +139,7 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Override
     public int prts$nonEmptyCount() {
-        if (this.prts$exactClass && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
+        if (this.prts$isExactClass() && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
             return bmp.prts$nonEmptyCount();
         }
         return 0;
@@ -138,7 +148,7 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
     @Override
     public void prts$invalidateBitmap() {
         this.incrementVersion();
-        if (this.prts$exactClass && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
+        if (this.prts$isExactClass() && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
             bmp.prts$invalidateBitmap();
         }
     }
