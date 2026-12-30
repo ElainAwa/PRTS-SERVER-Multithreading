@@ -12,6 +12,7 @@ import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkBody;
 import io.izzel.arclight.common.prts.kernel.domain.entity.WorkPlan.WorkBatch;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -80,6 +81,9 @@ public final class WorkerPool {
         final int poolIndex;
         volatile boolean parked;
         volatile boolean retired;
+        // Owner-thread only. One returning fast callback can transfer exactly one permit.
+        private boolean canHandOff;
+        private Handoffs handoff;
 
         PrtsWorkerThread(ThreadGroup group, Runnable target, String name, WorkerPool ownerPool, int poolIndex) {
             super(group, target, name);
@@ -701,10 +705,11 @@ public final class WorkerPool {
             }
             if (local && Thread.currentThread() instanceof PrtsWorkerThread wt && wt.ownerPool == this) {
                 wt.localDeque.pushBottom(task);
+            } else if (admitted == 1) {
+                fastInbox.offer(task);
             } else {
-                for (int i = 0; i < admitted; i++) {
-                    fastInbox.offer(task);
-                }
+                // Link the batch in one publication rather than racing consumers at every tail CAS.
+                fastInbox.addAll(java.util.Collections.nCopies(admitted, task));
             }
             fastQueued.addAndGet(admitted);
         } finally {
@@ -1122,14 +1127,17 @@ public final class WorkerPool {
         }
     }
 
-    private Runnable pollFastTask(PrtsWorkerThread self) {
+    private Runnable pollFastTask(PrtsWorkerThread self, boolean preferInbox) {
         if (fastQueued.get() <= 0) {
             return null;
         }
-        Runnable task = self != null ? self.localDeque.popBottom() : null;
-        if (task == null) {
-            task = fastInbox.poll();
+        Runnable task = preferInbox ? fastInbox.poll() : null;
+        // Only the owner pushes. If the deque is empty, skip the volatile bottom write
+        // and fence in popBottom. A racing thief can only make an existing task disappear.
+        if (task == null && self != null && !self.localDeque.isEmpty()) {
+            task = self.localDeque.popBottom();
         }
+        if (task == null && !preferInbox) task = fastInbox.poll();
         if (task == null) {
             PrtsWorkerThread[] workers = this.workerArray;
             int n = workers.length;
@@ -1183,23 +1191,73 @@ public final class WorkerPool {
         }
     }
 
-    private boolean runFastTask(Runnable task) {
-        boolean requeued = false;
+    // Several previously accepted lane waiters can run inline on one callback at
+    // capacity. Give their drainers one turn each on the returning callback's slot.
+    private static final class Handoffs extends SlicedTask {
+        final ArrayDeque<SlicedTask> pending = new ArrayDeque<>(2);
+
+        @Override
+        boolean runSlice() {
+            SlicedTask task = pending.removeFirst();
+            if (task.runSlice()) pending.addLast(task);
+            return !pending.isEmpty();
+        }
+
+        @Override
+        public void dropped() {
+            for (SlicedTask task : pending) notifyDropped(task);
+        }
+    }
+
+    // The callback must return and release its keys before this permit is reused.
+    boolean handOffOnReturn(SlicedTask successor, AtomicInteger activeWorkers) {
+        if (!(Thread.currentThread() instanceof PrtsWorkerThread worker) || worker.ownerPool != this
+                || !worker.canHandOff || !accepting.get() || !activeWorkers.compareAndSet(0, 1)) {
+            return false;
+        }
+        if (worker.handoff == null) worker.handoff = new Handoffs();
+        worker.handoff.pending.addLast(successor);
+        return true;
+    }
+
+    boolean holdingHandoff(SlicedTask task) {
+        return Thread.currentThread() instanceof PrtsWorkerThread worker && worker.ownerPool == this
+            && worker.handoff != null && worker.handoff.pending.contains(task);
+    }
+
+    private boolean runFastTask(Runnable task, PrtsWorkerThread worker) {
+        SlicedTask next = null;
+        if (worker != null) {
+            worker.canHandOff = true;
+            if (task instanceof Handoffs batch) worker.handoff = batch;
+        }
         try {
-            if (!(task instanceof SlicedTask sliced)) {
+            if (task instanceof SlicedTask sliced) {
+                if (sliced.runSlice()) next = sliced;
+            } else {
                 task.run();
-            } else if (sliced.runSlice()) {
-                requeued = requeueSlice(sliced);
-                if (requeued) wakeParked(1);
-                else notifyDropped(task);
             }
         } catch (Throwable ignored) {
-            // Fast tasks isolate their own failures; a thrown fault must not kill the worker.
+            // A callback may have registered successors before throwing.
         } finally {
-            if (!requeued) inFlight.decrementAndGet();
+            if (worker != null) {
+                worker.canHandOff = false;
+                Handoffs batch = worker.handoff;
+                worker.handoff = null;
+                if (batch != null) {
+                    if (next != null && next != batch) batch.pending.addLast(next);
+                    next = batch.pending.isEmpty() ? null : batch;
+                }
+            }
+            if (next != null && requeueSlice(next)) {
+                wakeParked(1);
+            } else {
+                if (next != null) notifyDropped(next);
+                inFlight.decrementAndGet();
+            }
             running.decrementAndGet();
         }
-        return requeued;
+        return next != null;
     }
 
     // Bound fast-queue preference without taking the shared legacy lock on every fast task.
@@ -1211,6 +1269,7 @@ public final class WorkerPool {
         int availCores = Runtime.getRuntime().availableProcessors();
         boolean recentlyActive = false;
         int fastBudget = FAST_BURST;
+        int fastTurns = 0;
         while (!shuttingDown.get() && (prtsSelf == null || !prtsSelf.retired)) {
             // Interrupts belong to the preceding job. Shutdown and retirement have explicit flags.
             Thread.interrupted();
@@ -1219,10 +1278,13 @@ public final class WorkerPool {
                 fastBudget = FAST_BURST;
                 if (legacyQueued.get() > 0) item = poll();
             }
-            Runnable fast = item == null ? pollFastTask(prtsSelf) : null;
+            // A sliced task resets the legacy budget every turn. Keep local/inbox
+            // fairness independent so a stream of slices cannot starve local work.
+            Runnable fast = item == null ? pollFastTask(prtsSelf, fastTurns % FAST_BURST == 0) : null;
             if (fast != null) {
+                fastTurns++;
                 cascadeWakeIfNeeded();
-                fastBudget = runFastTask(fast) ? 0 : fastBudget - 1;
+                fastBudget = runFastTask(fast, prtsSelf) ? 0 : fastBudget - 1;
                 recentlyActive = true;
                 if (prtsSelf != null ? prtsSelf.retired : !threads.contains(self)) {
                     handoffWakeOnExit();
