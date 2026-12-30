@@ -139,6 +139,7 @@ public final class ServerThreadOwnerPhase {
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> workerPostDispatcher;
     private static volatile java.util.function.Consumer<net.minecraft.world.entity.Entity> hostOnlyPostReplay;
     private static volatile java.util.function.BooleanSupplier hostPostRequiredCheck;
+    private static volatile java.util.function.Predicate<net.minecraft.world.entity.Entity> entityHostPostFilter;
     private static volatile java.util.function.BooleanSupplier soloPostCheck;
     private static volatile java.util.function.IntConsumer soloPostBatchRecorder;
     private static volatile java.util.function.BooleanSupplier soloPreCheck;
@@ -1128,6 +1129,24 @@ public final class ServerThreadOwnerPhase {
             return true;
         }
         return false;
+    }
+
+    /** Binds an optional per-entity predicate indicating whether host-serial Post replay is needed. */
+    public static void setEntityHostPostFilter(
+            java.util.function.Predicate<net.minecraft.world.entity.Entity> filter) {
+        entityHostPostFilter = filter;
+    }
+
+    static boolean hasEntityHostPostFilter() {
+        return entityHostPostFilter != null;
+    }
+
+    static boolean entityNeedsHostPost(net.minecraft.world.entity.Entity entity) {
+        java.util.function.Predicate<net.minecraft.world.entity.Entity> filter = entityHostPostFilter;
+        if (filter != null) {
+            return filter.test(entity);
+        }
+        return hasHostPostListeners();
     }
 
     static boolean hasHostPostListeners() {

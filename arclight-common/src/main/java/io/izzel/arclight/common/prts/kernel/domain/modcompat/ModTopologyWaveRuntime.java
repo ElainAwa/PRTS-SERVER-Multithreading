@@ -612,6 +612,37 @@ public final class ModTopologyWaveRuntime {
             return plan != null ? plan.tailUnits : null;
         }
 
+        /** Returns true when chunk shard {@code shardIdx} of {@code islandIdx} overlaps any
+         * post-DAG tail unit within their combined chunk halos. */
+        public boolean chunkDagShardOverlapsTail(int islandIdx, int shardIdx) {
+            ChunkDagPlan plan = chunkDagPlan(islandIdx);
+            if (plan == null || plan.tailUnits == null || plan.tailUnits.length == 0
+                    || shardIdx < 0 || shardIdx >= plan.chunkKeys.length) {
+                return false;
+            }
+            long shardChunk = plan.chunkKeys[shardIdx];
+            int sx = ChunkPos.getX(shardChunk);
+            int sz = ChunkPos.getZ(shardChunk);
+            int sMinX = plan.boxMinCx != null && shardIdx < plan.boxMinCx.length ? plan.boxMinCx[shardIdx] : sx;
+            int sMaxX = plan.boxMaxCx != null && shardIdx < plan.boxMaxCx.length ? plan.boxMaxCx[shardIdx] : sx;
+            int sMinZ = plan.boxMinCz != null && shardIdx < plan.boxMinCz.length ? plan.boxMinCz[shardIdx] : sz;
+            int sMaxZ = plan.boxMaxCz != null && shardIdx < plan.boxMaxCz.length ? plan.boxMaxCz[shardIdx] : sz;
+            int sR = plan.shardRadii != null && shardIdx < plan.shardRadii.length ? plan.shardRadii[shardIdx] : 1;
+            for (int i = 0; i < plan.tailUnits.length; i++) {
+                WorkUnit u = plan.tailUnits[i];
+                int reach = Math.max(1, sR) + Math.max(1, u.haloRadius());
+                long[] unitChunks = u.initialChunks();
+                for (int c = 0; c < unitChunks.length; c++) {
+                    int ux = ChunkPos.getX(unitChunks[c]);
+                    int uz = ChunkPos.getZ(unitChunks[c]);
+                    if (ux >= sMinX - reach && ux <= sMaxX + reach && uz >= sMinZ - reach && uz <= sMaxZ + reach) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         /** Returns true when any post-DAG tail unit of {@code islandIdx} overlaps {@code chunks}
          * within its halo radius plus one chunk. */
         public boolean chunkDagTailOverlaps(int islandIdx, LongOpenHashSet chunks) {
@@ -731,6 +762,66 @@ public final class ModTopologyWaveRuntime {
             var graph = FlatDagScheduler.Graph.build(islands.length, from.elements(), to.elements(), from.size());
             cachedLaneGraph = new LaneGraph(snapshot, graph);
             return graph;
+        }
+
+        /**
+         * Appends adjacent lane pairs oriented by {@code lptOrder} (descending EWMA cost),
+         * emitting node IDs indexed directly by island ID ({@code base + islandIdx}) for regional DAGs.
+         */
+        public void appendLaneConflictEdgesByIslandId(int[] lptOrder, int base, IntArrayList from, IntArrayList to) {
+            int n = islands.length;
+            if (n < 2) {
+                return;
+            }
+            int[] order = (lptOrder != null && lptOrder.length == n) ? lptOrder : null;
+            long remaining = 0;
+            for (SuperIsland island : islands) {
+                remaining += island.footprintChunks().size();
+            }
+            boolean indexed = n > 8 && remaining <= 2L * declaredOwner.size();
+            int[] rank = indexed && order != null ? new int[n] : null;
+            if (rank != null) {
+                for (int i = 0; i < n; i++) {
+                    rank[order[i]] = i;
+                }
+            }
+            BitSet targets = indexed ? new BitSet(n) : null;
+            java.util.function.IntConsumer mark = owner -> targets.set(rank == null ? owner : rank[owner]);
+            for (int a = 0; a < n - 1; a++) {
+                int islandA = order == null ? a : order[a];
+                LongOpenHashSet chunks = islands[islandA].footprintChunks();
+                remaining -= chunks.size();
+                if (remaining == 0) {
+                    break;
+                }
+                if (!indexed || chunks.size() >= remaining) {
+                    for (int b = a + 1; b < n; b++) {
+                        int islandB = order == null ? b : order[b];
+                        if (footprintsOverlapWithinOne(chunks, islands[islandB].footprintChunks())) {
+                            from.add(base + islandA);
+                            to.add(base + islandB);
+                        }
+                    }
+                    continue;
+                }
+                targets.clear();
+                var iterator = chunks.iterator();
+                while (iterator.hasNext()) {
+                    long chunk = iterator.nextLong();
+                    int x = ChunkPos.getX(chunk);
+                    int z = ChunkPos.getZ(chunk);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            forEachOwnerIsland(ChunkPos.asLong(x + dx, z + dz), mark);
+                        }
+                    }
+                }
+                for (int b = targets.nextSetBit(a + 1); b >= 0; b = targets.nextSetBit(b + 1)) {
+                    int islandB = order == null ? b : order[b];
+                    from.add(base + islandA);
+                    to.add(base + islandB);
+                }
+            }
         }
 
         /**

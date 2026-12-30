@@ -437,6 +437,36 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-connected-item-silo", "com.hlysine.create_connected.content.itemsilo.ItemSiloBlockEntity", "",
             new String[]{"getController()"}, "create_connected:item_silo", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create: More Machines subclasses Create processing, tank, steam engine, and deployer BEs
+        // with no cross-instance mutable static state; map them to matching spatial topologies.
+        RULES.add(new Rule(
+            "createmoremachines-fluid-tank",
+            "net.yxiao233.createmoremachines.api.content.fluid_tank.CMMFluidTankBlockEntity", "",
+            new String[]{"getController()"}, "create:fluid_tank", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createmoremachines-deployer",
+            "net.yxiao233.createmoremachines.api.content.mechanical.deployer.CMMDeployerBlockEntity", "",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createmoremachines-local", "", "net.yxiao233.createmoremachines.api.content.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create: Fantasizing stateless transporter and tunnel BEs operate on local chunk/neighbor storage.
+        RULES.add(new Rule(
+            "create-fantasizing-transporter",
+            "dev.hail.create_fantasizing.block.transporter.TransporterEntity", "",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-fantasizing-tunnel", "", "dev.hail.create_fantasizing.block.chromatic_tunnel.",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create Improvements stateless batch crafter and repackager follow Create crafter/logistics rules.
+        RULES.add(new Rule(
+            "createimp-batch-crafter",
+            "com.molox.createimp.block.batch_mechanical_crafter.BatchMechanicalCrafterBlockEntity", "",
+            new String[0], "create:crafter", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createimp-batch-repackager",
+            "com.molox.createimp.block.batch_repackager.BatchRepackagerBlockEntity", "",
+            new String[0], "create:logistics", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-vault", "", "com.simibubi.create.content.logistics.vault.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));

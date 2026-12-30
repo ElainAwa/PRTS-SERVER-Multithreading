@@ -19,6 +19,9 @@ public abstract class PrtsBlockEntityWriteTapMixin {
 
     @Inject(method = "setChanged", at = @At("HEAD"), cancellable = true)
     private void prts$writeTapChanged(CallbackInfo ci) {
+        if (!BlockEntityWriteTap.INSTANCE.enabled()) {
+            return;
+        }
         if (!BlockEntityWriteTap.INSTANCE.allows(
             new io.izzel.arclight.common.prts.kernel.sites.WriteTapContext(
                 "", null, 0L, 0L, "block-entity", "block-entity"), null)) {
@@ -28,6 +31,9 @@ public abstract class PrtsBlockEntityWriteTapMixin {
 
     @Inject(method = "setRemoved", at = @At("HEAD"), cancellable = true)
     private void prts$writeTapRemoved(CallbackInfo ci) {
+        if (!BlockEntityWriteTap.INSTANCE.enabled()) {
+            return;
+        }
         if (!BlockEntityWriteTap.INSTANCE.allows(
             new io.izzel.arclight.common.prts.kernel.sites.WriteTapContext(
                 "", null, 0L, 0L, "block-entity", "block-entity"), null)) {

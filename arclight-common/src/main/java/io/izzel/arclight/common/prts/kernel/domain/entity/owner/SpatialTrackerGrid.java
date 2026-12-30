@@ -37,12 +37,14 @@ public final class SpatialTrackerGrid {
     private static final int NORMAL_RANGE_LIMIT = 256;
     private static final long FIBONACCI_MIX = 0x9E3779B97F4A7C15L;
 
-    /** Compact swap-remove flat slab with optimistic SeqLock read fast path and synchronized
-     * O(1) swap-remove mutations to eliminate CopyOnWriteArrayList GC churn. */
+    /** Compact swap-remove flat slab with lazy-published immutable snapshot arrays for wait-free
+     * reads at any occupancy without eager copy amplification on high-churn write cells. */
     public static final class CompactSlab<T> {
+        private static final Object[] EMPTY_SNAPSHOT = new Object[0];
+
         private Object[] data;
         private volatile int size;
-        private volatile long stamp;
+        private volatile Object[] cachedSnapshot = EMPTY_SNAPSHOT;
         private boolean retired;
 
         public CompactSlab(int initialCapacity) {
@@ -61,18 +63,13 @@ public final class SpatialTrackerGrid {
             if (this.retired || item == null) {
                 return false;
             }
-            long s = this.stamp;
-            this.stamp = s + 1L;
-            try {
-                int n = this.size;
-                if (n == this.data.length) {
-                    this.data = Arrays.copyOf(this.data, n << 1);
-                }
-                this.data[n] = item;
-                this.size = n + 1;
-            } finally {
-                this.stamp = s + 2L;
+            int n = this.size;
+            if (n == this.data.length) {
+                this.data = Arrays.copyOf(this.data, n << 1);
             }
+            this.data[n] = item;
+            this.size = n + 1;
+            this.cachedSnapshot = null;
             return true;
         }
 
@@ -80,18 +77,13 @@ public final class SpatialTrackerGrid {
             if (item == null) {
                 return;
             }
-            long s = this.stamp;
-            this.stamp = s + 1L;
-            try {
-                int n = this.size;
-                if (n == this.data.length) {
-                    this.data = Arrays.copyOf(this.data, n << 1);
-                }
-                this.data[n] = item;
-                this.size = n + 1;
-            } finally {
-                this.stamp = s + 2L;
+            int n = this.size;
+            if (n == this.data.length) {
+                this.data = Arrays.copyOf(this.data, n << 1);
             }
+            this.data[n] = item;
+            this.size = n + 1;
+            this.cachedSnapshot = null;
         }
 
         public synchronized boolean remove(T item) {
@@ -99,16 +91,11 @@ public final class SpatialTrackerGrid {
             Object[] arr = this.data;
             for (int i = 0; i < n; i++) {
                 if (arr[i] == item || (arr[i] != null && arr[i].equals(item))) {
-                    long s = this.stamp;
-                    this.stamp = s + 1L;
-                    try {
-                        int last = n - 1;
-                        arr[i] = arr[last];
-                        arr[last] = null;
-                        this.size = last;
-                    } finally {
-                        this.stamp = s + 2L;
-                    }
+                    int last = n - 1;
+                    arr[i] = arr[last];
+                    arr[last] = null;
+                    this.size = last;
+                    this.cachedSnapshot = last == 0 ? EMPTY_SNAPSHOT : null;
                     return true;
                 }
             }
@@ -119,106 +106,55 @@ public final class SpatialTrackerGrid {
             this.remove(item);
             if (this.size == 0) {
                 this.retired = true;
+                this.cachedSnapshot = EMPTY_SNAPSHOT;
                 return true;
             }
             return false;
         }
 
-        @SuppressWarnings("unchecked")
-        public void collectInto(List<T> out) {
-            int mark = out.size();
-            for (int attempt = 0; attempt < 3; attempt++) {
-                long s1 = this.stamp;
-                if ((s1 & 1L) != 0L) {
-                    Thread.onSpinWait();
-                    continue;
-                }
-                Object[] arr = this.data;
-                int n = Math.min(this.size, arr.length);
-                for (int i = 0; i < n; i++) {
-                    T v = (T) arr[i];
-                    if (v != null) {
-                        out.add(v);
-                    }
-                }
-                if (this.stamp == s1) {
-                    return;
-                }
-                while (out.size() > mark) {
-                    out.remove(out.size() - 1);
-                }
+        /** Returns a lazily-published immutable snapshot array; callers must not mutate it. */
+        public Object[] rawSnapshot() {
+            Object[] snap = this.cachedSnapshot;
+            if (snap != null) {
+                return snap;
             }
             synchronized (this) {
-                Object[] arr = this.data;
-                int n = this.size;
-                for (int i = 0; i < n; i++) {
-                    T v = (T) arr[i];
-                    if (v != null) {
-                        out.add(v);
-                    }
+                snap = this.cachedSnapshot;
+                if (snap == null) {
+                    int n = this.size;
+                    snap = n == 0 ? EMPTY_SNAPSHOT : Arrays.copyOf(this.data, n);
+                    this.cachedSnapshot = snap;
+                }
+                return snap;
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        public void collectInto(List<T> out) {
+            Object[] snap = rawSnapshot();
+            for (int i = 0; i < snap.length; i++) {
+                T v = (T) snap[i];
+                if (v != null) {
+                    out.add(v);
                 }
             }
         }
 
         @SuppressWarnings("unchecked")
         public boolean anyMatch(Predicate<T> predicate) {
-            for (int attempt = 0; attempt < 3; attempt++) {
-                long s1 = this.stamp;
-                if ((s1 & 1L) != 0L) {
-                    Thread.onSpinWait();
-                    continue;
-                }
-                Object[] arr = this.data;
-                int n = Math.min(this.size, arr.length);
-                boolean matched = false;
-                for (int i = 0; i < n; i++) {
-                    T v = (T) arr[i];
-                    if (v != null && predicate.test(v)) {
-                        matched = true;
-                        break;
-                    }
-                }
-                if (this.stamp == s1) {
-                    return matched;
+            Object[] snap = rawSnapshot();
+            for (int i = 0; i < snap.length; i++) {
+                T v = (T) snap[i];
+                if (v != null && predicate.test(v)) {
+                    return true;
                 }
             }
-            synchronized (this) {
-                Object[] arr = this.data;
-                int n = this.size;
-                for (int i = 0; i < n; i++) {
-                    T v = (T) arr[i];
-                    if (v != null && predicate.test(v)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
+            return false;
         }
 
         @SuppressWarnings("unchecked")
         public void forEachSnapshot(Consumer<T> action) {
-            long s1 = this.stamp;
-            if ((s1 & 1L) == 0L) {
-                Object[] arr = this.data;
-                int n = Math.min(this.size, arr.length);
-                if (n == 0 && this.stamp == s1) {
-                    return;
-                }
-                if (n == 1) {
-                    T only = (T) arr[0];
-                    if (only != null && this.stamp == s1) {
-                        action.accept(only);
-                        return;
-                    }
-                }
-            }
-            Object[] snap;
-            synchronized (this) {
-                if (this.size == 0) {
-                    return;
-                }
-                snap = Arrays.copyOf(this.data, this.size);
-            }
+            Object[] snap = rawSnapshot();
             for (int i = 0; i < snap.length; i++) {
                 T v = (T) snap[i];
                 if (v != null) {
@@ -227,8 +163,8 @@ public final class SpatialTrackerGrid {
             }
         }
 
-        public synchronized Object[] snapshotArray() {
-            return this.size == 0 ? new Object[0] : Arrays.copyOf(this.data, this.size);
+        public Object[] snapshotArray() {
+            return rawSnapshot();
         }
     }
 
@@ -730,31 +666,45 @@ public final class SpatialTrackerGrid {
         int cx = Mth.floor(x) >> PLAYER_CELL_SHIFT;
         int cz = Mth.floor(z) >> PLAYER_CELL_SHIFT;
         double limitSq = maxDistance >= 0.0D ? maxDistance * maxDistance : -1.0D;
-        double[] bestDistSq = new double[]{-1.0D};
-        ServerPlayer[] nearest = new ServerPlayer[1];
-        Consumer<ServerPlayer> probe = player -> {
-            if (predicate != null && !predicate.test(player)) {
-                return;
-            }
-            double distSq = player.distanceToSqr(x, y, z);
-            if ((limitSq < 0.0D || distSq < limitSq)
-                && (bestDistSq[0] == -1.0D || distSq < bestDistSq[0])) {
-                bestDistSq[0] = distSq;
-                nearest[0] = player;
-            }
-        };
+        double bestDistSq = -1.0D;
+        ServerPlayer nearest = null;
         for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
                 CompactSlab<ServerPlayer> bucket = playerCells.get(mixCell(cx + dx, cz + dz));
-                if (bucket != null) {
-                    bucket.forEachSnapshot(probe);
+                if (bucket == null) {
+                    continue;
+                }
+                Object[] snap = bucket.rawSnapshot();
+                for (int i = 0, n = snap.length; i < n; i++) {
+                    ServerPlayer player = (ServerPlayer) snap[i];
+                    if (player == null || (predicate != null && !predicate.test(player))) {
+                        continue;
+                    }
+                    double distSq = player.distanceToSqr(x, y, z);
+                    if ((limitSq < 0.0D || distSq < limitSq)
+                        && (bestDistSq == -1.0D || distSq < bestDistSq)) {
+                        bestDistSq = distSq;
+                        nearest = player;
+                    }
                 }
             }
         }
         if (!globalPlayers.isEmpty()) {
-            globalPlayers.forEachSnapshot(probe);
+            Object[] snap = globalPlayers.rawSnapshot();
+            for (int i = 0, n = snap.length; i < n; i++) {
+                ServerPlayer player = (ServerPlayer) snap[i];
+                if (player == null || (predicate != null && !predicate.test(player))) {
+                    continue;
+                }
+                double distSq = player.distanceToSqr(x, y, z);
+                if ((limitSq < 0.0D || distSq < limitSq)
+                    && (bestDistSq == -1.0D || distSq < bestDistSq)) {
+                    bestDistSq = distSq;
+                    nearest = player;
+                }
+            }
         }
-        return nearest[0];
+        return nearest;
     }
 
     /** Callback for every non-spectator player within spawning range (< 128 blocks) of chunkPosLong. */
@@ -766,25 +716,37 @@ public final class SpatialTrackerGrid {
         int r = playerCellRadiusForBlocks(128);
         int cx = midX >> PLAYER_CELL_SHIFT;
         int cz = midZ >> PLAYER_CELL_SHIFT;
-        Consumer<ServerPlayer> check = player -> {
-            if (!player.isSpectator()) {
-                double pdx = mx - player.getX();
-                double pdz = mz - player.getZ();
-                if (pdx * pdx + pdz * pdz < 16384.0D) {
-                    action.accept(player);
-                }
-            }
-        };
         for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
                 CompactSlab<ServerPlayer> bucket = playerCells.get(mixCell(cx + dx, cz + dz));
-                if (bucket != null) {
-                    bucket.forEachSnapshot(check);
+                if (bucket == null) {
+                    continue;
+                }
+                Object[] snap = bucket.rawSnapshot();
+                for (int i = 0, n = snap.length; i < n; i++) {
+                    ServerPlayer player = (ServerPlayer) snap[i];
+                    if (player != null && !player.isSpectator()) {
+                        double pdx = mx - player.getX();
+                        double pdz = mz - player.getZ();
+                        if (pdx * pdx + pdz * pdz < 16384.0D) {
+                            action.accept(player);
+                        }
+                    }
                 }
             }
         }
         if (!globalPlayers.isEmpty()) {
-            globalPlayers.forEachSnapshot(check);
+            Object[] snap = globalPlayers.rawSnapshot();
+            for (int i = 0, n = snap.length; i < n; i++) {
+                ServerPlayer player = (ServerPlayer) snap[i];
+                if (player != null && !player.isSpectator()) {
+                    double pdx = mx - player.getX();
+                    double pdz = mz - player.getZ();
+                    if (pdx * pdx + pdz * pdz < 16384.0D) {
+                        action.accept(player);
+                    }
+                }
+            }
         }
     }
 
@@ -795,23 +757,39 @@ public final class SpatialTrackerGrid {
         int r = playerCellRadiusForBlocks(128);
         int cx = chunkPos.getMiddleBlockX() >> PLAYER_CELL_SHIFT;
         int cz = chunkPos.getMiddleBlockZ() >> PLAYER_CELL_SHIFT;
-        Predicate<ServerPlayer> pred = player -> {
-            if (player.isSpectator()) {
-                return false;
-            }
-            double pdx = midX - player.getX();
-            double pdz = midZ - player.getZ();
-            return pdx * pdx + pdz * pdz < 16384.0D;
-        };
         for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
                 CompactSlab<ServerPlayer> bucket = playerCells.get(mixCell(cx + dx, cz + dz));
-                if (bucket != null && bucket.anyMatch(pred)) {
-                    return true;
+                if (bucket == null) {
+                    continue;
+                }
+                Object[] snap = bucket.rawSnapshot();
+                for (int i = 0, n = snap.length; i < n; i++) {
+                    ServerPlayer player = (ServerPlayer) snap[i];
+                    if (player != null && !player.isSpectator()) {
+                        double pdx = midX - player.getX();
+                        double pdz = midZ - player.getZ();
+                        if (pdx * pdx + pdz * pdz < 16384.0D) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
-        return !globalPlayers.isEmpty() && globalPlayers.anyMatch(pred);
+        if (!globalPlayers.isEmpty()) {
+            Object[] snap = globalPlayers.rawSnapshot();
+            for (int i = 0, n = snap.length; i < n; i++) {
+                ServerPlayer player = (ServerPlayer) snap[i];
+                if (player != null && !player.isSpectator()) {
+                    double pdx = midX - player.getX();
+                    double pdz = midZ - player.getZ();
+                    if (pdx * pdx + pdz * pdz < 16384.0D) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /** Zero-allocation check for any alive non-spectator player within distance blocks. */
@@ -820,18 +798,37 @@ public final class SpatialTrackerGrid {
         int cx = Mth.floor(x) >> PLAYER_CELL_SHIFT;
         int cz = Mth.floor(z) >> PLAYER_CELL_SHIFT;
         double limitSq = distance >= 0.0D ? distance * distance : -1.0D;
-        Predicate<ServerPlayer> pred = player -> EntitySelector.NO_SPECTATORS.test(player)
-            && EntitySelector.LIVING_ENTITY_STILL_ALIVE.test(player)
-            && (limitSq < 0.0D || player.distanceToSqr(x, y, z) < limitSq);
         for (int dx = -r; dx <= r; dx++) {
             for (int dz = -r; dz <= r; dz++) {
                 CompactSlab<ServerPlayer> bucket = playerCells.get(mixCell(cx + dx, cz + dz));
-                if (bucket != null && bucket.anyMatch(pred)) {
+                if (bucket == null) {
+                    continue;
+                }
+                Object[] snap = bucket.rawSnapshot();
+                for (int i = 0, n = snap.length; i < n; i++) {
+                    ServerPlayer player = (ServerPlayer) snap[i];
+                    if (player != null
+                        && EntitySelector.NO_SPECTATORS.test(player)
+                        && EntitySelector.LIVING_ENTITY_STILL_ALIVE.test(player)
+                        && (limitSq < 0.0D || player.distanceToSqr(x, y, z) < limitSq)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (!globalPlayers.isEmpty()) {
+            Object[] snap = globalPlayers.rawSnapshot();
+            for (int i = 0, n = snap.length; i < n; i++) {
+                ServerPlayer player = (ServerPlayer) snap[i];
+                if (player != null
+                    && EntitySelector.NO_SPECTATORS.test(player)
+                    && EntitySelector.LIVING_ENTITY_STILL_ALIVE.test(player)
+                    && (limitSq < 0.0D || player.distanceToSqr(x, y, z) < limitSq)) {
                     return true;
                 }
             }
         }
-        return !globalPlayers.isEmpty() && globalPlayers.anyMatch(pred);
+        return false;
     }
 
     /** Collects tracked Mobs within radiusBlocks around one block position for local path invalidation. */

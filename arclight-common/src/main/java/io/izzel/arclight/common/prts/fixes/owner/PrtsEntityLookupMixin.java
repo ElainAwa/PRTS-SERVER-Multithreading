@@ -5,6 +5,8 @@ import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ConcurrentInt2Ob
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.minecraft.util.AbortableIterationConsumer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.level.entity.EntityLookup;
 import net.minecraft.world.level.entity.EntityTypeTest;
@@ -23,7 +25,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Synchronises EntityLookup mutations and mirrors ID/UUID lookups into lock-free concurrent tables
- * so high-frequency reads never contend with concurrent worker entity removals. */
+ * while caching immutable whole-world and per-EntityType snapshots for wait-free selector scans. */
 @Mixin(EntityLookup.class)
 public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
 
@@ -40,6 +42,9 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
     private Map<UUID, T> byUuid;
 
     @Unique
+    private static final EntityAccess[] PRTS_EMPTY_ARRAY = new EntityAccess[0];
+
+    @Unique
     private final ConcurrentInt2ObjectMap<T> prts$byId = new ConcurrentInt2ObjectMap<>();
 
     @Unique
@@ -54,24 +59,90 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
     @Unique
     private volatile List<T> prts$cachedAll;
 
-    /** @author PRTS @reason Snapshot values under lock before invoking caller consumer. */
+    @Unique
+    private volatile EntityAccess[] prts$cachedArray;
+
+    @Unique
+    private volatile ConcurrentHashMap<EntityType<?>, Object[]> prts$byTypeCache;
+
+    @Unique
+    private volatile long prts$mutationEpoch;
+
+    /** @author PRTS @reason Reuse cached immutable snapshots and lazy per-EntityType indexes to avoid
+     * copying the entire entity table on every command selector or entity lookup call. */
+    @SuppressWarnings("unchecked")
     @Overwrite
     public <U extends T> void getEntities(EntityTypeTest<T, U> filter,
                                           AbortableIterationConsumer<U> consumer) {
-        List<T> snapshot;
-        synchronized (this) {
-            snapshot = new ArrayList<>(this.byId.values());
-        }
-        for (T entity : snapshot) {
-            U matched = filter.tryCast(entity);
+        Object[] snapshot = (filter instanceof EntityType<?> entityType)
+            ? prts$getCachedByType(entityType)
+            : prts$getCachedArray();
+        for (int i = 0, n = snapshot.length; i < n; i++) {
+            U matched = filter.tryCast((T) snapshot[i]);
             if (matched != null && consumer.accept(matched).shouldAbort()) {
                 return;
             }
         }
     }
 
+    @Unique
+    private EntityAccess[] prts$getCachedArray() {
+        EntityAccess[] cached = this.prts$cachedArray;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            cached = this.prts$cachedArray;
+            if (cached == null) {
+                cached = this.prts$denseList.isEmpty()
+                    ? PRTS_EMPTY_ARRAY
+                    : this.prts$denseList.toArray(new EntityAccess[0]);
+                this.prts$cachedArray = cached;
+            }
+            return cached;
+        }
+    }
+
+    @Unique
+    private Object[] prts$getCachedByType(EntityType<?> entityType) {
+        ConcurrentHashMap<EntityType<?>, Object[]> cache = this.prts$byTypeCache;
+        if (cache == null) {
+            synchronized (this) {
+                cache = this.prts$byTypeCache;
+                if (cache == null) {
+                    cache = new ConcurrentHashMap<>(32);
+                    this.prts$byTypeCache = cache;
+                }
+            }
+        }
+        Object[] hit = cache.get(entityType);
+        if (hit != null) {
+            return hit;
+        }
+        long epoch = this.prts$mutationEpoch;
+        EntityAccess[] all = prts$getCachedArray();
+        ArrayList<Object> matches = null;
+        for (int i = 0, n = all.length; i < n; i++) {
+            Object obj = all[i];
+            if (obj instanceof Entity e && e.getType() == entityType) {
+                if (matches == null) {
+                    matches = new ArrayList<>(16);
+                }
+                matches.add(obj);
+            }
+        }
+        Object[] result = matches == null ? PRTS_EMPTY_ARRAY : matches.toArray();
+        synchronized (this) {
+            if (this.prts$mutationEpoch == epoch) {
+                cache.put(entityType, result);
+            }
+        }
+        return result;
+    }
+
     /** @author PRTS @reason Return a cached immutable snapshot invalidated on add/remove so
      * NaturalSpawner and callers never race removals or copy all entities every tick. */
+    @SuppressWarnings("unchecked")
     @Overwrite
     public Iterable<T> getAllEntities() {
         List<T> cached = this.prts$cachedAll;
@@ -81,8 +152,7 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
         synchronized (this) {
             cached = this.prts$cachedAll;
             if (cached == null) {
-                @SuppressWarnings("unchecked")
-                T[] arr = (T[]) this.prts$denseList.toArray(new EntityAccess[0]);
+                T[] arr = (T[]) prts$getCachedArray();
                 cached = java.util.Collections.unmodifiableList(java.util.Arrays.asList(arr));
                 this.prts$cachedAll = cached;
             }
@@ -104,13 +174,27 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
         this.prts$byUuid.put(uuid, entity);
         this.prts$byId.put(id, entity);
         int existingIdx = this.prts$denseIndex.getOrDefault(id, -1);
+        T previous = null;
         if (existingIdx >= 0) {
-            this.prts$denseList.set(existingIdx, entity);
+            previous = this.prts$denseList.set(existingIdx, entity);
         } else {
             this.prts$denseIndex.put(id, this.prts$denseList.size());
             this.prts$denseList.add(entity);
         }
+        // Clear array snapshots BEFORE advancing mutationEpoch so a concurrent reader that observes
+        // the new epoch cannot read a pre-mutation prts$cachedArray and cache a stale per-type result.
         this.prts$cachedAll = null;
+        this.prts$cachedArray = null;
+        this.prts$mutationEpoch++;
+        ConcurrentHashMap<EntityType<?>, Object[]> typeCache = this.prts$byTypeCache;
+        if (typeCache != null) {
+            if (previous instanceof Entity pe) {
+                typeCache.remove(pe.getType());
+            }
+            if (entity instanceof Entity e) {
+                typeCache.remove(e.getType());
+            }
+        }
     }
 
     /** @author PRTS @reason Synchronise entity removal across shadowed maps and lock-free lookup mirrors. */
@@ -132,6 +216,12 @@ public abstract class PrtsEntityLookupMixin<T extends EntityAccess> {
             }
         }
         this.prts$cachedAll = null;
+        this.prts$cachedArray = null;
+        this.prts$mutationEpoch++;
+        ConcurrentHashMap<EntityType<?>, Object[]> typeCache = this.prts$byTypeCache;
+        if (typeCache != null && entity instanceof Entity e) {
+            typeCache.remove(e.getType());
+        }
     }
 
     /** @author PRTS @reason Wait-free lookup by numeric entity ID via paged mirror table. */

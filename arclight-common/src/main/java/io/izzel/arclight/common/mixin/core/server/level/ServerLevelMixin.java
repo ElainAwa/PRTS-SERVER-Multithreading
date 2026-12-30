@@ -515,11 +515,12 @@ public abstract class ServerLevelMixin extends LevelMixin implements ServerLevel
 
     /** Observes the level's own discard decision for a pending owner row: the row will not reach
      * its body in this pass, so its frozen seat ends natively instead of blocking later seats. */
-    @Inject(method = "shouldDiscardEntity", at = @At("RETURN"))
-    private void prts$ownerDiscardDecision(Entity entity, CallbackInfoReturnable<Boolean> cir) {
-        if (cir.getReturnValueZ()) {
+    @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "shouldDiscardEntity", at = @At("RETURN"))
+    private boolean prts$ownerDiscardDecision(boolean original, Entity entity) {
+        if (original) {
             ServerThreadOwnerPhase.noteNativeSkip((ServerLevel) (Object) this, entity, "discarded");
         }
+        return original;
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE", shift = At.Shift.AFTER,

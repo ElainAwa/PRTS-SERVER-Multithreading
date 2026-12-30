@@ -114,16 +114,14 @@ public abstract class ChunkMapMixin implements ChunkMapBridge {
         this.worldGenContext = new WorldGenContext(old.level(), generator, old.structureManager(), old.lightEngine(), old.mainThreadMailBox());
     }
 
-    @Inject(method = "playerIsCloseEnoughForSpawning", at = @At("RETURN"), cancellable = true)
-    private void paper$affectsSpawning(
+    @com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "playerIsCloseEnoughForSpawning", at = @At("RETURN"))
+    private boolean paper$affectsSpawning(
+        boolean original,
         net.minecraft.server.level.ServerPlayer player,
-        net.minecraft.world.level.ChunkPos chunkPos,
-        org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir
+        net.minecraft.world.level.ChunkPos chunkPos
     ) {
-        if (cir.getReturnValueZ()
-            && !((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player)
-                .bridge$getAffectsSpawning()) {
-            cir.setReturnValue(false);
-        }
+        return original
+            && ((io.izzel.arclight.common.bridge.core.server.level.ServerPlayerBridge) player)
+                .bridge$getAffectsSpawning();
     }
 }

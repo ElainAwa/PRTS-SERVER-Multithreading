@@ -142,7 +142,8 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
             Object[] buf = new Object[est + 32];
             int out = 0;
             for (int p = 0; p <= maxPage; p++) {
-                if (pageCounts.get(p) <= 0) {
+                int pageRemaining = pageCounts.get(p);
+                if (pageRemaining <= 0) {
                     continue;
                 }
                 AtomicReferenceArray<V> page = pages.get(p);
@@ -156,6 +157,9 @@ public final class ConcurrentInt2ObjectMap<V> extends AbstractInt2ObjectMap<V> {
                             buf = java.util.Arrays.copyOf(buf, buf.length << 1);
                         }
                         buf[out++] = v;
+                        if (--pageRemaining == 0) {
+                            break;
+                        }
                     }
                 }
             }

@@ -468,6 +468,10 @@ public final class RegionEntityBatchRuntime {
         // 3 = parallel eligible + reset Mob.noActionTime=0 on worker (fast checkDespawn),
         // 4 = inactive Villager brain tick dispatched onto the parallel worker wave
         byte[] decision = new byte[total];
+        final boolean preResolveModInPass1 = onHostThread && KernelSettings.modParallelFast()
+            && ((soloPre && soloPost) || ServerThreadOwnerPhase.hasPreAndPostDispatchers());
+        final ModTopologyRuleRegistry.Resolution[] pass1ModResolved = preResolveModInPass1
+            ? new ModTopologyRuleRegistry.Resolution[total] : null;
         int maxSlots = pool.scanSlots(total, 256);
         int[] parallelCounts = new int[maxSlots];
         int[] serialCounts = new int[maxSlots];
@@ -524,6 +528,9 @@ public final class RegionEntityBatchRuntime {
                             byte despawnDecision = classifyFastMobDespawn(level, mob);
                             if (despawnDecision == 2) {
                                 decision[i] = 2;
+                                if (pass1ModResolved != null) {
+                                    pass1ModResolved[i] = tryResolveModParallelEntity(shouldDiscard, residentWorldId, e);
+                                }
                                 sCnt++;
                             } else {
                                 decision[i] = despawnDecision;
@@ -538,6 +545,9 @@ public final class RegionEntityBatchRuntime {
                             byte despawnDecision = classifyFastMobDespawn(level, mob);
                             if (despawnDecision == 2) {
                                 decision[i] = 2;
+                                if (pass1ModResolved != null) {
+                                    pass1ModResolved[i] = tryResolveModParallelEntity(shouldDiscard, residentWorldId, e);
+                                }
                                 sCnt++;
                                 continue;
                             }
@@ -557,10 +567,16 @@ public final class RegionEntityBatchRuntime {
                         pCnt++;
                     } else {
                         decision[i] = 2;
+                        if (pass1ModResolved != null) {
+                            pass1ModResolved[i] = tryResolveModParallelEntity(shouldDiscard, residentWorldId, e);
+                        }
                         sCnt++;
                     }
                 } else {
                     decision[i] = 2;
+                    if (pass1ModResolved != null) {
+                        pass1ModResolved[i] = tryResolveModParallelEntity(shouldDiscard, residentWorldId, e);
+                    }
                     sCnt++;
                 }
             }
@@ -585,6 +601,8 @@ public final class RegionEntityBatchRuntime {
         boolean[] resetNoAction = fastParallelDespawn ? new boolean[parallelTotal] : null;
         boolean[] inactiveTickFlags = null;
         Entity[] serialArr = new Entity[serialTotal];
+        ModTopologyRuleRegistry.Resolution[] serialPreResolved = preResolveModInPass1
+            ? new ModTopologyRuleRegistry.Resolution[serialTotal] : null;
         String worldIdForBudget = level.dimension().location().toString();
         it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap vanillaMobSectorTotals = null;
         it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap vanillaMobSectorCursor = null;
@@ -686,6 +704,9 @@ public final class RegionEntityBatchRuntime {
                 }
                 parallelArr[pOut++] = e;
             } else if (d == 2) {
+                if (serialPreResolved != null) {
+                    serialPreResolved[sOut] = pass1ModResolved[i];
+                }
                 serialArr[sOut++] = snapshot[i];
             }
         }
@@ -712,7 +733,8 @@ public final class RegionEntityBatchRuntime {
             if (onHostThread && sOut >= 2 && KernelSettings.modParallelFast()
                     && ((soloPre && soloPost) || ServerThreadOwnerPhase.hasPreAndPostDispatchers())) {
                 unifiedModLaunch = prepareUnifiedModLaunch(level, pool, activationCheck,
-                    shouldDiscard, serialArr, sOut, soloPre, hostPreNeeded, workerPreNeeded, soloPost);
+                    shouldDiscard, serialArr, serialPreResolved, sOut, soloPre, hostPreNeeded,
+                    workerPreNeeded, soloPost);
                 if (unifiedModLaunch != null) {
                     disjointVanillaCount = partitionDisjointVanilla(parallelArr, parallelRegionOf,
                         resetNoAction, inactiveTickFlags, pOut,
@@ -813,7 +835,8 @@ public final class RegionEntityBatchRuntime {
                 final ModTopologyWaveRuntime.PreparedWave preparedModWave = modLaunch.preparedModWave;
                 final ModTopologyWaveRuntime.PreparedWave preparedLaneWave = modLaunch.preparedLaneWave;
                 final long entityBudgetTickSeq = modLaunch.budgetTickSeq;
-                boolean hostPostBlocksEarlyBe = !soloPost && ServerThreadOwnerPhase.hasHostPostListeners();
+                boolean hostPostBlocksEarlyBe = !soloPost && ServerThreadOwnerPhase.hasHostPostListeners()
+                    && !ServerThreadOwnerPhase.hasEntityHostPostFilter();
                 boolean useUnifiedEntityDag = unifiedEntityDagEnabled() && pOut > 0
                     && (preparedModWave != null || preparedLaneWave != null);
 
@@ -1967,16 +1990,33 @@ public final class RegionEntityBatchRuntime {
         return res.tier().allowsParallelWave() ? res : null;
     }
 
+    private static final ClassValue<Boolean> IS_CONTRAPTION_ENTITY = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+                if ("com.simibubi.create.content.contraptions.AbstractContraptionEntity".equals(c.getName())) {
+                    return Boolean.TRUE;
+                }
+            }
+            return Boolean.FALSE;
+        }
+    };
+
+    private static boolean isContraptionEntity(Entity entity) {
+        return entity != null && IS_CONTRAPTION_ENTITY.get(entity.getClass());
+    }
+
     /** Routes admitted vanilla entity classes carrying third-party AI goals or safe non-player
      * vehicle-passenger groups through the spatial topology wave with per-class circuit-breaker
      * demotion instead of dropping them to host serial. */
     private static ModTopologyRuleRegistry.Resolution tryResolveVanillaForeignAiEntity(
             String worldId, Entity entity, Class<?> type, EntityClassFastMeta meta) {
-        if (EntityAdmissionPolicy.isQuarantined(type) || meta.compatTier()) {
+        if (EntityAdmissionPolicy.isQuarantined(type) || meta.compatTier() || isContraptionEntity(entity)) {
             return null;
         }
-        if (entity.isVehicle()) {
-            if (!isSafeAtomicVehicleGroup(entity)) {
+        boolean hasPassengers = entity.isVehicle();
+        if (hasPassengers) {
+            if (!isSafeAtomicVehicleGroup(worldId, entity)) {
                 return null;
             }
         }
@@ -1997,31 +2037,43 @@ public final class RegionEntityBatchRuntime {
         if (!effective.allowsParallelWave()) {
             return null;
         }
+        int radius = hasPassengers ? 1 : 0;
         if (effective == ModDomain.Tier.L1_LANE) {
             String laneKey = meta.laneKey();
             return new ModTopologyRuleRegistry.Resolution(ModDomain.Tier.L1_LANE, "minecraft",
-                "vanilla-mod-ai", classKey, laneKey, laneKey, 0, false);
+                "vanilla-mod-ai", classKey, laneKey, laneKey, radius, false);
         }
         return new ModTopologyRuleRegistry.Resolution(effective, "minecraft",
-            "vanilla-mod-ai", classKey, "", "", 0, false);
+            "vanilla-mod-ai", classKey, "", "", radius, false);
     }
 
-    private static boolean isSafeAtomicVehicleGroup(Entity vehicle) {
+    private static boolean isSafeAtomicVehicleGroup(String worldId, Entity vehicle) {
+        if (isContraptionEntity(vehicle)) {
+            return false;
+        }
         List<Entity> passengers = vehicle.getPassengers();
         for (int i = 0, n = passengers.size(); i < n; i++) {
             Entity p = passengers.get(i);
-            if (p instanceof Player || !p.isAlive() || p.portalProcess != null) {
+            if (p instanceof Player || !p.isAlive() || p.portalProcess != null || isContraptionEntity(p)) {
                 return false;
             }
             Class<?> pType = p.getClass();
-            if (EntityAdmissionPolicy.isQuarantined(pType)) {
-                return false;
-            }
             EntityClassFastMeta pMeta = ENTITY_CLASS_META.get(pType);
-            if (!pMeta.vanillaPackage() || pMeta.compatTier()) {
+            if (EntityAdmissionPolicy.isQuarantined(pType) || pMeta.compatBoss()) {
                 return false;
             }
-            if (p.isVehicle() && !isSafeAtomicVehicleGroup(p)) {
+            if (pMeta.vanillaPackage()) {
+                if (pMeta.compatTier()) {
+                    return false;
+                }
+            } else {
+                ModTopologyRuleRegistry.Resolution pRes = ModTopologyRuleRegistry.resolve(
+                    p, worldId, p.blockPosition(), Long.MIN_VALUE, ModDomain.Kind.ENTITY);
+                if (!pRes.tier().allowsParallelWave()) {
+                    return false;
+                }
+            }
+            if (p.isVehicle() && !isSafeAtomicVehicleGroup(worldId, p)) {
                 return false;
             }
         }
@@ -2029,10 +2081,13 @@ public final class RegionEntityBatchRuntime {
     }
 
     private static boolean hasHostOnlyPassenger(String worldId, Entity vehicle) {
+        if (isContraptionEntity(vehicle)) {
+            return true;
+        }
         List<Entity> passengers = vehicle.getPassengers();
         for (int i = 0, n = passengers.size(); i < n; i++) {
             Entity p = passengers.get(i);
-            if (p instanceof Player || !p.isAlive() || p.portalProcess != null) {
+            if (p instanceof Player || !p.isAlive() || p.portalProcess != null || isContraptionEntity(p)) {
                 return true;
             }
             Class<?> pType = p.getClass();
@@ -2155,27 +2210,32 @@ public final class RegionEntityBatchRuntime {
     private static UnifiedModLaunch prepareUnifiedModLaunch(ServerLevel level, WorkerPool pool,
                                                             boolean activationCheck,
                                                             Predicate<Entity> shouldDiscard,
-                                                            Entity[] serialArr, int sOut,
+                                                            Entity[] serialArr,
+                                                            ModTopologyRuleRegistry.Resolution[] preResolved,
+                                                            int sOut,
                                                             boolean soloPre, boolean hostPreNeeded,
                                                             boolean workerPreNeeded, boolean soloPost) {
         String worldId = level.dimension().location().toString();
         EntityWaveScratch waveScratch = ENTITY_WAVE_SCRATCH.get();
-        ModTopologyRuleRegistry.Resolution[] resolved = waveScratch.ensureResolved(sOut);
+        ModTopologyRuleRegistry.Resolution[] resolved = preResolved != null && preResolved.length >= sOut
+            ? preResolved : waveScratch.ensureResolved(sOut);
         try {
-            if (sOut >= 64 && pool != null && pool.accepting() && pool.count() >= 2) {
-                pool.parallelForIndexed(sOut, 32, Math.min(6, pool.count()), (slot, from, to) -> {
-                    for (int i = from; i < to; i++) {
+            if (resolved != preResolved) {
+                if (sOut >= 64 && pool != null && pool.accepting() && pool.count() >= 2) {
+                    pool.parallelForIndexed(sOut, 32, Math.min(6, pool.count()), (slot, from, to) -> {
+                        for (int i = from; i < to; i++) {
+                            Entity e = serialArr[i];
+                            if (e != null && !e.isRemoved()) {
+                                resolved[i] = tryResolveModParallelEntity(shouldDiscard, worldId, e);
+                            }
+                        }
+                    });
+                } else {
+                    for (int i = 0; i < sOut; i++) {
                         Entity e = serialArr[i];
                         if (e != null && !e.isRemoved()) {
                             resolved[i] = tryResolveModParallelEntity(shouldDiscard, worldId, e);
                         }
-                    }
-                });
-            } else {
-                for (int i = 0; i < sOut; i++) {
-                    Entity e = serialArr[i];
-                    if (e != null && !e.isRemoved()) {
-                        resolved[i] = tryResolveModParallelEntity(shouldDiscard, worldId, e);
                     }
                 }
             }
@@ -2497,7 +2557,7 @@ public final class RegionEntityBatchRuntime {
                     state.anyPortal.set(true);
                 }
                 boolean needsHostPost = !soloPost && !entity.isRemoved()
-                    && (!state.workerPostRan[unitIdx] || ServerThreadOwnerPhase.hasHostPostListeners());
+                    && (!state.workerPostRan[unitIdx] || ServerThreadOwnerPhase.entityNeedsHostPost(entity));
                 if (fx != null || entity.portalProcess != null || needsHostPost) {
                     MacroRegionParTracker pt = state.parTracker;
                     if (pt != null) {
@@ -3233,6 +3293,10 @@ public final class RegionEntityBatchRuntime {
                         }
                         if (entity.portalProcess != null) {
                             anyPortal.set(true);
+                            hadDirtySettlement = true;
+                        }
+                        if (!hadDirtySettlement && !soloPost && !entity.isRemoved()
+                                && (!workerPostRan[cur] || ServerThreadOwnerPhase.entityNeedsHostPost(entity))) {
                             hadDirtySettlement = true;
                         }
                         io.izzel.arclight.common.mod.util.ArclightCaptures.resetCurrentWorkerFrame();

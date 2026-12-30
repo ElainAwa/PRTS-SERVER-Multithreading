@@ -106,6 +106,8 @@ public final class PrtsEntityOwnershipEvents {
                     EntityTickEventPartitioner::dispatchWorkerPost,
                     EntityTickEventPartitioner::dispatchHostPost,
                     EntityTickEventPartitioner::hasHostPostListeners);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setEntityHostPostFilter(EntityTickEventPartitioner::entityNeedsHostPost);
             io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
                 .installHostPlayerEventDispatchers(
                     EntityTickEventPartitioner::hasHostPlayerPreListeners,
@@ -116,6 +118,8 @@ public final class PrtsEntityOwnershipEvents {
             soloPreListener = null;
             soloPostListener = null;
             EntityTickEventPartitioner.unbind();
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
+                .setEntityHostPostFilter(null);
             io.izzel.arclight.common.prts.kernel.domain.player.PlayerRegionParallelRuntime
                 .installHostPlayerEventDispatchers(null, null, null, null);
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
@@ -138,8 +142,12 @@ public final class PrtsEntityOwnershipEvents {
         return !EventHooks.fireEntityTickPre(entity).isCanceled();
     }
 
+    private static final boolean PER_TICK_DIAG = Boolean.getBoolean("arclight.prts.perTickDiag");
+
     private static void recordPrtsPreAccounting(net.minecraft.world.entity.Entity entity) {
-        ENTITY_PRE.increment();
+        if (PER_TICK_DIAG || KernelSettings.diagnosticsLogging()) {
+            ENTITY_PRE.increment();
+        }
     }
 
     /** Direct post replay: skips event object allocation and bus dispatch when PRTS is the only
@@ -154,7 +162,9 @@ public final class PrtsEntityOwnershipEvents {
     }
 
     private static void recordPrtsPostAccounting(net.minecraft.world.entity.Entity entity) {
-        ENTITY_POST.increment();
+        if (PER_TICK_DIAG || KernelSettings.diagnosticsLogging()) {
+            ENTITY_POST.increment();
+        }
         io.izzel.arclight.common.prts.kernel.domain.entity.owner.ServerThreadOwnerPhase
             .notePost(entity);
         EntityTickOwnership.endLegacyPoiScope();

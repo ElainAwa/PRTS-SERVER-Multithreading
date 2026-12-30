@@ -46,6 +46,52 @@ public final class EntityTickEventPartitioner {
     private static final byte FILTER_ANY = 0;
     private static final byte FILTER_LIVING = 1;
     private static final byte FILTER_PLAYER = 2;
+    private static final byte FILTER_ITEM = 3;
+    private static final byte FILTER_CITIZEN = 4;
+    private static final byte FILTER_MOB = 5;
+
+    private static final ClassValue<Boolean> IS_CITIZEN_CLASS = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+                String n = c.getName();
+                if ("com.minecolonies.api.entity.citizen.AbstractEntityCitizen".equals(n)
+                        || "com.minecolonies.core.entity.citizen.EntityCitizen".equals(n)) {
+                    return Boolean.TRUE;
+                }
+            }
+            return Boolean.FALSE;
+        }
+    };
+
+    private static boolean matchesFilter(byte filter, Entity entity, boolean isLiving, boolean isPlayer) {
+        return switch (filter) {
+            case FILTER_ANY -> true;
+            case FILTER_LIVING -> isLiving;
+            case FILTER_PLAYER -> isPlayer;
+            case FILTER_ITEM -> entity instanceof net.minecraft.world.entity.item.ItemEntity;
+            case FILTER_CITIZEN -> isLiving && IS_CITIZEN_CLASS.get(entity.getClass());
+            case FILTER_MOB -> isLiving && entity instanceof net.minecraft.world.entity.Mob;
+            default -> true;
+        };
+    }
+
+    private static byte detectKnownOwnerFilter(String ownerName, String methodName) {
+        if (ownerName == null) {
+            return -1;
+        }
+        if ("chinaqianb.wind_bottle.ModEvent".equals(ownerName)) {
+            return FILTER_ITEM;
+        }
+        if ("com.zanghero.machinopolis.compat.scguns.gunner.GunnerBootstrap".equals(ownerName)
+                || "com.zanghero.machinopolis.administration.OfficerPassives".equals(ownerName)) {
+            return FILTER_CITIZEN;
+        }
+        if ("com.simibubi.create.content.equipment.armor.CardboardArmorHandler".equals(ownerName)) {
+            return FILTER_MOB;
+        }
+        return -1;
+    }
 
     private record Partition(EventListener[] rawSnapshot, long demotionVer,
                              EventListener[] workerListeners, byte[] workerFilters,
@@ -194,8 +240,7 @@ public final class EntityTickEventPartitioner {
         EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
         byte[] filters = part.hostFilters;
         for (int i = 0; i < host.length; i++) {
-            byte f = filters[i];
-            if (f == FILTER_ANY || (f == FILTER_LIVING && isLiving) || (f == FILTER_PLAYER && isPlayer)) {
+            if (matchesFilter(filters[i], entity, isLiving, isPlayer)) {
                 host[i].invoke(event);
             }
         }
@@ -223,8 +268,7 @@ public final class EntityTickEventPartitioner {
         EventListener[] listeners = part.workerListeners;
         byte[] filters = part.workerFilters;
         for (int i = 0; i < listeners.length; i++) {
-            byte f = filters[i];
-            if (f != FILTER_ANY && !(f == FILTER_LIVING && isLiving) && !(f == FILTER_PLAYER && isPlayer)) {
+            if (!matchesFilter(filters[i], entity, isLiving, isPlayer)) {
                 continue;
             }
             EventListener listener = listeners[i];
@@ -269,6 +313,39 @@ public final class EntityTickEventPartitioner {
         return part == null || part.hostListeners.length > 0;
     }
 
+    /** True when {@code entity} matches at least one host-serial EntityTickEvent.Post listener. */
+    public static boolean entityNeedsHostPost(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        if (!KernelSettings.modParallelFast()) {
+            return true;
+        }
+        Partition part = ENTITY_POST.current();
+        if (part == null) {
+            return true;
+        }
+        EventListener[] host = part.hostListeners;
+        if (host.length == 0) {
+            return false;
+        }
+        boolean isLiving = entity instanceof LivingEntity;
+        boolean isPlayer = isLiving && entity instanceof Player;
+        if (!isLiving && !part.hostNeedsNonLiving) {
+            return false;
+        }
+        if (isLiving && !isPlayer && !part.hostNeedsNonPlayerLiving) {
+            return false;
+        }
+        byte[] filters = part.hostFilters;
+        for (int i = 0; i < filters.length; i++) {
+            if (matchesFilter(filters[i], entity, isLiving, isPlayer)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Replays only host-serial EntityTickEvent.Post listeners on the server thread. */
     public static void dispatchHostPost(Entity entity) {
         if (entity == null) {
@@ -299,11 +376,13 @@ public final class EntityTickEventPartitioner {
         if (isLiving && !isPlayer && !part.hostNeedsNonPlayerLiving) {
             return;
         }
-        EntityTickEvent.Post event = new EntityTickEvent.Post(entity);
         byte[] filters = part.hostFilters;
+        EntityTickEvent.Post event = null;
         for (int i = 0; i < host.length; i++) {
-            byte f = filters[i];
-            if (f == FILTER_ANY || (f == FILTER_LIVING && isLiving) || (f == FILTER_PLAYER && isPlayer)) {
+            if (matchesFilter(filters[i], entity, isLiving, isPlayer)) {
+                if (event == null) {
+                    event = new EntityTickEvent.Post(entity);
+                }
                 host[i].invoke(event);
             }
         }
@@ -470,7 +549,9 @@ public final class EntityTickEventPartitioner {
                 if (filter == FILTER_ANY) {
                     workerNeedsNonLiving = true;
                     workerNeedsNonPlayerLiving = true;
-                } else if (filter == FILTER_LIVING) {
+                } else if (filter == FILTER_ITEM) {
+                    workerNeedsNonLiving = true;
+                } else if (filter == FILTER_LIVING || filter == FILTER_CITIZEN || filter == FILTER_MOB) {
                     workerNeedsNonPlayerLiving = true;
                 }
             } else {
@@ -479,7 +560,9 @@ public final class EntityTickEventPartitioner {
                 if (filter == FILTER_ANY) {
                     hostNeedsNonLiving = true;
                     hostNeedsNonPlayerLiving = true;
-                } else if (filter == FILTER_LIVING) {
+                } else if (filter == FILTER_ITEM) {
+                    hostNeedsNonLiving = true;
+                } else if (filter == FILTER_LIVING || filter == FILTER_CITIZEN || filter == FILTER_MOB) {
                     hostNeedsNonPlayerLiving = true;
                 }
             }
@@ -532,9 +615,17 @@ public final class EntityTickEventPartitioner {
                 int lambdaIdx = name.indexOf("$$Lambda");
                 if (lambdaIdx > 0) {
                     String ownerName = name.substring(0, lambdaIdx);
+                    byte known = detectKnownOwnerFilter(ownerName, null);
+                    if (known >= 0) {
+                        return known;
+                    }
                     Class<?> owner = Class.forName(ownerName, false, consumerClass.getClassLoader());
                     return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
                         owner, null, null, eventInternal));
+                }
+                byte known = detectKnownOwnerFilter(name, "accept");
+                if (known >= 0) {
+                    return known;
                 }
                 return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
                     consumerClass, "accept", "(Ljava/lang/Object;)V", eventInternal));
@@ -569,6 +660,10 @@ public final class EntityTickEventPartitioner {
                 if (className == null || className.isEmpty() || methodName.isEmpty()) {
                     return FILTER_ANY;
                 }
+                byte known = detectKnownOwnerFilter(className, methodName);
+                if (known >= 0) {
+                    return known;
+                }
                 Class<?> owner = Class.forName(className, false, resolveLoader(listener));
                 return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(
                     owner, methodName, desc.startsWith("(") && desc.contains(";)") ? desc : null, eventInternal));
@@ -582,6 +677,10 @@ public final class EntityTickEventPartitioner {
                 }
                 if (target == null) {
                     return FILTER_ANY;
+                }
+                byte known = detectKnownOwnerFilter(target.getDeclaringClass().getName(), target.getName());
+                if (known >= 0) {
+                    return known;
                 }
                 String desc = org.objectweb.asm.Type.getMethodDescriptor(target);
                 return toFilterCode(RuntimeClassSafetyAnalyzer.detectEntityTargetFilter(

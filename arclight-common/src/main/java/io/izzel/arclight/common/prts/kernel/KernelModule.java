@@ -1057,7 +1057,7 @@ public final class KernelModule {
         guard.refresh(KernelSettings.writePathGuard(),
             KernelSettings.enforceUnregisteredWrites(),
             KernelSettings.routeUnregisteredWrites(), tickIndex);
-        syncWaitSiteTap(KernelSettings.waitRegistry());
+        syncWaitSiteTap(waitSiteTapWanted());
         syncPipelineRowTap(true);
         syncGenProgressWatermark();
         refreshMailboxPlacement();
@@ -1172,9 +1172,9 @@ public final class KernelModule {
         PrtsWorldWriteTaps.install(null);
     }
 
-    /** Installs the wait observation watcher. Called while the category is on. */
+    /** Installs the wait observation watcher when wait diagnostics or actions are active. */
     public void installWaitSiteTap() {
-        syncWaitSiteTap(KernelSettings.waitRegistry());
+        syncWaitSiteTap(waitSiteTapWanted());
     }
 
     /** Removes the wait observation watcher. */
@@ -1383,7 +1383,14 @@ public final class KernelModule {
         // What is installed now is read first: a tool that handed the seam back leaves the module
         // agreeing with it instead of installing its own watcher over a seam somebody else owns.
         waitSiteTapInstalled = PrtsWaitSites.watcher() == waitSites;
-        syncWaitSiteTap(KernelSettings.enabled() && KernelSettings.waitRegistry());
+        syncWaitSiteTap(KernelSettings.enabled() && waitSiteTapWanted());
+    }
+
+    private static boolean waitSiteTapWanted() {
+        return KernelSettings.waitRegistry()
+            && (KernelSettings.diagnosticsLogging()
+                || KernelSettings.waitActions()
+                || KernelSettings.refuseUnregisteredWaits());
     }
 
     private void syncWaitSiteTap(boolean wanted) {

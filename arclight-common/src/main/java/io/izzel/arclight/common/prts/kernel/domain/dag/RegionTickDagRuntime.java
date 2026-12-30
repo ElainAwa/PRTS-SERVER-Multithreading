@@ -1468,11 +1468,14 @@ public final class RegionTickDagRuntime {
                 cursor++;
             }
             FlatDagScheduler.Graph sub = prepared.chunkDagGraph(idx);
+            FlatDagScheduler.Graph conflictGraph = prepared.islandConflictGraph();
+            boolean tailMustJoinAllLeaves = conflictGraph != null
+                && conflictGraph.edgeStart(idx) < conflictGraph.edgeEnd(idx);
             for (int u = 0; u < shards; u++) {
                 int eStart = sub.edgeStart(u);
                 int eEnd = sub.edgeEnd(u);
                 if (eStart == eEnd) {
-                    if (tailNode >= 0) {
+                    if (tailNode >= 0 && (tailMustJoinAllLeaves || prepared.chunkDagShardOverlapsTail(idx, u))) {
                         edgeFrom.add(base + u);
                         edgeTo.add(tailNode);
                     }
@@ -1480,6 +1483,10 @@ public final class RegionTickDagRuntime {
                     for (int e = eStart; e < eEnd; e++) {
                         edgeFrom.add(base + u);
                         edgeTo.add(base + sub.edgeTarget(e));
+                    }
+                    if (tailNode >= 0 && !tailMustJoinAllLeaves && prepared.chunkDagShardOverlapsTail(idx, u)) {
+                        edgeFrom.add(base + u);
+                        edgeTo.add(tailNode);
                     }
                 }
             }
@@ -1534,7 +1541,8 @@ public final class RegionTickDagRuntime {
                     }
                 }
             }
-            lanePrepared.appendLaneConflictEdges(null, flatBoundedCount, edgeFrom, edgeTo);
+            lanePrepared.appendLaneConflictEdgesByIslandId(
+                lanePrepared.dispatchOrderSnapshot().clone(), flatBoundedCount, edgeFrom, edgeTo);
         }
         int staticCount = edgeFrom.size();
         int[] staticFrom = staticCount > 0 ? java.util.Arrays.copyOf(edgeFrom.elements(), staticCount) : new int[0];
