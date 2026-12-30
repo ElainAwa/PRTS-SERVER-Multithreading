@@ -101,6 +101,7 @@
     "prts.modsupport.create.compat.PrtsCreateConnectedItemSiloFastMixin",
     "prts.modsupport.create.compat.PrtsCreateConnectedWildcardConcurrentMixin",
     "prts.modsupport.create.compat.PrtsCreateDeployerPanelFastMixin",
+    "prts.modsupport.create.kinetics.PrtsCreateContinuousObbFastMixin",
     "prts.modsupport.create.kinetics.PrtsCreateContraptionFastMixin",
     "prts.modsupport.create.kinetics.PrtsCreateContraptionGuardMixin",
     "prts.modsupport.create.kinetics.PrtsCreateContraptionHandlerMixin",

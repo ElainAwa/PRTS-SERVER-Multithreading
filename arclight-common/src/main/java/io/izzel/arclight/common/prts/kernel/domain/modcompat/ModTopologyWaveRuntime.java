@@ -200,7 +200,14 @@ public final class ModTopologyWaveRuntime {
     /** Snapshot of the heaviest island observed in a multi-island wave for operator diagnostics. */
     public record HeaviestIsland(String worldId, ModDomain.Kind domain, String label,
                                  int units, int chunks, int centerBlockX, int centerBlockZ,
-                                 long emaNanos, long waveTotalNanos, int waveIslands) {
+                                 long emaNanos, long waveTotalNanos, int waveIslands,
+                                 boolean chunkDag) {
+        public HeaviestIsland(String worldId, ModDomain.Kind domain, String label,
+                              int units, int chunks, int centerBlockX, int centerBlockZ,
+                              long emaNanos, long waveTotalNanos, int waveIslands) {
+            this(worldId, domain, label, units, chunks, centerBlockX, centerBlockZ,
+                emaNanos, waveTotalNanos, waveIslands, false);
+        }
     }
 
     private static final int CHUNK_DAG_MIN_CHUNKS = 7;
@@ -232,10 +239,11 @@ public final class ModTopologyWaveRuntime {
         final long[] shardCostNanos;
         volatile FlatDagScheduler.Graph graph;
         final WorkUnit[] tailUnits;
+        final long[] tailExtraChunks;
 
         ChunkDagPlan(WorkUnit[][] chunkShards, long[] chunkKeys, int[] shardRadii,
                      int[] boxMinCx, int[] boxMaxCx, int[] boxMinCz, int[] boxMaxCz,
-                     FlatDagScheduler.Graph graph, WorkUnit[] tailUnits) {
+                     FlatDagScheduler.Graph graph, WorkUnit[] tailUnits, long[] tailExtraChunks) {
             this.chunkShards = chunkShards;
             this.chunkKeys = chunkKeys;
             this.shardRadii = shardRadii;
@@ -246,6 +254,7 @@ public final class ModTopologyWaveRuntime {
             this.shardCostNanos = new long[chunkShards.length];
             this.graph = graph;
             this.tailUnits = tailUnits;
+            this.tailExtraChunks = tailExtraChunks;
         }
 
         // Recomposition can keep both waves alive. A recolor must only invalidate the
@@ -261,6 +270,7 @@ public final class ModTopologyWaveRuntime {
             this.shardCostNanos = prior.shardCostNanos.clone();
             this.graph = prior.graph;
             this.tailUnits = prior.tailUnits;
+            this.tailExtraChunks = prior.tailExtraChunks;
         }
 
         ModWaveScope forkScope(ModWaveScope parent, int shardIdx) {
@@ -640,6 +650,17 @@ public final class ModTopologyWaveRuntime {
                     }
                 }
             }
+            if (plan.tailExtraChunks != null) {
+                int extraReach = Math.max(1, sR);
+                for (int c = 0; c < plan.tailExtraChunks.length; c++) {
+                    int ux = ChunkPos.getX(plan.tailExtraChunks[c]);
+                    int uz = ChunkPos.getZ(plan.tailExtraChunks[c]);
+                    if (ux >= sMinX - extraReach && ux <= sMaxX + extraReach
+                            && uz >= sMinZ - extraReach && uz <= sMaxZ + extraReach) {
+                        return true;
+                    }
+                }
+            }
             return false;
         }
 
@@ -659,6 +680,13 @@ public final class ModTopologyWaveRuntime {
                 long[] unitChunks = u.initialChunks();
                 for (int c = 0; c < unitChunks.length; c++) {
                     if (chunkOverlapsSetWithinRadius(unitChunks[c], chunks, checkR)) {
+                        return true;
+                    }
+                }
+            }
+            if (plan.tailExtraChunks != null) {
+                for (int c = 0; c < plan.tailExtraChunks.length; c++) {
+                    if (chunkOverlapsSetWithinRadius(plan.tailExtraChunks[c], chunks, 1)) {
                         return true;
                     }
                 }
@@ -1099,7 +1127,7 @@ public final class ModTopologyWaveRuntime {
                 ? top.primaryFootprintKey() : top.primaryCircuitGroup();
             HeaviestIsland snap = new HeaviestIsland(resolvedWorld, domain, label,
                 top.units().size(), chunks, centerX, centerZ,
-                islandCostNanos[topIdx], totalNanos, n);
+                islandCostNanos[topIdx], totalNanos, n, hasChunkDagPlan(topIdx));
             publishHeaviestIsland(domain, snap);
         }
     }
@@ -1134,7 +1162,10 @@ public final class ModTopologyWaveRuntime {
         long now = System.nanoTime();
         if (domain == ModDomain.Kind.BLOCK_ENTITY) {
             HeaviestIsland prev = heaviestBlockEntityIsland;
-            if (prev == null || java.util.Objects.equals(prev.worldId(), snap.worldId())
+            boolean sameTarget = prev != null
+                && java.util.Objects.equals(prev.worldId(), snap.worldId())
+                && java.util.Objects.equals(prev.label(), snap.label());
+            if (prev == null || sameTarget
                 || snap.emaNanos() >= prev.emaNanos()
                 || (now - heaviestBlockEntityUpdatedNanos) >= HEAVIEST_STALE_NANOS) {
                 heaviestBlockEntityIsland = snap;
@@ -1142,7 +1173,10 @@ public final class ModTopologyWaveRuntime {
             }
         } else if (domain == ModDomain.Kind.ENTITY) {
             HeaviestIsland prev = heaviestEntityIsland;
-            if (prev == null || java.util.Objects.equals(prev.worldId(), snap.worldId())
+            boolean sameTarget = prev != null
+                && java.util.Objects.equals(prev.worldId(), snap.worldId())
+                && java.util.Objects.equals(prev.label(), snap.label());
+            if (prev == null || sameTarget
                 || snap.emaNanos() >= prev.emaNanos()
                 || (now - heaviestEntityUpdatedNanos) >= HEAVIEST_STALE_NANOS) {
                 heaviestEntityIsland = snap;
@@ -3972,6 +4006,13 @@ public final class ModTopologyWaveRuntime {
                 }
             }
         }
+        if (plan.tailExtraChunks != null) {
+            for (int c = 0; c < plan.tailExtraChunks.length; c++) {
+                if (chunkOverlapsArrayWithinRadius(plan.tailExtraChunks[c], chunks, 1)) {
+                    return true;
+                }
+            }
+        }
         return false;
     }
 
@@ -4115,6 +4156,7 @@ public final class ModTopologyWaveRuntime {
             || topoKey.startsWith("create_connected:item_silo:")
             || topoKey.startsWith("create:seat:")
             || topoKey.startsWith("create:super_glue:")
+            || topoKey.startsWith("create:package:")
             || topoKey.startsWith("guardvillagers:guard:")
             || topoKey.startsWith("alexsmobs:entity:")
             || topoKey.startsWith("minecraft:mob:")
@@ -4217,6 +4259,7 @@ public final class ModTopologyWaveRuntime {
         radiusByChunk.defaultReturnValue(0);
         boolean hasMultiChunkBox = false;
         List<WorkUnit> tailUnits = null;
+        LongOpenHashSet tailExtraSet = null;
         int mainCount = 0;
         for (int i = 0, n = units.size(); i < n; i++) {
             WorkUnit u = units.get(i);
@@ -4225,8 +4268,12 @@ public final class ModTopologyWaveRuntime {
             long[] extra = checkAdaptive ? learned.get(adaptiveKeyOf(u)) : null;
             if (u.haloRadius() > 1 || (hasTopoKey && tailTopoKeys != null && tailTopoKeys.contains(topoKey))) {
                 if (extra != null) {
-                    // Tail dependency tests only cover the original seeds.
-                    return null;
+                    if (tailExtraSet == null) {
+                        tailExtraSet = new LongOpenHashSet(extra.length);
+                    }
+                    for (long key : extra) {
+                        tailExtraSet.add(key);
+                    }
                 }
                 if (tailUnits == null) {
                     tailUnits = new ArrayList<>(8);
@@ -4349,8 +4396,9 @@ public final class ModTopologyWaveRuntime {
             return null;
         }
         WorkUnit[] tailArr = tailUnits != null && !tailUnits.isEmpty() ? tailUnits.toArray(new WorkUnit[0]) : null;
+        long[] tailExtraArr = tailExtraSet != null && !tailExtraSet.isEmpty() ? tailExtraSet.toLongArray() : null;
         return new ChunkDagPlan(chunkShards, chunkKeys, shardRadii,
-            boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, graph, tailArr);
+            boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, graph, tailArr, tailExtraArr);
     }
 
     private static void executeIslandOnWorker(String worldId, SuperIsland island, ModWaveScope scope) {

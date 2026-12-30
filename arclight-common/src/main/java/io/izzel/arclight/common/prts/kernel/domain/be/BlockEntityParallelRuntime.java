@@ -554,6 +554,7 @@ public final class BlockEntityParallelRuntime {
         volatile LongOpenHashSet deviceNodesSnapshot = EMPTY_LONG_SET;
         final AtomicLong mutationEpoch = new AtomicLong(1L);
         final AtomicLong deviceMutationEpoch = new AtomicLong(1L);
+        final AtomicLong deviceAddEpoch = new AtomicLong(1L);
         final AtomicLong compatAddedEpoch = new AtomicLong(1L);
         final AtomicLong compatRemovedCount = new AtomicLong();
         final AtomicLong compatStructureEpoch = new AtomicLong(1L);
@@ -680,6 +681,22 @@ public final class BlockEntityParallelRuntime {
             return !snap.isEmpty() && snap.contains(posLong);
         }
 
+        boolean hasAdjacentDeviceNode(BlockPos pos) {
+            LongOpenHashSet snap = deviceNodesSnapshot;
+            if (snap.isEmpty() || pos == null) {
+                return false;
+            }
+            int x = pos.getX();
+            int y = pos.getY();
+            int z = pos.getZ();
+            return snap.contains(BlockPos.asLong(x + 1, y, z))
+                || snap.contains(BlockPos.asLong(x - 1, y, z))
+                || snap.contains(BlockPos.asLong(x, y + 1, z))
+                || snap.contains(BlockPos.asLong(x, y - 1, z))
+                || snap.contains(BlockPos.asLong(x, y, z + 1))
+                || snap.contains(BlockPos.asLong(x, y, z - 1));
+        }
+
         void addDeviceNode(BlockPos pos) {
             long posLong = pos.asLong();
             synchronized (deviceNodes) {
@@ -688,6 +705,7 @@ public final class BlockEntityParallelRuntime {
                 }
                 mutationEpoch.incrementAndGet();
                 deviceMutationEpoch.incrementAndGet();
+                deviceAddEpoch.incrementAndGet();
                 graph.addNode(posLong);
                 for (Direction dir : Direction.values()) {
                     long neighbor = pos.relative(dir).asLong();
@@ -763,11 +781,28 @@ public final class BlockEntityParallelRuntime {
     private static final int MIN_MOD_LANE_WAVE_UNITS = 16;
     private static final AtomicLong GLOBAL_REBIND_EPOCH = new AtomicLong(1L);
     private static final AtomicLong STEADY_ZERO_SCAN_HITS = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_NO_SNAPSHOT = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_REMOVAL_CAP = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_WINDOW = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_TICKING_DRIFT = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_REBIND = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_DEVICE = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_TICKER_EPOCH = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_VERSION = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_TAIL_DELTA = new AtomicLong();
+    private static final AtomicLong STEADY_MISS_SPAWNER = new AtomicLong();
 
     /** Records a new ticker registration in Level.addBlockEntityTicker to invalidate steady-state scan skip. */
     public static void notifyTickerAdded(ServerLevel level) {
         if (level != null) {
             worldState(level).tickerListEpoch.incrementAndGet();
+        }
+    }
+
+    /** Records a pure removal rebind (to NULL_TICKER) without invalidating steady-state rebind epochs. */
+    public static void notifyTickerRemoved(ServerLevel level) {
+        if (level != null) {
+            worldState(level).tickerRemovalObserved.set(true);
         }
     }
 
@@ -797,6 +832,47 @@ public final class BlockEntityParallelRuntime {
     /** Returns the cumulative steady-state zero-scan fast-path hit count. */
     public static long steadyZeroScanHits() {
         return STEADY_ZERO_SCAN_HITS.get();
+    }
+
+    /** Formats a concise steady-state BE fast-path diagnostic line, or null when no samples exist. */
+    @Nullable
+    public static String steadyStateDiagnosticLine() {
+        long hits = STEADY_ZERO_SCAN_HITS.get();
+        long mNoSnap = STEADY_MISS_NO_SNAPSHOT.get();
+        long mRem = STEADY_MISS_REMOVAL_CAP.get();
+        long mWin = STEADY_MISS_WINDOW.get();
+        long mDrift = STEADY_MISS_TICKING_DRIFT.get();
+        long mReb = STEADY_MISS_REBIND.get();
+        long mDev = STEADY_MISS_DEVICE.get();
+        long mTkr = STEADY_MISS_TICKER_EPOCH.get();
+        long mVer = STEADY_MISS_VERSION.get();
+        long mTail = STEADY_MISS_TAIL_DELTA.get();
+        long mSpawn = STEADY_MISS_SPAWNER.get();
+        long misses = mNoSnap + mRem + mWin + mDrift + mReb + mDev + mTkr + mVer + mTail + mSpawn;
+        long total = hits + misses;
+        if (total <= 0L) {
+            return null;
+        }
+        double pct = (100.0d * hits) / total;
+        String color = pct >= 75.0d ? "§a" : (pct >= 40.0d ? "§e" : "§c");
+        return String.format(java.util.Locale.ROOT,
+            "§b[PRTS]§r §7BE SteadyState: %s%.1f%% hit §7(%d/%d | miss: snap=%d rem=%d win=%d drift=%d reb=%d dev=%d tkr=%d ver=%d tail=%d spawner=%d)",
+            color, pct, hits, total, mNoSnap, mRem, mWin, mDrift, mReb, mDev, mTkr, mVer, mTail, mSpawn);
+    }
+
+    /** Resets steady-state hit/miss diagnostic counters (intended for tests). */
+    public static void resetSteadyStateStatsForTests() {
+        STEADY_ZERO_SCAN_HITS.set(0L);
+        STEADY_MISS_NO_SNAPSHOT.set(0L);
+        STEADY_MISS_REMOVAL_CAP.set(0L);
+        STEADY_MISS_WINDOW.set(0L);
+        STEADY_MISS_TICKING_DRIFT.set(0L);
+        STEADY_MISS_REBIND.set(0L);
+        STEADY_MISS_DEVICE.set(0L);
+        STEADY_MISS_TICKER_EPOCH.set(0L);
+        STEADY_MISS_VERSION.set(0L);
+        STEADY_MISS_TAIL_DELTA.set(0L);
+        STEADY_MISS_SPAWNER.set(0L);
     }
 
     private static long currentTickingRangeEpoch(ServerLevel level) {
@@ -987,7 +1063,14 @@ public final class BlockEntityParallelRuntime {
             ModCircuitBreaker.recordFailure(classKey, ModDomain.Kind.ENTITY, ModDomain.Tier.L1_LANE, cause);
         });
         io.izzel.arclight.common.prts.kernel.observe.KernelCommandExtension
-            .registerModCompatSupplier(ModTopologyRuleRegistry::diagnosticLines);
+            .registerModCompatSupplier(() -> {
+                List<String> lines = new ArrayList<>(ModTopologyRuleRegistry.diagnosticLines());
+                String steadyLine = steadyStateDiagnosticLine();
+                if (steadyLine != null) {
+                    lines.add(steadyLine);
+                }
+                return lines;
+            });
     }
 
     private BlockEntityParallelRuntime() {
@@ -1181,8 +1264,13 @@ public final class BlockEntityParallelRuntime {
             boolean bumpAddedEpoch = shouldBumpCompatAddedEpoch(serverLevel, state, pos, chunkKey);
             state.trackCompatAdded(pos.asLong(), bumpAddedEpoch);
             state.markCompatChunkDirty(chunkKey);
+            if (state.hasAdjacentDeviceNode(pos)) {
+                state.deviceMutationEpoch.incrementAndGet();
+                state.deviceAddEpoch.incrementAndGet();
+            }
         } else if (tierOf(be.getClass()) != Tier.COMPAT_MAIN) {
             state.deviceMutationEpoch.incrementAndGet();
+            state.deviceAddEpoch.incrementAndGet();
         }
         if (isTransferDevice(be)) {
             state.addDeviceNode(pos);
@@ -1221,7 +1309,6 @@ public final class BlockEntityParallelRuntime {
         state.bumpGeneration(posLong);
         state.trackCompatRemoved(posLong);
         state.removeDeviceNode(posLong);
-        state.tickerListEpoch.incrementAndGet();
         state.tickerRemovalObserved.set(true);
         state.markCompatChunkDirty(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
     }
@@ -1239,7 +1326,6 @@ public final class BlockEntityParallelRuntime {
         }
         state.removeDeviceNodesBatch(positions);
         state.trackCompatRemovedBatch(positions);
-        state.tickerListEpoch.incrementAndGet();
         state.tickerRemovalObserved.set(true);
         state.markCompatChunksDirty(positions);
     }
@@ -1359,7 +1445,7 @@ public final class BlockEntityParallelRuntime {
         long scanTickingRangeEpoch = currentTickingRangeEpoch(level);
         long scanRebindEpoch = combinedRebindEpoch(state);
         long scanCompatAddedEpoch = state.compatAddedEpoch.get();
-        long scanDeviceMutationEpoch = state.deviceMutationEpoch.get();
+        long scanDeviceAddEpoch = state.deviceAddEpoch.get();
         int scanRuleVer = ModTopologyRuleRegistry.version();
         long scanCircuitVer = ModCircuitBreaker.version();
         long scanAdaptiveVer = AdaptiveFootprintRegistry.version();
@@ -1686,24 +1772,26 @@ public final class BlockEntityParallelRuntime {
                     && state.cachedModWave != null
                     && !state.cachedModWave.forceRebuild
                     && state.cachedModWave.deltaStreak < CachedModWave.MAX_DELTA_STREAK
-                    && !state.tickerRemovalObserved.get()
-                    && state.tickerListEpoch.get() == scanTickerListEpoch
                     && combinedRebindEpoch(state) == scanRebindEpoch
                     && currentTickingRangeEpoch(level) == scanTickingRangeEpoch
-                    && state.compatAddedEpoch.get() == scanCompatAddedEpoch
-                    && state.deviceMutationEpoch.get() == scanDeviceMutationEpoch
+                    && state.deviceAddEpoch.get() == scanDeviceAddEpoch
                     && ModTopologyRuleRegistry.version() == scanRuleVer
                     && ModCircuitBreaker.version() == scanCircuitVer
                     && AdaptiveFootprintRegistry.version() == scanAdaptiveVer) {
+                boolean removedDuringWave = state.tickerRemovalObserved.getAndSet(false);
                 TrackedSpawner[] spawnersArr = trackedSpawners != null
                     ? trackedSpawners.toArray(new TrackedSpawner[0]) : null;
                 List<Entry> savedParallel = parallelEntries.isEmpty() ? null : parallelEntries;
                 List<TickingBlockEntity> savedDelta = (steadyDeltaNew != null && !steadyDeltaNew.isEmpty())
                     ? steadyDeltaNew : null;
-                state.steadySnapshot = new SteadyStateSnapshot(writeIdx, scanTickerListEpoch,
-                    scanTickingRangeEpoch, scanRebindEpoch, scanCompatAddedEpoch, scanDeviceMutationEpoch,
+                SteadyStateSnapshot snap = new SteadyStateSnapshot(writeIdx, scanTickerListEpoch,
+                    scanTickingRangeEpoch, scanRebindEpoch, scanCompatAddedEpoch, scanDeviceAddEpoch,
                     scanRuleVer, scanCircuitVer, scanAdaptiveVer,
                     savedParallel, vanillaPlan, spawnersArr, vanillaBeChunks, allTrackedBeChunks, savedDelta);
+                if (removedDuringWave) {
+                    snap.removalTicksObserved = 1;
+                }
+                state.steadySnapshot = snap;
             }
         } finally {
             if (parallelCheckActive && !handoffToCompat) {
@@ -1725,10 +1813,19 @@ public final class BlockEntityParallelRuntime {
                 || (total - steady.sourceListSize) > SteadyStateSnapshot.MAX_TAIL_APPEND_DELTA
                 || steady.steadyStreak >= SteadyStateSnapshot.VERIFY_INTERVAL
                 || !KernelSettings.modParallel()) {
+            if (steady == null || cached == null || cached.forceRebuild
+                    || cached.deltaStreak >= CachedModWave.MAX_DELTA_STREAK
+                    || steady.steadyStreak >= SteadyStateSnapshot.VERIFY_INTERVAL
+                    || !KernelSettings.modParallel()) {
+                STEADY_MISS_NO_SNAPSHOT.incrementAndGet();
+            } else {
+                STEADY_MISS_TAIL_DELTA.incrementAndGet();
+            }
             return false;
         }
         if (state.tickerRemovalObserved.get()) {
             if (steady.removalTicksObserved >= SteadyStateSnapshot.MAX_REMOVAL_TICKS_BEFORE_COMPACT) {
+                STEADY_MISS_REMOVAL_CAP.incrementAndGet();
                 return false;
             }
             steady.removalTicksObserved++;
@@ -1736,10 +1833,12 @@ public final class BlockEntityParallelRuntime {
         }
         long gameTime = level.getGameTime();
         if (!cached.withinRefreshWindow(gameTime)) {
+            STEADY_MISS_WINDOW.incrementAndGet();
             return false;
         }
         long tickingRangeEpoch = currentTickingRangeEpoch(level);
         if (tickingRangeEpoch < 0L) {
+            STEADY_MISS_TICKING_DRIFT.incrementAndGet();
             return false;
         }
         if (tickingRangeEpoch != steady.tickingRangeEpoch) {
@@ -1747,27 +1846,36 @@ public final class BlockEntityParallelRuntime {
             var dm = cs != null && cs.chunkMap != null ? cs.chunkMap.getDistanceManager() : null;
             if (!((Object) dm instanceof OwnerReadDemand.TickingRangeEpochBridge bridge)
                     || !tryAbsorbNonBeTickingRangeDrift(bridge, steady, tickingRangeEpoch)) {
+                STEADY_MISS_TICKING_DRIFT.incrementAndGet();
                 return false;
             }
         }
-        if (combinedRebindEpoch(state) != steady.rebindEpoch
-                || state.deviceMutationEpoch.get() != steady.deviceMutationEpoch
-                || ModTopologyRuleRegistry.version() != steady.ruleVersion
+        if (combinedRebindEpoch(state) != steady.rebindEpoch) {
+            STEADY_MISS_REBIND.incrementAndGet();
+            return false;
+        }
+        if (state.deviceAddEpoch.get() != steady.deviceMutationEpoch) {
+            STEADY_MISS_DEVICE.incrementAndGet();
+            return false;
+        }
+        if (ModTopologyRuleRegistry.version() != steady.ruleVersion
                 || ModCircuitBreaker.version() != steady.circuitVersion
                 || AdaptiveFootprintRegistry.version() != steady.adaptiveVersion) {
+            STEADY_MISS_VERSION.incrementAndGet();
             return false;
         }
         long currentTickerListEpoch = state.tickerListEpoch.get();
         long currentCompatAddedEpoch = state.compatAddedEpoch.get();
         int tailDelta = total - steady.sourceListSize;
         if (tailDelta == 0) {
-            if (currentTickerListEpoch != steady.tickerListEpoch
-                    || currentCompatAddedEpoch != steady.compatAddedEpoch) {
+            if (currentTickerListEpoch != steady.tickerListEpoch) {
+                STEADY_MISS_TICKER_EPOCH.incrementAndGet();
                 return false;
             }
         } else {
             int existingDelta = steady.savedDeltaNew != null ? steady.savedDeltaNew.size() : 0;
             if (existingDelta + tailDelta > SteadyStateSnapshot.MAX_TAIL_APPEND_DELTA) {
+                STEADY_MISS_TAIL_DELTA.incrementAndGet();
                 return false;
             }
             List<TickingBlockEntity> appendedCompat = null;
@@ -1786,11 +1894,13 @@ public final class BlockEntityParallelRuntime {
                 BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
                 if (be != null && !be.isRemoved()) {
                     if (be.getClass() == net.minecraft.world.level.block.entity.SpawnerBlockEntity.class) {
+                        STEADY_MISS_SPAWNER.incrementAndGet();
                         return false;
                     }
                     Tier tier = tierOf(be.getClass());
                     if (tier != Tier.COMPAT_MAIN
                             && !(tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                        STEADY_MISS_TAIL_DELTA.incrementAndGet();
                         return false;
                     }
                 }
@@ -1815,6 +1925,7 @@ public final class BlockEntityParallelRuntime {
             steady.compatAddedEpoch = currentCompatAddedEpoch;
         }
         if (anySpawnerStateFlipped(level, steady.trackedSpawners)) {
+            STEADY_MISS_SPAWNER.incrementAndGet();
             return false;
         }
         String worldId = level.dimension().location().toString();
@@ -3413,6 +3524,7 @@ public final class BlockEntityParallelRuntime {
         private final long expectedGen;
         private final AtomicLong chunkGenCounter;
         private volatile long verifiedChunkGen;
+        private boolean removalNoted;
 
         TickerAction(TickingBlockEntity ticker, BlockEntity be, WorldGraphState state,
                      long posLong, long expectedEpoch, long expectedGen) {
@@ -3437,7 +3549,10 @@ public final class BlockEntityParallelRuntime {
                 return;
             }
             if (ticker.isRemoved() || (be != null && be.isRemoved())) {
-                state.tickerRemovalObserved.set(true);
+                if (!removalNoted) {
+                    removalNoted = true;
+                    state.tickerRemovalObserved.set(true);
+                }
                 return;
             }
             long curChunkGen = chunkGenCounter.get();
@@ -3569,6 +3684,7 @@ public final class BlockEntityParallelRuntime {
                 continue;
             }
             if (ticker.isRemoved()) {
+                tickers[i] = null;
                 if (state != null) {
                     state.tickerRemovalObserved.set(true);
                 }
@@ -3745,6 +3861,7 @@ public final class BlockEntityParallelRuntime {
                     continue;
                 }
                 if (ticker.isRemoved()) {
+                    inline[i] = null;
                     if (inlineState != null) {
                         inlineState.tickerRemovalObserved.set(true);
                     }
@@ -3851,6 +3968,7 @@ public final class BlockEntityParallelRuntime {
             TickingBlockEntity ticker = overlap[i];
             if (ticker != null) {
                 if (ticker.isRemoved()) {
+                    overlap[i] = null;
                     if (state != null) {
                         state.tickerRemovalObserved.set(true);
                     }

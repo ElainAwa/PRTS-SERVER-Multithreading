@@ -34,11 +34,24 @@ public abstract class PrtsRebindableTickingBlockEntityMixin implements BlockEnti
 
     @Inject(method = "rebind(Lnet/minecraft/world/level/block/entity/TickingBlockEntity;)V", at = @At("HEAD"))
     private void prts$invalidateWaveCacheOnRebind(TickingBlockEntity newTicker, CallbackInfo ci) {
+        if (newTicker == this.ticker) {
+            return;
+        }
+        BlockEntity oldBe = this.prts$blockEntity();
+        BlockEntity newBe = newTicker instanceof BlockEntityParallelRuntime.TickerBridge tb
+            ? tb.prts$blockEntity() : null;
+        if (oldBe != null && oldBe == newBe && !oldBe.isRemoved()
+                && newTicker != null && !newTicker.isRemoved()) {
+            return;
+        }
         this.prts$cachedWaveId = 0L;
         this.prts$cachedResolvedEntry = null;
-        BlockEntity be = this.prts$blockEntity();
-        if (be == null && newTicker instanceof BlockEntityParallelRuntime.TickerBridge tb) {
-            be = tb.prts$blockEntity();
+        BlockEntity be = oldBe != null ? oldBe : newBe;
+        if (newTicker == null || newTicker.isRemoved()) {
+            if (be != null && be.getLevel() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+                BlockEntityParallelRuntime.notifyTickerRemoved(serverLevel);
+            }
+            return;
         }
         if (be != null && be.getLevel() instanceof net.minecraft.server.level.ServerLevel serverLevel) {
             BlockEntityParallelRuntime.notifyTickerRebound(serverLevel);

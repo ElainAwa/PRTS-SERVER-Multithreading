@@ -18,6 +18,7 @@ import it.unimi.dsi.fastutil.objects.ObjectSet;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.WeakReference;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -57,10 +58,15 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -2826,6 +2832,667 @@ public final class PrtsModConcurrency {
             Vec3 dm = candidate.getDeltaMovement();
             AABB entitySwept = entityBox.expandTowards(dm.x, dm.y, dm.z).inflate(0.5D);
             return contraptionSweptBounds.intersects(entitySwept);
+        }
+
+        /** Functional range callback matching kernel WorkerPool parallel range execution. */
+        @FunctionalInterface
+        public interface RangeConsumer {
+            void run(int from, int to);
+        }
+
+        /** Parallel range dispatcher injected by callers so support stays decoupled from kernel pools. */
+        @FunctionalInterface
+        public interface ParallelRangeExecutor {
+            void execute(int count, int minChunk, RangeConsumer range);
+        }
+
+        private static final int MAX_OPEN_AIR_CHECK_BLOCKS = 125;
+        private static final int PARALLEL_OBB_PAIR_THRESHOLD = 8;
+
+        /** Returns true iff every block in the vanilla BlockCollisions footprint of {@code box} is loaded air. */
+        public static boolean isOpenAirForBlockCollision(ServerLevel level, AABB box) {
+            if (level == null || box == null) {
+                return false;
+            }
+            int minX = Mth.floor(box.minX - 1.0E-7D) - 1;
+            int maxX = Mth.floor(box.maxX + 1.0E-7D) + 1;
+            int minY = Math.max(level.getMinBuildHeight(), Mth.floor(box.minY - 1.0E-7D) - 1);
+            int maxY = Math.min(level.getMaxBuildHeight() - 1, Mth.floor(box.maxY + 1.0E-7D) + 1);
+            int minZ = Mth.floor(box.minZ - 1.0E-7D) - 1;
+            int maxZ = Mth.floor(box.maxZ + 1.0E-7D) + 1;
+            if (minY > maxY) {
+                return true;
+            }
+            long spanX = (long) maxX - minX + 1L;
+            long spanY = (long) maxY - minY + 1L;
+            long spanZ = (long) maxZ - minZ + 1L;
+            if (spanX <= 0L || spanY <= 0L || spanZ <= 0L || spanX * spanY * spanZ > MAX_OPEN_AIR_CHECK_BLOCKS) {
+                return false;
+            }
+            int minCx = minX >> 4;
+            int maxCx = maxX >> 4;
+            int minCz = minZ >> 4;
+            int maxCz = maxZ >> 4;
+            int minSy = minY >> 4;
+            int maxSy = maxY >> 4;
+            var chunkSource = level.getChunkSource();
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                int bx0 = Math.max(minX, cx << 4) & 15;
+                int bx1 = Math.min(maxX, (cx << 4) + 15) & 15;
+                for (int cz = minCz; cz <= maxCz; cz++) {
+                    LevelChunk chunk = chunkSource.getChunkNow(cx, cz);
+                    if (chunk == null) {
+                        return false;
+                    }
+                    LevelChunkSection[] sections = chunk.getSections();
+                    int bz0 = Math.max(minZ, cz << 4) & 15;
+                    int bz1 = Math.min(maxZ, (cz << 4) + 15) & 15;
+                    for (int sy = minSy; sy <= maxSy; sy++) {
+                        int secIdx = level.getSectionIndex(sy << 4);
+                        if (secIdx < 0 || secIdx >= sections.length) {
+                            continue;
+                        }
+                        LevelChunkSection section = sections[secIdx];
+                        if (section == null || section.hasOnlyAir()) {
+                            continue;
+                        }
+                        int by0 = Math.max(minY, sy << 4) & 15;
+                        int by1 = Math.min(maxY, (sy << 4) + 15) & 15;
+                        for (int ly = by0; ly <= by1; ly++) {
+                            for (int lz = bz0; lz <= bz1; lz++) {
+                                for (int lx = bx0; lx <= bx1; lx++) {
+                                    if (!section.getBlockState(lx, ly, lz).isAir()) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        /** Returns true iff moving {@code entity} by {@code motion} stays strictly inside open air and world border
+         * with no colliding entities, guaranteeing Entity.collideBoundingBox returns {@code motion} unchanged. */
+        public static boolean isUnobstructedOpenAirMove(ServerLevel level, Entity entity, Vec3 motion) {
+            if (level == null || entity == null || motion == null) {
+                return false;
+            }
+            double lenSq = motion.lengthSqr();
+            if (!Double.isFinite(lenSq) || lenSq > 16.0D) {
+                return false;
+            }
+            AABB bb = entity.getBoundingBox();
+            if (bb == null) {
+                return false;
+            }
+            AABB swept = bb.expandTowards(motion.x, motion.y, motion.z);
+            if (!level.getWorldBorder().isWithinBounds(swept)) {
+                return false;
+            }
+            if (!isOpenAirForBlockCollision(level, swept)) {
+                return false;
+            }
+            return level.getEntityCollisions(entity, swept).isEmpty();
+        }
+
+        /** Returns true iff {@code entity.setOnGround(true)} is a guaranteed no-op because the entity is
+         * already grounded with no supporting world block and only air underneath its feet. */
+        public static boolean canSkipRedundantSetOnGround(Entity entity) {
+            if (entity == null || !entity.onGround() || entity.mainSupportingBlockPos.isPresent()
+                    || !(entity.level() instanceof ServerLevel level)) {
+                return false;
+            }
+            AABB bb = entity.getBoundingBox();
+            if (bb == null) {
+                return false;
+            }
+            AABB footBox = new AABB(bb.minX, bb.minY - 1.0E-6D, bb.minZ, bb.maxX, bb.minY, bb.maxZ);
+            return isOpenAirForBlockCollision(level, footBox);
+        }
+
+        private static final class CreateRuntimeHandles {
+            final MethodHandle worldAttachedGet;
+            final Object loadedContraptionsAttached;
+            final Object queuedAdditionsAttached;
+            final MethodHandle isAliveOrStale;
+            final MethodHandle getStaleTicks;
+            final MethodHandle setStaleTicks;
+            final MethodHandle getAnchorVec;
+            final MethodHandle getRotationState;
+            final MethodHandle canCollideWith;
+            final MethodHandle getSimplifiedEntityColliders;
+            final MethodHandle rotAsMatrix;
+            final MethodHandle rotGetYawOffset;
+            final MethodHandle rotHasVerticalRotation;
+            final MethodHandle matrixTransform;
+            final MethodHandle newOrientedBB;
+            final MethodHandle obbSetRotation;
+            final MethodHandle newCollisionList;
+            final MethodHandle getWorldToLocalTranslation;
+            final MethodHandle collideMany;
+            final MethodHandle collideEntities;
+            final MethodHandle respCollisionResponse;
+            final MethodHandle respLocation;
+            final MethodHandle respSurfaceCollision;
+            final MethodHandle respTemporalResponse;
+
+            CreateRuntimeHandles(
+                    MethodHandle worldAttachedGet, Object loadedContraptionsAttached, Object queuedAdditionsAttached,
+                    MethodHandle isAliveOrStale, MethodHandle getStaleTicks, MethodHandle setStaleTicks,
+                    MethodHandle getAnchorVec, MethodHandle getRotationState, MethodHandle canCollideWith,
+                    MethodHandle getSimplifiedEntityColliders, MethodHandle rotAsMatrix, MethodHandle rotGetYawOffset,
+                    MethodHandle rotHasVerticalRotation, MethodHandle matrixTransform, MethodHandle newOrientedBB,
+                    MethodHandle obbSetRotation, MethodHandle newCollisionList, MethodHandle getWorldToLocalTranslation,
+                    MethodHandle collideMany, MethodHandle collideEntities, MethodHandle respCollisionResponse,
+                    MethodHandle respLocation, MethodHandle respSurfaceCollision, MethodHandle respTemporalResponse) {
+                this.worldAttachedGet = worldAttachedGet;
+                this.loadedContraptionsAttached = loadedContraptionsAttached;
+                this.queuedAdditionsAttached = queuedAdditionsAttached;
+                this.isAliveOrStale = isAliveOrStale;
+                this.getStaleTicks = getStaleTicks;
+                this.setStaleTicks = setStaleTicks;
+                this.getAnchorVec = getAnchorVec;
+                this.getRotationState = getRotationState;
+                this.canCollideWith = canCollideWith;
+                this.getSimplifiedEntityColliders = getSimplifiedEntityColliders;
+                this.rotAsMatrix = rotAsMatrix;
+                this.rotGetYawOffset = rotGetYawOffset;
+                this.rotHasVerticalRotation = rotHasVerticalRotation;
+                this.matrixTransform = matrixTransform;
+                this.newOrientedBB = newOrientedBB;
+                this.obbSetRotation = obbSetRotation;
+                this.newCollisionList = newCollisionList;
+                this.getWorldToLocalTranslation = getWorldToLocalTranslation;
+                this.collideMany = collideMany;
+                this.collideEntities = collideEntities;
+                this.respCollisionResponse = respCollisionResponse;
+                this.respLocation = respLocation;
+                this.respSurfaceCollision = respSurfaceCollision;
+                this.respTemporalResponse = respTemporalResponse;
+            }
+        }
+
+        private static volatile boolean createHandlesResolved;
+        private static volatile CreateRuntimeHandles createHandles;
+
+        private static CreateRuntimeHandles getCreateHandles(ClassLoader cl) {
+            if (createHandlesResolved) {
+                return createHandles;
+            }
+            synchronized (ContraptionSweptHelper.class) {
+                if (createHandlesResolved) {
+                    return createHandles;
+                }
+                createHandles = resolveCreateHandles(cl);
+                createHandlesResolved = true;
+                return createHandles;
+            }
+        }
+
+        private static CreateRuntimeHandles resolveCreateHandles(ClassLoader cl) {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                Class<?> handlerCls = Class.forName("com.simibubi.create.content.contraptions.ContraptionHandler", false, cl);
+                Class<?> colliderCls = Class.forName("com.simibubi.create.content.contraptions.ContraptionCollider", false, cl);
+                Class<?> entityCls = Class.forName("com.simibubi.create.content.contraptions.AbstractContraptionEntity", false, cl);
+                Class<?> rotStateCls = Class.forName("com.simibubi.create.content.contraptions.AbstractContraptionEntity$ContraptionRotationState", false, cl);
+                Class<?> contraptionCls = Class.forName("com.simibubi.create.content.contraptions.Contraption", false, cl);
+                Class<?> matrixCls = Class.forName("com.simibubi.create.foundation.collision.Matrix3d", false, cl);
+                Class<?> obbCls = Class.forName("com.simibubi.create.foundation.collision.OrientedBB", false, cl);
+                Class<?> collListCls = Class.forName("com.simibubi.create.foundation.collision.CollisionList", false, cl);
+                Class<?> contObbCls = Class.forName("com.simibubi.create.foundation.collision.ContinuousOBBCollider", false, cl);
+                Class<?> respCls = Class.forName("com.simibubi.create.foundation.collision.ContinuousOBBCollider$CollisionResponse", false, cl);
+                Class<?> worldAttachedCls = Class.forName("net.createmod.catnip.data.WorldAttached", false, cl);
+
+                java.lang.reflect.Field loadedF = handlerCls.getDeclaredField("loadedContraptions");
+                loadedF.setAccessible(true);
+                Object loadedAttached = loadedF.get(null);
+                java.lang.reflect.Field queuedF = handlerCls.getDeclaredField("queuedAdditions");
+                queuedF.setAccessible(true);
+                Object queuedAttached = queuedF.get(null);
+                if (loadedAttached == null || queuedAttached == null) {
+                    return null;
+                }
+
+                MethodHandle waGet = lookup.unreflect(worldAttachedCls.getMethod("get", net.minecraft.world.level.LevelAccessor.class));
+                MethodHandle isAliveOrStale = lookup.unreflect(entityCls.getMethod("isAliveOrStale"));
+                java.lang.reflect.Field staleF = entityCls.getDeclaredField("staleTicks");
+                staleF.setAccessible(true);
+                MethodHandle getStale = lookup.unreflectGetter(staleF);
+                MethodHandle setStale = lookup.unreflectSetter(staleF);
+                MethodHandle getAnchor = lookup.unreflect(entityCls.getMethod("getAnchorVec"));
+                MethodHandle getRot = lookup.unreflect(entityCls.getMethod("getRotationState"));
+                MethodHandle canCollide = lookup.unreflect(entityCls.getMethod("canCollideWith", Entity.class));
+                MethodHandle getColliders = lookup.unreflect(contraptionCls.getMethod("getSimplifiedEntityColliders"));
+                MethodHandle rotAsMat = lookup.unreflect(rotStateCls.getMethod("asMatrix"));
+                MethodHandle rotYaw = lookup.unreflect(rotStateCls.getMethod("getYawOffset"));
+                MethodHandle rotVert = lookup.unreflect(rotStateCls.getMethod("hasVerticalRotation"));
+                MethodHandle matTransform = lookup.unreflect(matrixCls.getMethod("transform", Vec3.class));
+                MethodHandle newObb = lookup.unreflectConstructor(obbCls.getConstructor(AABB.class));
+                MethodHandle obbSetRot = lookup.unreflect(obbCls.getMethod("setRotation", matrixCls));
+                MethodHandle newList = lookup.unreflectConstructor(collListCls.getConstructor());
+                MethodHandle worldToLocal = lookup.unreflect(
+                    colliderCls.getMethod("getWorldToLocalTranslation", Entity.class, Vec3.class, matrixCls, float.class));
+                MethodHandle collideMany = lookup.unreflect(
+                    contObbCls.getMethod("collideMany", collListCls, collListCls, obbCls, Vec3.class, float.class, boolean.class));
+                java.lang.reflect.Method collideEntM = colliderCls.getDeclaredMethod("collideEntities", entityCls);
+                collideEntM.setAccessible(true);
+                MethodHandle collideEnt = lookup.unreflect(collideEntM);
+
+                java.lang.reflect.Field respVecF = respCls.getDeclaredField("collisionResponse");
+                respVecF.setAccessible(true);
+                java.lang.reflect.Field respLocF = respCls.getDeclaredField("location");
+                respLocF.setAccessible(true);
+                java.lang.reflect.Field respSurfF = respCls.getDeclaredField("surfaceCollision");
+                respSurfF.setAccessible(true);
+                java.lang.reflect.Field respTempF = respCls.getDeclaredField("temporalResponse");
+                respTempF.setAccessible(true);
+
+                return new CreateRuntimeHandles(
+                    waGet, loadedAttached, queuedAttached, isAliveOrStale, getStale, setStale,
+                    getAnchor, getRot, canCollide, getColliders, rotAsMat, rotYaw, rotVert,
+                    matTransform, newObb, obbSetRot, newList, worldToLocal, collideMany, collideEnt,
+                    lookup.unreflectGetter(respVecF), lookup.unreflectGetter(respLocF),
+                    lookup.unreflectGetter(respSurfF), lookup.unreflectGetter(respTempF));
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        private static final ThreadLocal<Object> WORKER_TEMP_COLLISION_LIST = new ThreadLocal<>();
+
+        private static final class PrecomputedCollision {
+            final double x;
+            final double y;
+            final double z;
+            final double dx;
+            final double dy;
+            final double dz;
+            final Object response;
+            final boolean pureNoHit;
+
+            PrecomputedCollision(double x, double y, double z, double dx, double dy, double dz,
+                                 Object response, boolean pureNoHit) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+                this.dx = dx;
+                this.dy = dy;
+                this.dz = dz;
+                this.response = response;
+                this.pureNoHit = pureNoHit;
+            }
+
+            boolean matchesEntityState(Entity entity) {
+                Vec3 dm = entity.getDeltaMovement();
+                return entity.getX() == x && entity.getY() == y && entity.getZ() == z
+                    && dm.x == dx && dm.y == dy && dm.z == dz;
+            }
+        }
+
+        private static final class PreparedContraption {
+            final Entity contraptionEntity;
+            final AABB queryBox;
+            final AABB sweptBounds;
+            final Vec3 anchorVec;
+            final Vec3 contraptionMotion;
+            final Object rotMatrix;
+            final float yawOffset;
+            final boolean canStep;
+            final Object simplifiedColliders;
+            List<Entity> rawCandidates;
+
+            PreparedContraption(Entity contraptionEntity, AABB queryBox, AABB sweptBounds,
+                                Vec3 anchorVec, Vec3 contraptionMotion, Object rotMatrix,
+                                float yawOffset, boolean canStep, Object simplifiedColliders) {
+                this.contraptionEntity = contraptionEntity;
+                this.queryBox = queryBox;
+                this.sweptBounds = sweptBounds;
+                this.anchorVec = anchorVec;
+                this.contraptionMotion = contraptionMotion;
+                this.rotMatrix = rotMatrix;
+                this.yawOffset = yawOffset;
+                this.canStep = canStep;
+                this.simplifiedColliders = simplifiedColliders;
+            }
+        }
+
+        private static final class ActivePrepassContext {
+            Entity contraptionEntity;
+            List<Entity> candidates;
+            IdentityHashMap<Entity, PrecomputedCollision> obbCache;
+            Entity currentObbEntity;
+        }
+
+        private static final ThreadLocal<ActivePrepassContext> ACTIVE_PREPASS =
+            ThreadLocal.withInitial(ActivePrepassContext::new);
+
+        /** Returns the pre-filtered candidate list for {@code contraptionEntity} if active, else null. */
+        public static List<Entity> consumeActiveCandidates(Entity contraptionEntity) {
+            ActivePrepassContext ctx = ACTIVE_PREPASS.get();
+            if (ctx.contraptionEntity == contraptionEntity && ctx.candidates != null) {
+                List<Entity> out = ctx.candidates;
+                ctx.candidates = null;
+                return out;
+            }
+            return null;
+        }
+
+        /** Records the entity whose OBB collision is about to be evaluated inside collideEntities. */
+        public static void setCurrentObbEntity(Entity entity) {
+            ActivePrepassContext ctx = ACTIVE_PREPASS.get();
+            if (ctx.obbCache != null) {
+                ctx.currentObbEntity = entity;
+            }
+        }
+
+        /** Returns a valid precomputed OBB CollisionResponse for the active entity, or null on miss. */
+        public static Object consumePrecomputedObbResponse() {
+            ActivePrepassContext ctx = ACTIVE_PREPASS.get();
+            Entity entity = ctx.currentObbEntity;
+            ctx.currentObbEntity = null;
+            if (entity == null || ctx.obbCache == null) {
+                return null;
+            }
+            PrecomputedCollision cached = ctx.obbCache.get(entity);
+            if (cached != null && cached.matchesEntityState(entity)) {
+                return cached.response;
+            }
+            return null;
+        }
+
+        /** Executes Create's server-side ContraptionHandler.tick using a read-only parallel pre-pass for
+         * broad-phase entity queries and OBB collision math, then applies actual mutations on the host thread.
+         * Returns false to fail-open to Create's original tick if handles are unavailable. */
+        @SuppressWarnings("unchecked")
+        public static boolean runParallelServerTick(ServerLevel level, ClassLoader createClassLoader,
+                                                    ParallelRangeExecutor parallelExecutor) {
+            if (level == null) {
+                return false;
+            }
+            ClassLoader cl = createClassLoader != null
+                ? createClassLoader : ContraptionSweptHelper.class.getClassLoader();
+            CreateRuntimeHandles h = getCreateHandles(cl);
+            if (h == null) {
+                return false;
+            }
+            try {
+                Map<Integer, WeakReference<Entity>> map =
+                    (Map<Integer, WeakReference<Entity>>) h.worldAttachedGet.invoke(h.loadedContraptionsAttached, level);
+                List<Entity> queued =
+                    (List<Entity>) h.worldAttachedGet.invoke(h.queuedAdditionsAttached, level);
+                if (map == null || queued == null) {
+                    return false;
+                }
+                for (int i = 0, n = queued.size(); i < n; i++) {
+                    Entity ce = queued.get(i);
+                    if (ce != null) {
+                        map.put(ce.getId(), new WeakReference<>(ce));
+                    }
+                }
+                queued.clear();
+                if (map.isEmpty()) {
+                    return true;
+                }
+                List<Entity> alive = new ArrayList<>(map.size());
+                Iterator<WeakReference<Entity>> it = map.values().iterator();
+                while (it.hasNext()) {
+                    Entity ce = it.next().get();
+                    if (ce == null || !(boolean) h.isAliveOrStale.invoke(ce)) {
+                        it.remove();
+                        continue;
+                    }
+                    if (!ce.isAlive()) {
+                        int stale = (int) h.getStaleTicks.invoke(ce);
+                        h.setStaleTicks.invoke(ce, stale - 1);
+                        continue;
+                    }
+                    alive.add(ce);
+                }
+                if (alive.isEmpty()) {
+                    return true;
+                }
+
+                List<PreparedContraption> prepared = new ArrayList<>(alive.size());
+                for (int i = 0, n = alive.size(); i < n; i++) {
+                    Entity ce = alive.get(i);
+                    ContraptionHandles ch = HANDLES.get(ce.getClass());
+                    if (ch.getContraption == null || ch.getPrevPositionVec == null) {
+                        return false;
+                    }
+                    Object contraption = ch.getContraption.invoke(ce);
+                    AABB entityBox = ce.getBoundingBox();
+                    if (contraption == null || entityBox == null) {
+                        continue;
+                    }
+                    AABB envelope = entityBox.inflate(2.0D).expandTowards(0.0D, 32.0D, 0.0D);
+                    AABB sweptBounds = computeSweptWorldBounds(ce);
+                    AABB queryBox = envelope;
+                    if (sweptBounds != null) {
+                        if (!envelope.intersects(sweptBounds)) {
+                            continue;
+                        }
+                        queryBox = envelope.intersect(sweptBounds);
+                    }
+                    Vec3 prevPos = (Vec3) ch.getPrevPositionVec.invoke(ce);
+                    Vec3 contraptionMotion = ce.position().subtract(prevPos);
+                    Vec3 anchorVec = (Vec3) h.getAnchorVec.invoke(ce);
+                    Object rotState = h.getRotationState.invoke(ce);
+                    Object rotMatrix = h.rotAsMatrix.invoke(rotState);
+                    float yawOffset = (float) h.rotGetYawOffset.invoke(rotState);
+                    boolean canStep = !(boolean) h.rotHasVerticalRotation.invoke(rotState);
+                    Object colliders = h.getSimplifiedEntityColliders.invoke(contraption);
+                    prepared.add(new PreparedContraption(ce, queryBox, sweptBounds, anchorVec,
+                        contraptionMotion, rotMatrix, yawOffset, canStep, colliders));
+                }
+                if (prepared.isEmpty()) {
+                    return true;
+                }
+
+                int pCount = prepared.size();
+                RangeConsumer broadPhaseTask = (from, to) -> {
+                    for (int i = from; i < to; i++) {
+                        PreparedContraption pc = prepared.get(i);
+                        pc.rawCandidates = queryCandidatesReadOnly(level, pc, h);
+                    }
+                };
+                if (pCount >= 2 && parallelExecutor != null) {
+                    parallelExecutor.execute(pCount, 1, broadPhaseTask);
+                } else {
+                    broadPhaseTask.run(0, pCount);
+                }
+
+                int totalPairs = 0;
+                for (int i = 0; i < pCount; i++) {
+                    PreparedContraption pc = prepared.get(i);
+                    if (pc.simplifiedColliders != null && pc.rawCandidates != null && !pc.rawCandidates.isEmpty()) {
+                        totalPairs += pc.rawCandidates.size();
+                    }
+                }
+
+                PrecomputedCollision[] pairResults = null;
+                int[] pairPcIdx = null;
+                Entity[] pairEntities = null;
+                int pairCount = 0;
+                if (totalPairs >= PARALLEL_OBB_PAIR_THRESHOLD && parallelExecutor != null) {
+                    pairPcIdx = new int[totalPairs];
+                    pairEntities = new Entity[totalPairs];
+                    for (int i = 0; i < pCount; i++) {
+                        PreparedContraption pc = prepared.get(i);
+                        if (pc.simplifiedColliders == null || pc.rawCandidates == null) {
+                            continue;
+                        }
+                        List<Entity> cands = pc.rawCandidates;
+                        for (int j = 0, m = cands.size(); j < m; j++) {
+                            Entity e = cands.get(j);
+                            if (e != null && !(e instanceof Player)) {
+                                pairPcIdx[pairCount] = i;
+                                pairEntities[pairCount] = e;
+                                pairCount++;
+                            }
+                        }
+                    }
+                    if (pairCount >= PARALLEL_OBB_PAIR_THRESHOLD) {
+                        pairResults = new PrecomputedCollision[pairCount];
+                        final int[] fPcIdx = pairPcIdx;
+                        final Entity[] fEnts = pairEntities;
+                        final PrecomputedCollision[] fOut = pairResults;
+                        parallelExecutor.execute(pairCount, 8, (from, to) -> {
+                            Object tempList = WORKER_TEMP_COLLISION_LIST.get();
+                            if (tempList == null) {
+                                try {
+                                    tempList = h.newCollisionList.invoke();
+                                    WORKER_TEMP_COLLISION_LIST.set(tempList);
+                                } catch (Throwable ignored) {
+                                    return;
+                                }
+                            }
+                            for (int k = from; k < to; k++) {
+                                fOut[k] = computeObbCollision(prepared.get(fPcIdx[k]), fEnts[k], tempList, h);
+                            }
+                        });
+                    }
+                }
+
+                IdentityHashMap<Entity, PrecomputedCollision>[] perContraptionCache = null;
+                if (pairResults != null) {
+                    perContraptionCache = new IdentityHashMap[pCount];
+                    for (int k = 0; k < pairCount; k++) {
+                        PrecomputedCollision res = pairResults[k];
+                        if (res == null) {
+                            continue;
+                        }
+                        int idx = pairPcIdx[k];
+                        IdentityHashMap<Entity, PrecomputedCollision> mapForC = perContraptionCache[idx];
+                        if (mapForC == null) {
+                            mapForC = new IdentityHashMap<>();
+                            perContraptionCache[idx] = mapForC;
+                        }
+                        mapForC.put(pairEntities[k], res);
+                    }
+                }
+
+                ActivePrepassContext ctx = ACTIVE_PREPASS.get();
+                for (int i = 0; i < pCount; i++) {
+                    PreparedContraption pc = prepared.get(i);
+                    List<Entity> raw = pc.rawCandidates;
+                    if (raw == null || raw.isEmpty()) {
+                        continue;
+                    }
+                    IdentityHashMap<Entity, PrecomputedCollision> cache =
+                        perContraptionCache != null ? perContraptionCache[i] : null;
+                    List<Entity> active = null;
+                    for (int j = 0, m = raw.size(); j < m; j++) {
+                        Entity e = raw.get(j);
+                        if (e == null || !e.isAlive()) {
+                            continue;
+                        }
+                        if (e instanceof ServerPlayer sp) {
+                            resetAboveGroundTickCount(sp);
+                            continue;
+                        }
+                        if (e.isVehicle()) {
+                            clearServerPlayerAboveGroundTicks(e);
+                        }
+                        PrecomputedCollision pre = cache != null ? cache.get(e) : null;
+                        if (pre != null && pre.pureNoHit && pre.matchesEntityState(e)) {
+                            continue;
+                        }
+                        if (active == null) {
+                            active = new ArrayList<>(Math.min(m, 16));
+                        }
+                        active.add(e);
+                    }
+                    if (active == null || active.isEmpty()) {
+                        continue;
+                    }
+                    ctx.contraptionEntity = pc.contraptionEntity;
+                    ctx.candidates = active;
+                    ctx.obbCache = cache;
+                    ctx.currentObbEntity = null;
+                    try {
+                        h.collideEntities.invoke(pc.contraptionEntity);
+                    } finally {
+                        ctx.contraptionEntity = null;
+                        ctx.candidates = null;
+                        ctx.obbCache = null;
+                        ctx.currentObbEntity = null;
+                    }
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        private static List<Entity> queryCandidatesReadOnly(
+                ServerLevel level, PreparedContraption pc, CreateRuntimeHandles h) {
+            Entity ce = pc.contraptionEntity;
+            AABB swept = pc.sweptBounds;
+            var tickRate = level.tickRateManager();
+            return level.getEntitiesOfClass(Entity.class, pc.queryBox, candidate -> {
+                if (candidate == null || !candidate.isAlive() || tickRate.isEntityFrozen(candidate)) {
+                    return false;
+                }
+                try {
+                    if (!(boolean) h.canCollideWith.invoke(ce, candidate)) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {
+                    return false;
+                }
+                if (candidate instanceof ServerPlayer || candidate.isVehicle()) {
+                    return true;
+                }
+                if (swept == null) {
+                    return true;
+                }
+                AABB eb = candidate.getBoundingBox();
+                if (eb == null) {
+                    return true;
+                }
+                Vec3 dm = candidate.getDeltaMovement();
+                return swept.intersects(eb.expandTowards(dm.x, dm.y, dm.z).inflate(0.5D));
+            });
+        }
+
+        private static PrecomputedCollision computeObbCollision(
+                PreparedContraption pc, Entity entity, Object tempList, CreateRuntimeHandles h) {
+            try {
+                double ex = entity.getX();
+                double ey = entity.getY();
+                double ez = entity.getZ();
+                AABB eb = entity.getBoundingBox();
+                Vec3 dm = entity.getDeltaMovement();
+                if (eb == null || dm == null) {
+                    return null;
+                }
+                Vec3 localPos = (Vec3) h.getWorldToLocalTranslation.invoke(
+                    entity, pc.anchorVec, pc.rotMatrix, pc.yawOffset);
+                Vec3 localMotion = (Vec3) h.matrixTransform.invoke(
+                    pc.rotMatrix, dm.subtract(pc.contraptionMotion));
+                AABB localBB = eb.move(localPos).inflate(1.0E-7D);
+                Object obb = h.newOrientedBB.invoke(localBB);
+                h.obbSetRotation.invoke(obb, pc.rotMatrix);
+                Object resp = h.collideMany.invoke(
+                    pc.simplifiedColliders, tempList, obb, localMotion, entity.maxUpStep(), pc.canStep);
+                if (resp == null) {
+                    return null;
+                }
+                Vec3 respVec = (Vec3) h.respCollisionResponse.invoke(resp);
+                Vec3 respLoc = (Vec3) h.respLocation.invoke(resp);
+                boolean surf = (boolean) h.respSurfaceCollision.invoke(resp);
+                double tempResp = (double) h.respTemporalResponse.invoke(resp);
+                boolean pureNoHit = !surf
+                    && tempResp == 1.0D
+                    && Vec3.ZERO.equals(respVec)
+                    && Vec3.ZERO.equals(respLoc);
+                return new PrecomputedCollision(ex, ey, ez, dm.x, dm.y, dm.z, resp, pureNoHit);
+            } catch (Throwable ignored) {
+                return null;
+            }
         }
     }
 

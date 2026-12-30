@@ -36,8 +36,14 @@ public abstract class PrtsCreateContraptionFastMixin {
         remap = false)
     private static Vec3 prts$skipZeroMotionCollide(
         Vec3 motion, Entity entity, Operation<Vec3> original) {
-        if (KernelSettings.modParallel() && (motion == null || motion.lengthSqr() == 0.0D)) {
-            return motion;
+        if (KernelSettings.modParallel()) {
+            if (motion == null || motion.lengthSqr() == 0.0D) {
+                return motion;
+            }
+            if (entity != null && entity.level() instanceof ServerLevel serverLevel
+                    && PrtsModConcurrency.ContraptionSweptHelper.isUnobstructedOpenAirMove(serverLevel, entity, motion)) {
+                return motion;
+            }
         }
         return original.call(motion, entity);
     }
@@ -80,6 +86,11 @@ public abstract class PrtsCreateContraptionFastMixin {
         if (!(active instanceof Entity contraptionEntity)) {
             return original.call(level, entityClass, envelope, predicate);
         }
+        List<Entity> precomputed =
+            PrtsModConcurrency.ContraptionSweptHelper.consumeActiveCandidates(contraptionEntity);
+        if (precomputed != null) {
+            return precomputed;
+        }
         AABB sweptBounds = PrtsModConcurrency.ContraptionSweptHelper.computeSweptWorldBounds(contraptionEntity);
         AABB queryBox = envelope;
         if (sweptBounds != null && envelope != null) {
@@ -93,5 +104,32 @@ public abstract class PrtsCreateContraptionFastMixin {
                 && !serverLevel.tickRateManager().isEntityFrozen(candidate)
                 && PrtsModConcurrency.ContraptionSweptHelper.filterServerCandidate(candidate, sweptBounds, predicate);
         return original.call(level, entityClass, queryBox, filtered);
+    }
+
+    @WrapOperation(
+        method = "collideEntities(Lcom/simibubi/create/content/contraptions/AbstractContraptionEntity;)V",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/Entity;maxUpStep()F"),
+        remap = false)
+    private static float prts$captureEntityForObb(Entity entity, Operation<Float> original) {
+        if (KernelSettings.modParallel()) {
+            PrtsModConcurrency.ContraptionSweptHelper.setCurrentObbEntity(entity);
+        }
+        return original.call(entity);
+    }
+
+    @WrapOperation(
+        method = "collideEntities(Lcom/simibubi/create/content/contraptions/AbstractContraptionEntity;)V",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/world/entity/Entity;setOnGround(Z)V"),
+        remap = false)
+    private static void prts$skipOpenAirSetOnGround(Entity entity, boolean onGround, Operation<Void> original) {
+        if (KernelSettings.modParallel() && onGround
+                && PrtsModConcurrency.ContraptionSweptHelper.canSkipRedundantSetOnGround(entity)) {
+            return;
+        }
+        original.call(entity, onGround);
     }
 }

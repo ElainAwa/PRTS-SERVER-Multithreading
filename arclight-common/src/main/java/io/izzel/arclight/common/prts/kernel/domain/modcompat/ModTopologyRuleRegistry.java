@@ -521,6 +521,10 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-super-glue", "com.simibubi.create.content.contraptions.glue.SuperGlueEntity", "",
             new String[0], "create:super_glue", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Create logistics package entities have no mutable static state and only run standard LivingEntity movement/drops.
+        RULES.add(new Rule(
+            "create-package", "com.simibubi.create.content.logistics.box.PackageEntity", "",
+            new String[0], "create:package", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Guard Villagers guards have only immutable static descriptors and shard spatially.
         RULES.add(new Rule(
             "guardvillagers-guard", "tallestegg.guardvillagers.common.entities.Guard", "",
@@ -858,10 +862,11 @@ public final class ModTopologyRuleRegistry {
         double sharePct = (100.0d * top.emaNanos()) / top.waveTotalNanos();
         double ms = top.emaNanos() / 1_000_000.0d;
         String shareColor = sharePct >= 50.0d ? "§c" : (sharePct >= 35.0d ? "§e" : "§a");
+        String dagTag = top.chunkDag() ? " §b[chunkDAG]" : "";
         lines.add(String.format(java.util.Locale.ROOT,
-            TAG + "§7%s: §f%s §7(%d units, %d chunks, ~x=%d z=%d) | %s%.2f ms/t (%.0f%% of %d islands)",
+            TAG + "§7%s: §f%s §7(%d units, %d chunks, ~x=%d z=%d)%s §7| %s%.2f ms/t (%.0f%% of %d islands)",
             title, shortIslandLabel(top.label()), top.units(), top.chunks(),
-            top.centerBlockX(), top.centerBlockZ(), shareColor, ms, sharePct, top.waveIslands()));
+            top.centerBlockX(), top.centerBlockZ(), dagTag, shareColor, ms, sharePct, top.waveIslands()));
     }
 
     private static String shortIslandLabel(String raw) {
