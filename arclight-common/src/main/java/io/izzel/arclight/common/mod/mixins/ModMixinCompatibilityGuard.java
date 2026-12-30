@@ -166,6 +166,11 @@ public final class ModMixinCompatibilityGuard {
                 }
                 List<MethodNode> hits = matchDeclaredMethods(declaredMethodNodes, spec);
                 if (hits.isEmpty()) {
+                    // Mixin-injected target methods (e.g. modid$method) are woven at apply time and
+                    // do not exist in raw untransformed target bytecode.
+                    if (isCrossMixinMethodSpec(spec)) {
+                        continue;
+                    }
                     return "missing target method " + spec;
                 }
                 matchedTargets.addAll(hits);
@@ -427,6 +432,16 @@ public final class ModMixinCompatibilityGuard {
         all.add(memberName);
         all.addAll(aliases);
         return all;
+    }
+
+    private static boolean isCrossMixinMethodSpec(String spec) {
+        int paren = spec.indexOf('(');
+        String name = paren > 0 ? spec.substring(0, paren) : spec;
+        int dollar = name.indexOf('$');
+        if (dollar <= 0 || dollar == name.length() - 1) {
+            return false;
+        }
+        return !name.startsWith("lambda$") && !name.startsWith("access$");
     }
 
     private static String stripOwnerPrefix(String spec) {

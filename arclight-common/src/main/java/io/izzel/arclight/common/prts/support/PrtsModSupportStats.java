@@ -8,8 +8,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Process-wide mod-support counters: the first event of a counter and every thousandth behind it
- * are logged, so a hot patch cannot fill the log; nothing here throws or blocks. */
+/** Process-wide mod-support counters: the first event of a counter is logged at INFO and every
+ * thousandth behind it at DEBUG, keeping the console quiet; nothing here throws or blocks. */
 public final class PrtsModSupportStats {
 
     private static final Logger LOGGER = LogManager.getLogger("PRTS-modsupport");
@@ -30,9 +30,10 @@ public final class PrtsModSupportStats {
             return;
         }
         long value = COUNTERS.computeIfAbsent(name, key -> new AtomicLong()).addAndGet(delta);
-        if (value == delta || value % REPORT_EVERY < delta) {
-            // first event always, then every thousandth; the range test catches a batch that crossed a boundary
+        if (value == delta) {
             LOGGER.info("[PRTS-modsupport] {}: {}", name, value);
+        } else if (value % REPORT_EVERY < delta) {
+            LOGGER.debug("[PRTS-modsupport] {}: {}", name, value);
         }
     }
 

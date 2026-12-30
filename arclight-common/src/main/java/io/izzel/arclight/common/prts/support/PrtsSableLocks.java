@@ -36,7 +36,9 @@ public final class PrtsSableLocks {
         }
 
         public static void noteSerializedCall() {
-            PrtsModSupportStats.count("sable-native-calls-serialized");
+            if (LOCK.getHoldCount() <= 1) {
+                PrtsModSupportStats.count("sable-native-calls-serialized");
+            }
         }
     }
 

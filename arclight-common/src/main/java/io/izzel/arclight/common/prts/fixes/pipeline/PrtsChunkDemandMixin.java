@@ -184,6 +184,13 @@ public abstract class PrtsChunkDemandMixin {
                             return partial;
                         }
                     }
+                } else {
+                    LevelChunk plotChunk = io.izzel.arclight.common.prts.support.PrtsSableBridge
+                        .getPlotChunkNow(this.level, x, z);
+                    if (plotChunk != null) {
+                        wt.storeChunkCache(this, chunkPos, plotChunk);
+                        return plotChunk;
+                    }
                 }
                 if (!blocking) {
                     return null;
@@ -199,6 +206,12 @@ public abstract class PrtsChunkDemandMixin {
                     ChunkAccess loaded = holder.getChunkIfPresent(status);
                     if (loaded != null) {
                         return loaded;
+                    }
+                } else {
+                    LevelChunk plotChunk = io.izzel.arclight.common.prts.support.PrtsSableBridge
+                        .getPlotChunkNow(this.level, x, z);
+                    if (plotChunk != null) {
+                        return plotChunk;
                     }
                 }
                 if (!blocking) {
@@ -317,7 +330,12 @@ public abstract class PrtsChunkDemandMixin {
                 }
                 ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap).prts$visibleChunk(chunkPos);
                 if (holder == null) {
-                    return null;
+                    LevelChunk plotChunk = io.izzel.arclight.common.prts.support.PrtsSableBridge
+                        .getPlotChunkNow(this.level, x, z);
+                    if (plotChunk != null) {
+                        wt.storeChunkCache(this, chunkPos, plotChunk);
+                    }
+                    return plotChunk;
                 }
                 LevelChunk ticking = holder.getTickingChunk();
                 if (ticking != null) {
@@ -336,7 +354,8 @@ public abstract class PrtsChunkDemandMixin {
                 long chunkPos = ChunkPos.asLong(x, z);
                 ChunkHolder holder = ((PrtsChunkMapAccessor) (Object) chunkMap).prts$visibleChunk(chunkPos);
                 if (holder == null) {
-                    return null;
+                    return io.izzel.arclight.common.prts.support.PrtsSableBridge
+                        .getPlotChunkNow(this.level, x, z);
                 }
                 LevelChunk ticking = holder.getTickingChunk();
                 if (ticking != null) {

@@ -110,6 +110,10 @@ public abstract class PrtsPlayerMoveRegionParallelMixin
         }
         int toCx = Mth.floor(rx) >> 4;
         int toCz = Mth.floor(rz) >> 4;
+        if (io.izzel.arclight.common.prts.support.PrtsSableBridge.isTrackingSubLevel(this.player)
+            || io.izzel.arclight.common.prts.support.PrtsSableBridge.isInSubLevelBounds(level, toCx, toCz)) {
+            return false;
+        }
         var holder = ((io.izzel.arclight.common.prts.fixes.pipeline.PrtsChunkMapAccessor) level.getChunkSource().chunkMap)
             .prts$visibleChunk(net.minecraft.world.level.ChunkPos.asLong(toCx, toCz));
         return holder != null

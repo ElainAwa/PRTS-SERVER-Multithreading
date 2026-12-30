@@ -387,6 +387,121 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-power-loader", "com.hlysine.create_power_loader.content.AbstractChunkLoaderBlockEntity", "",
             new String[0], "create_power_loader:chunk_loader", 0, false, "create_power_loader:chunk_loader", ModDomain.Tier.L1_LANE));
+        // Create: Aeronautics ecosystem (Simulated, Aeronautics, Offroad) rules precede generic
+        // Create kinetic rules so cross-SubLevel bridges, physics assemblers, and force actors
+        // remain on L0_MAIN, shared managers isolate on dedicated L1 lanes, and local sensors,
+        // redstone, kinetics, and small propellers run in L1_5_TOPOLOGY (sharded per SubLevel).
+        RULES.add(new Rule(
+            "simulated-swivel-bearing", "", "dev.simulated_team.simulated.content.blocks.swivel_bearing.",
+            new String[0], "simulated:swivel", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-docking-connector", "dev.simulated_team.simulated.content.blocks.docking_connector.DockingConnectorBlockEntity", "",
+            new String[0], "simulated:docking", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-physics-assembler", "dev.simulated_team.simulated.content.blocks.physics_assembler.PhysicsAssemblerBlockEntity", "",
+            new String[0], "simulated:assembler", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-void-anchor", "dev.simulated_team.simulated.content.blocks.void_anchor.VoidAnchorBlockEntity", "",
+            new String[0], "simulated:void_anchor", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-merging-glue", "dev.simulated_team.simulated.content.blocks.merging_glue.MergingGlueBlockEntity", "",
+            new String[0], "simulated:merging_glue", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-launched-plunger", "dev.simulated_team.simulated.content.entities.launched_plunger.LaunchedPlungerEntity", "",
+            new String[0], "simulated:plunger", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-diagram", "dev.simulated_team.simulated.content.entities.diagram.DiagramEntity", "",
+            new String[0], "simulated:diagram", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "aero-hot-air-burner", "dev.eriksonn.aeronautics.content.blocks.hot_air.hot_air_burner.HotAirBurnerBlockEntity", "",
+            new String[0], "aeronautics:burner", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "aero-steam-vent", "dev.eriksonn.aeronautics.content.blocks.hot_air.steam_vent.SteamVentBlockEntity", "",
+            new String[0], "aeronautics:steam_vent", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "aero-gust", "dev.eriksonn.aeronautics.content.blocks.hot_air.gust.GustEntity", "",
+            new String[0], "aeronautics:gust", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "aero-propeller-bearing", "", "dev.eriksonn.aeronautics.content.blocks.propeller.bearing.",
+            new String[0], "aeronautics:propeller_bearing", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "aero-potato-cannon", "dev.eriksonn.aeronautics.content.blocks.mounted_potato_cannon.MountedPotatoCannonBlockEntity", "",
+            new String[0], "aeronautics:potato_cannon", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "offroad-wheel-mount", "dev.ryanhcode.offroad.content.blocks.wheel_mount.WheelMountBlockEntity", "",
+            new String[0], "offroad:wheel_mount", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "offroad-borehead-bearing", "dev.ryanhcode.offroad.content.blocks.borehead_bearing.BoreheadBearingBlockEntity", "",
+            new String[0], "offroad:borehead", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "offroad-borehead-entity", "dev.ryanhcode.offroad.content.entities.BoreheadContraptionEntity", "",
+            new String[0], "offroad:borehead_entity", 0, false, "", ModDomain.Tier.L0_MAIN));
+        RULES.add(new Rule(
+            "simulated-magnet", "dev.simulated_team.simulated.content.blocks.redstone_magnet.RedstoneMagnetBlockEntity", "",
+            new String[0], "simulated:magnet", 1, false, "simulated:magnet", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "simulated-rope", "", "dev.simulated_team.simulated.content.blocks.rope.",
+            new String[0], "simulated:rope", 1, false, "simulated:rope", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "simulated-laser", "", "dev.simulated_team.simulated.content.blocks.lasers.",
+            new String[0], "simulated:laser", 1, false, "simulated:laser", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "simulated-handle", "dev.simulated_team.simulated.content.blocks.handle.HandleBlockEntity", "",
+            new String[0], "simulated:controls", 1, false, "simulated:controls", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "simulated-nav-table", "dev.simulated_team.simulated.content.blocks.nav_table.NavTableBlockEntity", "",
+            new String[0], "simulated:controls", 1, false, "simulated:controls", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "simulated-linked-typewriter", "dev.simulated_team.simulated.content.blocks.redstone.linked_typewriter.LinkedTypewriterBlockEntity", "",
+            new String[0], "simulated:controls", 1, false, "simulated:controls", ModDomain.Tier.L1_LANE));
+        RULES.add(new Rule(
+            "aero-small-propeller", "", "dev.eriksonn.aeronautics.content.blocks.propeller.small.",
+            new String[0], "aeronautics:propeller", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-analog-transmission", "dev.simulated_team.simulated.content.blocks.analog_transmission.AnalogTransmissionBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-torsion-spring", "dev.simulated_team.simulated.content.blocks.torsion_spring.TorsionSpringBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-auger-shaft", "dev.simulated_team.simulated.content.blocks.auger_shaft.AugerShaftBlockEntity", "",
+            new String[0], "simulated:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-portable-engine", "dev.simulated_team.simulated.content.blocks.portable_engine.PortableEngineBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-directional-gearshift", "dev.simulated_team.simulated.content.blocks.directional_gearshift.DirectionalGearshiftBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-redstone", "", "dev.simulated_team.simulated.content.blocks.redstone.",
+            new String[0], "simulated:redstone", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-velocity-sensor", "dev.simulated_team.simulated.content.blocks.velocity_sensor.VelocitySensorBlockEntity", "",
+            new String[0], "simulated:sensor", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-gimbal-sensor", "dev.simulated_team.simulated.content.blocks.gimbal_sensor.GimbalSensorBlockEntity", "",
+            new String[0], "simulated:sensor", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-altitude-sensor", "dev.simulated_team.simulated.content.blocks.altitude_sensor.AltitudeSensorBlockEntity", "",
+            new String[0], "simulated:sensor", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-absorber", "dev.simulated_team.simulated.content.blocks.absorber.AbsorberBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-spring", "dev.simulated_team.simulated.content.blocks.spring.SpringBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-steering-wheel", "dev.simulated_team.simulated.content.blocks.steering_wheel.SteeringWheelBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-throttle-lever", "dev.simulated_team.simulated.content.blocks.throttle_lever.ThrottleLeverBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "simulated-nameplate", "dev.simulated_team.simulated.content.blocks.nameplate.NameplateBlockEntity", "",
+            new String[0], "simulated:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "offroad-rock-cutting-wheel", "dev.ryanhcode.offroad.content.blocks.rock_cutting_wheel.RockCuttingWheelBlockEntity", "",
+            new String[0], "offroad:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create kinetic BEs: with per-KineticNetwork locks active, shard spatially per chunk
         // (border BEs still merge via buildBlockEntitySeedChunks) to eliminate 2,600-BE single islands.
         RULES.add(new Rule(
@@ -738,7 +853,10 @@ public final class ModTopologyRuleRegistry {
                 keyPrefix = r.keyPrefix();
             }
             String topoKey;
-            if (extracted != null && !extracted.isEmpty()) {
+            int subLevelPlot = !r.crossDimension() ? resolveSubLevelPlotIndex(instance, pos) : -1;
+            if (subLevelPlot >= 0) {
+                topoKey = "sublevel:" + worldId + ":" + subLevelPlot;
+            } else if (extracted != null && !extracted.isEmpty()) {
                 topoKey = r.crossDimension()
                     ? keyPrefix + ":" + extracted
                     : keyPrefix + ":" + worldId + ":" + extracted;
@@ -759,9 +877,12 @@ public final class ModTopologyRuleRegistry {
                 int haloBoost = Math.max(
                     ModCircuitBreaker.haloBoost(classKey, domain),
                     ModCircuitBreaker.haloBoost(laneGroup, domain));
-                String topoKey = spatialComponentId != Long.MIN_VALUE
-                    ? "spatial:" + worldId + ":" + laneGroup + ":" + spatialComponentId
-                    : "";
+                int subLevelPlot = resolveSubLevelPlotIndex(instance, pos);
+                String topoKey = subLevelPlot >= 0
+                    ? "sublevel:" + worldId + ":" + subLevelPlot
+                    : (spatialComponentId != Long.MIN_VALUE
+                        ? "spatial:" + worldId + ":" + laneGroup + ":" + spatialComponentId
+                        : "");
                 return new Resolution(effective, modId, laneGroup, classKey, topoKey, "",
                     Math.min(2, haloBoost), false);
             }
@@ -778,6 +899,20 @@ public final class ModTopologyRuleRegistry {
         String laneKey = "lane:" + laneGroup;
         int laneRadius = domain == ModDomain.Kind.BLOCK_ENTITY ? 0 : 1;
         return new Resolution(ModDomain.Tier.L1_LANE, modId, laneGroup, classKey, laneKey, laneKey, laneRadius, true);
+    }
+
+    private static int resolveSubLevelPlotIndex(Object instance, BlockPos pos) {
+        if (!io.izzel.arclight.common.prts.support.PrtsSableBridge.isAvailable()) {
+            return -1;
+        }
+        if (instance instanceof net.minecraft.world.level.block.entity.BlockEntity be && pos != null) {
+            return io.izzel.arclight.common.prts.support.PrtsSableBridge.plotIndexAt(
+                be.getLevel(), pos.getX() >> 4, pos.getZ() >> 4);
+        }
+        if (instance instanceof net.minecraft.world.entity.Entity entity) {
+            return io.izzel.arclight.common.prts.support.PrtsSableBridge.entitySubLevelPlotIndex(entity);
+        }
+        return -1;
     }
 
     private static final String TAG = "§b[PRTS]§r ";

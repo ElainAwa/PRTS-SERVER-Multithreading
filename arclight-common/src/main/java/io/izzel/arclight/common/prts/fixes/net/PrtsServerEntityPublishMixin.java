@@ -17,8 +17,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Publishes committed entity snapshots into NetworkPublishRuntime at ServerEntity broadcast points
- * when position or rotation changed, and evicts removed entity snapshots on pairing teardown. */
-@Mixin(ServerEntity.class)
+ * when position or rotation changed, and evicts removed entity snapshots on pairing teardown.
+ * Priority 1500 ensures sendChanges RETURN runs after sub-level transforms restore world coordinates. */
+@Mixin(value = ServerEntity.class, priority = 1500)
 public abstract class PrtsServerEntityPublishMixin implements SpatialTrackerGrid.ServerEntityPassengerBridge {
 
     @Shadow

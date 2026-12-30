@@ -30,6 +30,11 @@ public abstract class PrtsPlayerBlockCallbackDeferMixin {
     @Inject(method = "getInBlockState", at = @At("HEAD"), cancellable = true)
     private void prts$threadSafeGetInBlockState(CallbackInfoReturnable<BlockState> cir) {
         BlockState state = this.inBlockState;
+        if (io.izzel.arclight.common.prts.support.PrtsSableBridge.isAvailable()
+            && (io.izzel.arclight.common.prts.support.PrtsSableBridge.isTrackingSubLevel((Entity) (Object) this)
+                || (state == null && io.izzel.arclight.common.prts.support.PrtsSableBridge.hasSubLevels(this.level())))) {
+            return;
+        }
         if (state == null) {
             state = this.level().getBlockState(this.blockPosition());
             this.inBlockState = state;

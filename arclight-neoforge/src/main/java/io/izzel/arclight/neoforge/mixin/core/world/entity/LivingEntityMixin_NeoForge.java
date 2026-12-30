@@ -1,5 +1,9 @@
 package io.izzel.arclight.neoforge.mixin.core.world.entity;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Share;
+import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import io.izzel.arclight.common.bridge.core.world.entity.LivingEntityBridge;
 import io.izzel.arclight.common.mod.util.ArclightCaptures;
 import io.izzel.arclight.common.mod.util.ArclightDamageContainer;
@@ -21,12 +25,10 @@ import net.neoforged.neoforge.common.damagesource.DamageContainer;
 import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.event.entity.living.LivingShieldBlockEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
-import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Stack;
@@ -35,17 +37,31 @@ import java.util.Stack;
 public abstract class LivingEntityMixin_NeoForge extends EntityMixin_NeoForge implements LivingEntityBridge {
 
     // @formatter:off
-    @Shadow protected abstract void dropExperience(@Nullable Entity entity);
     @Shadow protected Stack<DamageContainer> damageContainers;
     // @formatter:on
 
-    @Redirect(method = "dropAllDeathLoot", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;dropExperience(Lnet/minecraft/world/entity/Entity;)V"))
-    private void arclight$dropLater(LivingEntity instance, Entity entity) {
+    // Use @WrapOperation instead of @Redirect so mods that also redirect dropExperience in
+    // dropAllDeathLoot compose cleanly; defer the wrapped call until RETURN so death-loot events
+    // run before experience orbs spawn.
+    @WrapOperation(method = "dropAllDeathLoot", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;dropExperience(Lnet/minecraft/world/entity/Entity;)V"))
+    private void arclight$dropLater(LivingEntity instance, Entity entity, Operation<Void> original,
+                                    @Share("arclightDeferredDropOp") LocalRef<Operation<Void>> deferredOp,
+                                    @Share("arclightDeferredDropTarget") LocalRef<LivingEntity> deferredTarget,
+                                    @Share("arclightDeferredDropAttacker") LocalRef<Entity> deferredAttacker) {
+        deferredOp.set(original);
+        deferredTarget.set(instance);
+        deferredAttacker.set(entity);
     }
 
     @Inject(method = "dropAllDeathLoot", at = @At("RETURN"))
-    private void arclight$dropLast(ServerLevel arg, DamageSource damageSource, CallbackInfo ci) {
-        this.dropExperience(damageSource.getEntity());
+    private void arclight$dropLast(ServerLevel arg, DamageSource damageSource, CallbackInfo ci,
+                                   @Share("arclightDeferredDropOp") LocalRef<Operation<Void>> deferredOp,
+                                   @Share("arclightDeferredDropTarget") LocalRef<LivingEntity> deferredTarget,
+                                   @Share("arclightDeferredDropAttacker") LocalRef<Entity> deferredAttacker) {
+        Operation<Void> op = deferredOp.get();
+        if (op != null) {
+            op.call(deferredTarget.get(), deferredAttacker.get());
+        }
     }
 
     @Decorate(method = "hurt", at = @At(value = "INVOKE", ordinal = 0, target = "Lnet/neoforged/neoforge/common/damagesource/DamageContainer;getNewDamage()F"))

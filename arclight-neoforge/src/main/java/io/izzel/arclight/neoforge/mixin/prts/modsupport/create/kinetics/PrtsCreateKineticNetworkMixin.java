@@ -56,7 +56,19 @@ public abstract class PrtsCreateKineticNetworkMixin {
         if (resolved != null || !ModWaveScope.active() || !(level instanceof ServerLevel sl) || pos == null) {
             return resolved;
         }
-        if (sl.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
+        int cx = pos.getX() >> 4;
+        int cz = pos.getZ() >> 4;
+        if (io.izzel.arclight.common.prts.support.PrtsSableBridge.isInSubLevelBounds(sl, cx, cz)) {
+            net.minecraft.world.level.chunk.LevelChunk plotChunk =
+                io.izzel.arclight.common.prts.support.PrtsSableBridge.getPlotChunkNow(sl, cx, cz);
+            if (plotChunk != null) {
+                BlockEntity plotBe = plotChunk.getBlockEntity(pos);
+                if (plotBe != null) {
+                    return plotBe;
+                }
+            }
+        }
+        if (sl.getChunkSource().getChunkNow(cx, cz) == null) {
             BlockEntity tracked = prts$findLiveTrackedMemberAt(pos);
             if (tracked != null) {
                 ModWaveScope.deferWorldSyncOnActiveWorkerScope(this::updateNetwork);
@@ -68,14 +80,23 @@ public abstract class PrtsCreateKineticNetworkMixin {
 
     @Unique
     private BlockEntity prts$findLiveTrackedMemberAt(BlockPos pos) {
+        int px = pos.getX();
+        int py = pos.getY();
+        int pz = pos.getZ();
         for (Object key : this.sources.keySet()) {
-            if (key instanceof BlockEntity be && !be.isRemoved() && pos.equals(be.getBlockPos())) {
-                return be;
+            if (key instanceof BlockEntity be && !be.isRemoved()) {
+                BlockPos bp = be.getBlockPos();
+                if (bp.getX() == px && bp.getY() == py && bp.getZ() == pz) {
+                    return be;
+                }
             }
         }
         for (Object key : this.members.keySet()) {
-            if (key instanceof BlockEntity be && !be.isRemoved() && pos.equals(be.getBlockPos())) {
-                return be;
+            if (key instanceof BlockEntity be && !be.isRemoved()) {
+                BlockPos bp = be.getBlockPos();
+                if (bp.getX() == px && bp.getY() == py && bp.getZ() == pz) {
+                    return be;
+                }
             }
         }
         return null;

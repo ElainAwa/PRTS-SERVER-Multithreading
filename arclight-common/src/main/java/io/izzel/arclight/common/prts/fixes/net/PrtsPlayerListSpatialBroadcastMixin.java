@@ -74,6 +74,10 @@ public abstract class PrtsPlayerListSpatialBroadcastMixin
             instanceof SpatialTrackerGrid.SpatialTrackerBridge bridge)) {
             return;
         }
+        if (io.izzel.arclight.common.prts.support.PrtsSableBridge.isInSubLevelBounds(
+            level, Mth.floor(x) >> 4, Mth.floor(z) >> 4)) {
+            return;
+        }
         double radiusSq = radius * radius;
         bridge.prts$trackerGrid().forEachNearPlayerAt(
             Mth.floor(x), Mth.floor(z), (int) Math.ceil(radius), player -> {
