@@ -479,6 +479,13 @@ public final class PrtsModConcurrency {
         Object prts$inventoryMutex();
     }
 
+    /** Bridge exposed by proxy inventory block entities to refresh wrapped capabilities when an
+     * observed target inventory changes or invalidates without a neighbor block update. */
+    public interface ConnectedInventoryRefreshBridge {
+
+        void prts$onObservedInventoryRefreshed();
+    }
+
     /** Thread-local nested lock tracker that defers cross-instance neighbor callbacks until the
      * outermost lock on the current thread has been released, eliminating ABBA deadlocks. */
     public static final class LockCallbackDeferral {

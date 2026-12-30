@@ -36,7 +36,14 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
     public abstract void incrementVersion();
 
     @Unique
+    private static final String PRTS_EXACT_CLASS_NAME =
+        "com.simibubi.create.foundation.blockEntity.behaviour.inventory.VersionedInventoryWrapper";
+
+    @Unique
     private final Object prts$mutex = new Object();
+
+    @Unique
+    private final boolean prts$exactClass = PRTS_EXACT_CLASS_NAME.equals(this.getClass().getName());
 
     @Override
     public Object prts$inventoryMutex() {
@@ -97,7 +104,7 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Override
     public boolean prts$isEpochAuthoritative() {
-        return true;
+        return this.prts$exactClass;
     }
 
     @Override
@@ -107,12 +114,14 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Override
     public boolean prts$bitmapReady() {
-        return this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp && bmp.prts$bitmapReady();
+        return this.prts$exactClass
+            && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp
+            && bmp.prts$bitmapReady();
     }
 
     @Override
     public int prts$nextNonEmptySlot(int fromSlot) {
-        if (this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
+        if (this.prts$exactClass && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
             return bmp.prts$nextNonEmptySlot(fromSlot);
         }
         return -1;
@@ -120,7 +129,7 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
 
     @Override
     public int prts$nonEmptyCount() {
-        if (this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
+        if (this.prts$exactClass && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
             return bmp.prts$nonEmptyCount();
         }
         return 0;
@@ -129,7 +138,7 @@ public abstract class PrtsCreateVersionedWrapperBitmapMixin
     @Override
     public void prts$invalidateBitmap() {
         this.incrementVersion();
-        if (this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
+        if (this.prts$exactClass && this.inventory instanceof PrtsInventoryEpoch.NonEmptyBitmapHandler bmp) {
             bmp.prts$invalidateBitmap();
         }
     }
