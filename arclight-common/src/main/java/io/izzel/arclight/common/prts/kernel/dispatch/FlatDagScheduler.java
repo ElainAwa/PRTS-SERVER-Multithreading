@@ -741,12 +741,21 @@ public final class FlatDagScheduler {
                 }
                 return;
             }
+            if (pool != null && !pool.accepting()) {
+                // Nothing has been published. No callback can consume a gate or a root.
+                cancelledUnstarted = true;
+                firstFailure.set(new java.util.concurrent.CancellationException("worker pool shut down"));
+                remaining.set(0);
+                done = true;
+                return;
+            }
             int[] roots = graph.initialReady;
             if (laneGate == null) {
                 // No lane callback can publish a successor before the first drainer starts.
                 if (!fixedRoots) System.arraycopy(roots, 0, readyBuf, 0, roots.length);
                 readyWrite.set(roots.length);
                 spawnWorkersUpTo(Math.min(roots.length, maxWorkers));
+                cancelIfUnstaffed();
                 return;
             }
             int pushed = 0;
@@ -758,6 +767,15 @@ public final class FlatDagScheduler {
             }
             if (pushed > 0) {
                 spawnWorkersUpTo(Math.min(pushed, maxWorkers));
+            }
+            cancelIfUnstaffed();
+        }
+
+        // Shutdown can close admission between the initial check and root publication.
+        private void cancelIfUnstaffed() {
+            if (pool != null && !pool.accepting() && activeWorkers.get() == 0 && !done) {
+                cancelOnShutdown();
+                drainAbandonedNodes();
             }
         }
 
@@ -840,7 +858,8 @@ public final class FlatDagScheduler {
                                 || pool == null || !pool.accepting() || pool.count() <= 0);
                         java.util.function.BooleanSupplier primaryStealer = effectiveHostSteal
                             ? this::tryStealOne
-                            : () -> activeWorkers.get() == 0 && tryStealOne();
+                            : () -> (activeWorkers.get() == 0 || (pool != null && pool.holdingHandoff(drainer)))
+                                && tryStealOne();
                         java.util.function.BooleanSupplier stealer = secondaryStealer == null
                             ? primaryStealer
                             : () -> primaryStealer.getAsBoolean() || secondaryStealer.getAsBoolean();
@@ -878,6 +897,12 @@ public final class FlatDagScheduler {
             public void run() {
                 if (claimed.compareAndSet(false, true)) {
                     runNodeAndRelease(id, false);
+                    // A full pool can refuse every drainer while this lane still
+                    // occupies the last slot. Reserve a replacement before returning.
+                    if (pool != null && readyRead.get() < readyWrite.get()
+                            && activeWorkers.get() == 0 && !pool.handOffOnReturn(drainer, activeWorkers)) {
+                        cancelIfUnstaffed();
+                    }
                 }
             }
 
@@ -1027,25 +1052,23 @@ public final class FlatDagScheduler {
 
         private boolean drainReadyLoop(boolean allowYield) {
             if (fixedRoots) return drainRoots(allowYield);
-            int budget = WorkerPool.FAST_BURST;
+            int finished = 0;
             int node;
-            while (!done && (node = pollReady()) >= 0) {
+            while ((node = pollReady()) >= 0) {
                 while (node >= 0) {
-                    node = runNodeAndRelease(node, true);
-                    if (--budget == 0 && allowYield) {
-                        budget = WorkerPool.FAST_BURST;
-                        if (pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
-                            // Inline successors have not occupied a ready slot yet. Never
-                            // yield a claimed node or suspend a caller inside a nested DAG.
-                            if (node >= 0) {
-                                enqueueReady(node);
-                                return true;
-                            }
-                            if (readyRead.get() < readyWrite.get()) return true;
-                        }
+                    runNode(node);
+                    node = publishSuccessors(node, true);
+                    // Successors see their dependencies immediately. Only the terminal count
+                    // is local to this drain, including nodes reached by an inline chain.
+                    if (++finished % WorkerPool.FAST_BURST == 0 && allowYield
+                            && pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
+                        if (node >= 0) enqueueReady(node);
+                        completeIfZero(remaining.addAndGet(-finished));
+                        return readyRead.get() < readyWrite.get();
                     }
                 }
             }
+            if (finished != 0) completeIfZero(remaining.addAndGet(-finished));
             return false;
         }
 
@@ -1079,6 +1102,12 @@ public final class FlatDagScheduler {
         }
 
         private int releaseSuccessorsAndFinish(int nodeId, boolean allowInlineNext) {
+            int nextInline = publishSuccessors(nodeId, allowInlineNext);
+            completeIfZero(remaining.decrementAndGet());
+            return nextInline;
+        }
+
+        private int publishSuccessors(int nodeId, boolean allowInlineNext) {
             int nextInline = EMPTY_SLOT;
             int pushed = 0;
             int start = graph.edgeHead[nodeId];
@@ -1102,8 +1131,6 @@ public final class FlatDagScheduler {
             if (pushed > 0) {
                 spawnWorkersUpTo(Math.min(pushed, maxWorkers));
             }
-            int left = remaining.decrementAndGet();
-            completeIfZero(left);
             // External gate callbacks have no worker loop to consume their newly ready successors.
             if (!allowInlineNext && pushed > 0 && pool != null && !pool.accepting()) {
                 drainAbandonedNodes();

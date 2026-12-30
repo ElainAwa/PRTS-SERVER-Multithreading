@@ -5,11 +5,13 @@ import io.izzel.arclight.common.prts.kernel.arena.ArenaLedger;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModLaneCoordinator;
 
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Counts accepted work at capacity. No scheduling or latency assertion depends on wall time. */
 public final class MixedDispatchChecks {
@@ -106,14 +108,7 @@ public final class MixedDispatchChecks {
             if (stop) {
                 var report = pool.shutdown(true, false, 0);
                 check(report.queuedDropped() == 1, "missing continuation");
-                try {
-                    exec.future().get(10, TimeUnit.SECONDS);
-                    throw new AssertionError("abandoned graph completed normally");
-                } catch (ExecutionException failure) {
-                    check(failure.getCause() instanceof CancellationException, "wrong shutdown failure");
-                } catch (CancellationException expected) {
-                    // A dependent CompletableFuture may expose cancellation directly.
-                }
+                cancelled(exec);
                 check(hooks.get() == 0 && count.get() <= 32, "ran abandoned work");
             } else {
                 releaseWriter.countDown();
@@ -229,8 +224,245 @@ public final class MixedDispatchChecks {
         }
     }
 
+    private static void localBurst() throws Exception {
+        var pool = open(1, 3);
+        var start = new CountDownLatch(1);
+        try {
+            var first = new CountDownLatch(1);
+            var last = new CountDownLatch(1);
+            var count = new AtomicInteger();
+            var seen = new CompletableFuture<Integer>();
+            check(pool.submitFast(new Runnable() {
+                @Override
+                public void run() {
+                    first.countDown();
+                    await(start);
+                    if (count.incrementAndGet() == N) last.countDown();
+                    else if (!pool.submitFast(this)) seen.completeExceptionally(new AssertionError("local refusal"));
+                }
+            }), "first local task");
+            await(first);
+            check(pool.submitFast(() -> seen.complete(count.get())), "inbox marker");
+            start.countDown();
+            int overtook = seen.get(10, TimeUnit.SECONDS);
+            await(last);
+            check(overtook > 0 && overtook <= WorkerPool.FAST_BURST, "local burst " + overtook);
+        } finally {
+            start.countDown();
+            close(pool);
+        }
+    }
+
+    private static void yieldingInbox() throws Exception {
+        var pool = open(1, 3);
+        var start = new CountDownLatch(1);
+        try {
+            var entered = new CountDownLatch(1);
+            var count = new AtomicInteger();
+            var seen = new CompletableFuture<Integer>();
+            check(pool.submitFast(new WorkerPool.SlicedTask() {
+                @Override
+                boolean runSlice() {
+                    int turn = count.incrementAndGet();
+                    if (turn == 1) {
+                        entered.countDown();
+                        await(start);
+                        if (!pool.submitFast(() -> seen.complete(count.get()))) {
+                            seen.completeExceptionally(new AssertionError("local refusal"));
+                        }
+                    }
+                    return turn < N;
+                }
+
+                @Override
+                public void dropped() {
+                    seen.completeExceptionally(new AssertionError("dropped slice"));
+                }
+            }), "first slice");
+            await(entered);
+            start.countDown();
+            int overtook = seen.get(10, TimeUnit.SECONDS);
+            MixedDispatchBench.awaitIdle(pool);
+            check(overtook <= WorkerPool.FAST_BURST && count.get() == N, "inbox burst " + overtook);
+        } finally {
+            start.countDown();
+            close(pool);
+        }
+    }
+
+    private static void cancelled(FlatDagScheduler.Execution exec) throws Exception {
+        try {
+            exec.future().get(10, TimeUnit.SECONDS);
+            throw new AssertionError("abandoned graph completed normally");
+        } catch (ExecutionException failure) {
+            check(failure.getCause() instanceof CancellationException, "wrong shutdown failure");
+        } catch (CancellationException expected) {
+            // A dependent CompletableFuture may expose cancellation directly.
+        }
+    }
+
+    private static void closedLaunch() throws Exception {
+        var pool = open(1, 1);
+        close(pool);
+        var count = new AtomicInteger();
+        var held = FlatDagScheduler.Graph.buildWithGates(1, new int[0], new int[0], 0, new int[]{0});
+        for (var graph : new FlatDagScheduler.Graph[]{graph(true), held}) {
+            var exec = FlatDagScheduler.launchAsync(pool, graph, id -> count.incrementAndGet(),
+                null, 1, null, count::incrementAndGet);
+            cancelled(exec);
+            exec.releaseGate(0);
+            check(exec.isDone() && count.get() == 0, "closed graph ran a callback");
+        }
+        var caller = FlatDagScheduler.launchAsync(null, graph(true), id -> count.incrementAndGet());
+        caller.await(false, true);
+        check(count.get() == N, "caller-only execution");
+    }
+
+    // One slot owns the key. Releasing it runs accepted same-key waiters inline.
+    // Every graph must settle without a host stealing the ordinary successor.
+    private static void lastSlot(int graphs, boolean stop) throws Exception {
+        var pool = open(1, 1);
+        var entered = new CountDownLatch(1);
+        var unlock = new CountDownLatch(1);
+        var returning = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var key = "mixed-last-slot";
+        var graph = FlatDagScheduler.Graph.build(2, new int[]{0}, new int[]{1}, 1);
+        var hooks = new AtomicInteger();
+        var visits = new AtomicIntegerArray(2 * graphs);
+        var executions = new FlatDagScheduler.Execution[graphs];
+        try {
+            for (int i = 0; i < graphs; i++) {
+                int index = i;
+                var gate = new FlatDagScheduler.LaneGate() {
+                    @Override
+                    public boolean isGatedNode(int id) {
+                        return id == 0;
+                    }
+
+                    @Override
+                    public boolean tryGate(WorkerPool target, int id, Runnable body) {
+                        return ModLaneCoordinator.submitExclusive(target, new String[]{key}, body, () -> {
+                            if (index == 0) {
+                                returning.countDown();
+                                await(finish);
+                                throw new IllegalStateException("failure after lane release");
+                            }
+                        });
+                    }
+                };
+                executions[i] = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                    check(visits.incrementAndGet(2 * index + id) == 1, "duplicate lane work");
+                    if (id == 0) {
+                        check(!ModLaneCoordinator.tryAcquire(key), "missing key");
+                        entered.countDown();
+                        await(unlock);
+                    } else {
+                        check(visits.get(2 * index) == 1 && ModLaneCoordinator.tryAcquire(key), "early successor");
+                        ModLaneCoordinator.release(key);
+                    }
+                }, gate, 1, null, hooks::incrementAndGet);
+                await(entered);
+            }
+            unlock.countDown();
+            await(returning);
+            check(!pool.submitFast(() -> {}), "lost lane permit");
+            if (stop) pool.shutdown(true, false, 0);
+            finish.countDown();
+            for (int i = 0; i < graphs; i++) {
+                if (stop) cancelled(executions[i]);
+                else executions[i].future().get(10, TimeUnit.SECONDS);
+                check(visits.get(2 * i) == 1 && visits.get(2 * i + 1) == (stop ? 0 : 1), "lost lane work");
+            }
+            check(hooks.get() == (stop ? 0 : graphs), "wrong completion count");
+            check(ModLaneCoordinator.tryAcquire(key), "leaked key");
+            ModLaneCoordinator.release(key);
+        } finally {
+            unlock.countDown();
+            finish.countDown();
+            close(pool);
+        }
+    }
+
+    // A completion callback may await its own graph before the pool can transfer
+    // the slot. It must still be allowed to claim the pending successor itself.
+    private static void nestedAwait() throws Exception {
+        var pool = open(1, 1);
+        var published = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var ref = new AtomicReference<FlatDagScheduler.Execution>();
+        try {
+            var graph = FlatDagScheduler.Graph.build(2, new int[]{0}, new int[]{1}, 1);
+            ref.set(FlatDagScheduler.launchAsync(pool, graph, id -> calls.incrementAndGet(),
+                (target, id, body) -> id == 0 && ModLaneCoordinator.submitExclusive(target,
+                    new String[]{"nested-wait"}, body, () -> {
+                        await(published);
+                        ref.get().await(false, false);
+                        returned.countDown();
+                    }), 1));
+            published.countDown();
+            await(returned);
+            ref.get().future().get(10, TimeUnit.SECONDS);
+            MixedDispatchBench.awaitIdle(pool);
+            check(calls.get() == 2, "nested wait lost work");
+        } finally {
+            published.countDown();
+            close(pool);
+        }
+    }
+
+    private static void joinedChains() throws Exception {
+        int width = 8;
+        int[] from = new int[N], to = new int[N];
+        for (int i = 0; i < N; i++) {
+            from[i] = i;
+            to[i] = Math.min(N, i + width);
+        }
+        var graph = FlatDagScheduler.Graph.build(N + 1, from, to, N);
+        var pool = open(4, 8);
+        try {
+            for (int round = 0; round < 25; round++) {
+                var visits = new AtomicIntegerArray(N + 1);
+                var hooks = new AtomicInteger();
+                var failure = round == 0 ? new IllegalStateException("runner failure") : null;
+                var exec = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                    if (id == N) {
+                        for (int i = N - width; i < N; i++) check(visits.get(i) == 1, "early join");
+                    } else if (id >= width) check(visits.get(id - width) == 1, "early link");
+                    check(visits.incrementAndGet(id) == 1, "duplicate link");
+                    if (id == 31 && failure != null) throw failure;
+                }, null, 4, null, () -> {
+                    check(visits.get(N) == 1, "early hook");
+                    hooks.incrementAndGet();
+                });
+                if (round % 2 == 0) while (exec.tryStealOne()) { /* compete with inline chains */ }
+                try {
+                    exec.future().get(10, TimeUnit.SECONDS);
+                    check(failure == null, "lost failure");
+                } catch (ExecutionException e) {
+                    if (e.getCause() != failure) throw e;
+                }
+                MixedDispatchBench.awaitIdle(pool);
+                check(hooks.get() == 1, "completion hook count");
+                for (int i = 0; i <= N; i++) check(visits.get(i) == 1, "lost link");
+            }
+        } finally {
+            close(pool);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         inbox();
+        localBurst();
+        yieldingInbox();
+        closedLaunch();
+        for (int graphs : new int[]{1, 16}) {
+            lastSlot(graphs, false);
+            lastSlot(graphs, true);
+        }
+        nestedAwait();
+        joinedChains();
         for (boolean chain : new boolean[]{false, true}) {
             atCapacity(chain, false);
             atCapacity(chain, true);
