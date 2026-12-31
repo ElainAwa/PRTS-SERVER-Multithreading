@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
@@ -136,6 +137,8 @@ public final class RealEntityOwnerBody {
     }
 
     private static boolean runEntityTickOnServer(ServerLevel level, Entity entity) {
+        boolean perfOuter = PrtsPerfSampler.enterEntity();
+        long perfStart = perfOuter ? System.nanoTime() : 0L;
         try {
             entity.tick();
             if (entity.isVehicle()) {
@@ -145,6 +148,12 @@ public final class RealEntityOwnerBody {
             TERMINALS.increment();
             RestOwnerWiring.record(entity, Result.TERMINAL);
             throw terminal;
+        } finally {
+            if (perfOuter) {
+                PrtsPerfSampler.exitEntity(true, PrtsPerfSampler.worldIdOf(level),
+                    entity.getBlockX(), entity.getBlockY(), entity.getBlockZ(),
+                    entity.getId(), PrtsPerfSampler.entityTypeName(entity), perfStart);
+            }
         }
         if (entity instanceof Mob mob
             && (NativeAirContinuation.suspended(mob) || NativeMovePhaseContext.aiPending(mob))) {

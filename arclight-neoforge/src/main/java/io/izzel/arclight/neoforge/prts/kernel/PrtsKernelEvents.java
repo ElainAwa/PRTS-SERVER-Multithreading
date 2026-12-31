@@ -14,7 +14,9 @@ import io.izzel.arclight.common.prts.kernel.observe.BukkitEventOrderObserver;
 import io.izzel.arclight.common.prts.kernel.observe.CloseSealWriter;
 import io.izzel.arclight.common.prts.kernel.wiring.KernelWiring;
 import io.izzel.arclight.common.prts.papersupport.PaperPluginLoaderRuntime;
+import io.izzel.arclight.common.prts.perf.PrtsPerfGlowOverlay;
 import io.izzel.arclight.common.prts.support.PrtsLoadWatcher;
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import io.izzel.arclight.common.prts.support.PrtsSeams;
 import io.izzel.arclight.common.prts.support.PrtsStartupLog;
 import net.minecraft.server.MinecraftServer;
@@ -44,9 +46,30 @@ public final class PrtsKernelEvents {
     /** Always-on low-overhead hook feeding the CPU sampler and emitting structured startup stages. */
     public static final class ResourceTickListener {
 
+        private long lastTickStartNanos;
+
+        @SubscribeEvent
+        public void onTickPre(ServerTickEvent.Pre event) {
+            PrtsPerfSampler.onServerTickStart(Thread.currentThread());
+            this.lastTickStartNanos = PrtsPerfSampler.beginSample();
+        }
+
         @SubscribeEvent
         public void onTickPost(ServerTickEvent.Post event) {
             io.izzel.arclight.common.prts.kernel.observe.RuntimeResourceMonitor.onServerTick();
+            if (PrtsPerfSampler.isActive()) {
+                long start = this.lastTickStartNanos;
+                long wall = start != 0L ? System.nanoTime() - start : 0L;
+                MinecraftServer server = event.getServer();
+                PrtsPerfSampler.onServerTickEnd(wall, server != null ? server::execute : null);
+            }
+            PrtsPerfGlowOverlay.onServerTick(event.getServer());
+        }
+
+        @SubscribeEvent
+        public void onServerStopping(ServerStoppingEvent event) {
+            PrtsPerfSampler.abortSession();
+            PrtsPerfGlowOverlay.clearAll();
         }
 
         @SubscribeEvent

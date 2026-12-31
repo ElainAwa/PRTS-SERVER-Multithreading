@@ -25,6 +25,7 @@ import io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopology;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopologyWiring;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import it.unimi.dsi.fastutil.HashCommon;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
@@ -2078,7 +2079,7 @@ public final class BlockEntityParallelRuntime {
                 if (t.isRemoved()) {
                     state.tickerRemovalObserved.set(true);
                 } else {
-                    t.tick();
+                    PrtsPerfSampler.runTicker(worldId, t);
                 }
             }
             return;
@@ -2163,7 +2164,7 @@ public final class BlockEntityParallelRuntime {
                 if (t.isRemoved()) {
                     state.tickerRemovalObserved.set(true);
                 } else {
-                    t.tick();
+                    PrtsPerfSampler.runTicker(worldId, t);
                 }
             }
         } else {
@@ -2200,7 +2201,7 @@ public final class BlockEntityParallelRuntime {
             for (int i = 0, n = retries.size(); i < n; i++) {
                 TickingBlockEntity retry = retries.get(i);
                 if (!retry.isRemoved()) {
-                    retry.tick();
+                    PrtsPerfSampler.runTicker(worldId, retry);
                 }
             }
         }
@@ -2319,7 +2320,7 @@ public final class BlockEntityParallelRuntime {
             for (int i = 0; i < count; i++) {
                 TickingBlockEntity compat = compatTickers.get(i);
                 if (!compat.isRemoved()) {
-                    compat.tick();
+                    PrtsPerfSampler.runTicker(worldIdEarly, compat);
                 }
             }
             COMPAT_BES_EXECUTED.addAndGet(count);
@@ -3568,7 +3569,7 @@ public final class BlockEntityParallelRuntime {
                     boolean deferred = ModWaveScope.deferOnActiveWorkerScope(() -> {
                         if (!ticker.isRemoved() && !be.isRemoved()
                                 && (bridge == null || seq == 0L || bridge.prts$lastExecutedSeq() != seq)) {
-                            ticker.tick();
+                            PrtsPerfSampler.runTicker(be != null ? be.getLevel() : null, ticker);
                             if (bridge != null && seq != 0L) {
                                 bridge.prts$setLastExecutedSeq(seq);
                             }
@@ -3579,7 +3580,7 @@ public final class BlockEntityParallelRuntime {
                     }
                 }
             }
-            ticker.tick();
+            PrtsPerfSampler.runTicker(be != null ? be.getLevel() : null, ticker);
             if (bridge != null && seq != 0L) {
                 bridge.prts$setLastExecutedSeq(seq);
             }
@@ -3704,7 +3705,7 @@ public final class BlockEntityParallelRuntime {
                                                          TickingBlockEntity ticker, long beWaveSeq,
                                                          long hostTickSeq) {
         if (!hostBudget || worldId == null) {
-            ticker.tick();
+            PrtsPerfSampler.runTicker(worldId, ticker);
             if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                 tb.prts$setLastExecutedSeq(beWaveSeq);
             }
@@ -3712,7 +3713,7 @@ public final class BlockEntityParallelRuntime {
         }
         BlockEntity be = ticker instanceof TickerBridge tb ? tb.prts$blockEntity() : null;
         if (isExemptHostMainBe(be)) {
-            ticker.tick();
+            PrtsPerfSampler.runTicker(worldId, ticker);
             if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                 tb.prts$setLastExecutedSeq(beWaveSeq);
             }
@@ -3727,7 +3728,7 @@ public final class BlockEntityParallelRuntime {
         }
         long t0 = System.nanoTime();
         try {
-            ticker.tick();
+            PrtsPerfSampler.runTicker(worldId, ticker);
             if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                 tb.prts$setLastExecutedSeq(beWaveSeq);
             }
@@ -3948,7 +3949,7 @@ public final class BlockEntityParallelRuntime {
                 if (!ticker.isRemoved()
                     && (!(ticker instanceof TickerBridge tb) || beWaveSeq == 0L
                         || tb.prts$lastExecutedSeq() != beWaveSeq)) {
-                    ticker.tick();
+                    PrtsPerfSampler.runTicker(worldId, ticker);
                     if (ticker instanceof TickerBridge tb && beWaveSeq != 0L) {
                         tb.prts$setLastExecutedSeq(beWaveSeq);
                     }
@@ -4015,7 +4016,7 @@ public final class BlockEntityParallelRuntime {
                     continue;
                 }
                 try {
-                    entry.ticker().tick();
+                    PrtsPerfSampler.runTicker(level, entry.ticker());
                 } catch (io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerReadDemand.ColdChunkPendingSignal ignored) {
                     // Cold chunk read deferred without blocking host; do not demote or retry on host.
                 } catch (Throwable fault) {

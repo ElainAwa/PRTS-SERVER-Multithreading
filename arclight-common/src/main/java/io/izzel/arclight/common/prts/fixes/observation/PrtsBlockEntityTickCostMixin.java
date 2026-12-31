@@ -20,6 +20,7 @@ import io.izzel.arclight.common.prts.kernel.shares.ShareClass;
 import io.izzel.arclight.common.prts.kernel.shares.ShareTable;
 import io.izzel.arclight.common.prts.support.PrtsBlockEntityCosts;
 import io.izzel.arclight.common.prts.support.PrtsCpuClock;
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import io.izzel.arclight.common.prts.support.PrtsSelfCosts;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
@@ -40,6 +41,9 @@ public abstract class PrtsBlockEntityTickCostMixin {
     private long prts$blockEntitiesStartedAt;
 
     @Unique
+    private long prts$perfSegmentStartedAt;
+
+    @Unique
     private boolean prts$devicePlanAttempted;
 
     @Unique
@@ -57,6 +61,8 @@ public abstract class PrtsBlockEntityTickCostMixin {
             prts$segmentStartedAt = System.nanoTime();
         }
         Level level = (Level) (Object) this;
+        prts$perfSegmentStartedAt = (!level.isClientSide && PrtsPerfSampler.isMainThread())
+            ? PrtsPerfSampler.beginSample() : 0L;
         prts$devicePlanAttempted = false;
         prts$openDevicePlan(level);
     }
@@ -68,6 +74,11 @@ public abstract class PrtsBlockEntityTickCostMixin {
         if (PrtsSelfCosts.installed()) {
             PrtsSelfCosts.blockEntities(level.dimension().location().toString(),
                 System.nanoTime() - prts$blockEntitiesStartedAt);
+        }
+        if (prts$perfSegmentStartedAt != 0L) {
+            PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.BLOCK_ENTITY,
+                System.nanoTime() - prts$perfSegmentStartedAt);
+            prts$perfSegmentStartedAt = 0L;
         }
         if (!PrtsBlockEntityCosts.installed()) {
             return;
@@ -103,7 +114,8 @@ public abstract class PrtsBlockEntityTickCostMixin {
         }
         boolean report = PrtsBlockEntityCosts.installed();
         boolean planActive = DeviceTickDeferral.active(level);
-        if (!report && !planActive) {
+        boolean perfOuter = !level.isClientSide && PrtsPerfSampler.enterBlockEntity();
+        if (!report && !planActive && !perfOuter) {
             original.call(ticker);
             return;
         }
@@ -114,6 +126,12 @@ public abstract class PrtsBlockEntityTickCostMixin {
             original.call(ticker);
         } finally {
             long wallNanos = System.nanoTime() - startedAt;
+            if (perfOuter) {
+                net.minecraft.core.BlockPos pos = ticker.getPos();
+                String type = ticker.getType();
+                PrtsPerfSampler.exitBlockEntity(true, PrtsPerfSampler.worldIdOf(level),
+                    pos != null ? pos.asLong() : 0L, type != null ? type : "unknown", startedAt);
+            }
             if (planActive) {
                 DeviceTickDeferral.noteInline(level, wallNanos);
             }

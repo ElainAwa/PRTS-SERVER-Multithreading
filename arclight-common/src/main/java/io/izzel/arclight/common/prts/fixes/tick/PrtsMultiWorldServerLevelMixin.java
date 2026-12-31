@@ -4,6 +4,7 @@ package io.izzel.arclight.common.prts.fixes.tick;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime;
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
@@ -115,14 +116,22 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
             .getOptimization().useActivationAndTrackingRange();
         if (self.tickRateManager().runsNormally() && !self.isDebug()) {
             long gameTime = self.getGameTime();
+            long schedStart = PrtsPerfSampler.beginSample();
             this.blockTicks.tick(gameTime, 65536, this::tickBlock);
             this.fluidTicks.tick(gameTime, 65536, this::tickFluid);
+            if (schedStart != 0L) {
+                PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.SCHEDULED_TICK, System.nanoTime() - schedStart);
+            }
         }
         if (io.izzel.arclight.common.prts.kernel.config.KernelSettings.entityParallel()
             && (Object) this.chunkSource instanceof MultiWorldTickRuntime.ChunkCacheThreadBridge ccb) {
             ccb.prts$setDeferChunkMapTick(true);
         }
+        long chunkStart = PrtsPerfSampler.beginSample();
         this.chunkSource.tick(hasTimeLeft, true);
+        if (chunkStart != 0L) {
+            PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.CHUNK_TICK, System.nanoTime() - chunkStart);
+        }
         // Run ActivationRange strictly after chunk unloading and natural spawning settle so
         // EntitySectionStorage is read-stable; ActivationRangeMixin parallelizes across players.
         if (runActivation) {
@@ -187,7 +196,11 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         if (this.prts$worldCoreDoneAt == self.getServer().getTickCount()) {
             return;
         }
+        long schedStart = PrtsPerfSampler.beginSample();
         original.call(queue, gameTime, maxTicks, ticker);
+        if (schedStart != 0L) {
+            PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.SCHEDULED_TICK, System.nanoTime() - schedStart);
+        }
     }
 
     @WrapOperation(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At(value = "INVOKE",
@@ -199,6 +212,10 @@ public abstract class PrtsMultiWorldServerLevelMixin implements MultiWorldTickRu
         if (this.prts$worldCoreDoneAt == self.getServer().getTickCount()) {
             return;
         }
+        long chunkStart = PrtsPerfSampler.beginSample();
         original.call(source, hasTimeLeft, tickChunks);
+        if (chunkStart != 0L) {
+            PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.CHUNK_TICK, System.nanoTime() - chunkStart);
+        }
     }
 }

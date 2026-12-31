@@ -4,12 +4,15 @@
  * or delayed: the span is read around the call and reported after it. */
 package io.izzel.arclight.common.prts.fixes.observation;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.izzel.arclight.api.ArclightPlatform;
 import io.izzel.arclight.common.mod.mixins.annotation.OnlyInPlatform;
 import io.izzel.arclight.common.prts.support.PrtsCpuClock;
 import io.izzel.arclight.common.prts.support.PrtsEntityCapability;
 import io.izzel.arclight.common.prts.support.PrtsEntityCosts;
 import io.izzel.arclight.common.prts.support.PrtsEntityRescope;
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import io.izzel.arclight.common.prts.support.PrtsSelfCosts;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -29,6 +32,24 @@ public abstract class PrtsEntitySelfCostMixin {
 
     @Unique
     private long prts$entityCpuStartedAt = -1L;
+
+    @WrapMethod(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V")
+    private void prts$timePerfEntityTick(Entity entity, Operation<Void> original) {
+        boolean perfOuter = PrtsPerfSampler.enterEntity();
+        if (!perfOuter) {
+            original.call(entity);
+            return;
+        }
+        long start = System.nanoTime();
+        try {
+            original.call(entity);
+        } finally {
+            ServerLevel perfLevel = (ServerLevel) (Object) this;
+            PrtsPerfSampler.exitEntity(true, PrtsPerfSampler.worldIdOf(perfLevel),
+                entity.getBlockX(), entity.getBlockY(), entity.getBlockZ(),
+                entity.getId(), PrtsPerfSampler.entityTypeName(entity), start);
+        }
+    }
 
     @Inject(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V", at = @At("HEAD"))
     private void prts$openEntityTick(Entity entity, CallbackInfo ci) {

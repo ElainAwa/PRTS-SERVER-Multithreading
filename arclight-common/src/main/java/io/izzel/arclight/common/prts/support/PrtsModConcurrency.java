@@ -3548,6 +3548,7 @@ public final class PrtsModConcurrency {
                 return false;
             }
             boolean applyStarted = false;
+            long perfHostStart = PrtsPerfSampler.beginSample();
             try {
                 Map<Integer, WeakReference<Entity>> map =
                     (Map<Integer, WeakReference<Entity>>) h.worldAttachedGet.invoke(h.loadedContraptionsAttached, level);
@@ -3829,6 +3830,7 @@ public final class PrtsModConcurrency {
                         final ConcurrentLinkedQueue<Runnable> deferredActions = new ConcurrentLinkedQueue<>();
                         final ConcurrentLinkedQueue<WorkerApplyShard> failedShards = new ConcurrentLinkedQueue<>();
                         parallelExecutor.execute(fShards.size(), 1, (from, to) -> {
+                            long shardPerfStart = PrtsPerfSampler.beginSample();
                             ActivePrepassContext wCtx = ACTIVE_PREPASS.get();
                             for (int s = from; s < to; s++) {
                                 WorkerApplyShard shard = fShards.get(s);
@@ -3850,6 +3852,10 @@ public final class PrtsModConcurrency {
                                 } finally {
                                     wCtx.clear();
                                 }
+                            }
+                            if (shardPerfStart != 0L) {
+                                PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.CONTRAPTION,
+                                    System.nanoTime() - shardPerfStart);
                             }
                         });
                         Runnable post;
@@ -3956,6 +3962,11 @@ public final class PrtsModConcurrency {
                     throw err;
                 }
                 return applyStarted;
+            } finally {
+                if (perfHostStart != 0L) {
+                    PrtsPerfSampler.recordPhase(PrtsPerfSampler.Phase.CONTRAPTION,
+                        System.nanoTime() - perfHostStart);
+                }
             }
         }
 

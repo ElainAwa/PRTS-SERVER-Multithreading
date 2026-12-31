@@ -31,9 +31,27 @@ public final class PrtsCommand {
 
     private static final int PERMISSION_LEVEL = 2;
 
+    /** Supplies the player-accessible {@code /prts perf} Brigadier subtree without coupling config to perf. */
+    public interface PerfNodeProvider {
+        LiteralArgumentBuilder<CommandSourceStack> buildNode();
+
+        default void executeArgs(CommandSourceStack source, List<String> args) {
+        }
+
+        default List<String> completeArgs(boolean isOp, List<String> args) {
+            return List.of();
+        }
+    }
+
     private static final Map<String, PrtsCommandExtension> EXTENSIONS = new ConcurrentHashMap<>();
+    private static volatile PerfNodeProvider perfNodeProvider;
 
     private PrtsCommand() {
+    }
+
+    /** Registers the {@code /prts perf} provider; idempotent across command dispatcher rebuilds. */
+    public static void registerPerfNode(PerfNodeProvider provider) {
+        perfNodeProvider = provider;
     }
 
     /** Registers a subtree of another layer; a later registration under the same name replaces it. */
@@ -63,17 +81,24 @@ public final class PrtsCommand {
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> node() {
+        PerfNodeProvider perf = perfNodeProvider;
         LiteralArgumentBuilder<CommandSourceStack> node = Commands.literal(NAME)
-            .requires(source -> source.hasPermission(PERMISSION_LEVEL))
-            .executes(context -> reply(context.getSource(), usageLines()))
+            .requires(source -> source.hasPermission(PERMISSION_LEVEL) || perfNodeProvider != null)
+            .executes(context -> reply(context.getSource(),
+                context.getSource().hasPermission(PERMISSION_LEVEL) ? usageLines() : playerUsageLines()))
             .then(Commands.literal("reload")
+                .requires(source -> source.hasPermission(PERMISSION_LEVEL))
                 .executes(context -> reply(context.getSource(), reload())))
             .then(Commands.literal("status")
+                .requires(source -> source.hasPermission(PERMISSION_LEVEL))
                 .executes(context -> reply(context.getSource(), status()))
                 .then(Commands.literal("cores")
                     .executes(context -> reply(context.getSource(), statusCores())))
                 .then(Commands.literal("workers")
                     .executes(context -> reply(context.getSource(), statusWorkers()))));
+        if (perf != null) {
+            node.then(perf.buildNode());
+        }
         for (PrtsCommandExtension extension : extensions()) {
             node.then(extensionNode(extension));
         }
@@ -83,6 +108,7 @@ public final class PrtsCommand {
     private static LiteralArgumentBuilder<CommandSourceStack> extensionNode(
         PrtsCommandExtension extension) {
         LiteralArgumentBuilder<CommandSourceStack> node = Commands.literal(extension.name())
+            .requires(source -> source.hasPermission(PERMISSION_LEVEL))
             .executes(context -> reply(context.getSource(), extension.run(List.of())));
         for (String subcommand : extension.subcommands()) {
             node.then(Commands.literal(subcommand)
@@ -188,11 +214,20 @@ public final class PrtsCommand {
         return ordered;
     }
 
+    private static List<String> playerUsageLines() {
+        return List.of(
+            TAG + "§b§lCommands:",
+            "  §b/prts perf [start|chunks|blocks|entities|types|near|glow] §7- View server performance hotspots");
+    }
+
     private static List<String> usageLines() {
         List<String> lines = new ArrayList<>();
         lines.add(TAG + "§b§lCommands:");
         lines.add("  §b/prts status [cores|workers] §7- Show engine, CPU, thread, worker, and core utilization");
         lines.add("  §b/prts reload §7- Reload prts-config/ without restarting");
+        if (perfNodeProvider != null) {
+            lines.add("  §b/prts perf [start|chunks|blocks|entities|types|near|glow] §7- Dual-lane profiler & 3D overlay");
+        }
         for (PrtsCommandExtension extension : extensions()) {
             StringBuilder line = new StringBuilder("  §b/prts ").append(extension.name());
             if (!extension.subcommands().isEmpty()) {
@@ -219,13 +254,25 @@ public final class PrtsCommand {
 
         private BukkitView() {
             super(NAME);
-            setDescription("PRTS server administration");
-            setPermission(PERMISSION);
+            setDescription("PRTS server administration and performance viewer");
         }
 
         @Override
         public boolean execute(CommandSender sender, String label, String[] args) {
-            if (!testPermission(sender)) {
+            PerfNodeProvider perf = perfNodeProvider;
+            if (args.length >= 1 && "perf".equalsIgnoreCase(args[0]) && perf != null) {
+                CommandSourceStack source = resolveSource(sender);
+                if (source != null) {
+                    perf.executeArgs(source, rest(args));
+                }
+                return true;
+            }
+            if (!sender.hasPermission(PERMISSION)) {
+                if (perf != null && args.length == 0) {
+                    send(sender, playerUsageLines());
+                    return true;
+                }
+                sender.sendMessage("§cYou do not have permission to run this command. Use §b/prts perf§c.");
                 return true;
             }
             setUsage(usage());
@@ -247,6 +294,20 @@ public final class PrtsCommand {
             return true;
         }
 
+        private static CommandSourceStack resolveSource(CommandSender sender) {
+            if (sender instanceof org.bukkit.craftbukkit.v.entity.CraftPlayer cp) {
+                return cp.getHandle().createCommandSourceStack();
+            }
+            if (Bukkit.getServer() instanceof CraftServer server) {
+                CommandSourceStack stack = server.getServer().createCommandSourceStack();
+                boolean admin = sender instanceof org.bukkit.command.ConsoleCommandSender
+                    || sender instanceof org.bukkit.command.RemoteConsoleCommandSender
+                    || sender.hasPermission(PERMISSION);
+                return admin ? stack : stack.withPermission(0);
+            }
+            return null;
+        }
+
         private static List<String> rest(String[] args) {
             List<String> rest = new ArrayList<>(args.length - 1);
             for (int index = 1; index < args.length; index++) {
@@ -263,14 +324,27 @@ public final class PrtsCommand {
 
         @Override
         public List<String> tabComplete(CommandSender sender, String alias, String[] args) {
+            boolean isAdmin = sender.hasPermission(PERMISSION);
+            PerfNodeProvider perf = perfNodeProvider;
             if (args.length == 1) {
                 List<String> names = new ArrayList<>();
-                names.add("reload");
-                names.add("status");
-                for (PrtsCommandExtension extension : extensions()) {
-                    names.add(extension.name());
+                if (perf != null) {
+                    names.add("perf");
+                }
+                if (isAdmin) {
+                    names.add("reload");
+                    names.add("status");
+                    for (PrtsCommandExtension extension : extensions()) {
+                        names.add(extension.name());
+                    }
                 }
                 return names;
+            }
+            if (args.length >= 2 && "perf".equalsIgnoreCase(args[0]) && perf != null) {
+                return perf.completeArgs(isAdmin, rest(args));
+            }
+            if (!isAdmin) {
+                return List.of();
             }
             if (args.length == 2 && "status".equalsIgnoreCase(args[0])) {
                 return List.of("cores", "workers");

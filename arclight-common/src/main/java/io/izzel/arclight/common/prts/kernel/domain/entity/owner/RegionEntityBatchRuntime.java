@@ -18,6 +18,7 @@ import io.izzel.arclight.common.prts.kernel.domain.region.RegionBudgetScheduler;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopology;
 import io.izzel.arclight.common.prts.kernel.domain.region.RegionTopologyWiring;
 import io.izzel.arclight.common.prts.kernel.generic.GenericCancel;
+import io.izzel.arclight.common.prts.support.PrtsPerfSampler;
 import net.minecraft.CrashReport;
 import net.minecraft.CrashReportCategory;
 import net.minecraft.ReportedException;
@@ -2110,7 +2111,7 @@ public final class RegionEntityBatchRuntime {
     }
 
     private static void tickModEntityBody(ServerLevel level, Entity entity) {
-        entity.tick();
+        PrtsPerfSampler.runEntityTick(level, entity);
         if (!entity.isRemoved() && entity.isVehicle()) {
             tickModPassengers(level, entity);
         }
@@ -3259,7 +3260,7 @@ public final class RegionEntityBatchRuntime {
                                         || entity.isRemoved())) {
                                 workerPreCanceled[cur] = true;
                             } else {
-                                entity.tick();
+                                PrtsPerfSampler.runEntityTick(level, entity);
                                 if (!soloPost && !entity.isRemoved()) {
                                     if (ServerThreadOwnerPhase.dispatchWorkerPost(entity)) {
                                         workerPostRan[cur] = true;
@@ -4060,7 +4061,7 @@ public final class RegionEntityBatchRuntime {
                                 && (!ServerThreadOwnerPhase.dispatchWorkerPreAllowed(entity) || entity.isRemoved())) {
                             workerPreCanceled[cur] = true;
                         } else {
-                            entity.tick();
+                            PrtsPerfSampler.runEntityTick(level, entity);
                             if (!soloPost && !entity.isRemoved()
                                     && ServerThreadOwnerPhase.dispatchWorkerPost(entity)) {
                                 workerPostRan[cur] = true;
