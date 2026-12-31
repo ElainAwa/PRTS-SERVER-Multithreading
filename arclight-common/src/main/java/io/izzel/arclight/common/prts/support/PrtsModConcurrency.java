@@ -5,6 +5,7 @@ import com.google.common.collect.MapMaker;
 import it.unimi.dsi.fastutil.ints.AbstractInt2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.AbstractLong2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -19,6 +20,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
+import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -34,6 +36,7 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Random;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.Spliterator;
@@ -42,6 +45,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -65,8 +69,10 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -2952,6 +2958,11 @@ public final class PrtsModConcurrency {
             return isOpenAirForBlockCollision(level, footBox);
         }
 
+        private static final int WORKER_APPLY_THRESHOLD = 32;
+        private static final int WORK_SHARD_SIZE = 256;
+        private static final ConcurrentMap<Object, Boolean> PURE_PHYSICS_CACHE =
+            new MapMaker().weakKeys().makeMap();
+
         private static final class CreateRuntimeHandles {
             final MethodHandle worldAttachedGet;
             final Object loadedContraptionsAttached;
@@ -2977,6 +2988,12 @@ public final class PrtsModConcurrency {
             final MethodHandle respLocation;
             final MethodHandle respSurfaceCollision;
             final MethodHandle respTemporalResponse;
+            final Class<?> contraptionEntityCls;
+            final Class<?> carriageEntityCls;
+            final MethodHandle getInteractors;
+            final MethodHandle getBlocks;
+            final MethodHandle getBounceMultiplier;
+            final MethodHandle getCollidingEntities;
 
             CreateRuntimeHandles(
                     MethodHandle worldAttachedGet, Object loadedContraptionsAttached, Object queuedAdditionsAttached,
@@ -2986,7 +3003,9 @@ public final class PrtsModConcurrency {
                     MethodHandle rotHasVerticalRotation, MethodHandle matrixTransform, MethodHandle newOrientedBB,
                     MethodHandle obbSetRotation, MethodHandle newCollisionList, MethodHandle getWorldToLocalTranslation,
                     MethodHandle collideMany, MethodHandle collideEntities, MethodHandle respCollisionResponse,
-                    MethodHandle respLocation, MethodHandle respSurfaceCollision, MethodHandle respTemporalResponse) {
+                    MethodHandle respLocation, MethodHandle respSurfaceCollision, MethodHandle respTemporalResponse,
+                    Class<?> contraptionEntityCls, Class<?> carriageEntityCls, MethodHandle getInteractors,
+                    MethodHandle getBlocks, MethodHandle getBounceMultiplier, MethodHandle getCollidingEntities) {
                 this.worldAttachedGet = worldAttachedGet;
                 this.loadedContraptionsAttached = loadedContraptionsAttached;
                 this.queuedAdditionsAttached = queuedAdditionsAttached;
@@ -3011,6 +3030,12 @@ public final class PrtsModConcurrency {
                 this.respLocation = respLocation;
                 this.respSurfaceCollision = respSurfaceCollision;
                 this.respTemporalResponse = respTemporalResponse;
+                this.contraptionEntityCls = contraptionEntityCls;
+                this.carriageEntityCls = carriageEntityCls;
+                this.getInteractors = getInteractors;
+                this.getBlocks = getBlocks;
+                this.getBounceMultiplier = getBounceMultiplier;
+                this.getCollidingEntities = getCollidingEntities;
             }
         }
 
@@ -3090,12 +3115,39 @@ public final class PrtsModConcurrency {
                 java.lang.reflect.Field respTempF = respCls.getDeclaredField("temporalResponse");
                 respTempF.setAccessible(true);
 
+                Class<?> carriageCls = null;
+                try {
+                    carriageCls = Class.forName(
+                        "com.simibubi.create.content.trains.entity.CarriageContraptionEntity", false, cl);
+                } catch (Throwable ignored) {
+                }
+                MethodHandle getInteractors = null;
+                MethodHandle getBlocks = null;
+                MethodHandle getBounce = null;
+                MethodHandle getColliding = null;
+                try {
+                    getInteractors = lookup.unreflect(contraptionCls.getMethod("getInteractors"));
+                    getBlocks = lookup.unreflect(contraptionCls.getMethod("getBlocks"));
+                    Class<?> blockHelperCls = Class.forName(
+                        "com.simibubi.create.foundation.utility.BlockHelper", false, cl);
+                    getBounce = lookup.unreflect(blockHelperCls.getMethod("getBounceMultiplier", Block.class));
+                    java.lang.reflect.Field collidingF = entityCls.getDeclaredField("collidingEntities");
+                    collidingF.setAccessible(true);
+                    getColliding = lookup.unreflectGetter(collidingF);
+                } catch (Throwable ignored) {
+                    getInteractors = null;
+                    getBlocks = null;
+                    getBounce = null;
+                    getColliding = null;
+                }
+
                 return new CreateRuntimeHandles(
                     waGet, loadedAttached, queuedAttached, isAliveOrStale, getStale, setStale,
                     getAnchor, getRot, canCollide, getColliders, rotAsMat, rotYaw, rotVert,
                     matTransform, newObb, obbSetRot, newList, worldToLocal, collideMany, collideEnt,
                     lookup.unreflectGetter(respVecF), lookup.unreflectGetter(respLocF),
-                    lookup.unreflectGetter(respSurfF), lookup.unreflectGetter(respTempF));
+                    lookup.unreflectGetter(respSurfF), lookup.unreflectGetter(respTempF),
+                    entityCls, carriageCls, getInteractors, getBlocks, getBounce, getColliding);
             } catch (Throwable ignored) {
                 return null;
             }
@@ -3103,7 +3155,38 @@ public final class PrtsModConcurrency {
 
         private static final ThreadLocal<Object> WORKER_TEMP_COLLISION_LIST = new ThreadLocal<>();
 
-        private static final class PrecomputedCollision {
+        static final class SliceList<E> extends AbstractList<E> implements RandomAccess {
+            private final E[] array;
+            private final int start;
+            private final int length;
+            int lastReadIndex = -1;
+
+            SliceList(E[] array, int start, int end) {
+                this.array = array;
+                this.start = start;
+                this.length = end - start;
+            }
+
+            int resumeAbsoluteIndex() {
+                return this.lastReadIndex >= 0 ? this.start + this.lastReadIndex : this.start;
+            }
+
+            @Override
+            public E get(int index) {
+                if (index < 0 || index >= this.length) {
+                    throw new IndexOutOfBoundsException(index);
+                }
+                this.lastReadIndex = index;
+                return this.array[this.start + index];
+            }
+
+            @Override
+            public int size() {
+                return this.length;
+            }
+        }
+
+        static final class PrecomputedCollision {
             final double x;
             final double y;
             final double z;
@@ -3142,11 +3225,25 @@ public final class PrtsModConcurrency {
             final float yawOffset;
             final boolean canStep;
             final Object simplifiedColliders;
+            final boolean workerApplyEligible;
             List<Entity> rawCandidates;
+            int pairStart;
+            int pairEnd;
+            Entity[] hitEntities;
+            PrecomputedCollision[] hitResponses;
+            int hitCount;
+            AABB hitUnionBox;
+            Entity[] workerEntities;
+            PrecomputedCollision[] workerResponses;
+            int workerCount;
+            Entity[] hostEntities;
+            PrecomputedCollision[] hostResponses;
+            int hostCount;
 
             PreparedContraption(Entity contraptionEntity, AABB queryBox, AABB sweptBounds,
                                 Vec3 anchorVec, Vec3 contraptionMotion, Object rotMatrix,
-                                float yawOffset, boolean canStep, Object simplifiedColliders) {
+                                float yawOffset, boolean canStep, Object simplifiedColliders,
+                                boolean workerApplyEligible) {
                 this.contraptionEntity = contraptionEntity;
                 this.queryBox = queryBox;
                 this.sweptBounds = sweptBounds;
@@ -3156,18 +3253,69 @@ public final class PrtsModConcurrency {
                 this.yawOffset = yawOffset;
                 this.canStep = canStep;
                 this.simplifiedColliders = simplifiedColliders;
+                this.workerApplyEligible = workerApplyEligible;
             }
+        }
+
+        private record WorkerApplyShard(PreparedContraption contraption, int start, int end) {
         }
 
         private static final class ActivePrepassContext {
             Entity contraptionEntity;
             List<Entity> candidates;
-            IdentityHashMap<Entity, PrecomputedCollision> obbCache;
+            Entity[] activeEntities;
+            PrecomputedCollision[] activeResponses;
+            int activeEnd;
+            int nextCursor;
             Entity currentObbEntity;
+            boolean workerApplyActive;
+            ConcurrentLinkedQueue<Runnable> workerDeferredActions;
+
+            void bind(Entity contraptionEntity, List<Entity> candidates,
+                      Entity[] activeEntities, PrecomputedCollision[] activeResponses,
+                      int start, int end, boolean workerApply,
+                      ConcurrentLinkedQueue<Runnable> deferredActions) {
+                this.contraptionEntity = contraptionEntity;
+                this.candidates = candidates;
+                this.activeEntities = activeEntities;
+                this.activeResponses = activeResponses;
+                this.activeEnd = end;
+                this.nextCursor = start;
+                this.currentObbEntity = null;
+                this.workerApplyActive = workerApply;
+                this.workerDeferredActions = deferredActions;
+            }
+
+            void clear() {
+                this.contraptionEntity = null;
+                this.candidates = null;
+                this.activeEntities = null;
+                this.activeResponses = null;
+                this.activeEnd = 0;
+                this.nextCursor = 0;
+                this.currentObbEntity = null;
+                this.workerApplyActive = false;
+                this.workerDeferredActions = null;
+            }
         }
 
         private static final ThreadLocal<ActivePrepassContext> ACTIVE_PREPASS =
             ThreadLocal.withInitial(ActivePrepassContext::new);
+
+        /** Returns true while the calling worker thread is applying disjoint contraption collisions. */
+        public static boolean isWorkerApplyActive() {
+            return ACTIVE_PREPASS.get().workerApplyActive;
+        }
+
+        /** Defers a host-only world-sync action (visibility change or section prune) from a contraption worker. */
+        public static boolean deferWorkerPostAction(Runnable action) {
+            ActivePrepassContext ctx = ACTIVE_PREPASS.get();
+            if (!ctx.workerApplyActive || ctx.workerDeferredActions == null || action == null) {
+                return false;
+            }
+            ctx.workerDeferredActions.add(action);
+            return true;
+        }
 
         /** Returns the pre-filtered candidate list for {@code contraptionEntity} if active, else null. */
         public static List<Entity> consumeActiveCandidates(Entity contraptionEntity) {
@@ -3183,28 +3331,209 @@ public final class PrtsModConcurrency {
         /** Records the entity whose OBB collision is about to be evaluated inside collideEntities. */
         public static void setCurrentObbEntity(Entity entity) {
             ActivePrepassContext ctx = ACTIVE_PREPASS.get();
-            if (ctx.obbCache != null) {
+            if (ctx.activeEntities != null) {
                 ctx.currentObbEntity = entity;
             }
         }
 
-        /** Returns a valid precomputed OBB CollisionResponse for the active entity, or null on miss. */
+        /** Returns a valid precomputed OBB CollisionResponse via O(1) cursor lookup, or null on miss. */
         public static Object consumePrecomputedObbResponse() {
             ActivePrepassContext ctx = ACTIVE_PREPASS.get();
             Entity entity = ctx.currentObbEntity;
             ctx.currentObbEntity = null;
-            if (entity == null || ctx.obbCache == null) {
+            Entity[] ents = ctx.activeEntities;
+            PrecomputedCollision[] resps = ctx.activeResponses;
+            if (entity == null || ents == null || resps == null) {
                 return null;
             }
-            PrecomputedCollision cached = ctx.obbCache.get(entity);
-            if (cached != null && cached.matchesEntityState(entity)) {
-                return cached.response;
+            int cur = ctx.nextCursor;
+            int end = ctx.activeEnd;
+            if (cur < end && ents[cur] == entity) {
+                ctx.nextCursor = cur + 1;
+                PrecomputedCollision cached = resps[cur];
+                return cached != null && cached.matchesEntityState(entity) ? cached.response : null;
+            }
+            for (int i = cur + 1; i < end; i++) {
+                if (ents[i] == entity) {
+                    ctx.nextCursor = i + 1;
+                    PrecomputedCollision cached = resps[i];
+                    return cached != null && cached.matchesEntityState(entity) ? cached.response : null;
+                }
             }
             return null;
         }
 
+        /** Package-private hook for unit-testing cursor OBB lookup and worker deferred post-action capture. */
+        static void bindForTest(Entity contraptionEntity, Entity[] entities, PrecomputedCollision[] responses,
+                                int start, int end, boolean workerApply,
+                                ConcurrentLinkedQueue<Runnable> deferredActions) {
+            ACTIVE_PREPASS.get().bind(contraptionEntity, new SliceList<>(entities, start, end),
+                entities, responses, start, end, workerApply, deferredActions);
+        }
+
+        static void clearForTest() {
+            ACTIVE_PREPASS.get().clear();
+        }
+
+        /** Computes which contraption query boxes intersect at least one other contraption's query box. */
+        static boolean[] computeBoxOverlaps(AABB[] boxes) {
+            int n = boxes.length;
+            boolean[] overlaps = new boolean[n];
+            for (int i = 0; i < n; i++) {
+                AABB a = boxes[i];
+                if (a == null) {
+                    continue;
+                }
+                for (int j = i + 1; j < n; j++) {
+                    AABB b = boxes[j];
+                    if (b != null && a.intersects(b)) {
+                        overlaps[i] = true;
+                        overlaps[j] = true;
+                    }
+                }
+            }
+            return overlaps;
+        }
+
+        /** Finds entity IDs appearing in >= 2 overlapping contraptions so overlapping entities always
+         * serialize on the host thread; returns null with zero allocations when boxes are disjoint. */
+        static IntOpenHashSet findOverlappingEntityIds(AABB[] boxes, Entity[][] entityArrays, int[] counts) {
+            int n = boxes.length;
+            if (n < 2) {
+                return null;
+            }
+            boolean[] boxOverlaps = computeBoxOverlaps(boxes);
+            int overlapBoxes = 0;
+            for (int i = 0; i < n; i++) {
+                if (boxOverlaps[i] && counts[i] > 0) {
+                    overlapBoxes++;
+                }
+            }
+            if (overlapBoxes < 2) {
+                return null;
+            }
+            IntOpenHashSet seen = new IntOpenHashSet(64);
+            IntOpenHashSet duplicates = null;
+            for (int i = 0; i < n; i++) {
+                if (!boxOverlaps[i] || counts[i] == 0) {
+                    continue;
+                }
+                Entity[] ents = entityArrays[i];
+                int len = counts[i];
+                for (int j = 0; j < len; j++) {
+                    Entity e = ents[j];
+                    if (e == null) {
+                        continue;
+                    }
+                    int id = e.getId();
+                    if (!seen.add(id)) {
+                        if (duplicates == null) {
+                            duplicates = new IntOpenHashSet(16);
+                        }
+                        duplicates.add(id);
+                    }
+                }
+            }
+            return duplicates;
+        }
+
+        private static boolean isPurePhysicsContraption(Object contraption, CreateRuntimeHandles h) {
+            if (contraption == null || h.getInteractors == null
+                    || h.getBlocks == null || h.getBounceMultiplier == null) {
+                return false;
+            }
+            Boolean cached = PURE_PHYSICS_CACHE.get(contraption);
+            if (cached != null) {
+                return cached;
+            }
+            boolean pure = false;
+            try {
+                Map<?, ?> interactors = (Map<?, ?>) h.getInteractors.invoke(contraption);
+                Map<?, ?> blocks = (Map<?, ?>) h.getBlocks.invoke(contraption);
+                if (interactors != null && interactors.isEmpty() && blocks != null) {
+                    pure = true;
+                    for (Object val : blocks.values()) {
+                        if (val instanceof StructureTemplate.StructureBlockInfo info) {
+                            double bounce = (double) h.getBounceMultiplier.invoke(info.state().getBlock());
+                            if (bounce != 0.0D) {
+                                pure = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                pure = false;
+            }
+            PURE_PHYSICS_CACHE.put(contraption, pure);
+            return pure;
+        }
+
+        /** Computes the tight union AABB over {@code entities[0..count)}, falling back to {@code fallback}
+         * if any entity has a null bounding box or returns null when {@code count == 0}. */
+        static AABB computeEntityUnionBox(Entity[] entities, int count, AABB fallback) {
+            if (entities == null || count <= 0) {
+                return null;
+            }
+            double minX = Double.POSITIVE_INFINITY;
+            double minY = Double.POSITIVE_INFINITY;
+            double minZ = Double.POSITIVE_INFINITY;
+            double maxX = Double.NEGATIVE_INFINITY;
+            double maxY = Double.NEGATIVE_INFINITY;
+            double maxZ = Double.NEGATIVE_INFINITY;
+            for (int i = 0; i < count; i++) {
+                Entity e = entities[i];
+                if (e == null) {
+                    continue;
+                }
+                AABB bb = e.getBoundingBox();
+                if (bb == null) {
+                    return fallback;
+                }
+                if (bb.minX < minX) minX = bb.minX;
+                if (bb.minY < minY) minY = bb.minY;
+                if (bb.minZ < minZ) minZ = bb.minZ;
+                if (bb.maxX > maxX) maxX = bb.maxX;
+                if (bb.maxY > maxY) maxY = bb.maxY;
+                if (bb.maxZ > maxZ) maxZ = bb.maxZ;
+            }
+            return minX <= maxX ? new AABB(minX, minY, minZ, maxX, maxY, maxZ) : fallback;
+        }
+
+        /** Returns true iff an entity is safe for disjoint contraption worker collision apply. */
+        static boolean isWorkerSafeEntity(Entity e, Class<?> contraptionEntityCls) {
+            if (e == null || e instanceof Player || e.isVehicle() || e.isPassenger()) {
+                return false;
+            }
+            if (e instanceof net.minecraft.world.entity.monster.Shulker
+                    || e instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragon
+                    || e instanceof net.minecraft.world.entity.boss.EnderDragonPart) {
+                return false;
+            }
+            return contraptionEntityCls == null || !contraptionEntityCls.isInstance(e);
+        }
+
+        private static boolean isWorkerEligibleContraption(Entity ce, Object contraption, Object colliders,
+                                                           CreateRuntimeHandles h) {
+            if (colliders == null || h.getCollidingEntities == null) {
+                return false;
+            }
+            if (h.carriageEntityCls != null && h.carriageEntityCls.isInstance(ce)) {
+                return false;
+            }
+            try {
+                if (!(h.getCollidingEntities.invoke(ce) instanceof ConcurrentHashMap<?, ?>)) {
+                    return false;
+                }
+            } catch (Throwable ignored) {
+                return false;
+            }
+            return isPurePhysicsContraption(contraption, h);
+        }
+
         /** Executes Create's server-side ContraptionHandler.tick using a read-only parallel pre-pass for
-         * broad-phase entity queries and OBB collision math, then applies actual mutations on the host thread.
+         * broad-phase entity queries and OBB collision math, then applies disjoint pure-physics entity
+         * collisions across worker threads before serializing players, trains, and overlaps on the host.
          * Returns false to fail-open to Create's original tick if handles are unavailable. */
         @SuppressWarnings("unchecked")
         public static boolean runParallelServerTick(ServerLevel level, ClassLoader createClassLoader,
@@ -3218,6 +3547,7 @@ public final class PrtsModConcurrency {
             if (h == null) {
                 return false;
             }
+            boolean applyStarted = false;
             try {
                 Map<Integer, WeakReference<Entity>> map =
                     (Map<Integer, WeakReference<Entity>>) h.worldAttachedGet.invoke(h.loadedContraptionsAttached, level);
@@ -3284,8 +3614,9 @@ public final class PrtsModConcurrency {
                     float yawOffset = (float) h.rotGetYawOffset.invoke(rotState);
                     boolean canStep = !(boolean) h.rotHasVerticalRotation.invoke(rotState);
                     Object colliders = h.getSimplifiedEntityColliders.invoke(contraption);
+                    boolean workerEligible = isWorkerEligibleContraption(ce, contraption, colliders, h);
                     prepared.add(new PreparedContraption(ce, queryBox, sweptBounds, anchorVec,
-                        contraptionMotion, rotMatrix, yawOffset, canStep, colliders));
+                        contraptionMotion, rotMatrix, yawOffset, canStep, colliders, workerEligible));
                 }
                 if (prepared.isEmpty()) {
                     return true;
@@ -3308,122 +3639,323 @@ public final class PrtsModConcurrency {
                 for (int i = 0; i < pCount; i++) {
                     PreparedContraption pc = prepared.get(i);
                     if (pc.simplifiedColliders != null && pc.rawCandidates != null && !pc.rawCandidates.isEmpty()) {
+                        pc.pairStart = totalPairs;
                         totalPairs += pc.rawCandidates.size();
+                        pc.pairEnd = totalPairs;
+                    } else {
+                        pc.pairStart = -1;
+                        pc.pairEnd = -1;
                     }
                 }
 
                 PrecomputedCollision[] pairResults = null;
-                int[] pairPcIdx = null;
-                Entity[] pairEntities = null;
-                int pairCount = 0;
                 if (totalPairs >= PARALLEL_OBB_PAIR_THRESHOLD && parallelExecutor != null) {
-                    pairPcIdx = new int[totalPairs];
-                    pairEntities = new Entity[totalPairs];
+                    int[] pairPcIdx = new int[totalPairs];
+                    Entity[] pairEntities = new Entity[totalPairs];
                     for (int i = 0; i < pCount; i++) {
                         PreparedContraption pc = prepared.get(i);
-                        if (pc.simplifiedColliders == null || pc.rawCandidates == null) {
+                        if (pc.pairStart < 0) {
                             continue;
                         }
                         List<Entity> cands = pc.rawCandidates;
+                        int base = pc.pairStart;
                         for (int j = 0, m = cands.size(); j < m; j++) {
-                            Entity e = cands.get(j);
-                            if (e != null && !(e instanceof Player)) {
-                                pairPcIdx[pairCount] = i;
-                                pairEntities[pairCount] = e;
-                                pairCount++;
-                            }
+                            pairPcIdx[base + j] = i;
+                            pairEntities[base + j] = cands.get(j);
                         }
                     }
-                    if (pairCount >= PARALLEL_OBB_PAIR_THRESHOLD) {
-                        pairResults = new PrecomputedCollision[pairCount];
-                        final int[] fPcIdx = pairPcIdx;
-                        final Entity[] fEnts = pairEntities;
-                        final PrecomputedCollision[] fOut = pairResults;
-                        parallelExecutor.execute(pairCount, 8, (from, to) -> {
-                            Object tempList = WORKER_TEMP_COLLISION_LIST.get();
-                            if (tempList == null) {
-                                try {
-                                    tempList = h.newCollisionList.invoke();
-                                    WORKER_TEMP_COLLISION_LIST.set(tempList);
-                                } catch (Throwable ignored) {
-                                    return;
+                    pairResults = new PrecomputedCollision[totalPairs];
+                    final PrecomputedCollision[] fOut = pairResults;
+                    parallelExecutor.execute(totalPairs, 8, (from, to) -> {
+                        Object tempList = WORKER_TEMP_COLLISION_LIST.get();
+                        if (tempList == null) {
+                            try {
+                                tempList = h.newCollisionList.invoke();
+                                WORKER_TEMP_COLLISION_LIST.set(tempList);
+                            } catch (Throwable ignored) {
+                                return;
+                            }
+                        }
+                        for (int k = from; k < to; k++) {
+                            Entity e = pairEntities[k];
+                            if (e != null && !(e instanceof Player)) {
+                                fOut[k] = computeObbCollision(prepared.get(pairPcIdx[k]), e, tempList, h);
+                            }
+                        }
+                    });
+                }
+
+                // Parallel per-contraption compaction removes pureNoHit entries lazily (zero allocation when all miss)
+                // and computes tight hit-entity union AABBs so adjacent contraptions sharing an entity always overlap.
+                final PrecomputedCollision[] fPairResults = pairResults;
+                RangeConsumer compactTask = (from, to) -> {
+                    for (int i = from; i < to; i++) {
+                        PreparedContraption pc = prepared.get(i);
+                        List<Entity> raw = pc.rawCandidates;
+                        if (raw == null || raw.isEmpty()) {
+                            continue;
+                        }
+                        int m = raw.size();
+                        int base = pc.pairStart;
+                        boolean hasPrecomputed = fPairResults != null && base >= 0;
+                        Entity[] hits = null;
+                        PrecomputedCollision[] resps = null;
+                        int count = 0;
+                        for (int j = 0; j < m; j++) {
+                            Entity e = raw.get(j);
+                            if (e == null || !e.isAlive()) {
+                                continue;
+                            }
+                            PrecomputedCollision pre = hasPrecomputed ? fPairResults[base + j] : null;
+                            if (!(e instanceof Player) && !e.isVehicle()
+                                    && pre != null && pre.pureNoHit && pre.matchesEntityState(e)) {
+                                continue;
+                            }
+                            if (hits == null) {
+                                int initCap = Math.min(m - j, 32);
+                                hits = new Entity[initCap];
+                                if (hasPrecomputed) {
+                                    resps = new PrecomputedCollision[initCap];
+                                }
+                            } else if (count == hits.length) {
+                                int grown = Math.min(m, hits.length << 1);
+                                hits = java.util.Arrays.copyOf(hits, grown);
+                                if (resps != null) {
+                                    resps = java.util.Arrays.copyOf(resps, grown);
                                 }
                             }
-                            for (int k = from; k < to; k++) {
-                                fOut[k] = computeObbCollision(prepared.get(fPcIdx[k]), fEnts[k], tempList, h);
+                            hits[count] = e;
+                            if (resps != null) {
+                                resps[count] = pre;
                             }
-                        });
+                            count++;
+                        }
+                        pc.hitEntities = hits;
+                        pc.hitResponses = resps;
+                        pc.hitCount = count;
+                        pc.hitUnionBox = computeEntityUnionBox(hits, count, pc.queryBox);
+                    }
+                };
+                if (pCount >= 2 && parallelExecutor != null) {
+                    parallelExecutor.execute(pCount, 1, compactTask);
+                } else {
+                    compactTask.run(0, pCount);
+                }
+
+                AABB[] boxes = new AABB[pCount];
+                Entity[][] hitArrays = new Entity[pCount][];
+                int[] hitCounts = new int[pCount];
+                for (int i = 0; i < pCount; i++) {
+                    PreparedContraption pc = prepared.get(i);
+                    boxes[i] = pc.hitUnionBox;
+                    hitArrays[i] = pc.hitEntities;
+                    hitCounts[i] = pc.hitCount;
+                }
+                IntOpenHashSet overlapIds = findOverlappingEntityIds(boxes, hitArrays, hitCounts);
+
+                List<WorkerApplyShard> shards = null;
+                int totalWorkerEntities = 0;
+                for (int i = 0; i < pCount; i++) {
+                    PreparedContraption pc = prepared.get(i);
+                    int hc = pc.hitCount;
+                    if (hc == 0) {
+                        continue;
+                    }
+                    Entity[] hits = pc.hitEntities;
+                    PrecomputedCollision[] hResps = pc.hitResponses;
+                    if (!pc.workerApplyEligible) {
+                        pc.hostEntities = hits;
+                        pc.hostResponses = hResps;
+                        pc.hostCount = hc;
+                        continue;
+                    }
+                    Entity[] wEnts = new Entity[hc];
+                    PrecomputedCollision[] wResps = hResps != null ? new PrecomputedCollision[hc] : null;
+                    int wc = 0;
+                    Entity[] sEnts = null;
+                    PrecomputedCollision[] sResps = null;
+                    int sc = 0;
+                    for (int j = 0; j < hc; j++) {
+                        Entity e = hits[j];
+                        boolean canWorker = isWorkerSafeEntity(e, h.contraptionEntityCls)
+                            && (overlapIds == null || !overlapIds.contains(e.getId()));
+                        if (canWorker) {
+                            wEnts[wc] = e;
+                            if (wResps != null) {
+                                wResps[wc] = hResps[j];
+                            }
+                            wc++;
+                        } else {
+                            if (sEnts == null) {
+                                sEnts = new Entity[Math.min(hc, 16)];
+                                if (hResps != null) {
+                                    sResps = new PrecomputedCollision[sEnts.length];
+                                }
+                            } else if (sc == sEnts.length) {
+                                int grown = sEnts.length << 1;
+                                sEnts = java.util.Arrays.copyOf(sEnts, grown);
+                                if (sResps != null) {
+                                    sResps = java.util.Arrays.copyOf(sResps, grown);
+                                }
+                            }
+                            sEnts[sc] = e;
+                            if (sResps != null) {
+                                sResps[sc] = hResps[j];
+                            }
+                            sc++;
+                        }
+                    }
+                    pc.workerEntities = wEnts;
+                    pc.workerResponses = wResps;
+                    pc.workerCount = wc;
+                    pc.hostEntities = sEnts;
+                    pc.hostResponses = sResps;
+                    pc.hostCount = sc;
+                    if (wc > 0) {
+                        totalWorkerEntities += wc;
+                        if (shards == null) {
+                            shards = new ArrayList<>(Math.max(pCount, (wc + WORK_SHARD_SIZE - 1) / WORK_SHARD_SIZE));
+                        }
+                        for (int s = 0; s < wc; s += WORK_SHARD_SIZE) {
+                            shards.add(new WorkerApplyShard(pc, s, Math.min(wc, s + WORK_SHARD_SIZE)));
+                        }
                     }
                 }
 
-                IdentityHashMap<Entity, PrecomputedCollision>[] perContraptionCache = null;
-                if (pairResults != null) {
-                    perContraptionCache = new IdentityHashMap[pCount];
-                    for (int k = 0; k < pairCount; k++) {
-                        PrecomputedCollision res = pairResults[k];
-                        if (res == null) {
-                            continue;
+                applyStarted = true;
+                if (shards != null && !shards.isEmpty()) {
+                    if (parallelExecutor != null && (totalWorkerEntities >= WORKER_APPLY_THRESHOLD || shards.size() >= 2)) {
+                        final List<WorkerApplyShard> fShards = shards;
+                        final ConcurrentLinkedQueue<Runnable> deferredActions = new ConcurrentLinkedQueue<>();
+                        final ConcurrentLinkedQueue<WorkerApplyShard> failedShards = new ConcurrentLinkedQueue<>();
+                        parallelExecutor.execute(fShards.size(), 1, (from, to) -> {
+                            ActivePrepassContext wCtx = ACTIVE_PREPASS.get();
+                            for (int s = from; s < to; s++) {
+                                WorkerApplyShard shard = fShards.get(s);
+                                PreparedContraption pc = shard.contraption();
+                                SliceList<Entity> slice = new SliceList<>(pc.workerEntities, shard.start(), shard.end());
+                                wCtx.bind(pc.contraptionEntity, slice,
+                                    pc.workerEntities, pc.workerResponses,
+                                    shard.start(), shard.end(), true, deferredActions);
+                                try {
+                                    h.collideEntities.invoke(pc.contraptionEntity);
+                                } catch (Throwable t) {
+                                    if (t instanceof Error err) {
+                                        throw err;
+                                    }
+                                    int resume = slice.resumeAbsoluteIndex();
+                                    if (resume < shard.end()) {
+                                        failedShards.add(new WorkerApplyShard(pc, resume, shard.end()));
+                                    }
+                                } finally {
+                                    wCtx.clear();
+                                }
+                            }
+                        });
+                        Runnable post;
+                        while ((post = deferredActions.poll()) != null) {
+                            try {
+                                post.run();
+                            } catch (Throwable t) {
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
+                            }
                         }
-                        int idx = pairPcIdx[k];
-                        IdentityHashMap<Entity, PrecomputedCollision> mapForC = perContraptionCache[idx];
-                        if (mapForC == null) {
-                            mapForC = new IdentityHashMap<>();
-                            perContraptionCache[idx] = mapForC;
+                        ActivePrepassContext hostCtx = ACTIVE_PREPASS.get();
+                        WorkerApplyShard failed;
+                        while ((failed = failedShards.poll()) != null) {
+                            PreparedContraption pc = failed.contraption();
+                            hostCtx.bind(pc.contraptionEntity,
+                                new SliceList<>(pc.workerEntities, failed.start(), failed.end()),
+                                pc.workerEntities, pc.workerResponses,
+                                failed.start(), failed.end(), false, null);
+                            try {
+                                h.collideEntities.invoke(pc.contraptionEntity);
+                            } catch (Throwable t) {
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
+                            } finally {
+                                hostCtx.clear();
+                            }
                         }
-                        mapForC.put(pairEntities[k], res);
+                    } else {
+                        ActivePrepassContext hostCtx = ACTIVE_PREPASS.get();
+                        for (int s = 0, sn = shards.size(); s < sn; s++) {
+                            WorkerApplyShard shard = shards.get(s);
+                            PreparedContraption pc = shard.contraption();
+                            hostCtx.bind(pc.contraptionEntity,
+                                new SliceList<>(pc.workerEntities, shard.start(), shard.end()),
+                                pc.workerEntities, pc.workerResponses,
+                                shard.start(), shard.end(), false, null);
+                            try {
+                                h.collideEntities.invoke(pc.contraptionEntity);
+                            } catch (Throwable t) {
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
+                            } finally {
+                                hostCtx.clear();
+                            }
+                        }
                     }
                 }
 
                 ActivePrepassContext ctx = ACTIVE_PREPASS.get();
                 for (int i = 0; i < pCount; i++) {
                     PreparedContraption pc = prepared.get(i);
-                    List<Entity> raw = pc.rawCandidates;
-                    if (raw == null || raw.isEmpty()) {
+                    int hc = pc.hostCount;
+                    if (hc == 0) {
                         continue;
                     }
-                    IdentityHashMap<Entity, PrecomputedCollision> cache =
-                        perContraptionCache != null ? perContraptionCache[i] : null;
-                    List<Entity> active = null;
-                    for (int j = 0, m = raw.size(); j < m; j++) {
-                        Entity e = raw.get(j);
+                    Entity[] hEnts = pc.hostEntities;
+                    PrecomputedCollision[] hResps = pc.hostResponses;
+                    Entity[] activeEnts = new Entity[hc];
+                    PrecomputedCollision[] activeResps = hResps != null ? new PrecomputedCollision[hc] : null;
+                    int activeCount = 0;
+                    for (int j = 0; j < hc; j++) {
+                        Entity e = hEnts[j];
                         if (e == null || !e.isAlive()) {
                             continue;
                         }
                         if (e instanceof ServerPlayer sp) {
                             resetAboveGroundTickCount(sp);
+                            if (sp.isVehicle()) {
+                                clearServerPlayerAboveGroundTicks(sp);
+                            }
                             continue;
                         }
                         if (e.isVehicle()) {
                             clearServerPlayerAboveGroundTicks(e);
                         }
-                        PrecomputedCollision pre = cache != null ? cache.get(e) : null;
-                        if (pre != null && pre.pureNoHit && pre.matchesEntityState(e)) {
-                            continue;
+                        activeEnts[activeCount] = e;
+                        if (activeResps != null) {
+                            activeResps[activeCount] = hResps[j];
                         }
-                        if (active == null) {
-                            active = new ArrayList<>(Math.min(m, 16));
-                        }
-                        active.add(e);
+                        activeCount++;
                     }
-                    if (active == null || active.isEmpty()) {
+                    if (activeCount == 0) {
                         continue;
                     }
-                    ctx.contraptionEntity = pc.contraptionEntity;
-                    ctx.candidates = active;
-                    ctx.obbCache = cache;
-                    ctx.currentObbEntity = null;
+                    ctx.bind(pc.contraptionEntity, new SliceList<>(activeEnts, 0, activeCount),
+                        activeEnts, activeResps, 0, activeCount, false, null);
                     try {
                         h.collideEntities.invoke(pc.contraptionEntity);
+                    } catch (Throwable t) {
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
                     } finally {
-                        ctx.contraptionEntity = null;
-                        ctx.candidates = null;
-                        ctx.obbCache = null;
-                        ctx.currentObbEntity = null;
+                        ctx.clear();
                     }
                 }
                 return true;
-            } catch (Throwable ignored) {
-                return false;
+            } catch (Throwable t) {
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                return applyStarted;
             }
         }
 

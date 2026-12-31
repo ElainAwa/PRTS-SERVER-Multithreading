@@ -48,6 +48,10 @@ public abstract class PrtsEntityWaitSiteMixin {
             original.call(x, y, z);
             return;
         }
+        if (io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper.isWorkerApplyActive()) {
+            original.call(x, y, z);
+            return;
+        }
         Entity self = (Entity) (Object) this;
         ModWaveScope modScope = ModWaveScope.current();
         boolean inTickWave = TickParallelRuntime.active();
@@ -86,14 +90,17 @@ public abstract class PrtsEntityWaitSiteMixin {
     private void prts$deferWorkerSectionMoveCallback(EntityInLevelCallback callback, Operation<Void> original) {
         // PersistentEntitySectionManager$Callback migrates sections immediately under ordered locks
         // and defers visibility transitions / pruning; only unknown custom callbacks defer here.
-        if ((ModWaveScope.active() || TickParallelRuntime.active() || BlockEntityParallelRuntime.active())
-                && OwnerHostEventDispatch.active()
+        boolean contraptionWorker =
+            io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper.isWorkerApplyActive();
+        if ((contraptionWorker
+                || ((ModWaveScope.active() || TickParallelRuntime.active() || BlockEntityParallelRuntime.active())
+                    && OwnerHostEventDispatch.active()))
                 && !callback.getClass().getName().startsWith("net.minecraft.world.level.entity.PersistentEntitySectionManager")) {
             Entity self = (Entity) (Object) this;
             if (!(self instanceof ServerPlayer)) {
                 if (!this.prts$deferredMoveCallbackPending) {
                     this.prts$deferredMoveCallbackPending = true;
-                    boolean queued = ModWaveScope.deferOnActiveWorkerScope(() -> {
+                    Runnable deferred = () -> {
                         if (this.prts$deferredMoveCallbackPending) {
                             this.prts$deferredMoveCallbackPending = false;
                             EntityInLevelCallback live = this.levelCallback;
@@ -101,7 +108,11 @@ public abstract class PrtsEntityWaitSiteMixin {
                                 live.onMove();
                             }
                         }
-                    });
+                    };
+                    boolean queued = contraptionWorker
+                        ? io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper
+                            .deferWorkerPostAction(deferred)
+                        : ModWaveScope.deferOnActiveWorkerScope(deferred);
                     if (!queued) {
                         this.prts$deferredMoveCallbackPending = false;
                         OwnerHostEventDispatch.callOnHost(() -> {

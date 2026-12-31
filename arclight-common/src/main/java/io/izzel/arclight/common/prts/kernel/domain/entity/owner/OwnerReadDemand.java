@@ -465,6 +465,14 @@ public final class OwnerReadDemand {
         if (!blocking && cache != null) {
             return null;
         }
+        // Contraption worker shards run under WorkerPool.parallelFor without host demand pumping;
+        // abort blocking cold-chunk reads immediately so the shard resumes cleanly on the host.
+        if (io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper.isWorkerApplyActive()
+            && !isPrimaryHostThread()
+            && !isThreadOwningAnyCache(Thread.currentThread())) {
+            ASYNC_FULL_COLD_SIGNALS.incrementAndGet();
+            throw ColdChunkPendingSignal.INSTANCE;
+        }
         if (ASYNC_COLD_DEMAND_V2 && cache != null && isStructureMetadataStatus(status)) {
             ChunkAccess cached = lookupStructureChunk(cache, x, z, status);
             if (cached != null) {

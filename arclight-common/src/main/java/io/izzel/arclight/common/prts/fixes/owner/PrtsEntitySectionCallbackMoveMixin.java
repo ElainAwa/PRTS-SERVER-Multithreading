@@ -57,7 +57,9 @@ public abstract class PrtsEntitySectionCallbackMoveMixin<T extends EntityAccess>
                                                   @Share("prts$preMoveKey") LocalLongRef preMoveKey) {
         long oldKey = this.currentSectionKey;
         preMoveKey.set(oldKey);
-        boolean waveActive = OwnerWorkerSideEffects.active() || ModWaveScope.active()
+        boolean contraptionWorker =
+            io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper.isWorkerApplyActive();
+        boolean waveActive = contraptionWorker || OwnerWorkerSideEffects.active() || ModWaveScope.active()
             || TickParallelRuntime.active() || BlockEntityParallelRuntime.active();
         if (!waveActive || this.prts$ownerManager == null) {
             return;
@@ -96,7 +98,11 @@ public abstract class PrtsEntitySectionCallbackMoveMixin<T extends EntityAccess>
         }
         manager.prts$removeSectionIfEmpty(oldKey, oldSection);
         if (oldVis != newVis) {
-            ModWaveScope.deferWorldSyncOnActiveWorkerScope(() -> this.updateStatus(oldVis, newVis));
+            Runnable sync = () -> this.updateStatus(oldVis, newVis);
+            if (!io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper
+                    .deferWorkerPostAction(sync)) {
+                ModWaveScope.deferWorldSyncOnActiveWorkerScope(sync);
+            }
         }
         ci.cancel();
     }

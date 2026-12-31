@@ -26,13 +26,17 @@ public abstract class PrtsPersistentEntitySectionManagerMixin<T extends EntityAc
         at = @At("HEAD"), cancellable = true)
     private void prts$deferSectionPruneDuringWave(long sectionKey, EntitySection<T> section,
                                                   CallbackInfo ci) {
-        boolean waveActive = OwnerWorkerSideEffects.active() || ModWaveScope.active()
+        boolean contraptionWorker =
+            io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper.isWorkerApplyActive();
+        boolean waveActive = contraptionWorker || OwnerWorkerSideEffects.active() || ModWaveScope.active()
             || TickParallelRuntime.active() || BlockEntityParallelRuntime.active();
         if (!waveActive) {
             return;
         }
-        if (ModWaveScope.deferWorldSyncOnActiveWorkerScope(
-            () -> this.removeSectionIfEmpty(sectionKey, section))) {
+        Runnable prune = () -> this.removeSectionIfEmpty(sectionKey, section);
+        if (io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper
+                .deferWorkerPostAction(prune)
+                || ModWaveScope.deferWorldSyncOnActiveWorkerScope(prune)) {
             ci.cancel();
         }
     }
