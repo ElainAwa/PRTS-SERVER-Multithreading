@@ -680,6 +680,7 @@ public final class MixedDispatchChecks {
     public static void main(String[] args) throws Exception {
         inbox();
         inboxClaims();
+        MixedDispatchProgress.run();
         fanoutShutdown();
         fanoutRace();
         rangeAtCapacity(false);

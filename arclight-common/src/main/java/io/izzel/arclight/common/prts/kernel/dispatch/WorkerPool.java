@@ -81,7 +81,7 @@ public final class WorkerPool {
         final int poolIndex;
         volatile boolean parked;
         volatile boolean retired;
-        // Owner-thread only. One returning fast callback can transfer exactly one permit.
+        // Owner-thread only. One returning callback can transfer exactly one permit.
         private boolean canHandOff;
         private Handoffs handoff;
 
@@ -1436,6 +1436,19 @@ public final class WorkerPool {
         }
     }
 
+    // A returning generic worker still counts as running. If the release
+    // hook filled the queue, help one slice here before retrying admission.
+    // Children registered during that slice join the same round-robin batch.
+    private void resumeChildren(Handoffs batch) {
+        while (submitFastFanout(1, batch) == 0) {
+            if (!accepting.get()) {
+                notifyDropped(batch);
+                return;
+            }
+            if (!batch.runSlice()) return;
+        }
+    }
+
     private void runItem(Item item, boolean worker) {
         try {
             runItemBody(item, worker);
@@ -1447,16 +1460,31 @@ public final class WorkerPool {
     private void runItemBody(Item item, boolean worker) {
         Thread self = Thread.currentThread();
         if (item.task() != null) {
+            PrtsWorkerThread current = worker && self instanceof PrtsWorkerThread wt ? wt : null;
+            if (current != null) current.canHandOff = true;
             try {
                 item.task().run();
             } catch (Throwable ignored) {
                 // The ownership lease marks a task that never answered as pending, so the host
                 // entry runs the row; a failed executor task must not kill the worker.
             } finally {
+                // Completion hooks may use the released slot for a dependent job.
+                // Keep children visible to cooperative waits during the hook.
                 inFlight.decrementAndGet();
-                readings.noteQueueDepth(queued());
+                try {
+                    readings.noteQueueDepth(queued());
+                    notifyReleased(item);
+                } finally {
+                    if (current != null) {
+                        try {
+                            if (current.handoff != null) resumeChildren(current.handoff);
+                        } finally {
+                            current.canHandOff = false;
+                            current.handoff = null;
+                        }
+                    }
+                }
             }
-            notifyReleased(item);
             return;
         }
         // A declared fault sleeps here, before the execution clock, so a fault leg never lands in

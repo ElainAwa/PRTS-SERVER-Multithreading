@@ -1542,11 +1542,10 @@ public final class ModTopologyWaveRuntime {
         }
         int[] roots = prepared.chunkDagGraph(islandIdx).initialReadyNodes();
         int base = islandNodeBase[islandIdx];
-        int[] out = new int[roots.length];
         for (int i = 0; i < roots.length; i++) {
-            out[i] = base + roots[i];
+            roots[i] += base;
         }
-        return out;
+        return roots;
     }
 
     private static List<SuperIsland> partitionBoundedUnits(List<WorkUnit> units) {
