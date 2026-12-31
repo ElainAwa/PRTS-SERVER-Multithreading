@@ -132,6 +132,87 @@ final class MixedDispatchProgress {
         }
     }
 
+    // All parents can occupy workers while every child has a queued drainer.
+    // Even a non-stealing host must be able to wait for these callbacks to return.
+    private static void queuedChildren(int width, boolean generic) {
+        var pool = open(width, width * 3);
+        var entered = new CountDownLatch(width);
+        var launched = new CountDownLatch(width);
+        var returned = new CountDownLatch(width);
+        var calls = new AtomicInteger();
+        var hooks = new AtomicInteger();
+        var graph = FlatDagScheduler.Graph.build(3, new int[]{0, 1}, new int[]{1, 2}, 2);
+        var failure = new IllegalArgumentException("nested node");
+        Runnable parent = () -> {
+            entered.countDown();
+            await(entered);
+            var child = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                calls.incrementAndGet();
+                if (id == 1) throw failure;
+            }, null, 1, null, hooks::incrementAndGet);
+            launched.countDown();
+            await(launched);
+            try {
+                child.await(false, false);
+            } catch (IllegalArgumentException expected) {
+                if (expected == failure) returned.countDown();
+            }
+        };
+        try {
+            for (int i = 0; i < width; i++) {
+                if (generic) {
+                    check(pool.submitGeneric(t -> parent.run(), new MixedDispatchBench.Token()) != null,
+                        "generic parent refused");
+                } else {
+                    check(pool.submitFast(parent), "fast parent refused");
+                }
+            }
+            await(returned);
+            MixedDispatchBench.awaitIdle(pool);
+            check(calls.get() == 3 * width && hooks.get() == width, "incorrect child counts");
+        } finally {
+            close(pool);
+        }
+    }
+
+    // A waiter outside the target pool must not consume its ready nodes
+    // when host assistance is off and a consumer is already scheduled.
+    private static void outsideWaiter(boolean foreign) {
+        var target = open(1, 2);
+        var other = foreign ? open(1, 1) : null;
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        var helped = new AtomicInteger();
+        try {
+            check(target.submitFast(() -> {
+                started.countDown();
+                await(release);
+            }), "blocker refused");
+            await(started);
+            var graph = FlatDagScheduler.Graph.build(1, new int[0], new int[0], 0);
+            var child = FlatDagScheduler.launchAsync(target, graph, id -> {
+                if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread worker
+                        && worker.ownerPool == target) helped.incrementAndGet();
+            });
+            Runnable waiter = () -> {
+                child.await(false, false, () -> {
+                    release.countDown();
+                    return false;
+                });
+                returned.countDown();
+            };
+            if (foreign) check(other.submitFast(waiter), "foreign waiter refused");
+            else waiter.run();
+            await(returned);
+            check(helped.get() == 1, "waiter crossed the pool boundary");
+        } finally {
+            release.countDown();
+            close(target);
+            if (other != null) close(other);
+        }
+    }
+
     private static void reuse() throws Exception {
         int n = 1025;
         int[] from = new int[n - 1], to = new int[n - 1];
@@ -296,6 +377,12 @@ final class MixedDispatchProgress {
             saturated(generic, false, true);
             saturated(generic, true, false);
         }
+        for (int width : new int[]{1, 2, 4}) {
+            queuedChildren(width, false);
+            queuedChildren(width, true);
+        }
+        outsideWaiter(false);
+        outsideWaiter(true);
         reuseReleasedSlot();
         reuse();
         finalNode(false);

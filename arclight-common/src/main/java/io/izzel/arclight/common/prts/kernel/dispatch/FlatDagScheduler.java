@@ -901,14 +901,17 @@ public final class FlatDagScheduler {
                 waiter.set(self);
                 try {
                     if (!done) {
+                        // A scheduled drainer can be stuck behind this very waiter.
+                        // Workers may help their own pool even if the host cannot.
+                        boolean ownWorker = self instanceof WorkerPool.PrtsWorkerThread worker
+                            && worker.ownerPool == pool;
                         boolean effectiveHostSteal = allowHostSteal
                             && (!CooperativeWait.isPrimaryHostThread()
                                 || WorkerPool.hostStealParallelWorkEnabled()
                                 || pool == null || !pool.accepting() || pool.count() <= 0);
-                        java.util.function.BooleanSupplier primaryStealer = effectiveHostSteal
+                        java.util.function.BooleanSupplier primaryStealer = ownWorker || effectiveHostSteal
                             ? this::tryStealOne
-                            : () -> (activeWorkers.get() == 0 || (pool != null && pool.holdingHandoff(drainer)))
-                                && tryStealOne();
+                            : () -> activeWorkers.get() == 0 && tryStealOne();
                         java.util.function.BooleanSupplier stealer = secondaryStealer == null
                             ? primaryStealer
                             : () -> primaryStealer.getAsBoolean() || secondaryStealer.getAsBoolean();
