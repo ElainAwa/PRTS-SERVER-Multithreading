@@ -21,6 +21,7 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -31,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Mixin(RecipeManager.class)
 public abstract class RecipeManagerMixin implements RecipeManagerBridge {
@@ -43,16 +45,26 @@ public abstract class RecipeManagerMixin implements RecipeManagerBridge {
     @Shadow protected abstract <I extends RecipeInput, T extends Recipe<I>> Collection<RecipeHolder<T>> byType(RecipeType<T> recipeType);
     // @formatter:on
 
+    @Unique
+    private final AtomicLong prts$recipeEpoch = new AtomicLong(1L);
+
+    @Override
+    public long prts$recipeEpoch() {
+        return this.prts$recipeEpoch.get();
+    }
+
     @Inject(method = "apply(Ljava/util/Map;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;)V", at = @At("RETURN"))
     private void arclight$makeMutable(Map<ResourceLocation, JsonElement> map, ResourceManager resourceManager, ProfilerFiller profilerFiller, CallbackInfo ci) {
         this.byName = new HashMap<>(this.byName);
         this.byType = LinkedHashMultimap.create(this.byType);
+        this.prts$recipeEpoch.incrementAndGet();
     }
 
     @Inject(method = "replaceRecipes", at = @At("RETURN"))
     private void arclight$replaceMutable(Iterable<RecipeHolder<?>> iterable, CallbackInfo ci) {
         this.byName = new HashMap<>(this.byName);
         this.byType = LinkedHashMultimap.create(this.byType);
+        this.prts$recipeEpoch.incrementAndGet();
     }
 
     /**
@@ -84,6 +96,7 @@ public abstract class RecipeManagerMixin implements RecipeManagerBridge {
         } else {
             map.add(recipe);
             this.byName.put(recipe.id(), recipe);
+            this.prts$recipeEpoch.incrementAndGet();
         }
     }
 
@@ -94,12 +107,17 @@ public abstract class RecipeManagerMixin implements RecipeManagerBridge {
 
     public boolean removeRecipe(ResourceLocation mcKey) {
         byType.values().removeIf(recipe -> recipe.id().equals(mcKey));
-        return byName.remove(mcKey) != null;
+        boolean removed = byName.remove(mcKey) != null;
+        if (removed) {
+            this.prts$recipeEpoch.incrementAndGet();
+        }
+        return removed;
     }
 
     public void clearRecipes() {
         this.byType = LinkedHashMultimap.create();
         this.byName = Maps.newHashMap();
+        this.prts$recipeEpoch.incrementAndGet();
     }
 
     @Override

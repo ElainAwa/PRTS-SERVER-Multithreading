@@ -161,13 +161,148 @@ public final class PoiSingleWinnerWiring {
 
     private static final int POI_BACKOFF_BASE_TICKS = 40;
     private static final int POI_BACKOFF_MAX_TICKS = 160;
+    private static final int POI_PASSENGER_BACKOFF_MAX_TICKS = 80;
     private static final int POI_BACKOFF_MAX_ENTRIES = 8192;
+    public static final int PASSENGER_POI_SCAN_RADIUS = 4;
 
     private record PoiPathBackoff(long nextAllowedTick, int originX, int originY, int originZ, int streak) {
     }
 
+    private record BehaviorPoiBackoff(long nextAllowedTick, int originX, int originY, int originZ,
+                                      boolean wasPassenger, int streak) {
+    }
+
+    private static final class BehaviorAttemptFrame {
+        boolean active;
+        int mobId;
+        int behaviorId;
+        long gameTime;
+        BlockPos origin;
+        boolean passenger;
+        BehaviorAttemptFrame parent;
+    }
+
     private static final ConcurrentHashMap<Long, PoiPathBackoff> POI_PATH_BACKOFF =
         new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, BehaviorPoiBackoff> BEHAVIOR_POI_BACKOFF =
+        new ConcurrentHashMap<>();
+    private static final ThreadLocal<BehaviorAttemptFrame> BEHAVIOR_ATTEMPT =
+        ThreadLocal.withInitial(BehaviorAttemptFrame::new);
+
+    /** Stable per-behavior identity distinguishing JOB_SITE, HOME, and MEETING_POINT AcquirePoi instances. */
+    public static int behaviorIdentity(Object acquirablePoi, Object memory) {
+        int id = System.identityHashCode(acquirablePoi) ^ Integer.rotateLeft(System.identityHashCode(memory), 13);
+        return id == 0 ? 1 : id;
+    }
+
+    /** Returns remaining cooldown ticks (>0) when this (mob, AcquirePoi behavior) is inside backoff
+     * within its movement radius and passenger state has not changed; 0 otherwise. */
+    public static long behaviorBackoffRemainingTicks(int mobId, int behaviorId, long nowTick,
+                                                     BlockPos origin, boolean isPassenger) {
+        if (origin == null || behaviorId == 0) {
+            return 0L;
+        }
+        long key = poiBackoffKey(mobId, behaviorId);
+        BehaviorPoiBackoff state = BEHAVIOR_POI_BACKOFF.get(key);
+        if (state == null) {
+            return 0L;
+        }
+        if (nowTick >= state.nextAllowedTick) {
+            return 0L;
+        }
+        if (state.wasPassenger != isPassenger) {
+            BEHAVIOR_POI_BACKOFF.remove(key, state);
+            return 0L;
+        }
+        int dx = origin.getX() - state.originX;
+        int dy = origin.getY() - state.originY;
+        int dz = origin.getZ() - state.originZ;
+        int maxDistSq = isPassenger ? 4 : 16;
+        if (dx * dx + dy * dy + dz * dz > maxDistSq) {
+            BEHAVIOR_POI_BACKOFF.remove(key, state);
+            return 0L;
+        }
+        return state.nextAllowedTick - nowTick;
+    }
+
+    /** Updates per-(mob, AcquirePoi behavior) exponential backoff (40->80->160t walking, 40->80t passenger). */
+    public static void recordBehaviorPoiOutcome(int mobId, int behaviorId, long nowTick,
+                                                BlockPos origin, boolean isPassenger, boolean succeeded) {
+        if (origin == null || behaviorId == 0) {
+            return;
+        }
+        long key = poiBackoffKey(mobId, behaviorId);
+        if (succeeded) {
+            BEHAVIOR_POI_BACKOFF.remove(key);
+            return;
+        }
+        BehaviorPoiBackoff prev = BEHAVIOR_POI_BACKOFF.get(key);
+        if (prev != null && nowTick < prev.nextAllowedTick && prev.wasPassenger == isPassenger) {
+            return;
+        }
+        int nextStreak = (prev != null && prev.wasPassenger == isPassenger) ? Math.min(3, prev.streak + 1) : 1;
+        int maxCooldown = isPassenger ? POI_PASSENGER_BACKOFF_MAX_TICKS : POI_BACKOFF_MAX_TICKS;
+        int cooldown = Math.min(maxCooldown, POI_BACKOFF_BASE_TICKS << (nextStreak - 1));
+        BEHAVIOR_POI_BACKOFF.put(key, new BehaviorPoiBackoff(
+            nowTick + cooldown, origin.getX(), origin.getY(), origin.getZ(), isPassenger, nextStreak));
+        if (BEHAVIOR_POI_BACKOFF.size() > POI_BACKOFF_MAX_ENTRIES) {
+            BEHAVIOR_POI_BACKOFF.entrySet().removeIf(e -> e.getValue().nextAllowedTick <= nowTick);
+            if (BEHAVIOR_POI_BACKOFF.size() > POI_BACKOFF_MAX_ENTRIES) {
+                BEHAVIOR_POI_BACKOFF.clear();
+            }
+        }
+    }
+
+    /** Records the active AcquirePoi scan attempt on this thread without per-call allocation
+     * on non-nested calls while preserving outer state if a mod hook re-enters synchronously. */
+    public static void beginBehaviorAttempt(int mobId, int behaviorId, long gameTime,
+                                            BlockPos origin, boolean passenger) {
+        BehaviorAttemptFrame frame = BEHAVIOR_ATTEMPT.get();
+        if (frame.active) {
+            BehaviorAttemptFrame nested = new BehaviorAttemptFrame();
+            nested.parent = frame;
+            BEHAVIOR_ATTEMPT.set(nested);
+            frame = nested;
+        }
+        frame.active = true;
+        frame.mobId = mobId;
+        frame.behaviorId = behaviorId;
+        frame.gameTime = gameTime;
+        frame.origin = origin;
+        frame.passenger = passenger;
+    }
+
+    /** Returns true when an AcquirePoi.lambda$create$6 attempt is currently active on this thread. */
+    public static boolean isBehaviorAttemptActive() {
+        return BEHAVIOR_ATTEMPT.get().active;
+    }
+
+    /** Returns true when the active AcquirePoi attempt belongs to a passenger mob. */
+    public static boolean isCurrentBehaviorAttemptPassenger() {
+        BehaviorAttemptFrame frame = BEHAVIOR_ATTEMPT.get();
+        return frame.active && frame.passenger;
+    }
+
+    /** Records the pathfinding outcome for the active AcquirePoi attempt on this thread. */
+    public static void recordCurrentBehaviorAttemptOutcome(boolean succeeded) {
+        BehaviorAttemptFrame frame = BEHAVIOR_ATTEMPT.get();
+        if (!frame.active) {
+            return;
+        }
+        recordBehaviorPoiOutcome(frame.mobId, frame.behaviorId, frame.gameTime,
+            frame.origin, frame.passenger, succeeded);
+    }
+
+    /** Clears the active AcquirePoi attempt frame at lambda exit, restoring any outer nested frame. */
+    public static void endBehaviorAttempt() {
+        BehaviorAttemptFrame frame = BEHAVIOR_ATTEMPT.get();
+        if (frame.parent != null) {
+            BEHAVIOR_ATTEMPT.set(frame.parent);
+            return;
+        }
+        frame.active = false;
+        frame.origin = null;
+    }
 
     /** Whether a candidate POI lies within immediate reach of a stationary passenger mob. */
     public static boolean isNearPassengerPoi(BlockPos mobPos, BlockPos poiPos, int validRange) {
@@ -256,6 +391,8 @@ public final class PoiSingleWinnerWiring {
     /** Clears POI pathfinding backoff state (intended for tests and world resets). */
     public static void resetPoiPathBackoffForTests() {
         POI_PATH_BACKOFF.clear();
+        BEHAVIOR_POI_BACKOFF.clear();
+        endBehaviorAttempt();
     }
 
     /** Whether the native ticket bridge is on; off keeps the original take and mutators untouched. */

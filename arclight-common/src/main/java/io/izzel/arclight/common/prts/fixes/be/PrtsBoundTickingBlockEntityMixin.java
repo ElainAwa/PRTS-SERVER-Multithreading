@@ -37,6 +37,15 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
     private LevelChunkSection prts$cachedSection;
 
     @Unique
+    private BlockPos prts$cachedBoundPosRef;
+
+    @Unique
+    private boolean prts$inBoundChunk;
+
+    @Unique
+    private BlockPos prts$cachedSectionPosRef;
+
+    @Unique
     private int prts$cachedLocalCoords = -1;
 
     @Unique
@@ -110,6 +119,29 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
             return original.call(chunk, pos);
         }
         if (chunk instanceof BlockEntityParallelRuntime.ChunkTickingCache cache) {
+            long knownGameTime = -1L;
+            ModWaveScope modScope = ModWaveScope.current();
+            if (modScope != null) {
+                knownGameTime = modScope.gameTime();
+            } else {
+                BlockEntityParallelRuntime.Scope beScope = BlockEntityParallelRuntime.current();
+                if (beScope != null) {
+                    knownGameTime = beScope.gameTime();
+                }
+            }
+            if (pos == this.prts$cachedBoundPosRef && this.prts$inBoundChunk) {
+                return cache.prts$isBoundBlockTickingFast(pos, knownGameTime);
+            }
+            ChunkPos cp = chunk.getPos();
+            if ((pos.getX() >> 4) == cp.x && (pos.getZ() >> 4) == cp.z) {
+                if (!(pos instanceof BlockPos.MutableBlockPos)) {
+                    this.prts$cachedBoundPosRef = pos;
+                    this.prts$inBoundChunk = true;
+                }
+                return cache.prts$isBoundBlockTickingFast(pos, knownGameTime);
+            }
+            this.prts$cachedBoundPosRef = null;
+            this.prts$inBoundChunk = false;
             return cache.prts$isBlockTickingFast(pos);
         }
         return original.call(chunk, pos);
@@ -122,20 +154,21 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
             this.prts$fastStateHit = false;
             return original.call(chunk, pos);
         }
-        long posLong = pos.asLong();
         LevelChunkSection section = this.prts$cachedSection;
         BlockState lastValid = this.prts$lastValidState;
-        if (section != null && lastValid != null && this.prts$cachedBlockPos == posLong) {
-            int packed = this.prts$cachedLocalCoords;
-            BlockState current = section.getBlockState(packed & 15, (packed >>> 8) & 15, (packed >>> 4) & 15);
-            if (current == lastValid) {
-                this.prts$fastStateHit = true;
-                return current;
+        if (section != null && lastValid != null) {
+            if (pos == this.prts$cachedSectionPosRef || pos.asLong() == this.prts$cachedBlockPos) {
+                int packed = this.prts$cachedLocalCoords;
+                BlockState current = section.getBlockState(packed & 15, (packed >>> 8) & 15, (packed >>> 4) & 15);
+                if (current == lastValid) {
+                    this.prts$fastStateHit = true;
+                    return current;
+                }
             }
         }
         this.prts$fastStateHit = false;
         BlockState actual = original.call(chunk, pos);
-        this.prts$bindSectionCache(chunk, pos, posLong);
+        this.prts$bindSectionCache(chunk, pos, pos.asLong());
         return actual;
     }
 
@@ -155,12 +188,14 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
     private void prts$bindSectionCache(LevelChunk chunk, BlockPos pos, long posLong) {
         if (chunk.getLevel().isDebug()) {
             this.prts$cachedSection = null;
+            this.prts$cachedSectionPosRef = null;
             this.prts$cachedBlockPos = Long.MIN_VALUE;
             return;
         }
         ChunkPos cp = chunk.getPos();
         if ((pos.getX() >> 4) != cp.x || (pos.getZ() >> 4) != cp.z) {
             this.prts$cachedSection = null;
+            this.prts$cachedSectionPosRef = null;
             this.prts$cachedBlockPos = Long.MIN_VALUE;
             return;
         }
@@ -168,10 +203,12 @@ public abstract class PrtsBoundTickingBlockEntityMixin implements BlockEntityPar
         LevelChunkSection[] sections = chunk.getSections();
         if (sectionIdx >= 0 && sectionIdx < sections.length && sections[sectionIdx] != null) {
             this.prts$cachedSection = sections[sectionIdx];
+            this.prts$cachedSectionPosRef = pos instanceof BlockPos.MutableBlockPos ? null : pos;
             this.prts$cachedLocalCoords = ((pos.getY() & 15) << 8) | ((pos.getZ() & 15) << 4) | (pos.getX() & 15);
             this.prts$cachedBlockPos = posLong;
         } else {
             this.prts$cachedSection = null;
+            this.prts$cachedSectionPosRef = null;
             this.prts$cachedBlockPos = Long.MIN_VALUE;
         }
     }

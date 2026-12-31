@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.fixes.be;
 
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
 import io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerHostEventDispatch;
+import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
@@ -20,7 +21,8 @@ public abstract class PrtsHopperParallelGuardMixin {
         at = @At("HEAD"), cancellable = true)
     private static void prts$guardGroundItemPickup(Container container, ItemEntity itemEntity,
                                                    CallbackInfoReturnable<Boolean> cir) {
-        if (!BlockEntityParallelRuntime.active() || !OwnerHostEventDispatch.active()) {
+        if ((!BlockEntityParallelRuntime.active() && !ModWaveScope.active())
+                || !OwnerHostEventDispatch.active()) {
             return;
         }
         cir.setReturnValue(Boolean.TRUE.equals(
