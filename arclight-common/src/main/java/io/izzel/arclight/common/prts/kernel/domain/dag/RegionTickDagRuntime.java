@@ -50,7 +50,6 @@ public final class RegionTickDagRuntime {
         final ModTopologyWaveRuntime.PreparedWave boundedWave;
         final int boundedOrderEpoch;
         final ModTopologyWaveRuntime.PreparedWave laneWave;
-        final int laneOrderEpoch;
         final int flatBoundedCount;
         final int[] nodeIsland;
         final int[] nodeShard;
@@ -65,7 +64,7 @@ public final class RegionTickDagRuntime {
         final int joinCount;
 
         StaticDagSkeleton(ModTopologyWaveRuntime.PreparedWave boundedWave, int boundedOrderEpoch,
-                          ModTopologyWaveRuntime.PreparedWave laneWave, int laneOrderEpoch,
+                          ModTopologyWaveRuntime.PreparedWave laneWave,
                           int flatBoundedCount, int[] nodeIsland, int[] nodeShard,
                           int[] islandNodeBase, int[] islandTailNode, int[] islandNodeCounts,
                           String[] boundedFootprintKeys, String[] laneFootprintKeys,
@@ -73,7 +72,6 @@ public final class RegionTickDagRuntime {
             this.boundedWave = boundedWave;
             this.boundedOrderEpoch = boundedOrderEpoch;
             this.laneWave = laneWave;
-            this.laneOrderEpoch = laneOrderEpoch;
             this.flatBoundedCount = flatBoundedCount;
             this.nodeIsland = nodeIsland;
             this.nodeShard = nodeShard;
@@ -91,8 +89,8 @@ public final class RegionTickDagRuntime {
         boolean matches(ModTopologyWaveRuntime.PreparedWave b, ModTopologyWaveRuntime.PreparedWave l) {
             return this.boundedWave == b
                 && this.boundedOrderEpoch == b.orderEpoch()
-                && this.laneWave == l
-                && this.laneOrderEpoch == (l != null ? l.orderEpoch() : 0);
+                // Lane edges follow the wave's canonical order, never its cost ranking.
+                && this.laneWave == l;
         }
     }
 
@@ -1414,7 +1412,6 @@ public final class RegionTickDagRuntime {
             ModTopologyWaveRuntime.PreparedWave prepared,
             ModTopologyWaveRuntime.PreparedWave lanePrepared) {
         int boundedOrderEpoch = prepared.orderEpoch();
-        int laneOrderEpoch = lanePrepared != null ? lanePrepared.orderEpoch() : 0;
         ModTopologyWaveRuntime.SuperIsland[] islands = prepared.islands();
         int n = islands.length;
         int[] order = prepared.dispatchOrderSnapshot();
@@ -1547,7 +1544,7 @@ public final class RegionTickDagRuntime {
         int staticCount = edgeFrom.size();
         int[] staticFrom = staticCount > 0 ? java.util.Arrays.copyOf(edgeFrom.elements(), staticCount) : new int[0];
         int[] staticTo = staticCount > 0 ? java.util.Arrays.copyOf(edgeTo.elements(), staticCount) : new int[0];
-        return new StaticDagSkeleton(prepared, boundedOrderEpoch, lanePrepared, laneOrderEpoch,
+        return new StaticDagSkeleton(prepared, boundedOrderEpoch, lanePrepared,
             flatBoundedCount, nodeIsland, nodeShard, islandNodeBase, islandTailNode, islandNodeCounts,
             boundedFootprintKeys, laneFootprintKeys, staticFrom, staticTo, staticCount, joins);
     }
