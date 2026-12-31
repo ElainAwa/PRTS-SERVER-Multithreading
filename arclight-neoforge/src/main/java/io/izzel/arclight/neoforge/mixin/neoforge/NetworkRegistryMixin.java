@@ -79,7 +79,7 @@ public abstract class NetworkRegistryMixin {
             var bridge = (ServerCommonPacketListenerImplBridge) listener;
             var mcserver = (MinecraftServerBridge) bridge.bridge$getCraftServer().getServer();
             listener.getMainThreadEventLoop().executeIfPossible(() -> {
-                if (mcserver.bridge$hasStopped() || bridge.bridge$processedDisconnect()) {
+                if (mcserver.bridge$hasStopped() || bridge.bridge$processedDisconnect() || !connection.isConnected()) {
                     return;
                 }
                 for (var channel : channels) {
@@ -95,7 +95,7 @@ public abstract class NetworkRegistryMixin {
             var bridge = (ServerCommonPacketListenerImplBridge) listener;
             var mcserver = (MinecraftServerBridge) bridge.bridge$getCraftServer().getServer();
             listener.getMainThreadEventLoop().executeIfPossible(() -> {
-                if (mcserver.bridge$hasStopped() || bridge.bridge$processedDisconnect()) {
+                if (mcserver.bridge$hasStopped() || bridge.bridge$processedDisconnect() || !connection.isConnected()) {
                     return;
                 }
                 for (var channel : channels) {
@@ -111,7 +111,7 @@ public abstract class NetworkRegistryMixin {
         var bridge = (ServerCommonPacketListenerImplBridge) listener;
         var mcserver = (MinecraftServerBridge) bridge.bridge$getCraftServer().getServer();
         listener.getMainThreadEventLoop().executeIfPossible(() -> {
-            if (mcserver.bridge$hasStopped() || bridge.bridge$processedDisconnect()) {
+            if (mcserver.bridge$hasStopped() || bridge.bridge$processedDisconnect() || !listener.getConnection().isConnected()) {
                 return;
             }
             for (var channel : setup.getChannels(ConnectionProtocol.PLAY).keySet()) {

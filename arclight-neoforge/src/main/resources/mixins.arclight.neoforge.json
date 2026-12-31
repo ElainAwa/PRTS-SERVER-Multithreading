@@ -70,6 +70,7 @@
     "core.world.level.block.entity.HopperBlockEntity_NeoForge",
     "core.world.level.block.state.BlockBehaviourMixin_NeoForge",
     "core.world.level.levelgen.structure.templatesystem.StructureTemplateMixin_NeoForge",
+    "core.world.level.storage.PlayerDataStorageMixin_NeoForge",
     "core.world.level.storage.loot.LootContextMixin_NeoForge",
     "neoforge.CommonHooksMixin",
     "neoforge.EventHooksMixin",

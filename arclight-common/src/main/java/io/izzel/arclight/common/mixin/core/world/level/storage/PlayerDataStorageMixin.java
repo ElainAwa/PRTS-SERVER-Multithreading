@@ -135,6 +135,8 @@ public class PlayerDataStorageMixin implements PlayerDataStorageBridge {
             }
 
             entityhuman.load(nbttagcompound); // From below
+            // Fire platform player-loading hook (NeoForge PlayerEvent.LoadFromFile) to match vanilla NeoForge PlayerDataStorage.load(Player).
+            this.bridge$platform$firePlayerLoadingEvent(entityhuman, this.playerDir, entityhuman.getStringUUID());
             return nbttagcompound;
         });
     }

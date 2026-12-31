@@ -55,6 +55,15 @@ public abstract class PrtsPlayerDataStorageAsyncMixin {
         }
     }
 
+    @Inject(method = "load(Lnet/minecraft/world/entity/player/Player;)Ljava/util/Optional;",
+        at = @At("HEAD"))
+    private void prts$drainBeforePlayerLoadRoot(Player player,
+                                                CallbackInfoReturnable<Optional<CompoundTag>> cir) {
+        if (player != null) {
+            SaveParallelRuntime.awaitPlayerIo(player.getUUID());
+        }
+    }
+
     @Inject(method = "load(Lnet/minecraft/world/entity/player/Player;Ljava/lang/String;)Ljava/util/Optional;",
         at = @At("HEAD"))
     private void prts$drainBeforePlayerLoad(Player player, String suffix,
