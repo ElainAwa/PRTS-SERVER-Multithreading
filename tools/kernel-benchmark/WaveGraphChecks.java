@@ -67,6 +67,12 @@ public final class WaveGraphChecks {
         var wave = bounded(1, 12);
         var lanes = lanes();
         var cached = wave.getOrBuildUnifiedGraph(lanes);
+        int[] order = lanes.staticOrderSnapshot();
+        check(wave.islandConflictGraph().hasEdge(0, 1), "initial island direction");
+        wave.dispatchOrderSnapshot()[0] = -1;
+        lanes.staticOrderSnapshot()[0] = -1;
+        check(wave.dispatchOrderSnapshot()[0] == 0 && Arrays.equals(order, lanes.staticOrderSnapshot())
+            && Arrays.equals(order, cached.laneIslandAtSlot), "mutable snapshot corrupted a wave");
         for (int run = 1; run <= 64; run++) {
             wave.recordIslandCostExternal(0, 5000);
             wave.recordIslandCostExternal(1, 1000);
@@ -79,12 +85,24 @@ public final class WaveGraphChecks {
             wave.refreshOrderExternal(WORLD, ENTITY);
         }
         var reversed = wave.getOrBuildUnifiedGraph(lanes);
-        check(reversed != cached && reversed.nodeIsland[0] == 1 && wave.islandConflictGraph().hasEdge(1, 0),
-            "stale island order");
+        check(reversed != cached && reversed.nodeIsland[0] == 1, "stale bounded slots");
+        check(wave.islandConflictGraph().hasEdge(0, 1) && !wave.islandConflictGraph().hasEdge(1, 0),
+            "cost reversed an island dependency");
+        // Slot order changed. The 12 nodes in the second slot still feed the first through the join.
+        int join = reversed.totalNodes;
+        check(reversed.unifiedGraph.hasEdge(12, join) && reversed.unifiedGraph.hasEdge(join, 0),
+            "reordered slots changed the dependency");
+        int epoch = lanes.orderEpoch();
         lanes.recordIslandCostExternal(1, 100000);
         for (int run = 0; run < 16; run++) lanes.refreshOrderExternal(WORLD, ENTITY);
         var reordered = wave.getOrBuildUnifiedGraph(lanes);
-        check(reordered != reversed && reordered.laneIslandAtSlot[0] == 1, "stale lane slots");
+        check(lanes.orderEpoch() != epoch && lanes.dispatchOrderSnapshot()[0] == 1, "lane cost did not change");
+        int base = reordered.flatBoundedCount;
+        check(reordered == reversed && Arrays.equals(order, reordered.laneIslandAtSlot)
+            && reordered.unifiedGraph.hasEdge(base, base + 1), "cost changed the static lane graph");
+        var replacement = lanes();
+        var rebuilt = wave.getOrBuildUnifiedGraph(replacement);
+        check(rebuilt != reordered && rebuilt.laneWave == replacement, "reused another lane wave");
     }
 
     private static void shard(boolean recompose) {
@@ -106,7 +124,9 @@ public final class WaveGraphChecks {
         wave.recordShardCostExternal(0, target, 10_000_000);
         wave.refreshOrderExternal(WORLD, ENTITY);
         var changed = wave.getOrBuildUnifiedGraph(lanes);
-        check(changed != cached && changed.unifiedGraph.hasEdge(target, source), "stale shard direction");
+        check(changed == cached && wave.chunkDagGraph(0) == before
+            && changed.unifiedGraph.hasEdge(source, target) && !changed.unifiedGraph.hasEdge(target, source),
+            "cost reversed a shard dependency");
         if (recompose) {
             check(parent.chunkDagGraph(0) == before && old == parent.getOrBuildUnifiedGraph(lanes),
                 "recomposed wave mutated parent's graph");
@@ -116,12 +136,12 @@ public final class WaveGraphChecks {
     private static void roots() {
         var wave = bounded(1, 12);
         var lanes = lanes();
-        int[] order = wave.chunkDagGraph(1).initialReadyNodes().clone();
+        int[] order = wave.chunkDagGraph(1).initialReadyNodes();
         var old = wave.getOrBuildUnifiedGraph(lanes);
         wave.recordShardCostExternal(1, order[order.length - 1], 10_000_000);
         wave.refreshOrderExternal(WORLD, ENTITY);
-        check(!Arrays.equals(order, wave.chunkDagGraph(1).initialReadyNodes())
-            && old != wave.getOrBuildUnifiedGraph(lanes), "root order not invalidated");
+        check(Arrays.equals(order, wave.chunkDagGraph(1).initialReadyNodes())
+            && old == wave.getOrBuildUnifiedGraph(lanes), "shard timing reordered roots");
     }
 
     private static void joins() throws Exception {

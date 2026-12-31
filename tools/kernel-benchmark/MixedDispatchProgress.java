@@ -1,0 +1,306 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package io.izzel.arclight.common.prts.kernel.dispatch;
+
+import io.izzel.arclight.common.prts.kernel.arena.ArenaLedger;
+
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+
+// Saturated callbacks, graph reuse and both worker parking mechanisms.
+final class MixedDispatchProgress {
+    private static void check(boolean ok, String message) {
+        if (!ok) throw new AssertionError(message);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            check(latch.await(10, TimeUnit.SECONDS), "timed out");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static WorkerPool open(int width, int cap) {
+        return WorkerPool.open(new WorkerPool.Spec(width, "progress-", 5, cap, 1),
+            0, new DispatchReadings(), new ArenaLedger());
+    }
+
+    private static void close(WorkerPool pool) {
+        var report = pool.shutdown(true, true, 5000);
+        check(report.terminated() && report.remainingInFlight() == 0 && pool.stock().tokens() == 0,
+            "leak " + report);
+    }
+
+    // Three graphs share the only permit. The caller waits on notifications
+    // alone, so a missing handoff cannot be hidden by host assistance.
+    private static void saturated(boolean generic, boolean stop, boolean join) throws Exception {
+        var pool = open(1, 1);
+        var published = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        var visits = new AtomicIntegerArray(9);
+        var hooks = new AtomicInteger();
+        var children = new FlatDagScheduler.Execution[3];
+        var chain = FlatDagScheduler.Graph.build(3, new int[]{2, 1}, new int[]{1, 0}, 2);
+        var roots = FlatDagScheduler.Graph.build(3, new int[0], new int[0], 0);
+        var gated = FlatDagScheduler.Graph.buildWithGates(3, new int[]{0, 1}, new int[]{1, 2}, 2, new int[]{0});
+        children[2] = FlatDagScheduler.launchAsync(pool, gated, id -> visits.incrementAndGet(6 + id),
+            null, 1, null, hooks::incrementAndGet);
+        Runnable callback = () -> {
+            children[0] = FlatDagScheduler.launchAsync(pool, chain, id -> {
+                if (id != 2) check(visits.get(id + 1) == 1, "wrong chain order");
+                visits.incrementAndGet(id);
+            }, null, 1, null, hooks::incrementAndGet);
+            children[1] = FlatDagScheduler.launchAsync(pool, roots, id -> visits.incrementAndGet(3 + id),
+                null, 1, null, hooks::incrementAndGet);
+            children[2].releaseGate(0);
+            published.countDown();
+            await(release);
+            if (!generic && join) children[0].await(false, false);
+        };
+        try {
+            if (generic) {
+                check(pool.submitGeneric(t -> callback.run(), new MixedDispatchBench.Token(), () -> {
+                    if (join) children[0].await(false, false);
+                    returned.countDown();
+                }) != null, "generic callback refused");
+            } else {
+                check(pool.submitFast(() -> {
+                    callback.run();
+                    returned.countDown();
+                    throw new IllegalStateException("throw after registration");
+                }), "fast callback refused");
+            }
+            await(published);
+            check(!pool.submitFast(() -> {}) && hooks.get() == 0, "permit released early");
+            if (stop) pool.shutdown(true, false, 0);
+            release.countDown();
+            await(returned);
+            for (var child : children) {
+                try {
+                    child.future().get(10, TimeUnit.SECONDS);
+                    check(!stop, "abandoned work completed normally");
+                } catch (ExecutionException e) {
+                    if (!stop || !(e.getCause() instanceof CancellationException)) throw e;
+                } catch (CancellationException e) {
+                    if (!stop) throw e;
+                }
+            }
+            MixedDispatchBench.awaitIdle(pool);
+            check(hooks.get() == (stop ? 0 : 3), "wrong hook count");
+            for (int i = 0; i < visits.length(); i++) {
+                check(visits.get(i) == (stop || i == 6 ? 0 : 1), "lost or repeated child node " + i);
+            }
+        } finally {
+            release.countDown();
+            close(pool);
+        }
+    }
+
+    // The release hook may submit the next job in a generic cohort. The child
+    // graph must neither prevent that admission nor lose its own continuation.
+    private static void reuseReleasedSlot() throws Exception {
+        var pool = open(1, 1);
+        var returned = new CountDownLatch(1);
+        var next = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var roots = FlatDagScheduler.Graph.build(64, new int[0], new int[0], 0);
+        var children = new FlatDagScheduler.Execution[2];
+        try {
+            check(pool.submitGeneric(t -> {
+                children[0] = FlatDagScheduler.launchAsync(pool, roots, id -> calls.incrementAndGet());
+                throw new IllegalStateException("throw after child registration");
+            }, new MixedDispatchBench.Token(), () -> {
+                if (pool.submitGeneric(t -> next.countDown(), new MixedDispatchBench.Token()) != null) {
+                    children[1] = FlatDagScheduler.launchAsync(pool, roots, id -> calls.incrementAndGet());
+                }
+                returned.countDown();
+            }) != null, "first job refused");
+            await(returned);
+            check(children[1] != null, "child blocked release-hook submission");
+            await(next);
+            for (var child : children) child.future().get(10, TimeUnit.SECONDS);
+            MixedDispatchBench.awaitIdle(pool);
+            check(calls.get() == 128, "release hook lost children");
+        } finally {
+            close(pool);
+        }
+    }
+
+    private static void reuse() throws Exception {
+        int n = 1025;
+        int[] from = new int[n - 1], to = new int[n - 1];
+        for (int i = 1; i < n; i++) {
+            from[i - 1] = n - i;
+            to[i - 1] = n - i - 1;
+        }
+        var chain = FlatDagScheduler.Graph.build(n, from, to, n - 1);
+        var roots = FlatDagScheduler.Graph.build(n, from, to, 0);
+        for (int i = 1; i < n; i++) {
+            from[i - 1] = (i - 1) / 2;
+            to[i - 1] = i;
+        }
+        var tree = FlatDagScheduler.Graph.build(n, from, to, n - 1);
+        var pool = open(4, 12);
+        try {
+            for (var graph : new FlatDagScheduler.Graph[]{chain, roots, tree}) {
+                int first = graph.initialReadyNodes()[0];
+                graph.initialReadyNodes()[0] = -1;
+                check(graph.initialReadyNodes()[0] == first, "root snapshot mutated a graph");
+                for (int round = 0; round < 12; round++) {
+                    var hits = new AtomicIntegerArray(2 * n);
+                    var executions = new FlatDagScheduler.Execution[2];
+                    for (int i = 0; i < executions.length; i++) {
+                        int base = i * n;
+                        executions[i] = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                            if (graph == chain && id + 1 < n) check(hits.get(base + id + 1) == 1, "early link");
+                            if (graph == tree && id > 0) check(hits.get(base + (id - 1) / 2) == 1, "early fork");
+                            check(hits.incrementAndGet(base + id) == 1, "duplicate node");
+                        }, null, i == 0 ? 1 : 4);
+                    }
+                    while (executions[0].tryStealOne() | executions[1].tryStealOne()) {
+                        // Both cursors must remain independent on the same immutable graph.
+                    }
+                    for (var e : executions) e.future().get(10, TimeUnit.SECONDS);
+                    for (int i = 0; i < hits.length(); i++) check(hits.get(i) == 1, "lost node");
+                    MixedDispatchBench.awaitIdle(pool);
+                }
+            }
+            var calls = new AtomicInteger();
+            var gated = new AtomicInteger();
+            var lane = FlatDagScheduler.launchAsync(pool, chain, id -> {
+                check(calls.incrementAndGet() == n - id, "lane reordered the chain");
+                if (id == 511) check(gated.get() == 1, "lane bypassed");
+            }, (target, id, body) -> {
+                if (id != 511) return false;
+                return target.submitFast(() -> {
+                    gated.incrementAndGet();
+                    body.run();
+                });
+            }, 4);
+            lane.future().get(10, TimeUnit.SECONDS);
+            check(calls.get() == n && gated.get() == 1, "lane lost a link");
+        } finally {
+            close(pool);
+        }
+    }
+
+    private static void finalNode(boolean stop) throws Exception {
+        int n = 129;
+        int[] from = new int[n - 1];
+        for (int i = 0; i < from.length; i++) from[i] = i + 1;
+        var graph = FlatDagScheduler.Graph.build(n, from, new int[n - 1], n - 1);
+        var pool = open(2, 3);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var others = new CountDownLatch(n - 2);
+        var calls = new AtomicInteger();
+        var hooks = new AtomicInteger();
+        int[] rows = new int[n];
+        try {
+            var exec = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                if (id == 0) {
+                    for (int i = 1; i < n; i++) check(rows[i] == i, "missing root writes");
+                    calls.incrementAndGet();
+                } else {
+                    if (id == 1) {
+                        entered.countDown();
+                        await(release);
+                    }
+                    rows[id] = id;
+                    if (id != 1) others.countDown();
+                }
+            }, null, 2, null, hooks::incrementAndGet);
+            await(entered);
+            while (exec.tryStealOne()) { /* compete for independent roots */ }
+            await(others);
+            check(!exec.isDone() && calls.get() == 0, "early final node");
+            if (stop) pool.shutdown(true, false, 0);
+            release.countDown();
+            try {
+                exec.future().get(10, TimeUnit.SECONDS);
+                check(!stop, "unstarted final node escaped shutdown");
+            } catch (ExecutionException e) {
+                if (!stop || !(e.getCause() instanceof CancellationException)) throw e;
+            } catch (CancellationException e) {
+                if (!stop) throw e;
+            }
+            check(hooks.get() == (stop ? 0 : 1) && calls.get() == hooks.get(), "final node count");
+        } finally {
+            release.countDown();
+            close(pool);
+        }
+
+        // A host steal runs exactly one callback. Node zero must occupy its own turn.
+        var serial = FlatDagScheduler.launchAsync(null, graph, id -> calls.incrementAndGet());
+        for (int i = 1; i < n; i++) check(serial.tryStealOne() && !serial.isDone(), "early host finish");
+        check(serial.tryStealOne() && serial.isDone() && !serial.tryStealOne(), "last host turn");
+    }
+
+    private static void excessHelpers() throws Exception {
+        var pool = open(1, 2);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        try {
+            var roots = FlatDagScheduler.Graph.build(256, new int[0], new int[0], 0);
+            var graph = FlatDagScheduler.launchAsync(pool, roots, id -> {
+                started.countDown();
+                await(release);
+                calls.incrementAndGet();
+            }, null, 256);
+            await(started);
+            var writer = pool.submitGeneric(t -> {}, new MixedDispatchBench.Token());
+            check(writer != null, "surplus helpers occupied the last permit");
+            release.countDown();
+            writer.future().get(10, TimeUnit.SECONDS);
+            graph.future().get(10, TimeUnit.SECONDS);
+            check(calls.get() == 256, "clipped graph lost roots");
+        } finally {
+            release.countDown();
+            close(pool);
+        }
+    }
+
+    private static void roster(int width) {
+        var pool = open(width, width + 1);
+        var release = new CountDownLatch(1);
+        try {
+            var all = new CountDownLatch(width);
+            check(pool.submitFastFanout(width, () -> {
+                all.countDown();
+                await(release);
+            }) == width, "roster admission");
+            await(all);
+            release.countDown();
+            MixedDispatchBench.awaitIdle(pool);
+            for (int i = 0; i < 32; i++) {
+                var done = new CountDownLatch(1);
+                check(pool.submitFast(done::countDown), "single admission");
+                await(done);
+            }
+        } finally {
+            release.countDown();
+            close(pool);
+        }
+    }
+
+    static void run() throws Exception {
+        for (boolean generic : new boolean[]{false, true}) {
+            saturated(generic, false, false);
+            saturated(generic, false, true);
+            saturated(generic, true, false);
+        }
+        reuseReleasedSlot();
+        reuse();
+        finalNode(false);
+        finalNode(true);
+        excessHelpers();
+        for (int width : new int[]{1, 64, 65}) roster(width);
+    }
+}

@@ -227,7 +227,7 @@ public final class ModTopologyWaveRuntime {
 
     /** Precomputed radius-aware heterogeneous chunk conflict DAG plan for oversized islands.
      * Two shards u != v receive an edge iff max(|dx|,|dz|) <= shardRadii[u] + shardRadii[v],
-     * oriented by descending EWMA weight greedy graph coloring to minimize critical path depth. */
+     * with a fixed orientation for the lifetime of the plan. */
     static final class ChunkDagPlan {
         final WorkUnit[][] chunkShards;
         final long[] chunkKeys;
@@ -237,7 +237,7 @@ public final class ModTopologyWaveRuntime {
         final int[] boxMinCz;
         final int[] boxMaxCz;
         final long[] shardCostNanos;
-        volatile FlatDagScheduler.Graph graph;
+        final FlatDagScheduler.Graph graph;
         final WorkUnit[] tailUnits;
         final long[] tailExtraChunks;
 
@@ -257,8 +257,8 @@ public final class ModTopologyWaveRuntime {
             this.tailExtraChunks = tailExtraChunks;
         }
 
-        // Recomposition can keep both waves alive. A recolor must only invalidate the
-        // graph owned by the wave that publishes the new epoch. Geometry is read-only.
+        // Recomposition can keep both waves alive. Only the timing samples
+        // are mutable. Geometry and the fixed conflict graph can be shared.
         ChunkDagPlan(ChunkDagPlan prior) {
             this.chunkShards = prior.chunkShards;
             this.chunkKeys = prior.chunkKeys;
@@ -297,7 +297,6 @@ public final class ModTopologyWaveRuntime {
     static final class StaticUnifiedGraph {
         final PreparedWave laneWave;
         final int boundedOrderEpoch;
-        final int laneOrderEpoch;
         final int flatBoundedCount;
         final int totalNodes;
         final int[] nodeIsland;
@@ -308,14 +307,13 @@ public final class ModTopologyWaveRuntime {
         final String[] laneFootprintKeys;
         final FlatDagScheduler.Graph unifiedGraph;
 
-        StaticUnifiedGraph(PreparedWave laneWave, int boundedOrderEpoch, int laneOrderEpoch,
+        StaticUnifiedGraph(PreparedWave laneWave, int boundedOrderEpoch,
                            int flatBoundedCount, int totalNodes, int[] nodeIsland, int[] nodeShard,
                            int[] islandNodeCounts, int[] laneIslandAtSlot,
                            String[] boundedFootprintKeys, String[] laneFootprintKeys,
                            FlatDagScheduler.Graph unifiedGraph) {
             this.laneWave = laneWave;
             this.boundedOrderEpoch = boundedOrderEpoch;
-            this.laneOrderEpoch = laneOrderEpoch;
             this.flatBoundedCount = flatBoundedCount;
             this.totalNodes = totalNodes;
             this.nodeIsland = nodeIsland;
@@ -328,9 +326,9 @@ public final class ModTopologyWaveRuntime {
         }
 
         boolean matches(PreparedWave b, PreparedWave l) {
-            return this.laneWave == l
-                && this.boundedOrderEpoch == b.orderEpoch()
-                && this.laneOrderEpoch == l.orderEpoch();
+            // Bounded slots follow dispatch costs. Lane slots follow the fixed
+            // order of this specific wave, independent of its timing samples.
+            return this.laneWave == l && this.boundedOrderEpoch == b.orderEpoch();
         }
     }
 
@@ -766,7 +764,7 @@ public final class ModTopologyWaveRuntime {
         }
 
         /**
-         * Appends adjacent lane pairs oriented by {@code lptOrder} (descending EWMA cost),
+         * Appends adjacent lane pairs in the supplied order,
          * emitting node IDs indexed directly by island ID ({@code base + islandIdx}) for regional DAGs.
          */
         public void appendLaneConflictEdgesByIslandId(int[] lptOrder, int base, IntArrayList from, IntArrayList to) {
@@ -911,12 +909,12 @@ public final class ModTopologyWaveRuntime {
         }
 
         public int[] dispatchOrderSnapshot() {
-            return dispatchOrder;
+            return dispatchOrder.clone();
         }
 
-        /** Immutable canonical island order independent of EWMA cost or recomposition index. */
+        /** Independent copy of the canonical order used for lane dependencies. */
         public int[] staticOrderSnapshot() {
-            return staticOrder;
+            return staticOrder.clone();
         }
 
         public void recordIslandCostExternal(int islandIdx, long elapsedNanos) {
@@ -927,7 +925,7 @@ public final class ModTopologyWaveRuntime {
             refreshOrderAndSnapshot(resolvedWorld, domain);
         }
 
-        /** Version of the ordered island layout and its shard and inter-island dependencies. */
+        /** Version of the cost-sorted dispatch order. Lane dependency order is fixed. */
         public int orderEpoch() {
             return orderEpoch;
         }
@@ -1542,11 +1540,10 @@ public final class ModTopologyWaveRuntime {
         }
         int[] roots = prepared.chunkDagGraph(islandIdx).initialReadyNodes();
         int base = islandNodeBase[islandIdx];
-        int[] out = new int[roots.length];
         for (int i = 0; i < roots.length; i++) {
-            out[i] = base + roots[i];
+            roots[i] += base;
         }
-        return out;
+        return roots;
     }
 
     private static List<SuperIsland> partitionBoundedUnits(List<WorkUnit> units) {
@@ -2990,7 +2987,7 @@ public final class ModTopologyWaveRuntime {
             } else {
                 // Separate L1_LANE islands may share chunks; orient overlapping pairs in one static
                 // canonical DAG while non-overlapping lanes run concurrently under ModLaneCoordinator.
-                final int[] laneOrder = prepared.staticOrderSnapshot();
+                final int[] laneOrder = prepared.staticOrder;
                 FlatDagScheduler.Graph laneGraph = prepared.laneGraph(laneOrder);
                 ModLaneCoordinator.DeferredQueue rejectedQueue = new ModLaneCoordinator.DeferredQueue();
                 FlatDagScheduler.LaneGate laneGate = new FlatDagScheduler.LaneGate() {
@@ -3073,9 +3070,8 @@ public final class ModTopologyWaveRuntime {
         int bn = bIslands.length;
         int ln = lIslands.length;
         int bEpoch = boundedWave.orderEpoch();
-        int lEpoch = laneWave.orderEpoch();
         int[] bOrder = boundedWave.dispatchOrder().clone();
-        int[] lOrder = laneWave.staticOrderSnapshot();
+        int[] lOrder = laneWave.staticOrder;
 
         int flatBoundedCount = 0;
         for (int slot = 0; slot < bn; slot++) {
@@ -3203,7 +3199,7 @@ public final class ModTopologyWaveRuntime {
 
         FlatDagScheduler.Graph unifiedGraph = FlatDagScheduler.Graph.buildWithBarriers(
             totalNodes + joins, edgeFrom.elements(), edgeTo.elements(), edgeFrom.size(), null, totalNodes, joins);
-        return new StaticUnifiedGraph(laneWave, bEpoch, lEpoch, flatBoundedCount, totalNodes,
+        return new StaticUnifiedGraph(laneWave, bEpoch, flatBoundedCount, totalNodes,
             nodeIsland, nodeShard, islandNodeCounts, lOrder, boundedFpKeys, laneFpKeys, unifiedGraph);
     }
 
@@ -3602,7 +3598,7 @@ public final class ModTopologyWaveRuntime {
         long gameTime = level != null ? level.getGameTime() : 0L;
 
         int[] bOrder = bn > 0 ? boundedWave.dispatchOrder().clone() : new int[0];
-        int[] lOrder = ln > 0 ? laneWave.staticOrderSnapshot() : new int[0];
+        int[] lOrder = ln > 0 ? laneWave.staticOrder : new int[0];
         int[] laneSlotOfIsland = new int[ln];
         for (int ls = 0; ls < ln; ls++) {
             laneSlotOfIsland[lOrder[ls]] = ls;
