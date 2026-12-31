@@ -48,16 +48,18 @@ public final class FlatDagScheduler {
         final int[] edgeTo;
         final int[] initialReady;
         private final boolean singlePath;
+        private final boolean indexedRoots;
         private final int finalNode;
         // 1 requires an external permit. 2 is an internal join with ordinary predecessors only.
         final int[] heldGates;
 
         Graph(int nodeCount, int[] initialInDegree, int[] edgeHead, int[] edgeTo, int[] initialReady) {
-            this(nodeCount, initialInDegree, edgeHead, edgeTo, initialReady, null);
+            this(nodeCount, initialInDegree, edgeHead, edgeTo, initialReady, null, false);
         }
 
         private Graph(int nodeCount, int[] initialInDegree, int[] edgeHead, int[] edgeTo,
-                      int[] initialReady, int[] heldGates) {
+                      int[] initialReady, int[] heldGates, boolean indexedRoots) {
+            this.indexedRoots = indexedRoots;
             this.heldGates = heldGates;
             this.nodeCount = nodeCount;
             this.initialInDegree = initialInDegree;
@@ -81,6 +83,12 @@ public final class FlatDagScheduler {
                 if (offsets[i] - offsets[i - 1] > 1) return false;
             }
             return true;
+        }
+
+        // With no permits, every non-root consumes at least one edge.
+        // Equality rules out multiple inputs, including duplicate edges.
+        private boolean isForest() {
+            return heldGates == null && edgeCount() == nodeCount - rootCount();
         }
 
         /** Compares both dispatch order and dependency order for graph caches. */
@@ -669,7 +677,7 @@ public final class FlatDagScheduler {
                     initialReady[rp++] = i;
                 }
             }
-            return new Graph(nodeCount, inDeg, edgeHead, edgeTo, initialReady, held);
+            return new Graph(nodeCount, inDeg, edgeHead, edgeTo, initialReady, held, true);
         }
     }
 
@@ -685,6 +693,11 @@ public final class FlatDagScheduler {
         // readyRead stays zero and readyWrite holds node + 1, or zero when empty.
         private final int[] readyBuf;
         private final boolean fixedRoots;
+        // Place hot cursors away from the array header and each other.
+        // Each range stays accessible to peers down to its last root.
+        private static final int STRIDE = 32;
+        private static final int CURSOR = STRIDE / 2;
+        private final int[] rootRanges;
         private final int finalNode;
         private final AtomicInteger readyWrite = new AtomicInteger();
         private final AtomicInteger readyRead = new AtomicInteger();
@@ -714,10 +727,7 @@ public final class FlatDagScheduler {
             boolean plain = laneGate == null && gateIds == null && graph.heldGates == null;
             this.finalNode = plain ? graph.finalNode : EMPTY_SLOT;
             this.fixedRoots = plain && graph.initialReady.length == n;
-            // Each non-root requires at least one edge. Equality rules out joins,
-            // so no successor can need a mutable dependency counter.
-            boolean forest = graph.heldGates == null && graph.edgeCount() == n - graph.rootCount();
-            this.inDegree = forest || finalNode >= 0 ? null : Arrays.copyOf(graph.initialInDegree, n);
+            this.inDegree = graph.isForest() || finalNode >= 0 ? null : Arrays.copyOf(graph.initialInDegree, n);
             if (fixedRoots || finalNode >= 0) {
                 this.readyBuf = graph.initialReady;
             } else if (plain && graph.singlePath) {
@@ -725,6 +735,20 @@ public final class FlatDagScheduler {
             } else {
                 this.readyBuf = new int[n];
                 Arrays.fill(this.readyBuf, EMPTY_SLOT);
+            }
+            // Preserve the priority order of weighted spatial graphs and avoid
+            // extra storage for small waves or a single worker.
+            int ranges = graph.indexedRoots && (fixedRoots || finalNode >= 0)
+                ? Math.min(32, Math.min(this.maxWorkers, graph.rootCount() / 256)) : 0;
+            rootRanges = ranges > 1 ? new int[ranges * STRIDE] : null;
+            if (rootRanges != null) {
+                for (int i = 0; i < ranges; i++) {
+                    int start = (int) ((long) readyBuf.length * i / ranges);
+                    int end = (int) ((long) readyBuf.length * (i + 1) / ranges);
+                    rootRanges[CURSOR + i * STRIDE] = start;
+                    rootRanges[CURSOR + i * STRIDE + 1] = end;
+                    rootRanges[CURSOR + i * STRIDE + 2] = end - start;
+                }
             }
             this.remaining = new AtomicInteger(n);
             int[] gates = graph.heldGates == null ? null : graph.heldGates.clone();
@@ -901,14 +925,17 @@ public final class FlatDagScheduler {
                 waiter.set(self);
                 try {
                     if (!done) {
+                        // A scheduled drainer can be stuck behind this very waiter.
+                        // Workers may help their own pool even if the host cannot.
+                        boolean ownWorker = self instanceof WorkerPool.PrtsWorkerThread worker
+                            && worker.ownerPool == pool;
                         boolean effectiveHostSteal = allowHostSteal
                             && (!CooperativeWait.isPrimaryHostThread()
                                 || WorkerPool.hostStealParallelWorkEnabled()
                                 || pool == null || !pool.accepting() || pool.count() <= 0);
-                        java.util.function.BooleanSupplier primaryStealer = effectiveHostSteal
+                        java.util.function.BooleanSupplier primaryStealer = ownWorker || effectiveHostSteal
                             ? this::tryStealOne
-                            : () -> (activeWorkers.get() == 0 || (pool != null && pool.holdingHandoff(drainer)))
-                                && tryStealOne();
+                            : () -> activeWorkers.get() == 0 && tryStealOne();
                         java.util.function.BooleanSupplier stealer = secondaryStealer == null
                             ? primaryStealer
                             : () -> primaryStealer.getAsBoolean() || secondaryStealer.getAsBoolean();
@@ -997,6 +1024,13 @@ public final class FlatDagScheduler {
 
         private int pollReady() {
             if (readyBuf == null) return readyWrite.getAndSet(0) - 1;
+            if (rootRanges != null && readyRead.get() < readyBuf.length) {
+                for (int i = CURSOR; i < rootRanges.length; i += STRIDE) {
+                    int node = claimRoot(i);
+                    if (node >= 0) return node;
+                }
+                return EMPTY_SLOT;
+            }
             if (fixedRoots && maxWorkers > 1) {
                 if (readyRead.get() >= readyBuf.length) return EMPTY_SLOT;
                 int slot = readyRead.getAndIncrement();
@@ -1112,6 +1146,7 @@ public final class FlatDagScheduler {
         private boolean drainReadyLoop(boolean allowYield) {
             // Keep the single-worker path in the same loop as inline chains.
             // Only parallel consumers benefit from the dedicated root cursor.
+            if (rootRanges != null && readyRead.get() < readyBuf.length) return drainRanges(allowYield);
             if (fixedRoots && maxWorkers > 1) return drainRoots(allowYield);
             int finished = 0;
             int node;
@@ -1131,6 +1166,38 @@ public final class FlatDagScheduler {
                     if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
                             && pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
                         if (node >= 0) enqueueReady(node);
+                        finishNodes(remaining.addAndGet(-finished));
+                        return readyRead.get() < readyWrite.get();
+                    }
+                }
+            }
+            if (finished != 0) finishNodes(remaining.addAndGet(-finished));
+            return false;
+        }
+
+        private int claimRoot(int offset) {
+            int end = rootRanges[offset + 1];
+            if ((int) INT_ARRAY.getOpaque(rootRanges, offset) >= end) return EMPTY_SLOT;
+            int slot = (int) INT_ARRAY.getAndAdd(rootRanges, offset, 1);
+            if (slot >= end) return EMPTY_SLOT;
+            // Count claims once per range. Actual completion is accounted
+            // separately, so the leaf cannot observe in-progress root writes.
+            if (slot == end - 1) readyRead.addAndGet(rootRanges[offset + 2]);
+            return readyBuf[slot];
+        }
+
+        private boolean drainRanges(boolean allowYield) {
+            int ranges = rootRanges.length / STRIDE;
+            int first = Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread worker
+                ? worker.poolIndex % ranges : 0;
+            int finished = 0;
+            for (int i = 0; i < ranges; i++) {
+                int offset = CURSOR + ((first + i) % ranges) * STRIDE;
+                int node;
+                while ((node = claimRoot(offset)) >= 0) {
+                    runNode(node);
+                    if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
+                            && pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
                         finishNodes(remaining.addAndGet(-finished));
                         return readyRead.get() < readyWrite.get();
                     }
@@ -1180,20 +1247,31 @@ public final class FlatDagScheduler {
             int pushed = 0;
             int start = graph.edgeHead[nodeId];
             int end = graph.edgeHead[nodeId + 1];
-            for (int e = start; e < end; e++) {
-                int succ = graph.edgeTo[e];
-                // The immutable initial count includes the external permit of any
-                // held gate. A sole predecessor can publish directly without an atomic RMW.
-                if (inDegree == null || graph.initialInDegree[succ] == 1
-                        || (int) INT_ARRAY.getAndAdd(inDegree, succ, -1) == 1) {
-                    if (offerToLane(succ)) {
-                        continue;
-                    }
-                    if (allowInlineNext && nextInline == EMPTY_SLOT) {
-                        nextInline = succ;
-                    } else {
-                        enqueueReady(succ);
-                        pushed++;
+            // A wide fork of single-predecessor nodes needs one reservation,
+            // not a contended read-modify-write for each outgoing edge.
+            if (end - start >= 8 && laneGate == null && allSingleInput(start, end)) {
+                if (allowInlineNext) nextInline = graph.edgeTo[start++];
+                pushed = end - start;
+                int slot = readyWrite.getAndAdd(pushed);
+                for (int e = start; e < end; e++) {
+                    INT_ARRAY.setRelease(readyBuf, slot++, graph.edgeTo[e]);
+                }
+            } else {
+                for (int e = start; e < end; e++) {
+                    int succ = graph.edgeTo[e];
+                    // The immutable initial count includes the external permit of any
+                    // held gate. A sole predecessor can publish directly without an atomic RMW.
+                    if (inDegree == null || graph.initialInDegree[succ] == 1
+                            || (int) INT_ARRAY.getAndAdd(inDegree, succ, -1) == 1) {
+                        if (offerToLane(succ)) {
+                            continue;
+                        }
+                        if (allowInlineNext && nextInline == EMPTY_SLOT) {
+                            nextInline = succ;
+                        } else {
+                            enqueueReady(succ);
+                            pushed++;
+                        }
                     }
                 }
             }
@@ -1205,6 +1283,14 @@ public final class FlatDagScheduler {
                 drainAbandonedNodes();
             }
             return nextInline;
+        }
+
+        private boolean allSingleInput(int start, int end) {
+            if (inDegree == null) return true;
+            for (int e = start; e < end; e++) {
+                if (graph.initialInDegree[graph.edgeTo[e]] != 1) return false;
+            }
+            return true;
         }
 
         private void finishNodes(int left) {
@@ -1298,13 +1384,39 @@ public final class FlatDagScheduler {
 
     private static void runSequential(Graph graph, IntConsumer runner) {
         int n = graph.nodeCount;
-        int[] inDeg = Arrays.copyOf(graph.initialInDegree, n);
-        int[] queue = new int[n];
-        int head = 0;
-        int tail = 0;
-        for (int r : graph.initialReady) {
-            queue[tail++] = r;
+        // Keep the same breadth-first order and immediate failure propagation
+        // as the queue below. Internal barriers still require the general path.
+        if (graph.heldGates == null && (graph.rootCount() == n || graph.finalNode >= 0)) {
+            for (int root : graph.initialReady) runner.accept(root);
+            if (graph.finalNode >= 0) runner.accept(graph.finalNode);
+            return;
         }
+        if (graph.singlePath) {
+            int node = graph.initialReady[0];
+            while (true) {
+                runner.accept(node);
+                int start = graph.edgeHead[node];
+                if (start == graph.edgeHead[node + 1]) return;
+                node = graph.edgeTo[start];
+            }
+        }
+        int[] queue = Arrays.copyOf(graph.initialReady, n);
+        int head = 0;
+        int tail = graph.rootCount();
+        if (graph.isForest()) {
+            while (head < tail) {
+                int node = queue[head++];
+                runner.accept(node);
+                int start = graph.edgeHead[node];
+                int count = graph.edgeHead[node + 1] - start;
+                if (count != 0) {
+                    System.arraycopy(graph.edgeTo, start, queue, tail, count);
+                    tail += count;
+                }
+            }
+            return;
+        }
+        int[] inDeg = graph.initialInDegree.clone();
         while (head < tail) {
             int u = queue[head++];
             if (graph.heldGates == null || graph.heldGates[u] == 0) runner.accept(u);

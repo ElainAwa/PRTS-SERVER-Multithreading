@@ -132,6 +132,87 @@ final class MixedDispatchProgress {
         }
     }
 
+    // All parents can occupy workers while every child has a queued drainer.
+    // Even a non-stealing host must be able to wait for these callbacks to return.
+    private static void queuedChildren(int width, boolean generic) {
+        var pool = open(width, width * 3);
+        var entered = new CountDownLatch(width);
+        var launched = new CountDownLatch(width);
+        var returned = new CountDownLatch(width);
+        var calls = new AtomicInteger();
+        var hooks = new AtomicInteger();
+        var graph = FlatDagScheduler.Graph.build(3, new int[]{0, 1}, new int[]{1, 2}, 2);
+        var failure = new IllegalArgumentException("nested node");
+        Runnable parent = () -> {
+            entered.countDown();
+            await(entered);
+            var child = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                calls.incrementAndGet();
+                if (id == 1) throw failure;
+            }, null, 1, null, hooks::incrementAndGet);
+            launched.countDown();
+            await(launched);
+            try {
+                child.await(false, false);
+            } catch (IllegalArgumentException expected) {
+                if (expected == failure) returned.countDown();
+            }
+        };
+        try {
+            for (int i = 0; i < width; i++) {
+                if (generic) {
+                    check(pool.submitGeneric(t -> parent.run(), new MixedDispatchBench.Token()) != null,
+                        "generic parent refused");
+                } else {
+                    check(pool.submitFast(parent), "fast parent refused");
+                }
+            }
+            await(returned);
+            MixedDispatchBench.awaitIdle(pool);
+            check(calls.get() == 3 * width && hooks.get() == width, "incorrect child counts");
+        } finally {
+            close(pool);
+        }
+    }
+
+    // A waiter outside the target pool must not consume its ready nodes
+    // when host assistance is off and a consumer is already scheduled.
+    private static void outsideWaiter(boolean foreign) {
+        var target = open(1, 2);
+        var other = foreign ? open(1, 1) : null;
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        var helped = new AtomicInteger();
+        try {
+            check(target.submitFast(() -> {
+                started.countDown();
+                await(release);
+            }), "blocker refused");
+            await(started);
+            var graph = FlatDagScheduler.Graph.build(1, new int[0], new int[0], 0);
+            var child = FlatDagScheduler.launchAsync(target, graph, id -> {
+                if (Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread worker
+                        && worker.ownerPool == target) helped.incrementAndGet();
+            });
+            Runnable waiter = () -> {
+                child.await(false, false, () -> {
+                    release.countDown();
+                    return false;
+                });
+                returned.countDown();
+            };
+            if (foreign) check(other.submitFast(waiter), "foreign waiter refused");
+            else waiter.run();
+            await(returned);
+            check(helped.get() == 1, "waiter crossed the pool boundary");
+        } finally {
+            release.countDown();
+            close(target);
+            if (other != null) close(other);
+        }
+    }
+
     private static void reuse() throws Exception {
         int n = 1025;
         int[] from = new int[n - 1], to = new int[n - 1];
@@ -190,8 +271,7 @@ final class MixedDispatchProgress {
         }
     }
 
-    private static void finalNode(boolean stop) throws Exception {
-        int n = 129;
+    private static void finalNode(int n, boolean stop) throws Exception {
         int[] from = new int[n - 1];
         for (int i = 0; i < from.length; i++) from[i] = i + 1;
         var graph = FlatDagScheduler.Graph.build(n, from, new int[n - 1], n - 1);
@@ -242,6 +322,99 @@ final class MixedDispatchProgress {
         check(serial.tryStealOne() && serial.isDone() && !serial.tryStealOne(), "last host turn");
     }
 
+    // One slow root must not hide the rest of its range from the other worker.
+    private static void blockedRoot(int n) throws Exception {
+        var pool = open(2, 4);
+        var graph = FlatDagScheduler.Graph.build(n, new int[0], new int[0], 0);
+        var blocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var rest = new CountDownLatch(n - 1);
+        var visits = new AtomicIntegerArray(n);
+        try {
+            var exec = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                check(visits.incrementAndGet(id) == 1, "duplicate independent root");
+                if (id == 0) {
+                    blocked.countDown();
+                    await(release);
+                } else {
+                    rest.countDown();
+                }
+            });
+            await(blocked);
+            await(rest);
+            check(!exec.isDone(), "completed with a root still writing");
+            release.countDown();
+            exec.future().get(10, TimeUnit.SECONDS);
+            for (int i = 0; i < n; i++) check(visits.get(i) == 1, "stranded independent root");
+        } finally {
+            release.countDown();
+            close(pool);
+        }
+    }
+
+    // Multiple publishers race to append their children. Every child must
+    // see the parent's nonvolatile write and reach the join exactly once.
+    private static void wideFork() throws Exception {
+        int parents = 16, width = 65, leaves = parents * width;
+        int last = parents + leaves;
+        int[] from = new int[leaves * 2], to = new int[leaves * 2];
+        for (int i = 0; i < leaves; i++) {
+            from[i] = i / width;
+            to[i] = from[i + leaves] = parents + i;
+            to[i + leaves] = last;
+        }
+        var graph = FlatDagScheduler.Graph.build(last + 1, from, to, from.length);
+        var pool = open(4, 12);
+        try {
+            for (int round = 0; round < 32; round++) {
+                int[] rows = new int[last + 1];
+                var exec = FlatDagScheduler.launchAsync(pool, graph, id -> {
+                    if (id == last) {
+                        for (int i = 0; i < last; i++) check(rows[i] == 1, "early join");
+                    } else if (id >= parents) {
+                        check(rows[(id - parents) / width] == 1, "parent not published");
+                    }
+                    check(++rows[id] == 1, "repeated fork node");
+                });
+                while (exec.tryStealOne()) { /* race the range publications */ }
+                exec.future().get(10, TimeUnit.SECONDS);
+                check(rows[last] == 1, "missing final node");
+                MixedDispatchBench.awaitIdle(pool);
+            }
+        } finally {
+            close(pool);
+        }
+    }
+
+    // The last child also depends on a held gate. A fast publication path
+    // must inspect the entire fork and preserve the other incoming edge.
+    private static void delayedInput() {
+        int[] from = new int[65], to = new int[65];
+        for (int i = 0; i < 64; i++) to[i] = i + 1;
+        from[64] = 65;
+        to[64] = 64;
+        var graph = FlatDagScheduler.Graph.buildWithGates(66, from, to, 65, new int[]{65});
+        var visits = new AtomicIntegerArray(66);
+        var exec = FlatDagScheduler.launchAsync(null, graph, id -> visits.incrementAndGet(id));
+        for (int i = 0; i < 64; i++) check(exec.tryStealOne(), "lost child before gate");
+        check(!exec.tryStealOne() && visits.get(64) == 0, "bypassed second input");
+        exec.releaseGate(65);
+        check(exec.tryStealOne() && exec.isDone(), "missing child after release");
+        exec.await(false, true);
+        for (int i = 0; i < 65; i++) check(visits.get(i) == 1, "wrong child count");
+
+        var plain = FlatDagScheduler.Graph.build(65, from, to, 64);
+        var seen = new AtomicInteger();
+        var lane = FlatDagScheduler.launchAsync(null, plain, id -> {}, (pool, id, body) -> {
+            if (id != 64) return false;
+            seen.incrementAndGet();
+            body.run();
+            return true;
+        }, 1);
+        lane.await(false, true);
+        check(seen.get() == 1, "wide fork bypassed lane");
+    }
+
     private static void excessHelpers() throws Exception {
         var pool = open(1, 2);
         var started = new CountDownLatch(1);
@@ -290,16 +463,58 @@ final class MixedDispatchProgress {
         }
     }
 
+    private static void serialOrder(FlatDagScheduler.Graph graph, int... expected) {
+        int[] index = {0};
+        FlatDagScheduler.execute(null, graph, node -> {
+            check(node == expected[index[0]++], "host order changed");
+        }, false, false);
+        check(index[0] == expected.length, "missing host node");
+        var failure = new IllegalStateException("host failure");
+        index[0] = 0;
+        try {
+            FlatDagScheduler.execute(null, graph, node -> {
+                if (++index[0] == 2) throw failure;
+            }, false, false);
+            throw new AssertionError("host failure ignored");
+        } catch (IllegalStateException error) {
+            check(error == failure && index[0] == 2, "host continued after failure");
+        }
+    }
+
+    private static void serial() {
+        serialOrder(FlatDagScheduler.Graph.build(3, new int[0], new int[0], 0), 0, 1, 2);
+        serialOrder(FlatDagScheduler.Graph.build(3, new int[]{2, 1}, new int[]{1, 0}, 2), 2, 1, 0);
+        serialOrder(FlatDagScheduler.Graph.build(3, new int[]{1, 2}, new int[]{0, 0}, 2), 1, 2, 0);
+        serialOrder(FlatDagScheduler.Graph.build(5, new int[]{1, 1, 4}, new int[]{3, 0, 2}, 3),
+            1, 4, 3, 0, 2);
+        serialOrder(FlatDagScheduler.Graph.buildWithBarriers(4, new int[]{0, 1, 2},
+            new int[]{2, 2, 3}, 3, null, 2, 1), 0, 1, 3);
+    }
+
     static void run() throws Exception {
+        serial();
         for (boolean generic : new boolean[]{false, true}) {
             saturated(generic, false, false);
             saturated(generic, false, true);
             saturated(generic, true, false);
         }
+        for (int width : new int[]{1, 2, 4}) {
+            queuedChildren(width, false);
+            queuedChildren(width, true);
+        }
+        outsideWaiter(false);
+        outsideWaiter(true);
         reuseReleasedSlot();
         reuse();
-        finalNode(false);
-        finalNode(true);
+        for (int n : new int[]{129, 1026}) {
+            finalNode(n, false);
+            finalNode(n, true);
+        }
+        wideFork();
+        delayedInput();
+        for (int n : new int[]{511, 512, 513, 1027, 4097}) {
+            blockedRoot(n);
+        }
         excessHelpers();
         for (int width : new int[]{1, 64, 65}) roster(width);
     }

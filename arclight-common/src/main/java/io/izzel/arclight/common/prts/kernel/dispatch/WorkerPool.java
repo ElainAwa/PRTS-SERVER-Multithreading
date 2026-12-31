@@ -1250,11 +1250,6 @@ public final class WorkerPool {
         return true;
     }
 
-    boolean holdingHandoff(SlicedTask task) {
-        return Thread.currentThread() instanceof PrtsWorkerThread worker && worker.ownerPool == this
-            && worker.handoff != null && worker.handoff.pending.contains(task);
-    }
-
     private boolean runFastTask(Runnable task, PrtsWorkerThread worker) {
         SlicedTask next = null;
         if (worker != null) {
