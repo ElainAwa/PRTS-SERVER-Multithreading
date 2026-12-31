@@ -1,9 +1,9 @@
 package io.izzel.arclight.common.mixin.optimization.general;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Iterators;
 import io.izzel.arclight.common.mod.compat.ModIds;
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityCollisionIndex;
 import net.minecraft.util.ClassInstanceMultiMap;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -22,11 +22,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 @Mixin(ClassInstanceMultiMap.class)
 @LoadIfMod(modid = {ModIds.LITHIUM, ModIds.CANARY, ModIds.RADIUM, ModIds.RECRUITS}, condition = LoadIfMod.ModCondition.ABSENT)
-public class ClassInstanceMultiMapMixin<T> {
+public class ClassInstanceMultiMapMixin<T> implements EntityCollisionIndex.ClassBucketBridge {
 
     // @formatter:off
     @Shadow @Final private Class<T> baseClass;
@@ -36,20 +35,18 @@ public class ClassInstanceMultiMapMixin<T> {
 
     private static final ArrayList<?> EMPTY_LIST = new ArrayList<>();
 
-    // Copy-on-write section backing keeps entity queries lock-free and immune to
-    // ConcurrentModificationException when parallel entity workers move across sections.
+    // Lazy-snapshot swap-remove buckets keep entity queries lock-free and CME-free under parallel
+    // workers without CopyOnWriteArrayList O(N^2) copy storms on dense item/entity clusters.
     @Unique
-    private volatile ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> prts$byClass;
+    private volatile ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> prts$byClass;
     @Unique
     private volatile ConcurrentHashMap<Class<?>, Collection<T>> prts$views;
     @Unique
-    private volatile CopyOnWriteArrayList<T> prts$all;
+    private volatile EntityCollisionIndex.LazySnapshotList<T> prts$all;
     @Unique
     private volatile Collection<T> prts$allView;
     @Unique
-    private volatile Class<?> prts$lastSubClass;
-    @Unique
-    private volatile Collection<?> prts$lastSubView;
+    private volatile EntityCollisionIndex.SubViewCache prts$lastSubCache;
 
     @Redirect(method = "<init>", at = @At(value = "INVOKE", remap = false, target = "Lcom/google/common/collect/Maps;newHashMap()Ljava/util/HashMap;"))
     private HashMap<Class<?>, List<T>> optimization$dropClass() {
@@ -67,23 +64,23 @@ public class ClassInstanceMultiMapMixin<T> {
         return null;
     }
 
-    /** @author IzzelAliz @reason Concurrent-safe lazy map initialization for entity section storage */
+    /** @author IzzelAliz @reason Concurrent-safe lazy map initialization with O(1) swap-remove buckets */
     @Overwrite(remap = false)
     public synchronized boolean add(T p_add_1_) {
-        ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> map = this.prts$byClass;
+        ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> map = this.prts$byClass;
         if (map != null) {
             boolean flag = false;
-            for (Map.Entry<Class<?>, CopyOnWriteArrayList<T>> entry : map.entrySet()) {
+            for (Map.Entry<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> entry : map.entrySet()) {
                 if (entry.getKey().isInstance(p_add_1_)) {
                     flag |= entry.getValue().add(p_add_1_);
                 }
             }
             return flag;
         } else {
-            CopyOnWriteArrayList<T> all = new CopyOnWriteArrayList<>();
+            EntityCollisionIndex.LazySnapshotList<T> all = new EntityCollisionIndex.LazySnapshotList<>(4);
             all.add(p_add_1_);
             Collection<T> allView = Collections.unmodifiableCollection(all);
-            ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> created = new ConcurrentHashMap<>(4);
+            ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> created = new ConcurrentHashMap<>(4);
             ConcurrentHashMap<Class<?>, Collection<T>> views = new ConcurrentHashMap<>(4);
             created.put(baseClass, all);
             views.put(baseClass, allView);
@@ -97,13 +94,13 @@ public class ClassInstanceMultiMapMixin<T> {
         }
     }
 
-    /** @author IzzelAliz @reason Concurrent-safe section removal matching copy-on-write snapshots */
+    /** @author IzzelAliz @reason Concurrent-safe O(1) section removal matching lazy immutable snapshots */
     @Overwrite(remap = false)
     public synchronized boolean remove(Object p_remove_1_) {
-        ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> map = this.prts$byClass;
+        ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> map = this.prts$byClass;
         if (map == null) return false;
         boolean flag = false;
-        for (Map.Entry<Class<?>, CopyOnWriteArrayList<T>> entry : map.entrySet()) {
+        for (Map.Entry<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> entry : map.entrySet()) {
             if (entry.getKey().isInstance(p_remove_1_)) {
                 flag |= entry.getValue().remove(p_remove_1_);
             }
@@ -111,28 +108,38 @@ public class ClassInstanceMultiMapMixin<T> {
         return flag;
     }
 
-    /** @author IzzelAliz @reason Lock-free containment check against copy-on-write snapshots */
+    /** @author IzzelAliz @reason Concurrent containment check against lazy-indexed buckets */
     @Overwrite(remap = false)
     public boolean contains(Object p_contains_1_) {
-        return this.prts$byClass != null && this.find(p_contains_1_.getClass()).contains(p_contains_1_);
+        if (p_contains_1_ == null) {
+            return false;
+        }
+        ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> map = this.prts$byClass;
+        if (map == null) {
+            return false;
+        }
+        EntityCollisionIndex.LazySnapshotList<T> bucket = map.get(p_contains_1_.getClass());
+        if (bucket != null) {
+            return bucket.contains(p_contains_1_);
+        }
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
+        return all != null && all.contains(p_contains_1_);
     }
 
     /** @author IzzelAliz @reason Lock-free snapshot view for concurrent section entity queries */
     @Overwrite
     @SuppressWarnings("unchecked")
     public <S> Collection<S> find(Class<S> p_219790_1_) {
-        CopyOnWriteArrayList<T> all = this.prts$all;
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
         if (all == null || all.isEmpty()) {
             return Collections.emptyList();
         }
         if (p_219790_1_ == baseClass) {
             return (Collection<S>) this.prts$allView;
         }
-        if (p_219790_1_ == this.prts$lastSubClass) {
-            Collection<?> cached = this.prts$lastSubView;
-            if (cached != null) {
-                return (Collection<S>) cached;
-            }
+        EntityCollisionIndex.SubViewCache cached = this.prts$lastSubCache;
+        if (cached != null && cached.type() == p_219790_1_) {
+            return (Collection<S>) cached.view();
         }
         ConcurrentHashMap<Class<?>, Collection<T>> views = this.prts$views;
         if (views == null) {
@@ -140,62 +147,85 @@ public class ClassInstanceMultiMapMixin<T> {
         }
         Collection<T> view = views.get(p_219790_1_);
         if (view == null) {
-            CopyOnWriteArrayList<T> created = this.prts$createList(p_219790_1_);
+            EntityCollisionIndex.LazySnapshotList<T> created = this.prts$createList(p_219790_1_);
             view = views.get(p_219790_1_);
             if (view == null) {
                 view = Collections.unmodifiableCollection(created);
             }
         }
-        this.prts$lastSubView = view;
-        this.prts$lastSubClass = p_219790_1_;
+        this.prts$lastSubCache = new EntityCollisionIndex.SubViewCache(p_219790_1_, view);
         return (Collection<S>) view;
     }
 
-    /** @author IzzelAliz @reason Iterate over copy-on-write snapshot without concurrent modification */
+    @Override
+    public Object[] prts$findBucketSnapshot(Class<?> clazz) {
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
+        if (all == null || all.isEmpty()) {
+            return EntityCollisionIndex.EMPTY_OBJECTS;
+        }
+        if (clazz == this.baseClass) {
+            return all.snapshotArray();
+        }
+        if (!this.baseClass.isAssignableFrom(clazz)) {
+            return null;
+        }
+        ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> map = this.prts$byClass;
+        if (map == null) {
+            return EntityCollisionIndex.EMPTY_OBJECTS;
+        }
+        EntityCollisionIndex.LazySnapshotList<T> bucket = map.get(clazz);
+        if (bucket == null) {
+            bucket = this.prts$createList(clazz);
+        }
+        return bucket.snapshotArray();
+    }
+
+    /** @author IzzelAliz @reason Iterate over lazily published immutable snapshot without CME */
     @Overwrite(remap = false)
     public Iterator<T> iterator() {
-        CopyOnWriteArrayList<T> all = this.prts$all;
-        return all == null || all.isEmpty() ? Collections.emptyIterator()
-            : Iterators.unmodifiableIterator(all.iterator());
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
+        return all == null || all.isEmpty() ? Collections.emptyIterator() : all.iterator();
     }
 
-    /** @author IzzelAliz @reason Return immutable copy from volatile copy-on-write snapshot */
+    /** @author IzzelAliz @reason Return immutable copy from lazy snapshot array */
     @Overwrite
     public List<T> getAllInstances() {
-        CopyOnWriteArrayList<T> all = this.prts$all;
-        return all == null ? ImmutableList.of() : ImmutableList.copyOf(all);
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
+        return all == null ? ImmutableList.of() : all.immutableCopy();
     }
 
-    /** @author IzzelAliz @reason Read size from volatile copy-on-write snapshot */
+    /** @author IzzelAliz @reason Read size from volatile dense bucket size */
     @Overwrite(remap = false)
     public int size() {
-        CopyOnWriteArrayList<T> all = this.prts$all;
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
         return all == null ? 0 : all.size();
     }
 
     @Unique
-    private synchronized <S> CopyOnWriteArrayList<T> prts$createList(Class<S> p_219790_1_) {
+    @SuppressWarnings("unchecked")
+    private synchronized <S> EntityCollisionIndex.LazySnapshotList<T> prts$createList(Class<S> p_219790_1_) {
         if (!this.baseClass.isAssignableFrom(p_219790_1_)) {
             throw new IllegalArgumentException("Don't know how to search for " + p_219790_1_);
         }
-        ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<T>> map = this.prts$byClass;
+        ConcurrentHashMap<Class<?>, EntityCollisionIndex.LazySnapshotList<T>> map = this.prts$byClass;
         if (map == null) {
-            return new CopyOnWriteArrayList<>();
+            return new EntityCollisionIndex.LazySnapshotList<>(0);
         }
-        CopyOnWriteArrayList<T> existing = map.get(p_219790_1_);
+        EntityCollisionIndex.LazySnapshotList<T> existing = map.get(p_219790_1_);
         if (existing != null) {
             return existing;
         }
-        CopyOnWriteArrayList<T> all = this.prts$all;
-        List<T> matched = new ArrayList<>();
+        EntityCollisionIndex.LazySnapshotList<T> all = this.prts$all;
+        EntityCollisionIndex.LazySnapshotList<T> list = new EntityCollisionIndex.LazySnapshotList<>(4);
         if (all != null) {
-            for (T value : all) {
+            Object[] snap = all.snapshotArray();
+            for (int i = 0; i < snap.length; i++) {
+                Object value = snap[i];
                 if (p_219790_1_.isInstance(value)) {
-                    matched.add(value);
+                    list.add((T) value);
                 }
             }
         }
-        CopyOnWriteArrayList<T> list = new CopyOnWriteArrayList<>(matched);
         ConcurrentHashMap<Class<?>, Collection<T>> views = this.prts$views;
         if (views != null) {
             views.put(p_219790_1_, Collections.unmodifiableCollection(list));

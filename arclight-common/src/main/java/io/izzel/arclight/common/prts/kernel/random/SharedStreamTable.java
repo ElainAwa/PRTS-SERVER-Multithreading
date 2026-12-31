@@ -7,13 +7,8 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * The persistent table of keyed shared streams.
- *
- * <p>A stream is created once from its key and kept for the lifetime of the table; a second lookup
- * of the same key returns the same instance, never a re-derived or reseeded copy, so a tick cannot
- * silently reset a stream. The table keeps first-use order, which is the declaration order a
- * snapshot is written in. The table is not thread-safe: draws are taken in the program's declared
- * operation order, and the owner that drains that order is the only writer.
+ * Synchronized persistent table of keyed shared streams in first-use declaration order.
+ * Each stream is created once per key and kept until explicitly retired.
  */
 public final class SharedStreamTable {
 
@@ -42,17 +37,22 @@ public final class SharedStreamTable {
      * @param key the key naming the stream
      * @return the created stream or {@code null}
      */
-    public SharedStream peek(StreamKey key) {
+    public synchronized SharedStream peek(StreamKey key) {
         return streams.get(key);
     }
 
+    /** Removes one permanently retired stream so destroyed entities do not grow the table. */
+    public synchronized boolean remove(StreamKey key) {
+        return key != null && streams.remove(key) != null;
+    }
+
     /** The number of streams created in this table. */
-    public int size() {
+    public synchronized int size() {
         return streams.size();
     }
 
     /** The keys of the created streams in the order they were declared or first used. */
-    public List<StreamKey> keys() {
+    public synchronized List<StreamKey> keys() {
         return List.copyOf(streams.keySet());
     }
 
@@ -61,7 +61,7 @@ public final class SharedStreamTable {
      *
      * @return one state per created stream, in declaration order
      */
-    public List<StreamState> snapshot() {
+    public synchronized List<StreamState> snapshot() {
         return streams.values().stream().map(SharedStream::snapshot).toList();
     }
 
@@ -71,7 +71,7 @@ public final class SharedStreamTable {
      *
      * @param states one state per stream, in declaration order
      */
-    public void restoreState(List<StreamState> states) {
+    public synchronized void restoreState(List<StreamState> states) {
         Objects.requireNonNull(states, "states");
         streams.clear();
         for (StreamState state : states) {

@@ -16,10 +16,14 @@ import java.util.List;
  * reseeded, and its snapshot is the stream position the world can save. */
 public final class OwnerSharedRandomSource implements RandomSource {
 
+    private record DetachedStream(int entityId, RandomSource stream) {
+    }
+
     private final RandomSource base;
     private final SharedStreamTable table = new SharedStreamTable();
     private final ConcurrentInt2ObjectMap<SharedStream> preparedEntityStreams =
         new ConcurrentInt2ObjectMap<>();
+    private final ThreadLocal<DetachedStream> detachedCurrent = new ThreadLocal<>();
     private volatile String cachedDimension;
 
     public OwnerSharedRandomSource(RandomSource base) {
@@ -41,14 +45,46 @@ public final class OwnerSharedRandomSource implements RandomSource {
             if (cached != null) {
                 return cached;
             }
+            DetachedStream detached = detachedCurrent.get();
+            if (detached != null) {
+                if (detached.entityId() == row.entityId()) {
+                    return detached.stream();
+                }
+                detachedCurrent.remove();
+            }
         }
         StreamKey key = StreamKey.of(row.worldSeed(), row.worldIdentity(),
             row.dimension(), row.business(), row.objectIdentity());
-        SharedStream stream = table.peek(key);
-        if (stream != null) {
-            return stream;
+        SharedStream stream = table.stream(key);
+        if (row.entityId() >= 0 && "entity".equals(row.business())) {
+            preparedEntityStreams.put(row.entityId(), stream);
         }
-        return table.stream(key);
+        return stream;
+    }
+
+    /** Clears an unloaded or destroyed entity from the id cache, also retiring its UUID stream when destroyed. */
+    public void onEntityRemoved(int entityId, boolean destroyed) {
+        if (entityId < 0) {
+            return;
+        }
+        SharedStream evicted = preparedEntityStreams.remove(entityId);
+        if (destroyed) {
+            if (evicted != null) {
+                table.remove(evicted.key());
+            }
+            OwnerRandomContext.Row cur = OwnerRandomContext.current();
+            if (cur != null && cur.entityId() == entityId && "entity".equals(cur.business())) {
+                SharedStream detached = evicted != null ? evicted : new SharedStream(
+                    StreamKey.of(cur.worldSeed(), cur.worldIdentity(),
+                        cur.dimension(), cur.business(), cur.objectIdentity()));
+                detachedCurrent.set(new DetachedStream(entityId, detached));
+            }
+        }
+    }
+
+    /** Evicts a permanently destroyed entity's cached stream so dead entity UUIDs never leak. */
+    public void evictDestroyedEntity(int entityId) {
+        onEntityRemoved(entityId, true);
     }
 
     /** Thread-safe check whether an entity's stream is already cached for the default entity business. */
@@ -60,7 +96,7 @@ public final class OwnerSharedRandomSource implements RandomSource {
      * bodies only read a table that no longer changes while they draw. */
     public void prepareOwnerRow(net.minecraft.server.level.ServerLevel level,
                                 net.minecraft.world.entity.Entity entity, String business) {
-        if (level == null || entity == null) {
+        if (level == null || entity == null || entity.isRemoved()) {
             return;
         }
         boolean entityBusiness = "entity".equals(business);
@@ -93,6 +129,7 @@ public final class OwnerSharedRandomSource implements RandomSource {
      * reseeding. */
     public void restore(List<StreamState> states) {
         preparedEntityStreams.clear();
+        detachedCurrent.remove();
         table.restoreState(states);
     }
 

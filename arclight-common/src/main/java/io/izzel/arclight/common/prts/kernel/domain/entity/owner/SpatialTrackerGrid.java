@@ -3,6 +3,7 @@ package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.level.ChunkMap;
@@ -41,14 +42,20 @@ public final class SpatialTrackerGrid {
      * reads at any occupancy without eager copy amplification on high-churn write cells. */
     public static final class CompactSlab<T> {
         private static final Object[] EMPTY_SNAPSHOT = new Object[0];
+        private static final int INDEX_THRESHOLD = 32;
 
+        private final int initialCapacity;
         private Object[] data;
         private volatile int size;
         private volatile Object[] cachedSnapshot = EMPTY_SNAPSHOT;
+        private Reference2IntOpenHashMap<Object> indexByRef;
+        private boolean hasDuplicates;
+        private boolean allIdentityEquals = true;
         private boolean retired;
 
         public CompactSlab(int initialCapacity) {
-            this.data = new Object[Math.max(4, initialCapacity)];
+            this.initialCapacity = Math.max(4, initialCapacity);
+            this.data = new Object[this.initialCapacity];
         }
 
         public boolean isEmpty() {
@@ -59,17 +66,40 @@ public final class SpatialTrackerGrid {
             return this.size;
         }
 
-        public synchronized boolean addIfActive(T item) {
-            if (this.retired || item == null) {
-                return false;
+        private void appendUnchecked(T item) {
+            if (this.allIdentityEquals && !EntityCollisionIndex.usesIdentityEquals(item)) {
+                this.allIdentityEquals = false;
             }
             int n = this.size;
             if (n == this.data.length) {
                 this.data = Arrays.copyOf(this.data, n << 1);
             }
             this.data[n] = item;
-            this.size = n + 1;
+            int nextSize = n + 1;
+            this.size = nextSize;
+            if (this.indexByRef != null) {
+                if (this.indexByRef.put(item, n) >= 0) {
+                    this.hasDuplicates = true;
+                }
+            } else if (nextSize > INDEX_THRESHOLD) {
+                Reference2IntOpenHashMap<Object> map = new Reference2IntOpenHashMap<>(nextSize << 1);
+                map.defaultReturnValue(-1);
+                Object[] arr = this.data;
+                for (int i = 0; i < nextSize; i++) {
+                    if (map.put(arr[i], i) >= 0) {
+                        this.hasDuplicates = true;
+                    }
+                }
+                this.indexByRef = map;
+            }
             this.cachedSnapshot = null;
+        }
+
+        public synchronized boolean addIfActive(T item) {
+            if (this.retired || item == null) {
+                return false;
+            }
+            appendUnchecked(item);
             return true;
         }
 
@@ -77,35 +107,79 @@ public final class SpatialTrackerGrid {
             if (item == null) {
                 return;
             }
-            int n = this.size;
-            if (n == this.data.length) {
-                this.data = Arrays.copyOf(this.data, n << 1);
-            }
-            this.data[n] = item;
-            this.size = n + 1;
-            this.cachedSnapshot = null;
+            appendUnchecked(item);
         }
 
         public synchronized boolean remove(T item) {
             int n = this.size;
+            if (n == 0) {
+                return false;
+            }
             Object[] arr = this.data;
-            for (int i = 0; i < n; i++) {
-                if (arr[i] == item || (arr[i] != null && arr[i].equals(item))) {
-                    int last = n - 1;
-                    arr[i] = arr[last];
-                    arr[last] = null;
-                    this.size = last;
-                    this.cachedSnapshot = last == 0 ? EMPTY_SNAPSHOT : null;
-                    return true;
+            int idx = -1;
+            if (this.indexByRef != null) {
+                int candidate = this.indexByRef.getInt(item);
+                if (candidate >= 0 && candidate < n && arr[candidate] == item) {
+                    idx = candidate;
+                } else if (!this.hasDuplicates && this.allIdentityEquals
+                        && (item == null || EntityCollisionIndex.usesIdentityEquals(item))) {
+                    return false;
                 }
             }
-            return false;
+            if (idx < 0) {
+                for (int i = 0; i < n; i++) {
+                    if (arr[i] == item || (arr[i] != null && arr[i].equals(item))) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if (idx < 0) {
+                return false;
+            }
+            int last = n - 1;
+            Object removedObj = arr[idx];
+            Object moved = arr[last];
+            arr[idx] = moved;
+            arr[last] = null;
+            this.size = last;
+            if (this.indexByRef != null) {
+                if (this.indexByRef.getInt(removedObj) == idx) {
+                    this.indexByRef.removeInt(removedObj);
+                }
+                if (idx != last && moved != null) {
+                    this.indexByRef.put(moved, idx);
+                }
+            }
+            if (last == 0) {
+                this.indexByRef = null;
+                this.hasDuplicates = false;
+                this.allIdentityEquals = true;
+                if (arr.length > Math.max(64, this.initialCapacity << 2)) {
+                    this.data = new Object[this.initialCapacity];
+                }
+                this.cachedSnapshot = EMPTY_SNAPSHOT;
+            } else {
+                if (arr.length >= 256 && last <= (arr.length >>> 3)) {
+                    int shrunk = Math.max(this.initialCapacity, arr.length >>> 2);
+                    this.data = Arrays.copyOf(arr, shrunk);
+                    if (last <= INDEX_THRESHOLD) {
+                        this.indexByRef = null;
+                        this.hasDuplicates = false;
+                    } else if (this.indexByRef != null) {
+                        this.indexByRef.trim(Math.max(64, last << 1));
+                    }
+                }
+                this.cachedSnapshot = null;
+            }
+            return true;
         }
 
         public synchronized boolean removeAndRetireIfEmpty(T item) {
             this.remove(item);
             if (this.size == 0) {
                 this.retired = true;
+                this.indexByRef = null;
                 this.cachedSnapshot = EMPTY_SNAPSHOT;
                 return true;
             }

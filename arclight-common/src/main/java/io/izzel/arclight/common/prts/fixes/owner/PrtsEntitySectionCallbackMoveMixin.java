@@ -126,6 +126,9 @@ public abstract class PrtsEntitySectionCallbackMoveMixin<T extends EntityAccess>
             MacroRegionEntitySlice.invalidateSection(serverLevel, this.currentSectionKey);
             io.izzel.arclight.common.prts.kernel.domain.entity.publish.NetworkPublishRuntime
                 .evictRemovedEntity(serverLevel, mcEntity);
+            if (serverLevel.getRandom() instanceof io.izzel.arclight.common.prts.kernel.domain.entity.owner.OwnerSharedRandomSource shared) {
+                shared.onEntityRemoved(mcEntity.getId(), reason != null && reason.shouldDestroy());
+            }
         }
     }
 }
