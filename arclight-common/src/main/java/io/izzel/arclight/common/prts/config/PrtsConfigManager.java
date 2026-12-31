@@ -96,7 +96,7 @@ public final class PrtsConfigManager {
             "# Correctness fixes (crashes, injection anchors, serialization fallbacks)."));
         ENTRIES.put(MODSUPPORT, new Entry("modsupport.yml", true, modSupportFeatures(),
             modSupportNumbers(),
-            "# Mod interoperability ('auto' applies only when the matching mod is present)."));
+            "# Mod interoperability guards and network optimizations (applied only when the matching mod is present)."));
         ENTRIES.put(KERNEL, new Entry("kernel.yml", false, kernelFeatures(), kernelNumbers(),
             "# Parallel kernel configuration (scheduling, tick loop, chunk pipeline, entities, lighting, network, storage)."));
 
@@ -457,16 +457,30 @@ public final class PrtsConfigManager {
             List<Section> sections = LAYOUTS.get(entry.file());
             Set<String> emitted = new LinkedHashSet<>();
             if (sections != null && !sections.isEmpty()) {
-                for (int s = 0; s < sections.size(); s++) {
-                    Section sec = sections.get(s);
-                    if (s > 0) {
-                        builder.append('\n');
+                int emittedSections = 0;
+                for (Section sec : sections) {
+                    boolean hasVisibleItem = false;
+                    for (KeyDoc item : sec.items()) {
+                        if (declared.containsKey(item.key())) {
+                            hasVisibleItem = true;
+                            break;
+                        }
+                    }
+                    if (!hasVisibleItem) {
+                        continue;
+                    }
+                    if (emittedSections > 0) {
+                        builder.append("\n\n");
                     }
                     builder.append("  # === ").append(sec.title()).append(" ===\n");
+                    int emittedInSection = 0;
                     for (KeyDoc item : sec.items()) {
                         String fallback = declared.get(item.key());
                         if (fallback == null) {
                             continue;
+                        }
+                        if (emittedInSection > 0) {
+                            builder.append('\n');
                         }
                         String val = existingFeatures.getOrDefault(item.key(), fallback);
                         if (item.comment() != null && !item.comment().isEmpty()) {
@@ -474,7 +488,9 @@ public final class PrtsConfigManager {
                         }
                         builder.append("  ").append(item.key()).append(": ").append(val).append('\n');
                         emitted.add(item.key());
+                        emittedInSection++;
                     }
+                    emittedSections++;
                 }
             }
             boolean curated = CURATED_LAYOUTS.contains(entry.file());
@@ -489,7 +505,7 @@ public final class PrtsConfigManager {
                         continue;
                     }
                     if (!extraDeclaredHeader && !emitted.isEmpty()) {
-                        builder.append('\n').append("  # === Advanced Overrides ===\n");
+                        builder.append("\n\n").append("  # === Advanced Overrides ===\n");
                         extraDeclaredHeader = true;
                     }
                     builder.append("  ").append(item.getKey()).append(": ").append(existing).append('\n');
@@ -497,7 +513,7 @@ public final class PrtsConfigManager {
                     continue;
                 }
                 if (!extraDeclaredHeader && !emitted.isEmpty()) {
-                    builder.append('\n').append("  # === Other Settings ===\n");
+                    builder.append("\n\n").append("  # === Other Settings ===\n");
                     extraDeclaredHeader = true;
                 }
                 String val = existingFeatures.getOrDefault(item.getKey(), item.getValue());
@@ -514,7 +530,7 @@ public final class PrtsConfigManager {
                     continue;
                 }
                 if (!customHeader) {
-                    builder.append('\n').append("  # === Custom / Preserved Keys ===\n");
+                    builder.append("\n\n").append("  # === Custom / Preserved Keys ===\n");
                     customHeader = true;
                 }
                 builder.append("  ").append(item.getKey()).append(": ").append(item.getValue()).append('\n');
@@ -551,33 +567,38 @@ public final class PrtsConfigManager {
             return new Upgraded(content, null);
         }
 
-        if ((currentVersion == null || !VERSION.equals(currentVersion)) && LAYOUTS.containsKey(entry.file())) {
-            Integer enabledIndex = initialKeys.get("enabled");
-            String enabledVal = enabledIndex == null
-                ? String.valueOf(entry.defaultEnabled())
-                : rawValue(lines.get(enabledIndex));
+        if (LAYOUTS.containsKey(entry.file())) {
             Integer featuresIndex = initialKeys.get("features");
             Map<String, String> existingFeatures = featuresIndex == null
                 ? Map.of()
                 : featureRawEntries(lines, featuresIndex);
-            List<String> extraTopLevel = extractExtraTopLevelLines(lines, initialKeys);
-            String reformatted = renderLayout(entry, enabledVal, existingFeatures, extraTopLevel);
-            if (reformatted.equals(content)) {
-                return new Upgraded(content, null);
-            }
-            int added = 0;
-            for (String key : visibleEntries(entry).keySet()) {
-                if (!existingFeatures.containsKey(key)) {
-                    added++;
+            boolean versionMismatch = currentVersion == null || !VERSION.equals(currentVersion);
+            if (versionMismatch || needsLayoutReformat(entry, lines, existingFeatures)) {
+                Integer enabledIndex = initialKeys.get("enabled");
+                String enabledVal = enabledIndex == null
+                    ? String.valueOf(entry.defaultEnabled())
+                    : rawValue(lines.get(enabledIndex));
+                List<String> extraTopLevel = extractExtraTopLevelLines(lines, initialKeys);
+                String reformatted = renderLayout(entry, enabledVal, existingFeatures, extraTopLevel);
+                if (reformatted.equals(content)) {
+                    return new Upgraded(content, null);
                 }
+                int added = 0;
+                for (String key : visibleEntries(entry).keySet()) {
+                    if (!existingFeatures.containsKey(key)) {
+                        added++;
+                    }
+                }
+                List<String> changes = new ArrayList<>();
+                if (versionMismatch) {
+                    changes.add("version " + (currentVersion == null ? "none" : currentVersion) + " -> " + VERSION);
+                }
+                changes.add("reformatted layout");
+                if (added > 0) {
+                    changes.add("added " + added + (added == 1 ? " key" : " keys"));
+                }
+                return new Upgraded(reformatted, String.join(", ", changes));
             }
-            List<String> changes = new ArrayList<>();
-            changes.add("version " + (currentVersion == null ? "none" : currentVersion) + " -> " + VERSION);
-            changes.add("reformatted layout");
-            if (added > 0) {
-                changes.add("added " + added + (added == 1 ? " key" : " keys"));
-            }
-            return new Upgraded(reformatted, String.join(", ", changes));
         }
 
         String versionChange = null;
@@ -686,6 +707,52 @@ public final class PrtsConfigManager {
         return new Upgraded(upgraded, changes.isEmpty() ? "layout" : String.join(", ", changes));
     }
 
+    private static boolean needsLayoutReformat(Entry entry, List<String> lines,
+                                               Map<String, String> existingFeatures) {
+        for (String key : visibleEntries(entry).keySet()) {
+            if (!existingFeatures.containsKey(key)) {
+                return true;
+            }
+        }
+        List<Section> sections = LAYOUTS.get(entry.file());
+        if (sections == null || sections.isEmpty()) {
+            return false;
+        }
+        Set<String> declared = declaredEntries(entry).keySet();
+        Set<String> docComments = new LinkedHashSet<>();
+        for (Section sec : sections) {
+            boolean hasVisibleItem = false;
+            for (KeyDoc item : sec.items()) {
+                if (declared.contains(item.key())) {
+                    hasVisibleItem = true;
+                    if (item.comment() != null && !item.comment().isEmpty()) {
+                        docComments.add("  # " + item.comment());
+                    }
+                }
+            }
+            if (!hasVisibleItem) {
+                continue;
+            }
+            String expectedHeader = "  # === " + sec.title() + " ===";
+            if (!lines.contains(expectedHeader)) {
+                return true;
+            }
+        }
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (line.contains("(added in v")) {
+                return true;
+            }
+            if (i > 0 && docComments.contains(line)) {
+                String prev = lines.get(i - 1).trim();
+                if (!prev.isEmpty() && !prev.startsWith("#")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static Map<String, String> keyDocs(Entry entry) {
         Map<String, String> map = new LinkedHashMap<>();
         List<Section> sections = LAYOUTS.get(entry.file());
@@ -739,7 +806,8 @@ public final class PrtsConfigManager {
                 extra.add("");
             }
             for (int i = start; i < end; i++) {
-                extra.add(lines.get(i));
+                String raw = lines.get(i);
+                extra.add(raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw);
             }
         }
         return extra;
