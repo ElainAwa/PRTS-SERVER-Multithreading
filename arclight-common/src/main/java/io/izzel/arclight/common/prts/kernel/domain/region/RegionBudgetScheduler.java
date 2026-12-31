@@ -93,17 +93,17 @@ public final class RegionBudgetScheduler {
     }
 
     static long sliceBudgetNanos() {
-        int ms = parseClampedInt(SLICE_BUDGET_MS_PROPERTY, 16, 6, 40);
+        int ms = parseClampedInt(SLICE_BUDGET_MS_PROPERTY, KernelSettings.regionBudgetSliceMs(), 6, 40);
         return ms * 1_000_000L;
     }
 
     static long offenderThresholdNanos() {
-        int ms = parseClampedInt(OFFENDER_MS_PROPERTY, 15, 8, 50);
+        int ms = parseClampedInt(OFFENDER_MS_PROPERTY, KernelSettings.regionBudgetOffenderMs(), 8, 50);
         return ms * 1_000_000L;
     }
 
     static long globalTickTriggerNanos() {
-        int ms = parseClampedInt(GLOBAL_TICK_TRIGGER_MS_PROPERTY, 45, 25, 100);
+        int ms = parseClampedInt(GLOBAL_TICK_TRIGGER_MS_PROPERTY, KernelSettings.regionBudgetTriggerMs(), 25, 100);
         return ms * 1_000_000L;
     }
 
@@ -188,14 +188,15 @@ public final class RegionBudgetScheduler {
     }
 
     private static int parseClampedInt(String prop, int defVal, int min, int max) {
+        int fallback = Math.max(min, Math.min(max, defVal));
         String raw = System.getProperty(prop);
         if (raw == null || raw.isBlank()) {
-            return defVal;
+            return fallback;
         }
         try {
             return Math.max(min, Math.min(max, Integer.parseInt(raw.trim())));
         } catch (NumberFormatException ignored) {
-            return defVal;
+            return fallback;
         }
     }
 
@@ -255,7 +256,7 @@ public final class RegionBudgetScheduler {
         if ((!bypassConfigGate && !enabled()) || sectorMobCount < VANILLA_ENTITY_OVERLOAD_MIN_MOBS) {
             return true;
         }
-        if (GLOBAL_TICK_WALL_EWMA_NANOS.get() <= 50_000_000L) {
+        if (GLOBAL_TICK_WALL_EWMA_NANOS.get() <= Math.max(50_000_000L, globalTickTriggerNanos())) {
             return true;
         }
         if (!bypassConfigGate && !isSlicingLatched(worldId, DOMAIN_ENTITY)) {

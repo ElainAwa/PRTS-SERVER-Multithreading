@@ -150,7 +150,10 @@ public final class PrtsConfigManager {
                 doc("mod-parallel", "Parallel mod/plugin compatibility lanes and topology-partitioned execution under entity-parallel."),
                 doc("worker-count", "Worker pool size (0 = auto from CPU count, range 0..32).")),
             section("Overload Protection",
-                doc("region-budget-slicing", "Skip ticks in overloaded 128x128 sectors when MSPT exceeds threshold (may slow or desync mod timers; off by default).")),
+                doc("region-budget-slicing", "Skip ticks in overloaded 128x128 sectors when MSPT exceeds threshold (may slow or desync mod timers; off by default)."),
+                doc("region-budget-trigger-ms", "Global MSPT threshold in ms to engage overload slicing (default 45, range 25..100)."),
+                doc("region-budget-slice-ms", "Per-domain sector time-slice budget in ms under overload (default 16, range 6..40)."),
+                doc("region-budget-offender-ms", "Single island/sector cost threshold in ms before offender cooldown (default 15, range 8..50).")),
             section("Diagnostics",
                 doc("diagnostics-logging", "Enable periodic kernel diagnostics, stall attribution, and sampler telemetry.")));
     }
@@ -248,6 +251,9 @@ public final class PrtsConfigManager {
         numbers.put("effect-capacity-records", new IntSetting(0, 0, 1 << 20));
         numbers.put("safety-zero-effect-ticks", new IntSetting(100, 1, 6000));
         numbers.put("safety-cascade-cap", new IntSetting(3, 1, 64));
+        numbers.put("region-budget-trigger-ms", new IntSetting(45, 25, 100));
+        numbers.put("region-budget-slice-ms", new IntSetting(16, 6, 40));
+        numbers.put("region-budget-offender-ms", new IntSetting(15, 8, 50));
         numbers.put("exit-window-ticks", new IntSetting(20, 1, 6000));
         return numbers;
     }

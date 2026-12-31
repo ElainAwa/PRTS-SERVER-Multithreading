@@ -21,6 +21,15 @@ public final class KernelSettings {
     /** Enables safe-point 128x128 sector tick slicing under overload; off by default to preserve exact mod timers. */
     public static final String REGION_BUDGET_SLICING = "region-budget-slicing";
 
+    /** Global tick MSPT threshold (ms) to engage region budget slicing; default 45, range 25..100. */
+    public static final String REGION_BUDGET_TRIGGER_MS = "region-budget-trigger-ms";
+
+    /** Per-domain sector time-slice budget (ms) under overload; default 16, range 6..40. */
+    public static final String REGION_BUDGET_SLICE_MS = "region-budget-slice-ms";
+
+    /** Single island/sector cost threshold (ms) before offender cooldown; default 15, range 8..50. */
+    public static final String REGION_BUDGET_OFFENDER_MS = "region-budget-offender-ms";
+
     public static final String SELF_TIMERS = "self-timers";
 
     public static final String SHARE_TABLE = "share-table";
@@ -285,7 +294,8 @@ public final class KernelSettings {
                             boolean degradeActions, boolean waitActions, boolean writePathGuard,
                             boolean commitIntents, boolean routeUnregisteredWrites,
                             boolean entityParallel, boolean chunkParallel, boolean modParallel,
-                            boolean regionBudgetSlicing, int waitBoundMs) {
+                            boolean regionBudgetSlicing, int regionBudgetTriggerMs,
+                            int regionBudgetSliceMs, int regionBudgetOffenderMs, int waitBoundMs) {
     }
 
     private static volatile HotFlags hotFlagsCache;
@@ -320,6 +330,9 @@ public final class KernelSettings {
             feature(CHUNK_PARALLEL),
             feature(MOD_PARALLEL),
             feature(REGION_BUDGET_SLICING),
+            number(REGION_BUDGET_TRIGGER_MS),
+            number(REGION_BUDGET_SLICE_MS),
+            number(REGION_BUDGET_OFFENDER_MS),
             number(WAIT_BOUND_MS));
         hotFlagsCache = fresh;
         entityParallelLive = kernelOn && fresh.entityParallel;
@@ -394,6 +407,21 @@ public final class KernelSettings {
     /** Lock-free cached view of {@link #regionBudgetSlicing()} for hot per-tick admission checks. */
     public static boolean regionBudgetSlicingFast() {
         return regionBudgetSlicingLive;
+    }
+
+    /** Global MSPT threshold in milliseconds to trigger region budget slicing (cached per config revision). */
+    public static int regionBudgetTriggerMs() {
+        return hotFlags().regionBudgetTriggerMs;
+    }
+
+    /** Per-domain sector time-slice budget in milliseconds under overload (cached per config revision). */
+    public static int regionBudgetSliceMs() {
+        return hotFlags().regionBudgetSliceMs;
+    }
+
+    /** Single island/sector cost threshold in milliseconds before offender cooldown (cached per config revision). */
+    public static int regionBudgetOffenderMs() {
+        return hotFlags().regionBudgetOffenderMs;
     }
 
     public static boolean enforceUnregisteredWrites() {
