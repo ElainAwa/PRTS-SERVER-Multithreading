@@ -195,7 +195,7 @@ public final class WorkerPool {
     private final Map<String, LinkedBlockingQueue<Item>> shards = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<Item> highPriorityQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Item> genericQueue = new ConcurrentLinkedQueue<>();
-    private final ConcurrentLinkedQueue<Runnable> fastInbox = new ConcurrentLinkedQueue<>();
+    private final FastInbox fastInbox = new FastInbox();
     private final AtomicInteger legacyQueued = new AtomicInteger();
     private final AtomicInteger fastQueued = new AtomicInteger();
     private final AtomicLong parkedMask = new AtomicLong();
@@ -421,10 +421,10 @@ public final class WorkerPool {
             task.run(0, 0, count);
             return 1;
         }
-        RangeExecution batch = new RangeExecution(count, chunk, chunks, task, callerRuns);
+        RangeExecution batch = new RangeExecution(count, chunk, chunks, task, callerRuns, null);
         int submitted = submitFastFanout(workers, batch);
         if (callerRuns || submitted == 0) {
-            batch.drain(0);
+            batch.drain(0, null);
         }
         batch.awaitAfter(null, false, null, 0L);
         return Math.max(1, submitted + (callerRuns ? 1 : 0));
@@ -446,10 +446,12 @@ public final class WorkerPool {
         }
         int chunks = Math.ceilDiv(count, grain);
         RangeExecution batch = new RangeExecution(count, grain, chunks,
-            (slot, from, to) -> task.run(from, to), false);
-        batch.submitted = submitFastFanout(Math.min(maxWorkers, chunks), batch);
+            (slot, from, to) -> task.run(from, to), false, this);
+        // Queuing more drainers than live workers only consumes admission slots.
+        int workers = Math.min(maxWorkers, alive());
+        batch.submitted = submitFastFanout(Math.min(workers, chunks), batch);
         if (batch.submitted == 0) {
-            batch.drain(0);
+            batch.drain(0, null);
         }
         return batch;
     }
@@ -465,9 +467,13 @@ public final class WorkerPool {
         private final AtomicInteger remaining;
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
         private final CompletableFuture<Void> done = new CompletableFuture<>();
+        // Only launchRanges has slot-independent work that a waiting worker may steal.
+        private final WorkerPool owner;
         private int submitted;
 
-        private RangeExecution(int count, int chunk, int chunks, IndexedRangeTask task, boolean callerRuns) {
+        private RangeExecution(int count, int chunk, int chunks, IndexedRangeTask task,
+                               boolean callerRuns, WorkerPool owner) {
+            this.owner = owner;
             this.count = count;
             this.chunk = chunk;
             this.chunks = chunks;
@@ -478,7 +484,7 @@ public final class WorkerPool {
 
         @Override
         public void run() {
-            drain(nextSlot.getAndIncrement());
+            drain(nextSlot.getAndIncrement(), null);
         }
 
         public int submitted() {
@@ -526,6 +532,11 @@ public final class WorkerPool {
             }
             if (!done.isDone()) {
                 long delay = stealYieldNanos > 0L ? Math.max(0L, stealYieldNanos - (System.nanoTime() - start)) : 0L;
+                // A writer can join the range that just yielded its only worker.
+                if (stealer == null && Thread.currentThread() instanceof PrtsWorkerThread worker
+                        && worker.ownerPool == owner) {
+                    stealer = this::tryRunOne;
+                }
                 CooperativeWait.awaitFuture(done, false, deferLifecycle, stealer, delay, 0L);
             }
             Throwable cause = failure.get();
@@ -539,19 +550,41 @@ public final class WorkerPool {
             task.run(slot, from, from + Math.min(count - from, chunk));
         }
 
-        private void drain(int slot) {
+        // A resumed indexed scan must reuse the same scratch slot, even on a different worker.
+        private SlicedTask runTurn(WorkerPool pool) {
+            int slot = nextSlot.getAndIncrement();
+            if (!drain(slot, pool)) return null;
+            return new SlicedTask() {
+                @Override
+                boolean runSlice() {
+                    return drain(slot, pool);
+                }
+
+                @Override
+                public void dropped() {
+                    RangeExecution.this.dropped();
+                }
+            };
+        }
+
+        private boolean drain(int slot, WorkerPool pool) {
             int claimed = 0;
             try {
                 int idx;
                 while ((idx = cursor.getAndIncrement()) >= 0 && idx < chunks) {
                     claimed++;
                     runSlice(slot, idx);
+                    if (pool != null && claimed % DRAIN_BURST == 0 && pool.hasQueuedLegacyWork()
+                            && cursor.get() < chunks) {
+                        return true;
+                    }
                 }
             } catch (Throwable t) {
                 abort(t);
             } finally {
                 finish(claimed);
             }
+            return false;
         }
 
         private void abort(Throwable cause) {
@@ -705,11 +738,8 @@ public final class WorkerPool {
             }
             if (local && Thread.currentThread() instanceof PrtsWorkerThread wt && wt.ownerPool == this) {
                 wt.localDeque.pushBottom(task);
-            } else if (admitted == 1) {
-                fastInbox.offer(task);
             } else {
-                // Link the batch in one publication rather than racing consumers at every tail CAS.
-                fastInbox.addAll(java.util.Collections.nCopies(admitted, task));
+                fastInbox.offer(task, admitted);
             }
             fastQueued.addAndGet(admitted);
         } finally {
@@ -1183,7 +1213,7 @@ public final class WorkerPool {
         drainLock.readLock().lock();
         try {
             if (!accepting.get()) return false;
-            fastInbox.offer(task);
+            fastInbox.offer(task, 1);
             fastQueued.incrementAndGet();
             return true;
         } finally {
@@ -1234,6 +1264,8 @@ public final class WorkerPool {
         try {
             if (task instanceof SlicedTask sliced) {
                 if (sliced.runSlice()) next = sliced;
+            } else if (task instanceof RangeExecution ranges) {
+                next = ranges.runTurn(this);
             } else {
                 task.run();
             }
@@ -1262,6 +1294,10 @@ public final class WorkerPool {
 
     // Bound fast-queue preference without taking the shared legacy lock on every fast task.
     static final int FAST_BURST = 32;
+
+    // A range or graph node can cover many rows. Check for queued writers
+    // more often inside drains without changing the local/inbox polling ratio.
+    static final int DRAIN_BURST = 8;
 
     private void work() {
         Thread self = Thread.currentThread();

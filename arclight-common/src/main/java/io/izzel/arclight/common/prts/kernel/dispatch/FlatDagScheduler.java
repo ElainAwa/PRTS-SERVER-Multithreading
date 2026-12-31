@@ -1060,7 +1060,7 @@ public final class FlatDagScheduler {
                     node = publishSuccessors(node, true);
                     // Successors see their dependencies immediately. Only the terminal count
                     // is local to this drain, including nodes reached by an inline chain.
-                    if (++finished % WorkerPool.FAST_BURST == 0 && allowYield
+                    if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
                             && pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
                         if (node >= 0) enqueueReady(node);
                         completeIfZero(remaining.addAndGet(-finished));
@@ -1079,7 +1079,7 @@ public final class FlatDagScheduler {
             int node;
             while ((node = pollReady()) >= 0) {
                 runNode(node);
-                if (++finished % WorkerPool.FAST_BURST == 0 && allowYield
+                if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
                         && pool.hasQueuedLegacyWork() && !cancelledUnstarted) break;
             }
             if (finished != 0) completeIfZero(remaining.addAndGet(-finished));

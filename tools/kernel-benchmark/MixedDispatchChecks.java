@@ -4,10 +4,13 @@ package io.izzel.arclight.common.prts.kernel.dispatch;
 import io.izzel.arclight.common.prts.kernel.arena.ArenaLedger;
 import io.izzel.arclight.common.prts.kernel.domain.modcompat.ModLaneCoordinator;
 
+import java.util.ArrayList;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -103,7 +106,7 @@ public final class MixedDispatchChecks {
             check(writer != null, "writer refused");
             start.countDown();
             await(writerRunning);
-            check(count.get() > 0 && count.get() <= 32, "drainer overtook " + count);
+            check(count.get() > 0 && count.get() <= WorkerPool.DRAIN_BURST, "drainer overtook " + count);
             check(!pool.submitFast(() -> {}), "continuation lost its in-flight permit");
             if (stop) {
                 var report = pool.shutdown(true, false, 0);
@@ -291,8 +294,12 @@ public final class MixedDispatchChecks {
     }
 
     private static void cancelled(FlatDagScheduler.Execution exec) throws Exception {
+        cancelled(exec.future());
+    }
+
+    private static void cancelled(CompletableFuture<Void> completion) throws Exception {
         try {
-            exec.future().get(10, TimeUnit.SECONDS);
+            completion.get(10, TimeUnit.SECONDS);
             throw new AssertionError("abandoned graph completed normally");
         } catch (ExecutionException failure) {
             check(failure.getCause() instanceof CancellationException, "wrong shutdown failure");
@@ -452,8 +459,233 @@ public final class MixedDispatchChecks {
         }
     }
 
+    private static void rangeAtCapacity(boolean stop) throws Exception {
+        var pool = open(1, 2);
+        var entered = new CountDownLatch(1);
+        var start = new CountDownLatch(1);
+        var writing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var count = new AtomicInteger();
+        try {
+            var batch = pool.launchRanges(N, 1, N, (a, b) -> {
+                if (a == 0) {
+                    entered.countDown();
+                    await(start);
+                }
+                check(a == count.getAndIncrement() && b == a + 1, "range order");
+            });
+            await(entered);
+            check(batch.submitted() == 1, "idle copies consumed the last slot");
+            var writer = pool.submitGeneric(t -> {
+                writing.countDown();
+                await(release);
+            }, new MixedDispatchBench.Token());
+            check(writer != null, "range writer refused");
+            start.countDown();
+            await(writing);
+            int before = count.get();
+            check(before > 0 && before <= WorkerPool.DRAIN_BURST, "range burst " + before);
+            check(!pool.submitFast(() -> {}), "lost range permit");
+            if (stop) {
+                check(pool.shutdown(true, false, 0).queuedDropped() == 1, "orphaned range");
+                cancelled(batch.future());
+            }
+            release.countDown();
+            writer.future().get(10, TimeUnit.SECONDS);
+            if (!stop) batch.future().get(10, TimeUnit.SECONDS);
+            check(count.get() == (stop ? before : N), "range completion");
+        } finally {
+            start.countDown();
+            release.countDown();
+            close(pool);
+        }
+    }
+
+    private static void rangeJoin() throws Exception {
+        var pool = open(1, 2);
+        var first = new CountDownLatch(1);
+        var start = new CountDownLatch(1);
+        var seen = new AtomicInteger();
+        var count = new AtomicInteger();
+        try {
+            var batch = pool.launchRanges(257, 1, 1, (a, b) -> {
+                if (a == 0) {
+                    first.countDown();
+                    await(start);
+                }
+                check(count.getAndIncrement() == a, "nested range lost work");
+            });
+            await(first);
+            var writer = pool.submitGeneric(t -> {
+                seen.set(count.get());
+                batch.awaitAfter(null, false, null, 0L);
+            }, new MixedDispatchBench.Token());
+            check(writer != null, "join refused");
+            start.countDown();
+            writer.future().get(10, TimeUnit.SECONDS);
+            batch.future().get(10, TimeUnit.SECONDS);
+            check(count.get() == 257 && seen.get() > 0 && seen.get() <= WorkerPool.DRAIN_BURST, "nested join");
+            MixedDispatchBench.awaitIdle(pool);
+        } finally {
+            start.countDown();
+            close(pool);
+        }
+    }
+
+    private static void indexedTurns() {
+        var pool = open(1, 8);
+        try {
+            var cursor = new AtomicInteger();
+            var atWriter = new AtomicInteger();
+            int slots = pool.parallelForIndexed(480, 1, 1, (slot, a, b) -> {
+                check(slot == 0 && cursor.getAndSet(b) == a, "indexed scratch changed");
+                if (a == 0) {
+                    check(pool.submitGeneric(t -> atWriter.set(cursor.get()), new MixedDispatchBench.Token())
+                        != null, "indexed writer refused");
+                }
+            });
+            check(slots == 1 && cursor.get() == 480 && atWriter.get() > 0
+                && atWriter.get() <= 10 * WorkerPool.DRAIN_BURST,
+                "indexed continuation failed");
+        } finally {
+            close(pool);
+        }
+    }
+
+    private static void fanoutShutdown() {
+        var pool = open(4, 101);
+        var all = new CountDownLatch(4);
+        var release = new CountDownLatch(1);
+        var drops = new AtomicInteger();
+        var unexpected = new AtomicInteger();
+        var token = new MixedDispatchBench.Token();
+        try {
+            check(pool.submitFastFanout(4, () -> {
+                all.countDown();
+                await(release);
+            }) == 4, "initial fanout");
+            await(all);
+            check(pool.submitGenericFanout(32, t -> unexpected.incrementAndGet(), token) == 32, "generic copies");
+            WorkerPool.DropAware wave = new WorkerPool.DropAware() {
+                @Override
+                public void run() {
+                    unexpected.incrementAndGet();
+                }
+
+                @Override
+                public void dropped() {
+                    if (drops.incrementAndGet() == 2) throw new IllegalStateException("drop failure");
+                }
+            };
+            check(pool.submitFastFanout(N, wave) == 65, "partial admission");
+            check(pool.submitFastFanout(1, wave) == 0, "queue cap exceeded");
+            var report = pool.shutdown(true, false, 0);
+            check(report.queuedDropped() == 97 && report.remainingInFlight() == 4, "per-copy accounting");
+            check(unexpected.get() == 0 && drops.get() == 65, "lost drop");
+            check(token.cancelled() && pool.stock().tokens() == 0, "leaked token");
+        } finally {
+            release.countDown();
+            close(pool);
+        }
+    }
+
+    private static void fanoutRace() throws Exception {
+        for (int round = 0; round < 8; round++) {
+            var pool = open(4, N);
+            var started = new CountDownLatch(4);
+            var release = new CountDownLatch(1);
+            var visits = new AtomicInteger();
+            var discarded = new AtomicInteger();
+            try {
+                var task = new WorkerPool.DropAware() {
+                    @Override
+                    public void run() {
+                        started.countDown();
+                        await(release);
+                        visits.incrementAndGet();
+                    }
+
+                    @Override
+                    public void dropped() {
+                        discarded.incrementAndGet();
+                    }
+                };
+                check(pool.submitFastFanout(N, task) == N, "race admission");
+                await(started);
+                var stop = CompletableFuture.supplyAsync(() -> {
+                    await(release);
+                    return pool.shutdown(true, true, 5000);
+                });
+                release.countDown();
+                var report = stop.get(10, TimeUnit.SECONDS);
+                check(report.terminated() && report.remainingInFlight() == 0, "unfinished race");
+                check(visits.get() + discarded.get() == N && discarded.get() == report.queuedDropped(),
+                    "racing claims and drops");
+            } finally {
+                release.countDown();
+                close(pool);
+            }
+        }
+    }
+
+    private static void inboxClaims() throws Exception {
+        var inbox = new FastInbox();
+        Runnable a = () -> {};
+        Runnable b = () -> {};
+        inbox.offer(a, 3);
+        inbox.offer(b, 1);
+        inbox.offer(a, 2);
+        for (Runnable expected : new Runnable[]{a, a, a, b, a, a}) {
+            check(inbox.poll() == expected, "inbox reordered a submission");
+        }
+        check(inbox.poll() == null, "inbox retained work");
+
+        int width = 6;
+        var hits = new AtomicIntegerArray(width * N);
+        var start = new CountDownLatch(1);
+        var publishing = new AtomicInteger(width);
+        try (var executor = Executors.newFixedThreadPool(width * 2)) {
+            var tasks = new ArrayList<Future<?>>();
+            for (int w = 0; w < width; w++) {
+                int base = w * N;
+                tasks.add(executor.submit(() -> {
+                    await(start);
+                    try {
+                        for (int i = base; i < base + N; i++) {
+                            int id = i;
+                            inbox.offer(() -> hits.incrementAndGet(id), 1 + (i % 13));
+                        }
+                    } finally {
+                        publishing.decrementAndGet();
+                    }
+                }));
+                tasks.add(executor.submit(() -> {
+                    await(start);
+                    while (true) {
+                        boolean last = publishing.get() == 0;
+                        Runnable task = inbox.poll();
+                        if (task != null) task.run();
+                        else if (last) return;
+                        else Thread.onSpinWait();
+                    }
+                }));
+            }
+            start.countDown();
+            for (var task : tasks) task.get(10, TimeUnit.SECONDS);
+        }
+        check(inbox.poll() == null, "undelivered batch");
+        for (int i = 0; i < hits.length(); i++) check(hits.get(i) == 1 + (i % 13), "wrong copy count");
+    }
+
     public static void main(String[] args) throws Exception {
         inbox();
+        inboxClaims();
+        fanoutShutdown();
+        fanoutRace();
+        rangeAtCapacity(false);
+        rangeAtCapacity(true);
+        rangeJoin();
+        indexedTurns();
         localBurst();
         yieldingInbox();
         closedLaunch();
