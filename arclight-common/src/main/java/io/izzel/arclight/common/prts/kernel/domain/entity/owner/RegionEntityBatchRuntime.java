@@ -1578,7 +1578,7 @@ public final class RegionEntityBatchRuntime {
                 hostSerial.add(e);
                 continue;
             }
-            e.checkDespawn();
+            runHostDespawnIfNeeded(wave.level, e);
             if (e.isRemoved()) {
                 continue;
             }
@@ -1949,6 +1949,8 @@ public final class RegionEntityBatchRuntime {
         final List<ModTopologyRuleRegistry.Resolution> boundedResolutions = new ArrayList<>(64);
         final List<Entity> laneCandidates = new ArrayList<>(32);
         final List<ModTopologyRuleRegistry.Resolution> laneResolutions = new ArrayList<>(32);
+        final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap disjointChunkCache =
+            new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap(256);
 
         ModTopologyRuleRegistry.Resolution[] ensureResolved(int size) {
             if (resolved.length < size) {
@@ -1964,6 +1966,49 @@ public final class RegionEntityBatchRuntime {
             laneCandidates.clear();
             laneResolutions.clear();
         }
+    }
+
+    private static final byte DESPAWN_ENTITY_NOOP = 0;
+    private static final byte DESPAWN_VANILLA_MOB = 1;
+    private static final byte DESPAWN_CUSTOM_OVERRIDE = 2;
+
+    private static final ClassValue<Byte> CHECK_DESPAWN_KIND = new ClassValue<>() {
+        @Override
+        protected Byte computeValue(Class<?> type) {
+            try {
+                Class<?> declaring = type.getMethod("checkDespawn").getDeclaringClass();
+                if (declaring == Entity.class) {
+                    return DESPAWN_ENTITY_NOOP;
+                }
+                if (declaring == Mob.class) {
+                    return DESPAWN_VANILLA_MOB;
+                }
+                return DESPAWN_CUSTOM_OVERRIDE;
+            } catch (Throwable ignored) {
+                return DESPAWN_CUSTOM_OVERRIDE;
+            }
+        }
+    };
+
+    /** Runs host-thread checkDespawn only when required, resetting noActionTime to 0 for
+     * persistent vanilla mobs to preserve RandomStrollGoal behavior without full despawn work. */
+    static void runHostDespawnIfNeeded(ServerLevel level, Entity entity) {
+        if (entity == null) {
+            return;
+        }
+        byte kind = CHECK_DESPAWN_KIND.get(entity.getClass());
+        if (kind == DESPAWN_ENTITY_NOOP) {
+            return;
+        }
+        if (kind == DESPAWN_VANILLA_MOB && entity instanceof Mob mob) {
+            if (!hasMobDespawnListeners()
+                    && (level == null || level.getDifficulty() != net.minecraft.world.Difficulty.PEACEFUL)
+                    && (mob.isPersistenceRequired() || mob.requiresCustomPersistence())) {
+                mob.setNoActionTime(0);
+                return;
+            }
+        }
+        entity.checkDespawn();
     }
 
     private static final ThreadLocal<EntityWaveScratch> ENTITY_WAVE_SCRATCH =
@@ -2258,7 +2303,7 @@ public final class RegionEntityBatchRuntime {
                     hostSerial.add(e);
                     continue;
                 }
-                e.checkDespawn();
+                runHostDespawnIfNeeded(level, e);
                 if (e.isRemoved()) {
                     continue;
                 }
@@ -2646,11 +2691,22 @@ public final class RegionEntityBatchRuntime {
         if (preparedModWave == null && preparedLaneWave == null) {
             return pOut;
         }
+        it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap chunkCache =
+            ENTITY_WAVE_SCRATCH.get().disjointChunkCache;
+        chunkCache.clear();
         int write = 0;
         for (int i = 0; i < pOut; i++) {
             Entity e = parallelArr[i];
             long ck = ChunkPos.asLong(e.getBlockX() >> 4, e.getBlockZ() >> 4);
-            if (isChunkDisjointFromModWaves(ck, preparedModWave, preparedLaneWave)) {
+            byte cached = chunkCache.get(ck);
+            boolean disjoint;
+            if (cached != 0) {
+                disjoint = cached == 1;
+            } else {
+                disjoint = isChunkDisjointFromModWaves(ck, preparedModWave, preparedLaneWave);
+                chunkCache.put(ck, disjoint ? (byte) 1 : (byte) 2);
+            }
+            if (disjoint) {
                 if (i != write) {
                     Entity tmpE = parallelArr[write];
                     parallelArr[write] = e;

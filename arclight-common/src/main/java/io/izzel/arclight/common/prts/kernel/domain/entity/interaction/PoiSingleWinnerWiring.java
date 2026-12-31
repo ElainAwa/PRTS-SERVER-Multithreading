@@ -21,6 +21,8 @@ import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -157,6 +159,16 @@ public final class PoiSingleWinnerWiring {
         return EntityTickOwnership.poiEnabled();
     }
 
+    private static final int POI_BACKOFF_BASE_TICKS = 40;
+    private static final int POI_BACKOFF_MAX_TICKS = 160;
+    private static final int POI_BACKOFF_MAX_ENTRIES = 8192;
+
+    private record PoiPathBackoff(long nextAllowedTick, int originX, int originY, int originZ, int streak) {
+    }
+
+    private static final ConcurrentHashMap<Long, PoiPathBackoff> POI_PATH_BACKOFF =
+        new ConcurrentHashMap<>();
+
     /** Whether a candidate POI lies within immediate reach of a stationary passenger mob. */
     public static boolean isNearPassengerPoi(BlockPos mobPos, BlockPos poiPos, int validRange) {
         if (mobPos == null || poiPos == null) {
@@ -164,6 +176,86 @@ public final class PoiSingleWinnerWiring {
         }
         double reach = Math.max(1, validRange) + 1.5d;
         return poiPos.distSqr(mobPos) <= reach * reach;
+    }
+
+    /** Order-independent signature of candidate POI coordinates for per-mob failure backoff. */
+    public static int poiCandidateSignature(Set<com.mojang.datafixers.util.Pair<net.minecraft.core.Holder<net.minecraft.world.entity.ai.village.poi.PoiType>, BlockPos>> pois) {
+        if (pois == null || pois.isEmpty()) {
+            return 0;
+        }
+        int sum = 0;
+        int xor = 0;
+        int count = 0;
+        for (var pair : pois) {
+            BlockPos pos = pair != null ? pair.getSecond() : null;
+            if (pos != null) {
+                int h = Long.hashCode(pos.asLong());
+                sum += h;
+                xor ^= Integer.rotateLeft(h, 13);
+                count++;
+            }
+        }
+        return (sum * 31) ^ xor ^ (count * 0x9E3779B9);
+    }
+
+    private static long poiBackoffKey(int mobId, int poiSig) {
+        return (((long) mobId) << 32) | (poiSig & 0xFFFFFFFFL);
+    }
+
+    /** Returns true when a mob recently failed to pathfind to the same POI candidate set from
+     * within 4 blocks and is still inside its exponential backoff window (40 -> 80 -> 160 ticks). */
+    public static boolean shouldSkipPoiPathSearch(int mobId, long nowTick, BlockPos origin, int poiSig) {
+        if (origin == null || poiSig == 0) {
+            return false;
+        }
+        long key = poiBackoffKey(mobId, poiSig);
+        PoiPathBackoff state = POI_PATH_BACKOFF.get(key);
+        if (state == null) {
+            return false;
+        }
+        if (nowTick >= state.nextAllowedTick) {
+            return false;
+        }
+        int dx = origin.getX() - state.originX;
+        int dy = origin.getY() - state.originY;
+        int dz = origin.getZ() - state.originZ;
+        if (dx * dx + dy * dy + dz * dz > 16) {
+            POI_PATH_BACKOFF.remove(key, state);
+            return false;
+        }
+        return true;
+    }
+
+    /** Updates per-mob POI pathfinding backoff after AcquirePoi.findPathToPois completes. */
+    public static void recordPoiPathOutcome(int mobId, long nowTick, BlockPos origin,
+                                            int poiSig, boolean reachable) {
+        if (origin == null || poiSig == 0) {
+            return;
+        }
+        long key = poiBackoffKey(mobId, poiSig);
+        if (reachable) {
+            POI_PATH_BACKOFF.remove(key);
+            return;
+        }
+        PoiPathBackoff prev = POI_PATH_BACKOFF.get(key);
+        if (prev != null && nowTick < prev.nextAllowedTick) {
+            return;
+        }
+        int nextStreak = prev != null ? Math.min(3, prev.streak + 1) : 1;
+        int cooldown = Math.min(POI_BACKOFF_MAX_TICKS, POI_BACKOFF_BASE_TICKS << (nextStreak - 1));
+        POI_PATH_BACKOFF.put(key, new PoiPathBackoff(
+            nowTick + cooldown, origin.getX(), origin.getY(), origin.getZ(), nextStreak));
+        if (POI_PATH_BACKOFF.size() > POI_BACKOFF_MAX_ENTRIES) {
+            POI_PATH_BACKOFF.entrySet().removeIf(e -> e.getValue().nextAllowedTick <= nowTick);
+            if (POI_PATH_BACKOFF.size() > POI_BACKOFF_MAX_ENTRIES) {
+                POI_PATH_BACKOFF.clear();
+            }
+        }
+    }
+
+    /** Clears POI pathfinding backoff state (intended for tests and world resets). */
+    public static void resetPoiPathBackoffForTests() {
+        POI_PATH_BACKOFF.clear();
     }
 
     /** Whether the native ticket bridge is on; off keeps the original take and mutators untouched. */

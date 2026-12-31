@@ -1,9 +1,11 @@
 package io.izzel.arclight.neoforge.mixin.core.world.entity;
 
 import io.izzel.arclight.common.bridge.core.entity.EntityBridge;
+import io.izzel.arclight.neoforge.prts.kernel.PrtsBackpackTagCacheBridge;
 import io.izzel.tools.product.Product;
 import io.izzel.tools.product.Product4;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -17,13 +19,14 @@ import net.neoforged.neoforge.entity.PartEntity;
 import net.neoforged.neoforge.event.EventHooks;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
 import java.util.Collection;
 
 @Mixin(Entity.class)
-public abstract class EntityMixin_NeoForge implements EntityBridge, IEntityExtension {
+public abstract class EntityMixin_NeoForge implements EntityBridge, IEntityExtension, PrtsBackpackTagCacheBridge {
 
     // @formatter:off
     @Shadow public abstract Level level();
@@ -46,8 +49,33 @@ public abstract class EntityMixin_NeoForge implements EntityBridge, IEntityExten
     @Shadow public abstract double getY(double d);
     @Shadow public abstract double getZ();
     @Shadow public int invulnerableTime;
+    @Shadow public int tickCount;
     @Shadow public abstract Collection<ItemEntity> captureDrops();
     // @formatter:on
+
+    @Unique
+    private CompoundTag prts$sbCachedTag;
+
+    @Unique
+    private int prts$sbCachedTagSize = -1;
+
+    @Unique
+    private boolean prts$sbCachedHasTag;
+
+    @Override
+    public boolean prts$hasSophisticatedBackpackTag(CompoundTag rawPersistentData) {
+        int size = rawPersistentData.size();
+        if (this.prts$sbCachedTag == rawPersistentData
+                && this.prts$sbCachedTagSize == size
+                && (size == 0 || ((this.tickCount & 63) != 0))) {
+            return this.prts$sbCachedHasTag;
+        }
+        boolean has = size > 0 && rawPersistentData.contains("sophisticatedbackpacks");
+        this.prts$sbCachedTag = rawPersistentData;
+        this.prts$sbCachedTagSize = size;
+        this.prts$sbCachedHasTag = has;
+        return has;
+    }
 
     @Override
     public void bridge$revive() {

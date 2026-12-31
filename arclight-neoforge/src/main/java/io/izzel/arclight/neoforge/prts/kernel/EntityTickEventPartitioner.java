@@ -43,6 +43,7 @@ public final class EntityTickEventPartitioner {
     private static final String PLAYER_POST_INTERNAL = "net/neoforged/neoforge/event/tick/PlayerTickEvent$Post";
     private static final EventListener[] EMPTY = new EventListener[0];
     private static final byte[] EMPTY_FILTERS = new byte[0];
+    private static final boolean[] EMPTY_BOOLEANS = new boolean[0];
     private static final byte FILTER_ANY = 0;
     private static final byte FILTER_LIVING = 1;
     private static final byte FILTER_PLAYER = 2;
@@ -90,13 +91,22 @@ public final class EntityTickEventPartitioner {
         if ("com.simibubi.create.content.equipment.armor.CardboardArmorHandler".equals(ownerName)) {
             return FILTER_MOB;
         }
+        if ("net.p3pp3rf1y.sophisticatedbackpacks.common.CommonEventHandler".equals(ownerName)
+                || "net.p3pp3rf1y.sophisticatedbackpacks.common.EntityBackpackAdditionHandler".equals(ownerName)) {
+            return FILTER_LIVING;
+        }
         return -1;
     }
 
+    private record UnwrappedListener(EventListener invoker, boolean receiveCanceled) {
+    }
+
     private record Partition(EventListener[] rawSnapshot, long demotionVer,
-                             EventListener[] workerListeners, byte[] workerFilters,
+                             EventListener[] workerListeners, EventListener[] workerInvokers,
+                             byte[] workerFilters, boolean[] workerReceiveCanceled,
                              boolean workerNeedsNonLiving, boolean workerNeedsNonPlayerLiving,
-                             EventListener[] hostListeners, byte[] hostFilters,
+                             EventListener[] hostListeners, EventListener[] hostInvokers,
+                             byte[] hostFilters, boolean[] hostReceiveCanceled,
                              boolean hostNeedsNonLiving, boolean hostNeedsNonPlayerLiving) {
     }
 
@@ -159,6 +169,8 @@ public final class EntityTickEventPartitioner {
     private static volatile Field consumerField;
     private static volatile Field readableField;
     private static volatile Field handlerField;
+    private static volatile Field subInfoField;
+    private static volatile Field isGenericField;
     private static volatile Field factoryMapField;
     private static volatile java.lang.reflect.Method lockHelperGetReadMap;
     private static volatile boolean fieldsResolved;
@@ -225,7 +237,7 @@ public final class EntityTickEventPartitioner {
         if (acc != null) {
             acc.accept(entity);
         }
-        EventListener[] host = part.hostListeners;
+        EventListener[] host = part.hostInvokers;
         if (host.length == 0) {
             return true;
         }
@@ -237,14 +249,24 @@ public final class EntityTickEventPartitioner {
         if (isLiving && !isPlayer && !part.hostNeedsNonPlayerLiving) {
             return true;
         }
-        EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
+        EntityTickEvent.Pre event = null;
         byte[] filters = part.hostFilters;
+        boolean[] recvCanceled = part.hostReceiveCanceled;
+        boolean canceled = false;
         for (int i = 0; i < host.length; i++) {
-            if (matchesFilter(filters[i], entity, isLiving, isPlayer)) {
-                host[i].invoke(event);
+            if (!matchesFilter(filters[i], entity, isLiving, isPlayer)) {
+                continue;
             }
+            if (canceled && !recvCanceled[i]) {
+                continue;
+            }
+            if (event == null) {
+                event = new EntityTickEvent.Pre(entity);
+            }
+            host[i].invoke(event);
+            canceled = event.isCanceled();
         }
-        return !event.isCanceled();
+        return !canceled;
     }
 
     /** Runs worker-local EntityTickEvent.Pre listeners on a worker thread; returns true if not canceled. */
@@ -253,7 +275,7 @@ public final class EntityTickEventPartitioner {
             return true;
         }
         Partition part = ENTITY_PRE.current();
-        if (part == null || part.workerListeners.length == 0) {
+        if (part == null || part.workerInvokers.length == 0) {
             return true;
         }
         boolean isLiving = entity instanceof LivingEntity;
@@ -264,22 +286,33 @@ public final class EntityTickEventPartitioner {
         if (isLiving && !isPlayer && !part.workerNeedsNonPlayerLiving) {
             return true;
         }
-        EntityTickEvent.Pre event = new EntityTickEvent.Pre(entity);
-        EventListener[] listeners = part.workerListeners;
+        EntityTickEvent.Pre event = null;
+        EventListener[] rawListeners = part.workerListeners;
+        EventListener[] invokers = part.workerInvokers;
         byte[] filters = part.workerFilters;
-        for (int i = 0; i < listeners.length; i++) {
+        boolean[] recvCanceled = part.workerReceiveCanceled;
+        boolean canceled = false;
+        for (int i = 0; i < invokers.length; i++) {
             if (!matchesFilter(filters[i], entity, isLiving, isPlayer)) {
                 continue;
             }
-            EventListener listener = listeners[i];
+            if (canceled && !recvCanceled[i]) {
+                continue;
+            }
+            if (event == null) {
+                event = new EntityTickEvent.Pre(entity);
+            }
             try {
-                listener.invoke(event);
+                invokers[i].invoke(event);
+                canceled = event.isCanceled();
             } catch (Throwable fault) {
-                demoteListener(ENTITY_PRE, listener, fault);
+                demoteListener(ENTITY_PRE, rawListeners[i], fault);
             }
         }
-        WORKER_INVOCATIONS.incrementAndGet();
-        return !event.isCanceled();
+        if (event != null) {
+            WORKER_INVOCATIONS.incrementAndGet();
+        }
+        return !canceled;
     }
 
     /** Executes worker-local EntityTickEvent.Post listeners on the calling worker thread. */
@@ -288,7 +321,7 @@ public final class EntityTickEventPartitioner {
             return;
         }
         Partition part = ENTITY_POST.current();
-        if (part == null || part.workerListeners.length == 0) {
+        if (part == null || part.workerInvokers.length == 0) {
             return;
         }
         boolean isLiving = entity instanceof LivingEntity;
@@ -299,9 +332,26 @@ public final class EntityTickEventPartitioner {
         if (isLiving && !isPlayer && !part.workerNeedsNonPlayerLiving) {
             return;
         }
-        EntityTickEvent.Post event = new EntityTickEvent.Post(entity);
-        invokeFilteredWorkerListeners(ENTITY_POST, part.workerListeners, part.workerFilters,
-            isLiving, isPlayer, event);
+        EntityTickEvent.Post event = null;
+        EventListener[] rawListeners = part.workerListeners;
+        EventListener[] invokers = part.workerInvokers;
+        byte[] filters = part.workerFilters;
+        for (int i = 0; i < invokers.length; i++) {
+            if (!matchesFilter(filters[i], entity, isLiving, isPlayer)) {
+                continue;
+            }
+            if (event == null) {
+                event = new EntityTickEvent.Post(entity);
+            }
+            try {
+                invokers[i].invoke(event);
+            } catch (Throwable fault) {
+                demoteListener(ENTITY_POST, rawListeners[i], fault);
+            }
+        }
+        if (event != null) {
+            WORKER_INVOCATIONS.incrementAndGet();
+        }
     }
 
     /** True when at least one non-PRTS Post listener still requires server-thread replay. */
@@ -364,7 +414,7 @@ public final class EntityTickEventPartitioner {
         if (accounting != null) {
             accounting.accept(entity);
         }
-        EventListener[] host = part.hostListeners;
+        EventListener[] host = part.hostInvokers;
         if (host.length == 0) {
             return;
         }
@@ -401,10 +451,10 @@ public final class EntityTickEventPartitioner {
             return;
         }
         Partition part = PLAYER_PRE.current();
-        if (part == null || part.workerListeners.length == 0) {
+        if (part == null || part.workerInvokers.length == 0) {
             return;
         }
-        invokeWorkerListeners(PLAYER_PRE, part.workerListeners, new PlayerTickEvent.Pre(player));
+        invokeWorkerListeners(PLAYER_PRE, part.workerListeners, part.workerInvokers, new PlayerTickEvent.Pre(player));
     }
 
     public static void dispatchHostPlayerPre(Player player) {
@@ -416,7 +466,7 @@ public final class EntityTickEventPartitioner {
             NeoForge.EVENT_BUS.post(new PlayerTickEvent.Pre(player));
             return;
         }
-        EventListener[] host = part.hostListeners;
+        EventListener[] host = part.hostInvokers;
         if (host.length == 0) {
             return;
         }
@@ -439,10 +489,10 @@ public final class EntityTickEventPartitioner {
             return;
         }
         Partition part = PLAYER_POST.current();
-        if (part == null || part.workerListeners.length == 0) {
+        if (part == null || part.workerInvokers.length == 0) {
             return;
         }
-        invokeWorkerListeners(PLAYER_POST, part.workerListeners, new PlayerTickEvent.Post(player));
+        invokeWorkerListeners(PLAYER_POST, part.workerListeners, part.workerInvokers, new PlayerTickEvent.Post(player));
     }
 
     public static void dispatchHostPlayerPost(Player player) {
@@ -454,7 +504,7 @@ public final class EntityTickEventPartitioner {
             NeoForge.EVENT_BUS.post(new PlayerTickEvent.Post(player));
             return;
         }
-        EventListener[] host = part.hostListeners;
+        EventListener[] host = part.hostInvokers;
         if (host.length == 0) {
             return;
         }
@@ -496,33 +546,45 @@ public final class EntityTickEventPartitioner {
         return false;
     }
 
-    private static void invokeFilteredWorkerListeners(Channel ch, EventListener[] listeners, byte[] filters,
-                                                      boolean isLiving, boolean isPlayer, Event event) {
-        for (int i = 0; i < listeners.length; i++) {
-            byte f = filters[i];
-            if (f != FILTER_ANY && !(f == FILTER_LIVING && isLiving) && !(f == FILTER_PLAYER && isPlayer)) {
-                continue;
-            }
-            EventListener listener = listeners[i];
+    private static void invokeWorkerListeners(Channel ch, EventListener[] rawListeners,
+                                              EventListener[] invokers, Event event) {
+        for (int i = 0; i < invokers.length; i++) {
             try {
-                listener.invoke(event);
+                invokers[i].invoke(event);
             } catch (Throwable fault) {
-                demoteListener(ch, listener, fault);
+                demoteListener(ch, rawListeners[i], fault);
             }
         }
         WORKER_INVOCATIONS.incrementAndGet();
     }
 
-    private static void invokeWorkerListeners(Channel ch, EventListener[] listeners, Event event) {
-        for (int i = 0; i < listeners.length; i++) {
-            EventListener listener = listeners[i];
-            try {
-                listener.invoke(event);
-            } catch (Throwable fault) {
-                demoteListener(ch, listener, fault);
-            }
+    /** Unwraps non-generic SubscribeEventListener wrappers once at partition build time so hot
+     * tick dispatch invokes the compiled handler directly without per-tick annotation reflection. */
+    static UnwrappedListener unwrapSubscribeListener(EventListener listener) {
+        if (listener == null || !"net.neoforged.bus.SubscribeEventListener".equals(listener.getClass().getName())) {
+            return new UnwrappedListener(listener, true);
         }
-        WORKER_INVOCATIONS.incrementAndGet();
+        ensureFields();
+        Field hf = handlerField;
+        Field sf = subInfoField;
+        Field gf = isGenericField;
+        if (hf == null || sf == null) {
+            return new UnwrappedListener(listener, true);
+        }
+        try {
+            if (gf != null && gf.getBoolean(listener)) {
+                return new UnwrappedListener(listener, true);
+            }
+            Object inner = hf.get(listener);
+            if (!(inner instanceof EventListener innerListener)) {
+                return new UnwrappedListener(listener, true);
+            }
+            Object sub = sf.get(listener);
+            boolean recv = sub instanceof net.neoforged.bus.api.SubscribeEvent se && se.receiveCanceled();
+            return new UnwrappedListener(innerListener, recv);
+        } catch (Throwable ignored) {
+            return new UnwrappedListener(listener, true);
+        }
     }
 
     private static Partition buildPartition(EventListener[] live, long ver,
@@ -530,9 +592,13 @@ public final class EntityTickEventPartitioner {
         boolean isEntityEvent = ENTITY_PRE_INTERNAL.equals(eventInternal)
             || ENTITY_POST_INTERNAL.equals(eventInternal);
         List<EventListener> worker = new ArrayList<>(live.length);
+        List<EventListener> workerInv = new ArrayList<>(live.length);
         List<Byte> workerFilterList = new ArrayList<>(live.length);
+        List<Boolean> workerRecvList = new ArrayList<>(live.length);
         List<EventListener> host = new ArrayList<>(live.length);
+        List<EventListener> hostInv = new ArrayList<>(live.length);
         List<Byte> hostFilterList = new ArrayList<>(live.length);
+        List<Boolean> hostRecvList = new ArrayList<>(live.length);
         boolean workerNeedsNonLiving = false;
         boolean workerNeedsNonPlayerLiving = false;
         boolean hostNeedsNonLiving = false;
@@ -543,9 +609,12 @@ public final class EntityTickEventPartitioner {
                 continue;
             }
             byte filter = isEntityEvent ? detectListenerEntityFilter(listener, eventInternal) : FILTER_ANY;
+            UnwrappedListener unwrapped = unwrapSubscribeListener(listener);
             if (isListenerWorkerSafe(listener, eventInternal)) {
                 worker.add(listener);
+                workerInv.add(unwrapped.invoker);
                 workerFilterList.add(filter);
+                workerRecvList.add(unwrapped.receiveCanceled);
                 if (filter == FILTER_ANY) {
                     workerNeedsNonLiving = true;
                     workerNeedsNonPlayerLiving = true;
@@ -556,7 +625,9 @@ public final class EntityTickEventPartitioner {
                 }
             } else {
                 host.add(listener);
+                hostInv.add(unwrapped.invoker);
                 hostFilterList.add(filter);
+                hostRecvList.add(unwrapped.receiveCanceled);
                 if (filter == FILTER_ANY) {
                     hostNeedsNonLiving = true;
                     hostNeedsNonPlayerLiving = true;
@@ -570,11 +641,26 @@ public final class EntityTickEventPartitioner {
         return new Partition(
             live, ver,
             worker.isEmpty() ? EMPTY : worker.toArray(new EventListener[0]),
+            workerInv.isEmpty() ? EMPTY : workerInv.toArray(new EventListener[0]),
             toByteArray(workerFilterList),
+            toBooleanArray(workerRecvList),
             workerNeedsNonLiving, workerNeedsNonPlayerLiving,
             host.isEmpty() ? EMPTY : host.toArray(new EventListener[0]),
+            hostInv.isEmpty() ? EMPTY : hostInv.toArray(new EventListener[0]),
             toByteArray(hostFilterList),
+            toBooleanArray(hostRecvList),
             hostNeedsNonLiving, hostNeedsNonPlayerLiving);
+    }
+
+    private static boolean[] toBooleanArray(List<Boolean> list) {
+        if (list.isEmpty()) {
+            return EMPTY_BOOLEANS;
+        }
+        boolean[] out = new boolean[list.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = list.get(i);
+        }
+        return out;
     }
 
     private static byte[] toByteArray(List<Byte> list) {
@@ -715,7 +801,8 @@ public final class EntityTickEventPartitioner {
             if ("com.zanghero.peplus.gameplay.ModuleEvents".equals(ownerName)) {
                 return methodName == null || "onEntityTick".equals(methodName);
             }
-            if ("net.p3pp3rf1y.sophisticatedbackpacks.common.EntityBackpackAdditionHandler".equals(ownerName)) {
+            if ("net.p3pp3rf1y.sophisticatedbackpacks.common.EntityBackpackAdditionHandler".equals(ownerName)
+                    || "net.p3pp3rf1y.sophisticatedbackpacks.common.CommonEventHandler".equals(ownerName)) {
                 return methodName == null || "onLivingUpdate".equals(methodName);
             }
         }
@@ -928,6 +1015,15 @@ public final class EntityTickEventPartitioner {
             Field hf = subCls.getDeclaredField("handler");
             hf.setAccessible(true);
             handlerField = hf;
+            Field sf = subCls.getDeclaredField("subInfo");
+            sf.setAccessible(true);
+            subInfoField = sf;
+            try {
+                Field gf = subCls.getDeclaredField("isGeneric");
+                gf.setAccessible(true);
+                isGenericField = gf;
+            } catch (NoSuchFieldException ignored) {
+            }
         } catch (Throwable ignored) {
         }
         try {

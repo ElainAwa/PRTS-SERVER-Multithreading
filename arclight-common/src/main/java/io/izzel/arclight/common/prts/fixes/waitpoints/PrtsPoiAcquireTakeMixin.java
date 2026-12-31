@@ -47,10 +47,21 @@ public abstract class PrtsPoiAcquireTakeMixin {
     private static void prts$skipDistantPoiPathingForPassengers(
         Mob mob, Set<Pair<Holder<PoiType>, BlockPos>> pois, CallbackInfoReturnable<Path> cir) {
         if (!KernelSettings.entityOrChunkParallelFast()
-            || mob == null || !mob.isPassenger() || pois == null || pois.isEmpty()) {
+            || mob == null || pois == null || pois.isEmpty()) {
             return;
         }
         BlockPos origin = mob.blockPosition();
+        if (mob.level() != null && !mob.level().isClientSide) {
+            int poiSig = PoiSingleWinnerWiring.poiCandidateSignature(pois);
+            if (PoiSingleWinnerWiring.shouldSkipPoiPathSearch(
+                    mob.getId(), mob.level().getGameTime(), origin, poiSig)) {
+                cir.setReturnValue(null);
+                return;
+            }
+        }
+        if (!mob.isPassenger()) {
+            return;
+        }
         Set<BlockPos> nearTargets = null;
         int maxValidRange = 1;
         boolean skippedAny = false;
@@ -77,6 +88,23 @@ public abstract class PrtsPoiAcquireTakeMixin {
             return;
         }
         cir.setReturnValue(mob.getNavigation().createPath(nearTargets, maxValidRange));
+    }
+
+    @Inject(
+        method = "findPathToPois(Lnet/minecraft/world/entity/Mob;Ljava/util/Set;)Lnet/minecraft/world/level/pathfinder/Path;",
+        at = @At("RETURN"))
+    private static void prts$recordPoiPathOutcome(
+        Mob mob, Set<Pair<Holder<PoiType>, BlockPos>> pois, CallbackInfoReturnable<Path> cir) {
+        if (!KernelSettings.entityOrChunkParallelFast()
+            || mob == null || mob.isPassenger() || pois == null || pois.isEmpty()
+            || mob.level() == null || mob.level().isClientSide) {
+            return;
+        }
+        Path result = cir.getReturnValue();
+        boolean reachable = result != null && result.canReach();
+        int poiSig = PoiSingleWinnerWiring.poiCandidateSignature(pois);
+        PoiSingleWinnerWiring.recordPoiPathOutcome(
+            mob.getId(), mob.level().getGameTime(), mob.blockPosition(), poiSig, reachable);
     }
 
     @Inject(method = "lambda$create$4", at = @At("HEAD"), cancellable = true)

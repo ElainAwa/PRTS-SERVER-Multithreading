@@ -462,7 +462,20 @@ public final class FlatDagScheduler {
                 if (cmp != 0) {
                     return cmp;
                 }
-                return Integer.compare(a, b);
+                cmp = Integer.compare(minX[a], minX[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(minZ[a], minZ[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(maxX[a], maxX[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(maxZ[a], maxZ[b]);
+                return cmp != 0 ? cmp : Integer.compare(a, b);
             });
 
             it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.ints.IntArrayList> cellIndex =

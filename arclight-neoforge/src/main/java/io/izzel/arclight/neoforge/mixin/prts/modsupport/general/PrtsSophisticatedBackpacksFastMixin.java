@@ -2,6 +2,7 @@
 package io.izzel.arclight.neoforge.mixin.prts.modsupport.general;
 
 import io.izzel.arclight.common.mod.mixins.annotation.LoadIfMod;
+import io.izzel.arclight.neoforge.prts.kernel.PrtsBackpackTagCacheBridge;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -14,7 +15,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Fast-paths SophisticatedBackpacks EntityBackpackAdditionHandler.onLivingUpdate when an entity
- * carries no sophisticatedbackpacks persistent data tag, avoiding empty CompoundTag allocations. */
+ * carries no sophisticatedbackpacks persistent data tag, avoiding empty CompoundTag allocations
+ * and repeated hash lookups. */
 @LoadIfMod(modid = "sophisticatedbackpacks", condition = LoadIfMod.ModCondition.PRESENT)
 @Pseudo
 @Mixin(targets = "net.p3pp3rf1y.sophisticatedbackpacks.common.EntityBackpackAdditionHandler", remap = false)
@@ -32,7 +34,17 @@ public abstract class PrtsSophisticatedBackpacksFastMixin {
             return;
         }
         CompoundTag raw = ((PrtsEntityPersistentDataAccessor) living).prts$getRawPersistentData();
-        if (raw == null || !raw.contains("sophisticatedbackpacks")) {
+        if (raw == null) {
+            ci.cancel();
+            return;
+        }
+        if (living instanceof PrtsBackpackTagCacheBridge cache) {
+            if (!cache.prts$hasSophisticatedBackpackTag(raw)) {
+                ci.cancel();
+            }
+            return;
+        }
+        if (!raw.contains("sophisticatedbackpacks")) {
             ci.cancel();
         }
     }

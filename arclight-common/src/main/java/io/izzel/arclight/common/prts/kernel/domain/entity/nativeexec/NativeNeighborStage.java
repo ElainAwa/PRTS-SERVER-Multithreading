@@ -34,8 +34,16 @@ public final class NativeNeighborStage {
 
     public static List<LivingEntity> order(List<LivingEntity> neighbours, LivingEntity self) {
         if (neighbours == null || neighbours.isEmpty()) return List.of();
-        neighbours.sort(Comparator.comparingDouble(self::distanceToSqr));
-        return List.copyOf(neighbours);
+        List<Sample> samples = new ArrayList<>(neighbours.size());
+        for (LivingEntity e : neighbours) {
+            samples.add(new Sample(e, self.distanceToSqr(e), false));
+        }
+        samples.sort(Comparator.comparingDouble(Sample::distanceSq));
+        List<LivingEntity> out = new ArrayList<>(samples.size());
+        for (Sample s : samples) {
+            out.add(s.entity());
+        }
+        return List.copyOf(out);
     }
 
     /** The async form: a stable sort of frozen samples by their precomputed distance; ties keep the

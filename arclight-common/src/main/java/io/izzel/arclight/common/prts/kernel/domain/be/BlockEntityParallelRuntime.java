@@ -54,6 +54,7 @@ import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.entity.SculkCatalystBlockEntity;
 import net.minecraft.world.level.block.entity.SculkSensorBlockEntity;
 import net.minecraft.world.level.block.entity.SculkShriekerBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -699,6 +700,10 @@ public final class BlockEntityParallelRuntime {
         }
 
         void addDeviceNode(BlockPos pos) {
+            addDeviceNode(pos, true);
+        }
+
+        void addDeviceNode(BlockPos pos, boolean bumpAddEpoch) {
             long posLong = pos.asLong();
             synchronized (deviceNodes) {
                 if (!deviceNodes.add(posLong)) {
@@ -706,7 +711,9 @@ public final class BlockEntityParallelRuntime {
                 }
                 mutationEpoch.incrementAndGet();
                 deviceMutationEpoch.incrementAndGet();
-                deviceAddEpoch.incrementAndGet();
+                if (bumpAddEpoch) {
+                    deviceAddEpoch.incrementAndGet();
+                }
                 graph.addNode(posLong);
                 for (Direction dir : Direction.values()) {
                     long neighbor = pos.relative(dir).asLong();
@@ -959,7 +966,8 @@ public final class BlockEntityParallelRuntime {
                 || type == SculkShriekerBlockEntity.class
                 || type == TheEndGatewayBlockEntity.class
                 || type == DaylightDetectorBlockEntity.class
-                || type == ConduitBlockEntity.class) {
+                || type == ConduitBlockEntity.class
+                || SignBlockEntity.class.isAssignableFrom(type)) {
                 // Only admit vanilla Minecraft classes by default; mod subclasses stay COMPAT_MAIN.
                 String pkg = type.getPackageName();
                 if (pkg.startsWith("net.minecraft.")) {
@@ -969,6 +977,94 @@ public final class BlockEntityParallelRuntime {
             return Tier.COMPAT_MAIN;
         }
     };
+
+    private static final String NEOFORGE_BLOCK_EXT_CLASS =
+        "net.neoforged.neoforge.common.extensions.IBlockExtension";
+
+    private static final ClassValue<Integer> OUTPUT_SIGNAL_BLOCK_FLAGS = new ClassValue<>() {
+        @Override
+        protected Integer computeValue(Class<?> type) {
+            int flags = 0;
+            boolean foundExtMethod = false;
+            try {
+                java.lang.reflect.Method onChange = type.getMethod("onNeighborChange",
+                    BlockState.class, net.minecraft.world.level.LevelReader.class, BlockPos.class, BlockPos.class);
+                foundExtMethod = true;
+                if (!NEOFORGE_BLOCK_EXT_CLASS.equals(onChange.getDeclaringClass().getName())) {
+                    flags |= 1;
+                }
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable ignored) {
+                flags |= 1;
+            }
+            try {
+                java.lang.reflect.Method weakChanges = type.getMethod("getWeakChanges",
+                    BlockState.class, net.minecraft.world.level.LevelReader.class, BlockPos.class);
+                foundExtMethod = true;
+                if (!NEOFORGE_BLOCK_EXT_CLASS.equals(weakChanges.getDeclaringClass().getName())) {
+                    flags |= 2;
+                }
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable ignored) {
+                flags |= 2;
+            }
+            if (!foundExtMethod && net.minecraft.world.level.block.ComparatorBlock.class.isAssignableFrom(type)) {
+                flags |= 3;
+            }
+            return flags;
+        }
+    };
+
+    /** Returns true if any loaded 1-block neighbor overrides onNeighborChange or any 2-block
+     * neighbor behind a redstone conductor overrides getWeakChanges; returns false only when
+     * Level.updateNeighbourForOutputSignal is provably a no-op so workers skip host deferral. */
+    public static boolean hasOutputSignalListener(@Nullable Level level, @Nullable BlockPos pos) {
+        if (pos == null || !(level instanceof ServerLevel serverLevel)) {
+            return true;
+        }
+        var chunkSource = serverLevel.getChunkSource();
+        if (chunkSource == null) {
+            return true;
+        }
+        int bx = pos.getX();
+        int by = pos.getY();
+        int bz = pos.getZ();
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        try {
+            for (Direction dir : Direction.values()) {
+                int nx = bx + dir.getStepX();
+                int ny = by + dir.getStepY();
+                int nz = bz + dir.getStepZ();
+                LevelChunk c1 = chunkSource.getChunkNow(nx >> 4, nz >> 4);
+                if (c1 == null) {
+                    continue;
+                }
+                cursor.set(nx, ny, nz);
+                BlockState s1 = c1.getBlockState(cursor);
+                if ((OUTPUT_SIGNAL_BLOCK_FLAGS.get(s1.getBlock().getClass()) & 1) != 0) {
+                    return true;
+                }
+                if (s1.isRedstoneConductor(level, cursor)) {
+                    int n2x = nx + dir.getStepX();
+                    int n2y = ny + dir.getStepY();
+                    int n2z = nz + dir.getStepZ();
+                    LevelChunk c2 = (n2x >> 4) == (nx >> 4) && (n2z >> 4) == (nz >> 4)
+                        ? c1 : chunkSource.getChunkNow(n2x >> 4, n2z >> 4);
+                    if (c2 == null) {
+                        continue;
+                    }
+                    cursor.set(n2x, n2y, n2z);
+                    BlockState s2 = c2.getBlockState(cursor);
+                    if ((OUTPUT_SIGNAL_BLOCK_FLAGS.get(s2.getBlock().getClass()) & 2) != 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
 
     private static final class NonSevereBeFaultStreak {
         long windowStartTick = Long.MIN_VALUE;
@@ -1252,6 +1348,17 @@ public final class BlockEntityParallelRuntime {
             || be instanceof CrafterBlockEntity;
     }
 
+    static boolean shouldBumpDeviceAddEpoch(boolean ticking, boolean adjacent,
+                                            boolean vanillaPkg, Tier tier) {
+        if (adjacent) {
+            return true;
+        }
+        if (!ticking) {
+            return false;
+        }
+        return !vanillaPkg || tier != Tier.COMPAT_MAIN;
+    }
+
     /** Records BE addition/replacement in the world's identity table and device graph. */
     public static void onBlockEntityAdded(Level level, BlockEntity be) {
         if (!(level instanceof ServerLevel serverLevel) || be == null) {
@@ -1261,21 +1368,31 @@ public final class BlockEntityParallelRuntime {
         BlockPos pos = be.getBlockPos();
         state.bumpGeneration(pos.asLong());
         long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-        if (!be.getClass().getName().startsWith("net.minecraft.")) {
-            boolean bumpAddedEpoch = shouldBumpCompatAddedEpoch(serverLevel, state, pos, chunkKey);
+        boolean primary = io.izzel.arclight.common.mod.server.ArclightServer.isPrimaryThread();
+        boolean ticking = !primary || serverLevel.shouldTickBlocksAt(pos);
+        boolean adjacent = state.hasAdjacentDeviceNode(pos);
+        boolean vanillaPkg = be.getClass().getName().startsWith("net.minecraft.");
+        Tier tier = tierOf(be.getClass());
+        if (!vanillaPkg) {
+            boolean bumpAddedEpoch = shouldBumpCompatAddedEpoch(primary, ticking, state.cachedModWave, chunkKey);
             state.trackCompatAdded(pos.asLong(), bumpAddedEpoch);
             state.markCompatChunkDirty(chunkKey);
-            if (state.hasAdjacentDeviceNode(pos)) {
+            if (adjacent) {
                 state.deviceMutationEpoch.incrementAndGet();
                 state.deviceAddEpoch.incrementAndGet();
             }
-        } else if (tierOf(be.getClass()) != Tier.COMPAT_MAIN) {
+        } else if (tier != Tier.COMPAT_MAIN) {
             state.deviceMutationEpoch.incrementAndGet();
-            state.deviceAddEpoch.incrementAndGet();
+            if (ticking || adjacent) {
+                state.deviceAddEpoch.incrementAndGet();
+            }
         }
         if (isTransferDevice(be)) {
-            state.addDeviceNode(pos);
-            state.compatStructureEpoch.incrementAndGet();
+            boolean bumpDeviceEpoch = shouldBumpDeviceAddEpoch(ticking, adjacent, vanillaPkg, tier);
+            state.addDeviceNode(pos, bumpDeviceEpoch);
+            if (bumpDeviceEpoch) {
+                state.compatStructureEpoch.incrementAndGet();
+            }
             state.markCompatChunkDirty(chunkKey);
         }
     }

@@ -1542,7 +1542,7 @@ public final class RegionTickDagRuntime {
                 }
             }
             lanePrepared.appendLaneConflictEdgesByIslandId(
-                lanePrepared.dispatchOrderSnapshot().clone(), flatBoundedCount, edgeFrom, edgeTo);
+                lanePrepared.staticOrderSnapshot(), flatBoundedCount, edgeFrom, edgeTo);
         }
         int staticCount = edgeFrom.size();
         int[] staticFrom = staticCount > 0 ? java.util.Arrays.copyOf(edgeFrom.elements(), staticCount) : new int[0];

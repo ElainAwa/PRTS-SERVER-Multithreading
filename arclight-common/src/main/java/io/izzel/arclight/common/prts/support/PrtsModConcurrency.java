@@ -2627,6 +2627,253 @@ public final class PrtsModConcurrency {
             }
         };
 
+        private static final ClassValue<ContraptionSafetyHandles> SAFETY_HANDLES = new ClassValue<>() {
+            @Override
+            protected ContraptionSafetyHandles computeValue(Class<?> type) {
+                return resolveSafetyHandles(type);
+            }
+        };
+
+        private static final ClassValue<ControlledEntitySafetyHandles> CONTROLLED_ENTITY_HANDLES = new ClassValue<>() {
+            @Override
+            protected ControlledEntitySafetyHandles computeValue(Class<?> type) {
+                return resolveControlledEntityHandles(type);
+            }
+        };
+
+        private static final ClassValue<StorageSyncHandles> STORAGE_SYNC_HANDLES = new ClassValue<>() {
+            @Override
+            protected StorageSyncHandles computeValue(Class<?> type) {
+                return new StorageSyncHandles(
+                    findFieldGetter(type, "syncedItems"),
+                    findFieldGetter(type, "syncedFluids"));
+            }
+        };
+
+        private static final ClassValue<Boolean> IS_CONTROL_CONTRAPTION = new ClassValue<>() {
+            @Override
+            protected Boolean computeValue(Class<?> type) {
+                return implementsInterfaceNamed(
+                    type, "com.simibubi.create.content.contraptions.IControlContraption");
+            }
+        };
+
+        private static final ClassValue<java.lang.invoke.MethodHandle> CONTROLLER_IS_ATTACHED = new ClassValue<>() {
+            @Override
+            protected java.lang.invoke.MethodHandle computeValue(Class<?> type) {
+                return findAttachedMethodHandle(type);
+            }
+        };
+
+        private static boolean implementsInterfaceNamed(Class<?> type, String target) {
+            for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                for (Class<?> iface : cur.getInterfaces()) {
+                    if (target.equals(iface.getName()) || implementsInterfaceNamed(iface, target)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static java.lang.invoke.MethodHandle findAttachedMethodHandle(Class<?> type) {
+            for (java.lang.reflect.Method m : type.getMethods()) {
+                if ("isAttachedTo".equals(m.getName()) && m.getParameterCount() == 1
+                        && m.getReturnType() == boolean.class) {
+                    try {
+                        m.setAccessible(true);
+                        return java.lang.invoke.MethodHandles.lookup().unreflect(m);
+                    } catch (Throwable ignored) {
+                        return null;
+                    }
+                }
+            }
+            return findMethodHandle(type, "isAttachedTo", 1);
+        }
+
+        private static final class ControlledEntitySafetyHandles {
+            final java.lang.invoke.MethodHandle controllerPos;
+            final java.lang.invoke.MethodHandle initialized;
+            final java.lang.invoke.MethodHandle getController;
+
+            ControlledEntitySafetyHandles(java.lang.invoke.MethodHandle controllerPos,
+                                          java.lang.invoke.MethodHandle initialized,
+                                          java.lang.invoke.MethodHandle getController) {
+                this.controllerPos = controllerPos;
+                this.initialized = initialized;
+                this.getController = getController;
+            }
+        }
+
+        private static final class ContraptionSafetyHandles {
+            final java.lang.invoke.MethodHandle actors;
+            final java.lang.invoke.MethodHandle interactors;
+            final java.lang.invoke.MethodHandle disassembled;
+            final java.lang.invoke.MethodHandle storage;
+
+            ContraptionSafetyHandles(java.lang.invoke.MethodHandle actors,
+                                     java.lang.invoke.MethodHandle interactors,
+                                     java.lang.invoke.MethodHandle disassembled,
+                                     java.lang.invoke.MethodHandle storage) {
+                this.actors = actors;
+                this.interactors = interactors;
+                this.disassembled = disassembled;
+                this.storage = storage;
+            }
+        }
+
+        private static final class StorageSyncHandles {
+            final java.lang.invoke.MethodHandle syncedItems;
+            final java.lang.invoke.MethodHandle syncedFluids;
+
+            StorageSyncHandles(java.lang.invoke.MethodHandle syncedItems,
+                               java.lang.invoke.MethodHandle syncedFluids) {
+                this.syncedItems = syncedItems;
+                this.syncedFluids = syncedFluids;
+            }
+        }
+
+        private static java.lang.invoke.MethodHandle findFieldGetter(Class<?> type, String fieldName) {
+            for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                try {
+                    java.lang.reflect.Field f = cur.getDeclaredField(fieldName);
+                    f.setAccessible(true);
+                    return java.lang.invoke.MethodHandles.lookup().unreflectGetter(f);
+                } catch (NoSuchFieldException ignored) {
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private static java.lang.invoke.MethodHandle findMethodHandle(Class<?> type, String methodName, int arity) {
+            for (Class<?> cur = type; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                for (java.lang.reflect.Method m : cur.getDeclaredMethods()) {
+                    if (m.getName().equals(methodName) && m.getParameterCount() == arity) {
+                        try {
+                            m.setAccessible(true);
+                            return java.lang.invoke.MethodHandles.lookup().unreflect(m);
+                        } catch (Throwable ignored) {
+                            return null;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static ControlledEntitySafetyHandles resolveControlledEntityHandles(Class<?> entityType) {
+            return new ControlledEntitySafetyHandles(
+                findFieldGetter(entityType, "controllerPos"),
+                findFieldGetter(entityType, "initialized"),
+                findMethodHandle(entityType, "getController", 0));
+        }
+
+        private static ContraptionSafetyHandles resolveSafetyHandles(Class<?> contraptionType) {
+            return new ContraptionSafetyHandles(
+                findFieldGetter(contraptionType, "actors"),
+                findFieldGetter(contraptionType, "interactors"),
+                findFieldGetter(contraptionType, "disassembled"),
+                findFieldGetter(contraptionType, "storage"));
+        }
+
+        /** Returns true when {@code entity} is an initialized, controller-attached controlled Create
+         * contraption with no actors, no moving interactors, no synced mounted storage, no
+         * passengers, and zero linear velocity so its tick can safely run on a worker island. */
+        public static boolean isWorkerSafeStationaryContraption(Entity entity) {
+            if (entity == null || entity.isRemoved() || !entity.isAlive()
+                    || entity.isVehicle() || entity.isPassenger()
+                    || !CONTROLLED_ENTITY_CLASS.get(entity.getClass())) {
+                return false;
+            }
+            Vec3 vel = entity.getDeltaMovement();
+            if (vel != null && vel.lengthSqr() > 0.0D) {
+                return false;
+            }
+            ContraptionHandles handles = HANDLES.get(entity.getClass());
+            ControlledEntitySafetyHandles entityHandles = CONTROLLED_ENTITY_HANDLES.get(entity.getClass());
+            if (handles.getContraption == null || entityHandles.controllerPos == null
+                    || entityHandles.initialized == null) {
+                return false;
+            }
+            try {
+                if (!(boolean) entityHandles.initialized.invoke(entity)) {
+                    return false;
+                }
+                Object ctrlPosObj = entityHandles.controllerPos.invoke(entity);
+                if (!(ctrlPosObj instanceof net.minecraft.core.BlockPos ctrlPos)) {
+                    return false;
+                }
+                net.minecraft.world.level.Level lvl = entity.level();
+                if (lvl == null) {
+                    return false;
+                }
+                Object controller;
+                if (lvl instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+                    if (serverLevel.isOutsideBuildHeight(ctrlPos)) {
+                        return false;
+                    }
+                    net.minecraft.world.level.chunk.LevelChunk chunk = serverLevel.getChunkSource()
+                        .getChunkNow(ctrlPos.getX() >> 4, ctrlPos.getZ() >> 4);
+                    if (chunk == null) {
+                        return false;
+                    }
+                    controller = chunk.getBlockEntities().get(ctrlPos);
+                } else {
+                    if (!lvl.isLoaded(ctrlPos) || entityHandles.getController == null) {
+                        return false;
+                    }
+                    controller = entityHandles.getController.invoke(entity);
+                }
+                if (controller == null || !IS_CONTROL_CONTRAPTION.get(controller.getClass())) {
+                    return false;
+                }
+                java.lang.invoke.MethodHandle attachedHandle = CONTROLLER_IS_ATTACHED.get(controller.getClass());
+                if (attachedHandle == null || !(boolean) attachedHandle.invoke(controller, entity)) {
+                    return false;
+                }
+                Object contraption = handles.getContraption.invoke(entity);
+                if (contraption == null) {
+                    return false;
+                }
+                ContraptionSafetyHandles safety = SAFETY_HANDLES.get(contraption.getClass());
+                if (safety.actors == null || safety.interactors == null
+                        || safety.disassembled == null || safety.storage == null) {
+                    return false;
+                }
+                if ((boolean) safety.disassembled.invoke(contraption)) {
+                    return false;
+                }
+                Object actors = safety.actors.invoke(contraption);
+                if (!(actors instanceof java.util.Collection<?> c) || !c.isEmpty()) {
+                    return false;
+                }
+                Object interactors = safety.interactors.invoke(contraption);
+                if (!(interactors instanceof java.util.Map<?, ?> interactorsMap) || !interactorsMap.isEmpty()) {
+                    return false;
+                }
+                Object storage = safety.storage.invoke(contraption);
+                if (storage != null) {
+                    StorageSyncHandles sh = STORAGE_SYNC_HANDLES.get(storage.getClass());
+                    if (sh.syncedItems == null || sh.syncedFluids == null) {
+                        return false;
+                    }
+                    Object si = sh.syncedItems.invoke(storage);
+                    if (!(si instanceof java.util.Map<?, ?> itemsMap) || !itemsMap.isEmpty()) {
+                        return false;
+                    }
+                    Object sf = sh.syncedFluids.invoke(storage);
+                    if (!(sf instanceof java.util.Map<?, ?> fluidsMap) || !fluidsMap.isEmpty()) {
+                        return false;
+                    }
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
         private static final ClassValue<java.lang.invoke.MethodHandle> CONTRAPTION_BOUNDS_FIELD = new ClassValue<>() {
             @Override
             protected java.lang.invoke.MethodHandle computeValue(Class<?> type) {
@@ -5011,5 +5258,13 @@ public final class PrtsModConcurrency {
                 }
             };
         }
+    }
+
+    /** Bridge exposing per-cycle belt processing state on Create PressingBehaviour so one-tick
+     * cross-boundary order flips cannot miss the single-tick runningTicks == 120 impact window. */
+    public interface PressBeltCycleBridge {
+        void prts$markBeltProcessedInCycle();
+
+        boolean prts$isMissedBeltImpactTick();
     }
 }

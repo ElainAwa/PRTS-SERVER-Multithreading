@@ -317,11 +317,11 @@ public final class ModTopologyRuleRegistry {
     }
 
     private static void registerBuiltInRules() {
-        // Encased fans push/hurt entities across 2-4 chunks and mutate remote belt/addon handlers;
-        // pin unconditionally to L0_MAIN regardless of optimization addons.
+        // Encased fans run kinetic tick, AirCurrent.rebuild(), and local handler processing on workers;
+        // entity pushing/processing defers to the host only when caughtEntities is non-empty.
         RULES.add(new Rule(
             "create-encased-fan", "com.simibubi.create.content.kinetics.fan.EncasedFanBlockEntity", "",
-            new String[0], "create:encased_fan", 0, false, "", ModDomain.Tier.L0_MAIN));
+            new String[0], "create:encased_fan", 2, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create's own bearing package (Mechanical, Windmill, Clockwork) defers rare assemble/disassemble
         // transitions to the host and runs steady-state rotation ticks safely in L1_5_TOPOLOGY.
         // Scoped by package prefix so addon subclasses (e.g. create_rns MinerBearing) keep their own lane.
@@ -349,14 +349,14 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-contraption", "com.simibubi.create.content.contraptions.AbstractContraptionEntity", "",
             new String[0], "create:contraption", 0, false, "", ModDomain.Tier.L0_MAIN));
-        // Create: Factory Controller serializes all controllers on one cross-dimension L1 lane
-        // with leaf locks on PromiseCounts/OrderableGaugeRegistry and host deferral for pattern
-        // broadcasts and virtual redstone links, keeping controller ticks off the server thread.
+        // Create: Factory Controller runs spatially in L1_5_TOPOLOGY with leaf locks on
+        // PromiseCounts/OrderableGaugeRegistry/ProductionOrderManager and host deferral for
+        // pattern broadcasts and virtual redstone links.
         RULES.add(new Rule(
             "create-factory-controller",
             "io.github.nbcss.createfactorycontroller.content.block.FactoryControllerBlockEntity", "",
-            new String[0], "createfactorycontroller:controller", 1, true,
-            "createfactorycontroller:controller", ModDomain.Tier.L1_LANE));
+            new String[0], "createfactorycontroller:controller", 1, false,
+            "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create trains/signals share a cross-dimension TrackGraph: isolate on one dedicated L1 lane.
         RULES.add(new Rule(
             "create-trains", "", "com.simibubi.create.content.trains.",
@@ -502,6 +502,74 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "offroad-rock-cutting-wheel", "dev.ryanhcode.offroad.content.blocks.rock_cutting_wheel.RockCuttingWheelBlockEntity", "",
             new String[0], "offroad:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        // Audited Create addon BEs precede create-kinetics so KineticBlockEntity does not shadow
+        // them into cross-mod subclass L1 lanes; each listed class has zero mutable static state.
+        RULES.add(new Rule(
+            "createmoremachines-fluid-tank",
+            "net.yxiao233.createmoremachines.api.content.fluid_tank.CMMFluidTankBlockEntity", "",
+            new String[]{"getController()"}, "create:fluid_tank", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createmoremachines-deployer",
+            "net.yxiao233.createmoremachines.api.content.mechanical.deployer.CMMDeployerBlockEntity", "",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createmoremachines-local", "", "net.yxiao233.createmoremachines.api.content.",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-fantasizing-transporter",
+            "dev.hail.create_fantasizing.block.transporter.TransporterEntity", "",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-fantasizing-tunnel", "", "dev.hail.create_fantasizing.block.chromatic_tunnel.",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createimp-batch-crafter",
+            "com.molox.createimp.block.batch_mechanical_crafter.BatchMechanicalCrafterBlockEntity", "",
+            new String[0], "create:crafter", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createimp-batch-repackager",
+            "com.molox.createimp.block.batch_repackager.BatchRepackagerBlockEntity", "",
+            new String[0], "create:logistics", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vintageimprovements-centrifuge",
+            "com.negodya1.vintageimprovements.content.kinetics.centrifuge.CentrifugeBlockEntity", "",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "fluidlogistics-copper-basin",
+            "com.yision.fluidlogistics.content.processing.copperBasin.CopperBasinBlockEntity", "",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "fluidlogistics-fluid-pump",
+            "com.yision.fluidlogistics.content.fluids.fluidPump.FluidPumpBlockEntity", "",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createaddition-modular-accumulator",
+            "com.mrh0.createaddition.blocks.modular_accumulator.ModularAccumulatorBlockEntity", "",
+            new String[]{"getController()"}, "createaddition:modular_accumulator", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createaddition-rolling-mill",
+            "com.mrh0.createaddition.blocks.rolling_mill.RollingMillBlockEntity", "",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "machinopolis-bulk-processor",
+            "com.zanghero.machinopolis.content.bulkprocessor.BulkProcessorBlockEntity", "",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "cna-carbon-brushes",
+            "org.antarcticgardens.cna.content.electricity.generation.brushes.CarbonBrushesBlockEntity", "",
+            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "create-sequenced-arm",
+            "io.github.Ling.create_sequenced_mechanical_arm.sequencedarm.SequencedArmBlockEntity", "",
+            new String[0], "create:arm", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createenchantmentindustry-grindstone",
+            "plus.dragons.createenchantmentindustry.common.kinetics.grindstone.GrindstoneDrainBlockEntity", "",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "createadditionallogistics-flexible-shaft",
+            "dev.khloeleclair.create.additionallogistics.common.content.kinetics.lazy.flexible.FlexibleShaftBlockEntity", "",
+            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Create kinetic BEs: with per-KineticNetwork locks active, shard spatially per chunk
         // (border BEs still merge via buildBlockEntitySeedChunks) to eliminate 2,600-BE single islands.
         RULES.add(new Rule(
@@ -552,36 +620,6 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "create-connected-item-silo", "com.hlysine.create_connected.content.itemsilo.ItemSiloBlockEntity", "",
             new String[]{"getController()"}, "create_connected:item_silo", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create: More Machines subclasses Create processing, tank, steam engine, and deployer BEs
-        // with no cross-instance mutable static state; map them to matching spatial topologies.
-        RULES.add(new Rule(
-            "createmoremachines-fluid-tank",
-            "net.yxiao233.createmoremachines.api.content.fluid_tank.CMMFluidTankBlockEntity", "",
-            new String[]{"getController()"}, "create:fluid_tank", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        RULES.add(new Rule(
-            "createmoremachines-deployer",
-            "net.yxiao233.createmoremachines.api.content.mechanical.deployer.CMMDeployerBlockEntity", "",
-            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        RULES.add(new Rule(
-            "createmoremachines-local", "", "net.yxiao233.createmoremachines.api.content.",
-            new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create: Fantasizing stateless transporter and tunnel BEs operate on local chunk/neighbor storage.
-        RULES.add(new Rule(
-            "create-fantasizing-transporter",
-            "dev.hail.create_fantasizing.block.transporter.TransporterEntity", "",
-            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        RULES.add(new Rule(
-            "create-fantasizing-tunnel", "", "dev.hail.create_fantasizing.block.chromatic_tunnel.",
-            new String[0], "create:local", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Create Improvements stateless batch crafter and repackager follow Create crafter/logistics rules.
-        RULES.add(new Rule(
-            "createimp-batch-crafter",
-            "com.molox.createimp.block.batch_mechanical_crafter.BatchMechanicalCrafterBlockEntity", "",
-            new String[0], "create:crafter", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        RULES.add(new Rule(
-            "createimp-batch-repackager",
-            "com.molox.createimp.block.batch_repackager.BatchRepackagerBlockEntity", "",
-            new String[0], "create:logistics", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         RULES.add(new Rule(
             "create-vault", "", "com.simibubi.create.content.logistics.vault.",
             new String[0], "create:local", 0, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
@@ -763,6 +801,9 @@ public final class ModTopologyRuleRegistry {
             return false;
         }
         CompiledBinding binding = bindings.get(type);
+        if (binding.rule != null && "create-contraption".equals(binding.rule.ruleId())) {
+            return false;
+        }
         return binding.chain.length == 0 && binding.fallbackChain.length == 0;
     }
 
@@ -823,7 +864,17 @@ public final class ModTopologyRuleRegistry {
 
         if (binding.rule != null) {
             Rule r = binding.rule;
-            ModDomain.Tier effective = ModCircuitBreaker.effectiveTier(classKey, domain, r.tier());
+            ModDomain.Tier baseTier = r.tier();
+            int baseRadius = r.footprintRadius();
+            if (baseTier == ModDomain.Tier.L0_MAIN
+                    && "create-contraption".equals(r.ruleId())
+                    && instance instanceof net.minecraft.world.entity.Entity ce
+                    && io.izzel.arclight.common.prts.support.PrtsModConcurrency.ContraptionSweptHelper
+                        .isWorkerSafeStationaryContraption(ce)) {
+                baseTier = ModDomain.Tier.L1_5_TOPOLOGY;
+                baseRadius = 2;
+            }
+            ModDomain.Tier effective = ModCircuitBreaker.effectiveTier(classKey, domain, baseTier);
             effective = ModCircuitBreaker.effectiveTier(r.ruleId(), domain, effective);
             effective = ModCircuitBreaker.effectiveTier(laneGroup, domain, effective);
             if (effective == ModDomain.Tier.L0_MAIN) {
@@ -832,13 +883,13 @@ public final class ModTopologyRuleRegistry {
             if (effective == ModDomain.Tier.L1_LANE) {
                 String mutex = r.fixedKey().isEmpty() ? "lane:" + laneGroup : "lane:" + r.fixedKey();
                 return new Resolution(ModDomain.Tier.L1_LANE, modId, laneGroup, classKey,
-                    mutex, mutex, Math.max(0, r.footprintRadius()), true);
+                    mutex, mutex, Math.max(0, baseRadius), true);
             }
             int haloBoost = Math.max(
                 ModCircuitBreaker.haloBoost(classKey, domain),
                 Math.max(ModCircuitBreaker.haloBoost(r.ruleId(), domain),
                     ModCircuitBreaker.haloBoost(laneGroup, domain)));
-            int effectiveRadius = Math.min(2, Math.max(0, r.footprintRadius()) + haloBoost);
+            int effectiveRadius = Math.min(2, Math.max(0, baseRadius) + haloBoost);
             boolean useFallback = binding.fallbackChain.length > 0
                 && (ModCircuitBreaker.useFallbackTopology(classKey, domain)
                     || ModCircuitBreaker.useFallbackTopology(r.ruleId(), domain)

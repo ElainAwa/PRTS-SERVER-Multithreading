@@ -43,6 +43,7 @@
     "nativepath.PrtsNativePathRegionStateMixin",
     "nativepath.PrtsNativePathReuseMixin",
     "nativepath.PrtsNativePathStateMixin",
+    "owner.PrtsNearestItemSensorMixin",
     "owner.PrtsNearestLivingReuseMixin",
     "nativepath.PrtsSensorTickAccessor",
     "owner.PrtsVillagerHostilesSensorMixin",

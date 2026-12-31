@@ -17,7 +17,6 @@ import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -290,7 +289,7 @@ public final class MacroRegionEntitySlice {
         if (storage == null) {
             List<LivingEntity> fallback = level.getEntitiesOfClass(
                 LivingEntity.class, aabb, e -> e != self && e.isAlive());
-            fallback.sort(Comparator.comparingDouble(self::distanceToSqr));
+            sortBySnapshotDistance(fallback, self);
             return fallback;
         }
         WorldCache cache = worldCache(level);
@@ -315,8 +314,53 @@ public final class MacroRegionEntitySlice {
                 }
             }
         }
-        out.sort(Comparator.comparingDouble(self::distanceToSqr));
+        sortBySnapshotDistance(out, self);
         return out;
+    }
+
+    /** Sorts entities by a single frozen distance snapshot per element so concurrent movement of
+     * entities in neighboring parallel clusters can never violate TimSort transitivity. */
+    public static <T extends Entity> void sortBySnapshotDistance(List<T> list, Entity origin) {
+        int n = list.size();
+        if (n <= 1) {
+            return;
+        }
+        double ox = origin.getX();
+        double oy = origin.getY();
+        double oz = origin.getZ();
+        double[] dists = new double[n];
+        for (int i = 0; i < n; i++) {
+            T e = list.get(i);
+            double dx = e.getX() - ox;
+            double dy = e.getY() - oy;
+            double dz = e.getZ() - oz;
+            dists[i] = dx * dx + dy * dy + dz * dz;
+        }
+        if (n <= 24) {
+            for (int i = 1; i < n; i++) {
+                T keyEntity = list.get(i);
+                double keyDist = dists[i];
+                int j = i - 1;
+                while (j >= 0 && Double.compare(dists[j], keyDist) > 0) {
+                    list.set(j + 1, list.get(j));
+                    dists[j + 1] = dists[j];
+                    j--;
+                }
+                list.set(j + 1, keyEntity);
+                dists[j + 1] = keyDist;
+            }
+            return;
+        }
+        Integer[] idx = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            idx[i] = i;
+        }
+        java.util.Arrays.sort(idx, (a, b) -> Double.compare(dists[a], dists[b]));
+        @SuppressWarnings("unchecked")
+        T[] snapshot = (T[]) list.toArray(new Entity[n]);
+        for (int i = 0; i < n; i++) {
+            list.set(i, snapshot[idx[i]]);
+        }
     }
 
     /** Collects only hostile candidates within radius blocks of {@code self} using cached hostile slices. */
