@@ -748,8 +748,9 @@ public final class ModTopologyRuleRegistry {
             "functionalstorage-drawer", "com.buuz135.functionalstorage.block.tile.ControllableDrawerTile", "",
             new String[]{"getControllerPos()"},
             "functionalstorage:ctrl", 1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
-        // Vanilla hoppers/crafters admitted through BlockEntityParallelRuntime's compat safety gate
-        // run alongside adjacent modded containers in L1_5_TOPOLOGY instead of dropping to host.
+        // Vanilla hoppers, crafters, and local ticking BEs admitted through BlockEntityParallelRuntime's
+        // unified mod-DAG gate run alongside adjacent modded machines in L1_5_TOPOLOGY so vanilla BEs
+        // inside heavy mod bases do not stall PreLaunchedBeDag behind the global vanilla BE barrier.
         RULES.add(new Rule(
             "vanilla-hopper-compat", "net.minecraft.world.level.block.entity.HopperBlockEntity",
             "net.minecraft.world.level.block.entity.", new String[0], "minecraft:hopper_compat",
@@ -757,6 +758,22 @@ public final class ModTopologyRuleRegistry {
         RULES.add(new Rule(
             "vanilla-crafter-compat", "net.minecraft.world.level.block.entity.CrafterBlockEntity",
             "net.minecraft.world.level.block.entity.", new String[0], "minecraft:crafter_compat",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-furnace-compat", "net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity",
+            "net.minecraft.world.level.block.entity.", new String[0], "minecraft:furnace_compat",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-brewing-compat", "net.minecraft.world.level.block.entity.BrewingStandBlockEntity",
+            "net.minecraft.world.level.block.entity.", new String[0], "minecraft:brewing_compat",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-campfire-compat", "net.minecraft.world.level.block.entity.CampfireBlockEntity",
+            "net.minecraft.world.level.block.entity.", new String[0], "minecraft:campfire_compat",
+            1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
+        RULES.add(new Rule(
+            "vanilla-daylight-compat", "net.minecraft.world.level.block.entity.DaylightDetectorBlockEntity",
+            "net.minecraft.world.level.block.entity.", new String[0], "minecraft:daylight_compat",
             1, false, "", ModDomain.Tier.L1_5_TOPOLOGY));
         // Keep other vanilla block entities routed through compatTickers pinned to the host thread.
         RULES.add(new Rule(

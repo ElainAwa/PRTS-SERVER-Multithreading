@@ -51,9 +51,6 @@ import net.minecraft.world.level.block.entity.DaylightDetectorBlockEntity;
 import net.minecraft.world.level.block.entity.DispenserBlockEntity;
 import net.minecraft.world.level.block.entity.EnchantingTableBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
-import net.minecraft.world.level.block.entity.SculkCatalystBlockEntity;
-import net.minecraft.world.level.block.entity.SculkSensorBlockEntity;
-import net.minecraft.world.level.block.entity.SculkShriekerBlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
@@ -105,6 +102,10 @@ public final class BlockEntityParallelRuntime {
     /** Per-tick chunk ticking-status cache implemented on {@code LevelChunk} for fast BE shells. */
     public interface ChunkTickingCache {
         boolean prts$isBlockTickingFast(BlockPos pos);
+
+        default boolean prts$isBoundBlockTickingFast(BlockPos pos, long knownGameTime) {
+            return prts$isBlockTickingFast(pos);
+        }
 
         void prts$invalidateTickingCache();
     }
@@ -212,6 +213,7 @@ public final class BlockEntityParallelRuntime {
     /** Per-component execution scope bound on a kernel worker thread while ticking BEs. */
     public static final class Scope {
         final ServerLevel level;
+        final long gameTime;
         final LongOpenHashSet exclusiveChunks;
         final LongOpenHashSet componentPositions;
         List<Runnable> deferredPostActions;
@@ -221,8 +223,13 @@ public final class BlockEntityParallelRuntime {
 
         Scope(ServerLevel level, LongOpenHashSet exclusiveChunks, LongOpenHashSet componentPositions) {
             this.level = level;
+            this.gameTime = (level != null && level.getLevelData() != null) ? level.getGameTime() : -1L;
             this.exclusiveChunks = exclusiveChunks;
             this.componentPositions = componentPositions;
+        }
+
+        public long gameTime() {
+            return this.gameTime;
         }
 
         public boolean exclusivelyOwnsChunk(Level target, BlockPos pos) {
@@ -961,9 +968,6 @@ public final class BlockEntityParallelRuntime {
                 || type == EnchantingTableBlockEntity.class
                 || type == BeaconBlockEntity.class
                 || type == BellBlockEntity.class
-                || type == SculkSensorBlockEntity.class
-                || type == SculkCatalystBlockEntity.class
-                || type == SculkShriekerBlockEntity.class
                 || type == TheEndGatewayBlockEntity.class
                 || type == DaylightDetectorBlockEntity.class
                 || type == ConduitBlockEntity.class
@@ -1247,8 +1251,45 @@ public final class BlockEntityParallelRuntime {
         return probe != null && probe.test(block);
     }
 
-    /** Admits exact vanilla HopperBlockEntity/CrafterBlockEntity into L1_5_TOPOLOGY compat waves
-     * only when Bukkit hopper events have 0 listeners and no live ItemEntity sits above a hopper. */
+    private static boolean hasAnyHopperBukkitListeners() {
+        return io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryMoveItemListeners()
+            || io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryPickupItemListeners()
+            || io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasHopperInventorySearchListeners();
+    }
+
+    /** Returns true for vanilla ticking BEs that can run directly inside PreLaunchedBeDag
+     * when mod-parallel is enabled, eliminating gateVanillaBe stalls on mixed mod bases. */
+    static boolean isModDagUnifiableVanillaBe(@Nullable BlockEntity be) {
+        if (be == null) {
+            return false;
+        }
+        Class<?> cls = be.getClass();
+        if (!cls.getName().startsWith("net.minecraft.")) {
+            return false;
+        }
+        if (cls == HopperBlockEntity.class) {
+            return !hasAnyHopperBukkitListeners();
+        }
+        return cls == CrafterBlockEntity.class
+            || be instanceof AbstractFurnaceBlockEntity
+            || cls == BrewingStandBlockEntity.class
+            || cls == CampfireBlockEntity.class
+            || cls == DaylightDetectorBlockEntity.class;
+    }
+
+    static boolean shouldRouteToModDag(ServerLevel level, BlockPos pos, BlockEntity be,
+                                       Tier tier, boolean unifyVanillaInModDag) {
+        if (tier == Tier.COMPAT_MAIN) {
+            return true;
+        }
+        if (unifyVanillaInModDag && isModDagUnifiableVanillaBe(be)) {
+            return true;
+        }
+        return tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be);
+    }
+
+    /** Admits eligible vanilla BEs into L1_5_TOPOLOGY compat waves; hoppers additionally require
+     * 0 Bukkit hopper listeners and no live ItemEntity sitting in their 1x2x1 pickup box. */
     static boolean canRunVanillaCompatBeInTopologyWave(@Nullable ServerLevel level,
                                                        @Nullable BlockPos pos,
                                                        @Nullable BlockEntity be) {
@@ -1259,12 +1300,17 @@ public final class BlockEntityParallelRuntime {
         if (cls == CrafterBlockEntity.class) {
             return true;
         }
+        if (cls.getName().startsWith("net.minecraft.")
+                && (be instanceof AbstractFurnaceBlockEntity
+                    || cls == BrewingStandBlockEntity.class
+                    || cls == CampfireBlockEntity.class
+                    || cls == DaylightDetectorBlockEntity.class)) {
+            return true;
+        }
         if (cls != HopperBlockEntity.class) {
             return false;
         }
-        if (io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryMoveItemListeners()
-                || io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasInventoryPickupItemListeners()
-                || io.izzel.arclight.common.mod.util.BukkitEventFastGate.hasHopperInventorySearchListeners()) {
+        if (hasAnyHopperBukkitListeners()) {
             return false;
         }
         if (level == null || pos == null) {
@@ -1385,6 +1431,11 @@ public final class BlockEntityParallelRuntime {
             state.deviceMutationEpoch.incrementAndGet();
             if (ticking || adjacent) {
                 state.deviceAddEpoch.incrementAndGet();
+            }
+            if (KernelSettings.modParallelFast() && isModDagUnifiableVanillaBe(be)) {
+                boolean bumpAddedEpoch = shouldBumpCompatAddedEpoch(primary, ticking, state.cachedModWave, chunkKey);
+                state.trackCompatAdded(pos.asLong(), bumpAddedEpoch);
+                state.markCompatChunkDirty(chunkKey);
             }
         }
         if (isTransferDevice(be)) {
@@ -1709,8 +1760,7 @@ public final class BlockEntityParallelRuntime {
                                 }
                             } else {
                                 Tier tier = tierOf(be.getClass());
-                                if (tier == Tier.COMPAT_MAIN
-                                    || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                                if (shouldRouteToModDag(level, pos, be, tier, KernelSettings.modParallelFast())) {
                                     classified = 2;
                                 } else {
                                     resolvedBes[i] = be;
@@ -1857,8 +1907,7 @@ public final class BlockEntityParallelRuntime {
                         continue;
                     }
                     Tier tier = tierOf(be.getClass());
-                    if (tier == Tier.COMPAT_MAIN
-                        || (tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                    if (shouldRouteToModDag(level, pos, be, tier, KernelSettings.modParallelFast())) {
                         compatTickers.add(ticker);
                     } else {
                         if (deviceComponents == null) {
@@ -2016,8 +2065,7 @@ public final class BlockEntityParallelRuntime {
                         return false;
                     }
                     Tier tier = tierOf(be.getClass());
-                    if (tier != Tier.COMPAT_MAIN
-                            && !(tier == Tier.PARALLEL_DEVICE && touchesModdedTransferNeighbor(level, pos, be))) {
+                    if (!shouldRouteToModDag(level, pos, be, tier, KernelSettings.modParallelFast())) {
                         STEADY_MISS_TAIL_DELTA.incrementAndGet();
                         return false;
                     }
@@ -2368,7 +2416,8 @@ public final class BlockEntityParallelRuntime {
     public static boolean isSelfContainedVanillaBe(BlockEntity be) {
         return be instanceof net.minecraft.world.level.block.entity.BellBlockEntity
             || be instanceof net.minecraft.world.level.block.entity.EnchantingTableBlockEntity
-            || be instanceof net.minecraft.world.level.block.entity.BeaconBlockEntity;
+            || be instanceof net.minecraft.world.level.block.entity.BeaconBlockEntity
+            || be instanceof SignBlockEntity;
     }
 
     private static LongOpenHashSet collectVanillaBeChunks(List<Entry> entries) {

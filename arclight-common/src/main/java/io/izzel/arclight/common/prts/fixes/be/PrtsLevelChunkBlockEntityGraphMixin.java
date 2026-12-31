@@ -41,6 +41,27 @@ public abstract class PrtsLevelChunkBlockEntityGraphMixin implements BlockEntity
     }
 
     @Override
+    public boolean prts$isBoundBlockTickingFast(BlockPos pos, long knownGameTime) {
+        Level lvl = this.level;
+        if (!(lvl instanceof ServerLevel serverLevel)) {
+            return lvl.getWorldBorder().isWithinBounds(pos);
+        }
+        long now = knownGameTime >= 0L ? knownGameTime : serverLevel.getGameTime();
+        long packed = this.prts$tickingCachePacked;
+        long prefix = now << 2;
+        if ((packed & ~3L) == prefix) {
+            int tag = (int) (packed & 3L);
+            if (tag == 1) {
+                return true;
+            }
+            if (tag == 2) {
+                return false;
+            }
+        }
+        return this.prts$populateTickingCache(serverLevel, pos, now, prefix);
+    }
+
+    @Override
     public boolean prts$isBlockTickingFast(BlockPos pos) {
         Level lvl = this.level;
         if (!(lvl instanceof ServerLevel serverLevel)) {
@@ -65,6 +86,14 @@ public abstract class PrtsLevelChunkBlockEntityGraphMixin implements BlockEntity
                 return false;
             }
         }
+        return this.prts$populateTickingCache(serverLevel, pos, now, prefix);
+    }
+
+    @Unique
+    private boolean prts$populateTickingCache(ServerLevel serverLevel, BlockPos pos,
+                                              long now, long prefix) {
+        LevelChunk self = (LevelChunk) (Object) this;
+        ChunkPos chunkPos = self.getPos();
         boolean chunkTicking = self.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)
             && serverLevel.areEntitiesLoaded(chunkPos.toLong());
         if (!chunkTicking) {

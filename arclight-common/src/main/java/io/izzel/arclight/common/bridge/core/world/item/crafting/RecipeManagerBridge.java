@@ -9,4 +9,8 @@ public interface RecipeManagerBridge {
     void bridge$addRecipe(RecipeHolder<?> recipe);
 
     void bridge$clearRecipes();
+
+    default long prts$recipeEpoch() {
+        return 0L;
+    }
 }

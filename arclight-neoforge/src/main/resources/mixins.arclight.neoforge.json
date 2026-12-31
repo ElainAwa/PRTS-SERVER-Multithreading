@@ -157,6 +157,7 @@
     "prts.modsupport.create.kinetics.PrtsCreateClockworkBearingDeferMixin",
     "prts.modsupport.create.kinetics.PrtsCreateMechanicalBearingDeferMixin",
     "prts.modsupport.create.kinetics.PrtsCreateRnsMinerBearingDeferMixin",
+    "prts.modsupport.create.kinetics.PrtsBlazingHotCastingCacheMixin",
     "prts.modsupport.create.kinetics.PrtsCreateAirCurrentWorkerMixin",
     "prts.modsupport.create.kinetics.PrtsCreateEncasedFanWorkerMixin",
     "prts.modsupport.create.kinetics.PrtsCreateImpBatchCrafterBlockDirtyMixin",
