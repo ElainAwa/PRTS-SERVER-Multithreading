@@ -39,6 +39,7 @@ public final class RegionBudgetScheduler {
     public static final String GLOBAL_TICK_TRIGGER_MS_PROPERTY = "arclight.prts.regionGlobalTickTriggerMs";
 
     static final long TARGET_TICK_NANOS = 42_000_000L;
+    static final long DEFAULT_GLOBAL_TRIGGER_NANOS = 45_000_000L;
     static final double MIN_PRESSURE_SCALE = 0.35d;
     static final double IDLE_WORKER_DOMAIN_MIN_SCALE = 0.75d;
     static final long WALL_PRESSURE_TRIGGER_NANOS = 28_000_000L;
@@ -121,20 +122,26 @@ public final class RegionBudgetScheduler {
         return base == DOMAIN_ENTITY ? Math.max(6_000_000L, (slice * 3L) >>> 2) : slice;
     }
 
-    private static long domainWallTriggerNanos(int domainId) {
-        int base = parentDomainOf(domainId);
-        if (base == DOMAIN_HOST_MAIN) {
-            return HOST_WALL_PRESSURE_TRIGGER_NANOS;
-        }
-        return base == DOMAIN_ENTITY ? ENTITY_WALL_PRESSURE_TRIGGER_NANOS : WALL_PRESSURE_TRIGGER_NANOS;
+    static long effectiveTargetTickNanos(long globalTrigger) {
+        return Math.max(20_000_000L, globalTrigger - 3_000_000L);
     }
 
-    private static long domainExitWallNanos(int domainId) {
+    static long domainWallTriggerNanos(int domainId, long globalTrigger) {
         int base = parentDomainOf(domainId);
-        if (base == DOMAIN_HOST_MAIN) {
-            return HOST_EXIT_WALL_NANOS;
-        }
-        return base == DOMAIN_ENTITY ? ENTITY_EXIT_WALL_NANOS : BE_EXIT_WALL_NANOS;
+        long raw = base == DOMAIN_HOST_MAIN
+            ? HOST_WALL_PRESSURE_TRIGGER_NANOS
+            : (base == DOMAIN_ENTITY ? ENTITY_WALL_PRESSURE_TRIGGER_NANOS : WALL_PRESSURE_TRIGGER_NANOS);
+        return globalTrigger > DEFAULT_GLOBAL_TRIGGER_NANOS
+            ? (raw * globalTrigger) / DEFAULT_GLOBAL_TRIGGER_NANOS : raw;
+    }
+
+    static long domainExitWallNanos(int domainId, long globalTrigger) {
+        int base = parentDomainOf(domainId);
+        long raw = base == DOMAIN_HOST_MAIN
+            ? HOST_EXIT_WALL_NANOS
+            : (base == DOMAIN_ENTITY ? ENTITY_EXIT_WALL_NANOS : BE_EXIT_WALL_NANOS);
+        return globalTrigger > DEFAULT_GLOBAL_TRIGGER_NANOS
+            ? (raw * globalTrigger) / DEFAULT_GLOBAL_TRIGGER_NANOS : raw;
     }
 
     private static long healthySectorCpuFloorNanos(int domainId) {
@@ -175,13 +182,14 @@ public final class RegionBudgetScheduler {
         return world.domains[parentDomainOf(dom)];
     }
 
-    private static double computePressureScale(long globalWall, int dom,
+    private static double computePressureScale(long globalWall, long globalTrigger, int dom,
                                                long domainWaveWall, int effectiveWorkers) {
-        double scale = globalWall > TARGET_TICK_NANOS
-            ? Math.max(MIN_PRESSURE_SCALE, Math.min(1.0d, (double) TARGET_TICK_NANOS / (double) globalWall))
+        long targetTick = effectiveTargetTickNanos(globalTrigger);
+        double scale = globalWall > targetTick
+            ? Math.max(MIN_PRESSURE_SCALE, Math.min(1.0d, (double) targetTick / (double) globalWall))
             : 1.0d;
         if (effectiveWorkers > 1 && dom != DOMAIN_HOST_MAIN
-                && domainWaveWall > 0L && domainWaveWall <= domainExitWallNanos(dom)) {
+                && domainWaveWall > 0L && domainWaveWall <= domainExitWallNanos(dom, globalTrigger)) {
             scale = Math.max(scale, IDLE_WORKER_DOMAIN_MIN_SCALE);
         }
         return scale;
@@ -286,10 +294,12 @@ public final class RegionBudgetScheduler {
         long globalWall = GLOBAL_TICK_WALL_EWMA_NANOS.get();
         long globalTrigger = globalTickTriggerNanos();
         long globalExit = globalTickExitNanos(globalTrigger);
+        long hostTrigger = domainWallTriggerNanos(DOMAIN_HOST_MAIN, globalTrigger);
+        long hostExit = domainExitWallNanos(DOMAIN_HOST_MAIN, globalTrigger);
         WorldBudgetState world = WORLDS.computeIfAbsent(worldId, WorldBudgetState::new);
         DomainBudgetState ds = world.domains[DOMAIN_HOST_MAIN];
         synchronized (ds) {
-            double scale = computePressureScale(globalWall, DOMAIN_HOST_MAIN, ds.waveWallEwmaNanos, 1);
+            double scale = computePressureScale(globalWall, globalTrigger, DOMAIN_HOST_MAIN, ds.waveWallEwmaNanos, 1);
             long hostCap = Math.max(3_000_000L, (long) (HOST_MAIN_TARGET_NANOS * scale));
             long healthyFloor = (long) (HOST_HEALTHY_SECTOR_CPU_FLOOR_NANOS * Math.max(0.50d, scale));
             if (ds.lastDecisionTick != tickSeq) {
@@ -320,7 +330,7 @@ public final class RegionBudgetScheduler {
                 ds.lastTickSlicingActive = false;
                 ds.pruneStaleIfNeeded(tickSeq);
             }
-            boolean trigger = globalWall > globalTrigger || ds.waveWallEwmaNanos > HOST_WALL_PRESSURE_TRIGGER_NANOS;
+            boolean trigger = globalWall > globalTrigger || ds.waveWallEwmaNanos > hostTrigger;
             if (trigger) {
                 ds.slicingLatched = true;
                 long holdUntil = tickSeq + LATCH_MIN_HOLD_TICKS;
@@ -328,7 +338,7 @@ public final class RegionBudgetScheduler {
                     ds.latchHoldUntilTick = holdUntil;
                 }
             } else if (ds.slicingLatched && tickSeq >= ds.latchHoldUntilTick
-                    && globalWall <= globalExit && ds.waveWallEwmaNanos <= HOST_EXIT_WALL_NANOS) {
+                    && globalWall <= globalExit && ds.waveWallEwmaNanos <= hostExit) {
                 ds.slicingLatched = false;
             }
             ds.lastTickDueIslands++;
@@ -356,7 +366,8 @@ public final class RegionBudgetScheduler {
                 bucket.lastDecisionTick = tickSeq;
                 bucket.lastSumCpuNanos = bucket.ewmaTotalCpuNanos;
                 boolean sectorOver = bucket.ewmaTotalCpuNanos > healthyFloor && bucket.ewmaTotalCpuNanos > hostCap;
-                boolean globalHostOver = globalWall > 50_000_000L && ds.lastTickTotalHostCpuNanos > hostCap;
+                boolean globalHostOver = globalWall > Math.max(50_000_000L, globalTrigger)
+                    && ds.lastTickTotalHostCpuNanos > hostCap;
                 if (sectorOver) {
                     int stride = (int) Math.min(4L, Math.max(2L,
                         (bucket.ewmaTotalCpuNanos + hostCap - 1L) / hostCap));
@@ -489,8 +500,8 @@ public final class RegionBudgetScheduler {
         long globalWall = GLOBAL_TICK_WALL_EWMA_NANOS.get();
         long globalTrigger = globalTickTriggerNanos();
         long globalExit = globalTickExitNanos(globalTrigger);
-        long domainTrigger = domainWallTriggerNanos(dom);
-        long domainExit = domainExitWallNanos(dom);
+        long domainTrigger = domainWallTriggerNanos(dom, globalTrigger);
+        long domainExit = domainExitWallNanos(dom, globalTrigger);
         long baseHealthyFloor = healthySectorCpuFloorNanos(dom);
         long baseDomainTarget = domainTargetWallNanos(dom);
 
@@ -580,7 +591,7 @@ public final class RegionBudgetScheduler {
                 }
             }
 
-            double pressureScale = computePressureScale(globalWall, dom, domainWaveWall, effectiveWorkers);
+            double pressureScale = computePressureScale(globalWall, globalTrigger, dom, domainWaveWall, effectiveWorkers);
             ds.lastPressureScale = pressureScale;
             long effectiveDomainTarget = Math.max(4_000_000L, (long) (baseDomainTarget * pressureScale));
             long effectiveHealthyFloor = (long) (baseHealthyFloor * Math.max(0.50d, pressureScale));
@@ -1127,7 +1138,11 @@ public final class RegionBudgetScheduler {
         String mode = !active ? "DISABLED" : (anySliced ? "SAFE_SLICING" : "FULL_PASSTHROUGH");
         String emptyPct = totalEval > 0L
             ? String.format("%.1f%%", (emptySkipped * 100.0d) / totalEval) : "0.0%";
+        long cfgTriggerMs = globalTickTriggerNanos() / 1_000_000L;
+        long cfgSliceMs = sliceBudgetNanos() / 1_000_000L;
+        long cfgOffenderMs = offenderThresholdNanos() / 1_000_000L;
         lines.add(TAG + "§7RegionBudget: §fmode=" + mode
+            + " §7| cfg=§f" + cfgTriggerMs + "/" + cfgSliceMs + "/" + cfgOffenderMs + "ms"
             + " §7| tickEwma=§f" + String.format("%.1fms", tickEwma / 1_000_000.0d)
             + " §7| scale=§f" + String.format("%.2f", minScale)
             + " §7| sectors=§f" + totalSectors + " §7(overloaded=§f" + overloaded + "§7"

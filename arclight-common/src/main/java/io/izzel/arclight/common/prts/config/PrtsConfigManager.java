@@ -151,7 +151,7 @@ public final class PrtsConfigManager {
                 doc("worker-count", "Worker pool size (0 = auto from CPU count, range 0..32).")),
             section("Overload Protection",
                 doc("region-budget-slicing", "Skip ticks in overloaded 128x128 sectors when MSPT exceeds threshold (may slow or desync mod timers; off by default)."),
-                doc("region-budget-trigger-ms", "Global MSPT threshold in ms to engage overload slicing (default 45, range 25..100)."),
+                doc("region-budget-trigger-ms", "Global MSPT threshold in ms to engage overload slicing and scale domain triggers above 45ms (default 45, range 25..100)."),
                 doc("region-budget-slice-ms", "Per-domain sector time-slice budget in ms under overload (default 16, range 6..40)."),
                 doc("region-budget-offender-ms", "Single island/sector cost threshold in ms before offender cooldown (default 15, range 8..50).")),
             section("Diagnostics",
