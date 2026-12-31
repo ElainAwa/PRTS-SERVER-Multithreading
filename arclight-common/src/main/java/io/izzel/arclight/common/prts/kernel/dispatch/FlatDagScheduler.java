@@ -85,6 +85,12 @@ public final class FlatDagScheduler {
             return true;
         }
 
+        // With no permits, every non-root consumes at least one edge.
+        // Equality rules out multiple inputs, including duplicate edges.
+        private boolean isForest() {
+            return heldGates == null && edgeCount() == nodeCount - rootCount();
+        }
+
         /** Compares both dispatch order and dependency order for graph caches. */
         public boolean sameLayout(Graph other) {
             return this == other || (other != null && nodeCount == other.nodeCount
@@ -721,10 +727,7 @@ public final class FlatDagScheduler {
             boolean plain = laneGate == null && gateIds == null && graph.heldGates == null;
             this.finalNode = plain ? graph.finalNode : EMPTY_SLOT;
             this.fixedRoots = plain && graph.initialReady.length == n;
-            // Each non-root requires at least one edge. Equality rules out joins,
-            // so no successor can need a mutable dependency counter.
-            boolean forest = graph.heldGates == null && graph.edgeCount() == n - graph.rootCount();
-            this.inDegree = forest || finalNode >= 0 ? null : Arrays.copyOf(graph.initialInDegree, n);
+            this.inDegree = graph.isForest() || finalNode >= 0 ? null : Arrays.copyOf(graph.initialInDegree, n);
             if (fixedRoots || finalNode >= 0) {
                 this.readyBuf = graph.initialReady;
             } else if (plain && graph.singlePath) {
@@ -1381,13 +1384,39 @@ public final class FlatDagScheduler {
 
     private static void runSequential(Graph graph, IntConsumer runner) {
         int n = graph.nodeCount;
-        int[] inDeg = Arrays.copyOf(graph.initialInDegree, n);
-        int[] queue = new int[n];
-        int head = 0;
-        int tail = 0;
-        for (int r : graph.initialReady) {
-            queue[tail++] = r;
+        // Keep the same breadth-first order and immediate failure propagation
+        // as the queue below. Internal barriers still require the general path.
+        if (graph.heldGates == null && (graph.rootCount() == n || graph.finalNode >= 0)) {
+            for (int root : graph.initialReady) runner.accept(root);
+            if (graph.finalNode >= 0) runner.accept(graph.finalNode);
+            return;
         }
+        if (graph.singlePath) {
+            int node = graph.initialReady[0];
+            while (true) {
+                runner.accept(node);
+                int start = graph.edgeHead[node];
+                if (start == graph.edgeHead[node + 1]) return;
+                node = graph.edgeTo[start];
+            }
+        }
+        int[] queue = Arrays.copyOf(graph.initialReady, n);
+        int head = 0;
+        int tail = graph.rootCount();
+        if (graph.isForest()) {
+            while (head < tail) {
+                int node = queue[head++];
+                runner.accept(node);
+                int start = graph.edgeHead[node];
+                int count = graph.edgeHead[node + 1] - start;
+                if (count != 0) {
+                    System.arraycopy(graph.edgeTo, start, queue, tail, count);
+                    tail += count;
+                }
+            }
+            return;
+        }
+        int[] inDeg = graph.initialInDegree.clone();
         while (head < tail) {
             int u = queue[head++];
             if (graph.heldGates == null || graph.heldGates[u] == 0) runner.accept(u);

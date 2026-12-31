@@ -463,7 +463,36 @@ final class MixedDispatchProgress {
         }
     }
 
+    private static void serialOrder(FlatDagScheduler.Graph graph, int... expected) {
+        int[] index = {0};
+        FlatDagScheduler.execute(null, graph, node -> {
+            check(node == expected[index[0]++], "host order changed");
+        }, false, false);
+        check(index[0] == expected.length, "missing host node");
+        var failure = new IllegalStateException("host failure");
+        index[0] = 0;
+        try {
+            FlatDagScheduler.execute(null, graph, node -> {
+                if (++index[0] == 2) throw failure;
+            }, false, false);
+            throw new AssertionError("host failure ignored");
+        } catch (IllegalStateException error) {
+            check(error == failure && index[0] == 2, "host continued after failure");
+        }
+    }
+
+    private static void serial() {
+        serialOrder(FlatDagScheduler.Graph.build(3, new int[0], new int[0], 0), 0, 1, 2);
+        serialOrder(FlatDagScheduler.Graph.build(3, new int[]{2, 1}, new int[]{1, 0}, 2), 2, 1, 0);
+        serialOrder(FlatDagScheduler.Graph.build(3, new int[]{1, 2}, new int[]{0, 0}, 2), 1, 2, 0);
+        serialOrder(FlatDagScheduler.Graph.build(5, new int[]{1, 1, 4}, new int[]{3, 0, 2}, 3),
+            1, 4, 3, 0, 2);
+        serialOrder(FlatDagScheduler.Graph.buildWithBarriers(4, new int[]{0, 1, 2},
+            new int[]{2, 2, 3}, 3, null, 2, 1), 0, 1, 3);
+    }
+
     static void run() throws Exception {
+        serial();
         for (boolean generic : new boolean[]{false, true}) {
             saturated(generic, false, false);
             saturated(generic, false, true);
