@@ -225,6 +225,14 @@ public final class ModTopologyWaveRuntime {
     static final int MICRO_COALESCE_MAX_ENTITY_UNITS = 11;
     static final int MICRO_COALESCE_MAX_ENTITY_CHUNKS = 8;
 
+    // One entry per anchor: keep the same map iteration order for deterministic shard IDs.
+    private static final class ShardBucket {
+        final List<WorkUnit> units = new ArrayList<>(8);
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
+        int radius;
+    }
+
     /** Precomputed radius-aware heterogeneous chunk conflict DAG plan for oversized islands.
      * Two shards u != v receive an edge iff max(|dx|,|dz|) <= shardRadii[u] + shardRadii[v],
      * with a fixed orientation for the lifetime of the plan. */
@@ -4262,12 +4270,8 @@ public final class ModTopologyWaveRuntime {
                 localTopoAnchor.put(e.getKey(), ChunkPos.asLong(anchorCx, anchorCz));
             }
         }
-        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<WorkUnit>> byChunk =
-            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(island.footprintChunks().size());
-        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<int[]> boxByChunk =
-            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(island.footprintChunks().size());
-        Long2IntOpenHashMap radiusByChunk = new Long2IntOpenHashMap(island.footprintChunks().size());
-        radiusByChunk.defaultReturnValue(0);
+        var byChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ShardBucket>(
+            island.footprintChunks().size());
         boolean hasMultiChunkBox = false;
         List<WorkUnit> tailUnits = null;
         LongOpenHashSet tailExtraSet = null;
@@ -4295,12 +4299,12 @@ public final class ModTopologyWaveRuntime {
             long assignChunk = (localTopoAnchor != null && hasTopoKey)
                 ? localTopoAnchor.get(topoKey)
                 : u.initialChunks()[0];
-            List<WorkUnit> bucket = byChunk.get(assignChunk);
+            ShardBucket bucket = byChunk.get(assignChunk);
             if (bucket == null) {
-                bucket = new ArrayList<>(8);
+                bucket = new ShardBucket();
                 byChunk.put(assignChunk, bucket);
             }
-            bucket.add(u);
+            bucket.units.add(u);
             int unitWriteRadius = (u.haloRadius() > 0 || hasTopoKey
                 || (u.initialChunks() != null && u.initialChunks().length > 1)) ? 1 : 0;
             int acx = ChunkPos.getX(assignChunk);
@@ -4350,20 +4354,13 @@ public final class ModTopologyWaveRuntime {
                 }
                 hasMultiChunkBox = true;
             }
-            int[] box = boxByChunk.get(assignChunk);
-            if (box == null) {
-                boxByChunk.put(assignChunk, new int[]{uMinCx, uMaxCx, uMinCz, uMaxCz});
-            } else {
-                if (uMinCx < box[0]) box[0] = uMinCx;
-                if (uMaxCx > box[1]) box[1] = uMaxCx;
-                if (uMinCz < box[2]) box[2] = uMinCz;
-                if (uMaxCz > box[3]) box[3] = uMaxCz;
-            }
+            bucket.minX = Math.min(bucket.minX, uMinCx);
+            bucket.maxX = Math.max(bucket.maxX, uMaxCx);
+            bucket.minZ = Math.min(bucket.minZ, uMinCz);
+            bucket.maxZ = Math.max(bucket.maxZ, uMaxCz);
             int spanRadius = Math.max(unitWriteRadius,
                 Math.max(Math.max(acx - uMinCx, uMaxCx - acx), Math.max(acz - uMinCz, uMaxCz - acz)));
-            if (spanRadius > radiusByChunk.get(assignChunk)) {
-                radiusByChunk.put(assignChunk, spanRadius);
-            }
+            bucket.radius = Math.max(bucket.radius, spanRadius);
             mainCount++;
         }
         if (mainCount < minUnits
@@ -4384,18 +4381,17 @@ public final class ModTopologyWaveRuntime {
         while (it.hasNext()) {
             var entry = it.next();
             long ck = entry.getLongKey();
-            List<WorkUnit> chunkUnits = entry.getValue();
+            ShardBucket bucket = entry.getValue();
             chunkKeys[idx] = ck;
-            chunkShards[idx] = chunkUnits.toArray(new WorkUnit[0]);
-            shardRadii[idx] = radiusByChunk.get(ck);
+            chunkShards[idx] = bucket.units.toArray(new WorkUnit[0]);
+            shardRadii[idx] = bucket.radius;
             if (hasMultiChunkBox) {
-                int[] box = boxByChunk.get(ck);
-                boxMinCx[idx] = box[0];
-                boxMaxCx[idx] = box[1];
-                boxMinCz[idx] = box[2];
-                boxMaxCz[idx] = box[3];
+                boxMinCx[idx] = bucket.minX;
+                boxMaxCx[idx] = bucket.maxX;
+                boxMinCz[idx] = bucket.minZ;
+                boxMaxCz[idx] = bucket.maxZ;
             }
-            weights[idx] = chunkUnits.size();
+            weights[idx] = bucket.units.size();
             idx++;
         }
         FlatDagScheduler.Graph graph = hasMultiChunkBox
