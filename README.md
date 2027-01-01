@@ -2,13 +2,13 @@
 
 > 中文版：[README_zh.md](README_zh.md)
 
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#platform--license) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.268-D97736.svg)](#platform--license) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#quick-start) [![Status](https://img.shields.io/badge/Status-Experimental-E05D44.svg)](#stability--feedback) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Release-v0.1.0--alpha.1-5865F2.svg)](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases/tag/v0.1.0-alpha.1) [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#platform--license) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.268-D97736.svg)](#platform--license) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#quick-start) [![Status](https://img.shields.io/badge/Status-Pre--Release-E05D44.svg)](#stability--feedback) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 **PRTS** is an experimental multithreaded **Minecraft 1.21.1** hybrid server built on **Arclight** and **NeoForge 21.1.268**, designed to run NeoForge modpacks alongside Bukkit, Spigot, and **Paper 1.21.1** plugins on multi-core hardware.
 
 PRTS moves real server tick work onto a dependency-partitioned parallel kernel without lossy approximations or hard world-splitting silos, preserving mod and plugin semantics. **All parallel switches default to `false`**, matching upstream Arclight behavior until you explicitly opt in.
 
-> **Experimental Notice:** PRTS (`0.1.0-SNAPSHOT`) is under active development with limited testing resources across the vast NeoForge mod ecosystem. **Stability is not guaranteed** — always back up your world before enabling parallel features, and please report bugs, mod conflicts, or lag spikes (with a Spark profile) via [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose).
+> **Pre-Release Notice:** PRTS (`v0.1.0-alpha.1`) is under active development with limited testing resources across the vast NeoForge mod ecosystem. **Stability is not guaranteed** — always back up your world before enabling parallel features, and please report bugs, mod conflicts, or lag spikes (with a Spark profile) via [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose).
 
 ---
 
@@ -33,8 +33,8 @@ Main Thread (Tick Coordination · Network & Event Boundary · Deterministic Conv
             and non-blocking cold-chunk reads on worker threads
 ```
 
-- **Host-Offloaded Execution**: Each tick partitions actors and chunks into bounded, non-overlapping islands executed across the worker pool; the main thread stays offloaded from parallel worker work and handles scheduling and frame-end convergence.
-- **Overloaded-Region Isolation**: Tracks per-sector tick cost and applies round-robin slicing strictly to overloaded bases or industrial hubs without breaking cross-region mod mechanics, while exempting players, villagers, and Create trains/contraptions.
+- **Host-Offloaded Execution**: Each tick partitions actors and chunks into bounded, non-overlapping islands executed across the worker pool—pre-launching eligible vanilla and mod block entities alongside entity waves—while the main thread stays offloaded from worker work and handles scheduling and frame-end convergence.
+- **Opt-In Overloaded-Region Isolation**: Tracks per-sector tick cost and, when enabled (`region-budget-slicing: true`), applies configurable round-robin slicing strictly to overloaded 128×128 bases or industrial hubs without breaking cross-region mod mechanics, while exempting players, villagers, and Create trains/contraptions.
 - **Non-Blocking Chunk & I/O Pipeline**: Runs chunk generation, deduplicated lighting, concurrent region file I/O, and background saves across workers with bit-identical terrain and biomes; workers never block on cold or partially loaded chunks during disk I/O.
 - **Deep Base Integration & Low-Intrusion Mixins**: Core host structures (entity sections, POI storage, Brain/AI tables, chunk caches, tracking grids) are refactored for lock-free reads and concurrent access, while core hot paths use composable `MixinExtras` wrappers rather than destructive `@Redirect` or high-conflict `@Overwrite` mixins.
 
@@ -45,9 +45,9 @@ Main Thread (Tick Coordination · Network & Event Boundary · Deterministic Conv
 ### Current Mod Adaptation Scope
 Because maintainer time and testing hardware are limited, **deep mod-specific bytecode auditing and live-server hardening have so far focused on**:
 
-- **Create 6.0.x** (kinetics, logistics, contraptions, and common addons such as Factory Controller / Deployer / Connected)
+- **Create 6.0.x** (kinetics, logistics, contraptions/collision, and common addons such as Factory Controller, Deployer, Connected, Blazing Hot, and Aeronautics / Sable)
 - **MineColonies**
-- Targeted fixes for specific issues encountered in real modpacks (such as SophisticatedCore / Backpacks, FunctionalStorage, and Hundred Years War)
+- Targeted fixes for specific issues encountered in real modpacks (such as SophisticatedCore / Backpacks, FunctionalStorage, RTS Building, and Hundred Years War)
 
 **Other mods (e.g., AE2, Mekanism, Refined Storage, and the broader NeoForge ecosystem) have NOT undergone dedicated deep adaptation yet.** Under `mod-parallel: true`, they rely on PRTS's generic compatibility layer and need community testing and feedback to mature:
 
@@ -62,8 +62,11 @@ Because maintainer time and testing hardware are limited, **deep mod-specific by
 
 ## Quick Start
 
-### Requirements & Build
+### Requirements & Download / Build
 Requires **Java 21** (Minecraft `1.21.1` / NeoForge `21.1.268`).
+
+- **Pre-built JAR**: Download `PRTS-neoforge-1.21.1-0.1.0-alpha.1.jar` directly from [GitHub Releases](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases).
+- **Build from source**:
 
 ```bash
 # Build the NeoForge server jar
@@ -72,11 +75,11 @@ Requires **Java 21** (Minecraft `1.21.1` / NeoForge `21.1.268`).
 ```
 
 ### Run the Server
-For heavy modpacks (200+ mods), **Generational ZGC** is recommended to keep pause times low and steady RSS compact:
+First launch downloads NeoForge runtime dependencies (internet access required). For heavy modpacks (200+ mods), **Generational ZGC** (or tuned **G1GC**) is recommended to keep pause times low:
 
 ```bash
 java -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational \
-  -jar PRTS-neoforge-1.21.1-*.jar nogui
+  -jar PRTS-neoforge-1.21.1-0.1.0-alpha.1.jar nogui
 ```
 
 Directory layout:
@@ -85,12 +88,13 @@ Directory layout:
 - `prts-config/` — Auto-generated on first boot (`kernel.yml`, `fixes.yml`, `modsupport.yml`, plus optional `mod-topology.yml`)
 
 ### Enable Multithreading
-Edit `prts-config/kernel.yml` (all parallel switches default to `false`):
+Edit `prts-config/kernel.yml` (all parallel switches default to `false`), then run `/prts reload` or restart the server:
 
 ```yaml
 enabled: true
 
 features:
+  # === Core Parallel Switches ===
   # Parallel entities, AI, block entities, scheduled/random ticks, and multi-world execution
   entity-parallel: true
   # Parallel chunk generation, lighting, and concurrent region I/O / saving
@@ -99,6 +103,18 @@ features:
   mod-parallel: true
   # Worker pool size (0 = auto from CPU count, range 0..32)
   worker-count: 0
+
+  # === Overload Protection ===
+  # Skip ticks in overloaded 128x128 sectors when MSPT exceeds threshold (off by default)
+  region-budget-slicing: false
+  # Global MSPT threshold in ms to engage overload slicing and scale domain triggers above 45ms (range 25..100)
+  region-budget-trigger-ms: 45
+  # Per-domain sector time-slice budget in ms under overload (range 6..40)
+  region-budget-slice-ms: 16
+  # Single island/sector cost threshold in ms before offender cooldown (range 8..50)
+  region-budget-offender-ms: 15
+
+  # === Diagnostics ===
   # Optional periodic diagnostics & stall attribution logging
   diagnostics-logging: false
 ```
@@ -122,8 +138,12 @@ l0-pinned-packages:
 | `/prts status workers` | Per-worker thread CPU utilization |
 | `/prts status cores` | Per-core CPU utilization |
 | `/prts kernel` | Kernel overview, active parallel domains, and budget state |
-| `/prts kernel modcompat` | Mod scheduling tiers, circuit-breaker state, and loaded topology rules |
-| `/prts reload` | Hot-reload `prts-config/` files and `mod-topology.yml` without restarting |
+| `/prts kernel modcompat` | Mod scheduling tiers, circuit-breaker state, active budget thresholds, and loaded topology rules |
+| `/prts perf [start [5-30]]` | Built-in dual-lane (main + worker) hotspot profiler (accessible to players; auto-samples 10s when empty) |
+| `/prts perf chunks\|blocks\|entities\|types [main\|worker] [page]` | Paginated interactive hotspot rankings by chunk, block entity, entity, or class |
+| `/prts perf near [radius] [main\|worker]` | Inspect performance hotspots around your current position |
+| `/prts perf glow [main\|worker\|off] [radius]` | In-game 3D glowing hotspot frames + floating timing labels (no client mod required) |
+| `/prts reload` | Hot-reload `prts-config/` files (including budget thresholds) and `mod-topology.yml` without restarting |
 
 ---
 
