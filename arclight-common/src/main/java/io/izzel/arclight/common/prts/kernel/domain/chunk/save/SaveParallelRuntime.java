@@ -6,6 +6,7 @@ import java.nio.file.FileSystemException;
 import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -192,6 +193,21 @@ public final class SaveParallelRuntime {
         public void release() {
             active.set(false);
         }
+
+        /** Called by the lane owner when the executor cannot accept a drain task. */
+        public void drainInline() {
+            do {
+                try {
+                    Runnable step;
+                    while ((step = poll()) != null) {
+                        step.run();
+                    }
+                } finally {
+                    release();
+                }
+                // A producer may have seen a busy lane between the last poll and release.
+            } while (!isEmpty() && tryAcquire());
+        }
     }
 
     private static final class WorldSaveState {
@@ -348,16 +364,22 @@ public final class SaveParallelRuntime {
             if (cursor instanceof CancellationException) {
                 return SaveWatermarkLedger.Failure.CANCELLED;
             }
-            if (cursor instanceof FileSystemException) {
-                return SaveWatermarkLedger.Failure.DISK_FULL;
-            }
-            String msg = cursor.getMessage();
-            if (msg != null && (msg.contains("No space") || msg.contains("ENOSPC") || msg.contains("Disk full"))) {
+            // Wrapper messages can repeat a file name. Prefer the cause and the OS reason.
+            String message = cursor instanceof FileSystemException fs ? fs.getReason()
+                : cursor.getCause() == null ? cursor.getMessage() : null;
+            if (message != null && isDiskFull(message)) {
                 return SaveWatermarkLedger.Failure.DISK_FULL;
             }
             cursor = cursor.getCause();
         }
         return SaveWatermarkLedger.Failure.IO_ERROR;
+    }
+
+    private static boolean isDiskFull(String message) {
+        String text = message.toLowerCase(Locale.ROOT);
+        return text.contains("enospc") || text.contains("no space left") || text.contains("disk full")
+            || text.contains("disk is full") || text.contains("not enough space on the disk")
+            || text.contains("磁盘空间不足") || text.contains("设备上没有空间");
     }
 
     public void noteParallelSerializeBatch() {
