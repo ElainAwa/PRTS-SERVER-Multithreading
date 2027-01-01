@@ -6,14 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        目前深度适配主要集中在 **机械动力（Create 6.0.x）** 与 **模拟殖民地（MineColonies）**，其余模组依赖通用兼容层运行，需要社区反馈逐步完善。
+        目前深度适配主要集中在 **机械动力（Create）** 与 **模拟殖民地（MineColonies）**，其余模组依赖通用兼容层运行，需要社区反馈逐步完善。
         若某模组在 `mod-parallel: true` 下出现异常，可先在 `prts-config/mod-topology.yml` 的 `l0-pinned-mods` 中将其固定回主线程并执行 `/prts reload` 临时规避。
 
   - type: input
     id: prts-version
     attributes:
       label: PRTS Server 版本 / 提交哈希
-      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+      placeholder: 例如 Release 标签名或启动日志中的 PRTS 版本串
     validations:
       required: true
 
@@ -21,7 +21,7 @@ body:
     id: mod-info
     attributes:
       label: 模组名称、版本与下载链接
-      placeholder: 例如 Applied Energistics 2 (19.2.x) - https://modrinth.com/mod/ae2
+      placeholder: 例如 Applied Energistics 2 (<版本>) - https://modrinth.com/mod/ae2
     validations:
       required: true
 

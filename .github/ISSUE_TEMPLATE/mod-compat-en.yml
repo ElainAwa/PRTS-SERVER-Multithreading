@@ -6,14 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Deep mod adaptation currently focuses on **Create 6.0.x** and **MineColonies**. Other mods rely on PRTS's generic compatibility layer and community reports.
+        Deep mod adaptation currently focuses on **Create** and **MineColonies**. Other mods rely on PRTS's generic compatibility layer and community reports.
         If a mod misbehaves under `mod-parallel: true`, you can immediately work around it by pinning the mod ID in `prts-config/mod-topology.yml` (`l0-pinned-mods`) and running `/prts reload`.
 
   - type: input
     id: prts-version
     attributes:
       label: PRTS Server Version / Commit SHA
-      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+      placeholder: e.g. release tag or startup banner version string
     validations:
       required: true
 
@@ -21,7 +21,7 @@ body:
     id: mod-info
     attributes:
       label: Mod Name, Version & Download Link
-      placeholder: e.g. Applied Energistics 2 (19.2.x) - https://modrinth.com/mod/ae2
+      placeholder: e.g. Applied Energistics 2 (<version>) - https://modrinth.com/mod/ae2
     validations:
       required: true
 

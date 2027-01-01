@@ -2,13 +2,13 @@
 
 > English: [README.md](README.md)
 
-[![Release](https://img.shields.io/badge/Release-v0.1.0--alpha.1-5865F2.svg)](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases/tag/v0.1.0-alpha.1) [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#平台与许可) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.268-D97736.svg)](#平台与许可) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#快速上手) [![Status](https://img.shields.io/badge/Status-预发布版-E05D44.svg)](#稳定性说明与问题反馈) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ElainAwa/PRTS-SERVER-Multithreading?include_prereleases&label=Release&color=5865F2)](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#平台与许可) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.x-D97736.svg)](#平台与许可) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#快速上手) [![Status](https://img.shields.io/badge/Status-预发布版-E05D44.svg)](#稳定性说明与问题反馈) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**PRTS** 是基于 **Arclight** 与 **NeoForge 21.1.268** 构建的实验性 **Minecraft 1.21.1** 多线程混合服务端，面向 NeoForge 模组与 Bukkit / Spigot / **Paper 1.21.1** 插件并存的多核运行场景。
+**PRTS** 是基于 **Arclight** 与 **NeoForge 21.1.x** 构建的实验性 **Minecraft 1.21.1** 多线程混合服务端，面向 NeoForge 模组与 Bukkit / Spigot / **Paper 1.21.1** 插件并存的多核运行场景。
 
 PRTS 不采用有损近似计算，也不采用强行割裂世界导致模组大面积失效的硬分区模式，而是将真实服务端 tick 工作迁移到按依赖划分的多核并行内核，同时保留模组与插件语义。**所有并行开关默认均为 `false`**，未显式开启时行为与上游 Arclight 保持一致。
 
-> **预发布提示：** PRTS（`v0.1.0-alpha.1`）仍处于活跃开发期，受限于维护者精力与测试资源，无法覆盖庞大的 NeoForge 模组生态。**当前不保证生产稳定性**——开启多线程前请务必做好存档备份；如遇 Bug、模组冲突或卡顿，欢迎通过 [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose) 附上日志或 Spark 报告反馈。
+> **预发布提示：** PRTS 仍处于活跃开发期，受限于维护者精力与测试资源，无法覆盖庞大的 NeoForge 模组生态。**当前不保证生产稳定性**——开启多线程前请务必做好存档备份；如遇 Bug、模组冲突或卡顿，欢迎通过 [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose) 附上日志或 Spark 报告反馈。
 
 ---
 
@@ -45,7 +45,7 @@ PRTS 将服务端 tick 计算卸载至独立工作线程池，主线程专注于
 ### 当前模组适配范围
 受限于精力与测试条件，**目前仅对以下模组做过深入的字节码审计与实服并发加固**：
 
-- **机械动力（Create 6.0.x）**（动力学、物流、动态结构与并发碰撞，以及 Factory Controller、Deployer、Connected、Blazing Hot、Aeronautics / Sable 等常见附属）
+- **机械动力（Create）**（动力学、物流、动态结构与并发碰撞，以及 Factory Controller、More Machines、Connected、Blazing Hot、Aeronautics / Sable 等常见附属）
 - **模拟殖民地（MineColonies）**
 - 实服整合包中遇到的若干针对性兼容修复（如 SophisticatedCore / Backpacks、FunctionalStorage、RTS Building、Hundred Years War）
 
@@ -63,9 +63,9 @@ PRTS 将服务端 tick 计算卸载至独立工作线程池，主线程专注于
 ## 快速上手
 
 ### 环境要求与下载 / 构建
-环境要求：**Java 21**（Minecraft `1.21.1` / NeoForge `21.1.268`）。
+环境要求：**Java 21**（Minecraft `1.21.1` / NeoForge `21.1.x`；精确锁定的 NeoForge 构建号见 [gradle/libs.versions.toml](gradle/libs.versions.toml)）。
 
-- **直接下载预构建发行版**：前往 [GitHub Releases](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) 下载 `PRTS-neoforge-1.21.1-0.1.0-alpha.1.jar`。
+- **直接下载预构建发行版**：前往 [GitHub Releases](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) 下载最新的 `PRTS-neoforge-1.21.1-*.jar`。
 - **从源码自行构建**：
 
 ```bash
@@ -79,7 +79,7 @@ PRTS 将服务端 tick 计算卸载至独立工作线程池，主线程专注于
 
 ```bash
 java -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational \
-  -jar PRTS-neoforge-1.21.1-0.1.0-alpha.1.jar nogui
+  -jar PRTS-neoforge-1.21.1-<version>.jar nogui
 ```
 
 目录结构：
@@ -141,7 +141,7 @@ l0-pinned-packages:
 | `/prts kernel modcompat` | 查看模组调度分级、熔断状态、生效的预算阈值与已加载拓扑规则 |
 | `/prts perf [start [5-30]]` | 内置双通道（主线程 + Worker）热点剖析器（玩家可用；无缓存时自动采样 10 秒） |
 | `/prts perf chunks\|blocks\|entities\|types [main\|worker] [页]` | 查看按区块、方块实体、实体或类型分页的交互式热点榜单 |
-| `/prts perf near [半径] [main\|worker]` | 查看当前位置周边的卡顿热点 |
+| `/prts perf near [main\|worker] [半径]` | 查看当前位置周边的卡顿热点 |
 | `/prts perf glow [main\|worker\|off] [半径]` | 游戏内 3D 发光高亮框 + 悬浮耗时标注（无需客户端模组） |
 | `/prts reload` | 热重载 `prts-config/` 配置（含区域预算阈值）与 `mod-topology.yml`（无需重启） |
 
@@ -171,7 +171,7 @@ PRTS 目前仍处于实验阶段，**不保证生产环境稳定性**。完善�
 
 ## 平台与许可
 
-- **支持平台**：**仅支持 NeoForge 21.1.268（Minecraft 1.21.1）**。仓库保留上游 `arclight-fabric` 目录但不做维护与适配，不支持 Forge。
+- **支持平台**：**仅支持 NeoForge 21.1.x（Minecraft 1.21.1）**。仓库保留上游 `arclight-fabric` 目录但不做维护与适配，不支持 Forge。
 - **分支说明**：`base/new-kernel`（活跃开发主线）· `legacy/old-framework`（历史原型归档）。
 - **相关链接**：[GitHub 仓库](https://github.com/ElainAwa/PRTS-SERVER-Multithreading) · [问题反馈](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues) · [发布页](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
 - **许可协议**：**GPL-3.0**（[LICENSE](LICENSE)），归属与上游声明见 [NOTICE.zh.md](NOTICE.zh.md)、[THIRD-PARTY.md](THIRD-PARTY.md)、[UPSTREAM.zh.md](UPSTREAM.zh.md)。

@@ -21,16 +21,16 @@
 
 | 组件 | 用途 | 许可证 |
 | --- | --- | --- |
-| **NeoForge** (neoforged) | 服务端加载器与平台（21.1.250） | LGPL-2.1 |
-| **SpongePowered Mixin** | 字节码注入框架（编译期 pin 为 `net.fabricmc:sponge-mixin` 0.17.2） | MIT |
+| **NeoForge** (neoforged) | 服务端加载器与平台（NeoForge 1.21.1，具体构建号见 `gradle/libs.versions.toml`） | LGPL-2.1 |
+| **SpongePowered Mixin** | 字节码注入框架（编译期与运行期精确版本见 `gradle/libs.versions.toml`） | MIT |
 | **MixinExtras** (llamalad7) | Mixin 扩展；**由 NeoForge 自带**，本仓库不再分发 | MIT |
 | **ASM** (OW2) | 字节码读写 | BSD-3-Clause |
-| **Fabric Loader / Fabric API** | Fabric 平台支持（保留，未参与本次构建验证） | Apache-2.0 |
+| **Fabric Loader / Fabric API** | 上游保留的 Fabric 平台目录，当前不做维护与构建验证 | Apache-2.0 |
 | **Bukkit / Spigot API** (SpigotMC) | 插件 API | GPL-3.0 |
-| **Paper API** (PaperMC) | 插件 API。NeoForge 运行时使用 `io.papermc.paper:paper-api:1.21.1-R0.1-SNAPSHOT`。上游：<https://github.com/PaperMC/Paper> | MIT（Paper 仓库整体为 GPL-3.0；这部分作者已按 Paper 的 `LICENSE.md` 选择 MIT） |
-| **Adventure** (Kyori) | 聊天与加入消息的文本类型。paper-api 使用 4.17.0，打进 NeoForge 模组 jar | MIT |
-| **Examination** (Kyori) | Adventure 的检查 API。由 paper-api 带入 1.3.0，打进 NeoForge 模组 jar | MIT |
-| **option** (Kyori) | Adventure JSON 序列化器使用的选项库。版本 1.0.0，打进 NeoForge 模组 jar | MIT |
+| **Paper API** (PaperMC) | 插件 API（`io.papermc.paper:paper-api`，上游：<https://github.com/PaperMC/Paper>） | MIT（Paper 仓库整体为 GPL-3.0；这部分作者已按 Paper 的 `LICENSE.md` 选择 MIT） |
+| **Adventure** (Kyori) | 聊天与文本组件库，随 `paper-api` 打进 NeoForge 模组 jar | MIT |
+| **Examination** (Kyori) | Adventure 的检查 API，随 `paper-api` 打进 NeoForge 模组 jar | MIT |
+| **option** (Kyori) | Adventure JSON 序列化器使用的选项库，打进 NeoForge 模组 jar | MIT |
 | **TerminalConsoleAppender** (Mojang) | 控制台 ANSI 支持 | LGPL-2.1 |
 | **JLine** | 终端处理 | BSD-3-Clause |
 | **Jansi** (fusesource) | Windows 终端 ANSI | Apache-2.0 |
@@ -41,7 +41,7 @@
 | **Log4j 2** (Apache) | 日志 | Apache-2.0 |
 | **ModLauncher / securejarhandler** (cpw.mods) | 启动链（`net.minecraftforge:modlauncher` 等历史命名的构件为 NeoForge 所必需） | LGPL-2.1 |
 | **FancyModLoader** (neoforged) | 模组加载 | LGPL-2.1 |
-| **Lombok** | 仅构建脚本（`buildSrc`）使用 | MIT |
+| **Lombok** | 编译期注解处理（`allprojects` 与 `buildSrc`） | MIT |
 
 > 完整依赖清单与版本以 `gradle/libs.versions.toml` 及各模块 `build.gradle` 为准；
 > 各组件均适用其自身项目的许可证与版权声明，若与本文档表述不一致，以其上游声明为准。
@@ -54,10 +54,10 @@
 
 ## 四、随制品分发的 MIT 声明
 
-下列全文分别取自 Adventure `v4.17.0` 与 Examination `v1.3.0` 发布标签中的 `license.txt`。
+下列全文分别取自 KyoriPowered 上游仓库（Adventure、Examination、option，精确版本见 `gradle/libs.versions.toml`）的许可证声明。
 构建把本文档放进内嵌 `common.jar` 的 `META-INF/THIRD-PARTY.md`。
 
-Adventure 4.17.0（`adventure-api`、`adventure-key`、`adventure-text-serializer-legacy`、`adventure-text-serializer-gson`、`adventure-text-serializer-json`、`adventure-text-serializer-plain`、`adventure-text-minimessage`、`adventure-text-logger-slf4j`）：
+Adventure（`adventure-api`、`adventure-key`、`adventure-text-serializer-legacy`、`adventure-text-serializer-gson`、`adventure-text-serializer-json`、`adventure-text-serializer-plain`、`adventure-text-minimessage`、`adventure-text-logger-slf4j`）与 `option`：
 
 ```
 MIT License
@@ -83,7 +83,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-Examination 1.3.0（`examination-api`、`examination-string`）：
+Examination（`examination-api`、`examination-string`）：
 
 ```
 MIT License

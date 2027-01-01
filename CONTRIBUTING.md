@@ -1,81 +1,58 @@
 # Contributing to PRTS Server
 
-PRTS Server targets **Minecraft 1.21.1 / NeoForge 21.1.x** with Paper/Bukkit plugin compatibility and a multithreaded tick kernel. Please build and test locally with JDK 21 before opening a pull request.
+PRTS Server targets **Minecraft 1.21.1 / NeoForge 21.1.x** with Bukkit/Spigot/Paper plugin compatibility and a multithreaded tick kernel. Contributions targeting bug fixes, mod compatibility, Paper API coverage, and concurrency improvements are welcome.
 
-## Code comment policy
+## Scope & Branches
 
-These rules are enforced by the `Comment hygiene (hard gate)` step of the build workflow.
+- **Target branch**: Open pull requests against `base/new-kernel`.
+- **Platform scope**: **NeoForge only**. The upstream `arclight-fabric` module remains in the tree unmaintained; do not add Fabric-only workarounds that complicate NeoForge paths.
+- **Conservative defaults**: All parallel kernel toggles default to `false` in `prts-config/kernel.yml`. Do not change default-off behavior without prior discussion.
 
-### A. Language and shape
+## Building Locally
 
-- Comments in source files are written in **English**. Chinese stays in README/docs and in
-  configuration file comments.
-- Use `//` for line comments. Use `/* */` only when a block comment is genuinely needed.
-- Use Javadoc **only** for public and protected classes and members.
+JDK 21 is required:
 
-### B. Javadoc
+```bash
+./gradlew :bootstrap:neoforgeJar
+```
 
-- The first sentence is a summary in the third person and ends with a period; details follow in a
-  new paragraph introduced by `<p>`.
-- Tag order: `@param` then `@return` then `@throws` then `@since` then `@see`.
-- Do **not** write `@author`; attribution lives in `NOTICE` and `THIRD-PARTY.md`.
-  Exception: files ported from upstream or third-party projects **must keep their original
-  copyright header** and additionally name the source project and upstream commit.
+Verify that your server jar boots cleanly on NeoForge with Mixin injection counting enabled:
 
-### C. Content
+```bash
+java -Dmixin.debug.countInjections=true -jar bootstrap/build/libs/PRTS-neoforge-1.21.1-*.jar nogui
+```
 
-- Explain **why**: intent, reason, constraints, boundary conditions, concurrency and ownership
-  assumptions. Do not restate what the code literally says.
-- **No commented-out code** — history belongs to git.
-- **No log-style comments** ("changed on 2026-09-28 ...") — that is what commit messages are for.
-- A comment that no longer matches the code is a defect: changing code requires changing its
-  comments in the same commit.
+Avoid `-Dmixin.debug=true` (it can trigger debug-only `VerifyError`s). To inspect transformed bytecode, use `-Dmixin.debug.export=true` or the out-of-tree toolkit in `tools/mixin-dynamic-test/`.
 
-### D. Markers
+## Code & Mixin Guidelines
 
-- `// TODO(owner): <what> — <why/issue>` and `// FIXME(owner): ...`. Bare `TODO`/`FIXME` fail
-  the gate.
-- `// NOTE:` known limitation, `// THREAD-SAFETY:` concurrency assumption,
-  `// PERF:` performance trade-off (state the evidence: measurement, upstream implementation or
-  source commit).
+### Style & Layout
 
-### E. Licence and provenance headers
+- 4 spaces per indent level, no tabs, K&R braces. No strict column-width cap—optimize for natural readability.
+- Organize code by responsibility into focused packages with a short `package-info.java`. Keep package dependencies acyclic.
+- Prefer composable `MixinExtras` wrappers (`@WrapOperation`, `@WrapMethod`) over destructive `@Redirect` or `@Overwrite` mixins in hot paths.
+- Do not introduce hidden global mutable state or new main-thread-only assumptions in concurrent paths; document thread ownership clearly when shared state is unavoidable.
 
-- Upstream files keep their original copyright header and carry
-  `SPDX-License-Identifier: GPL-3.0-or-later`.
-- Ported third-party code names the source project and the upstream commit in the file header, and
-  is listed in `THIRD-PARTY.md`.
-- New files of this project carry only `/* SPDX-License-Identifier: GPL-3.0-or-later */` and no
-  author name.
+### Comments & Javadoc
 
-### F. Formatting baseline
+- Write source code comments in **English**. Keep them self-contained—do not reference private local paths, personal build directories, or unpublished documents.
+- Use `//` for line comments and Javadoc only for public/protected types and cross-package APIs.
+- Explain **why** (invariants, concurrency assumptions, failure semantics, and mixin target choices), not what the code literally does.
+- No commented-out code, no changelog-style date comments, and no `@author` tags (attribution belongs in `NOTICE` and `THIRD-PARTY.md`).
+- Standard markers: `// TODO(owner): <what> — <why>`, `// FIXME(owner): ...`, `// NOTE:`, `// THREAD-SAFETY:`, `// PERF:`.
 
-- 4 spaces per indent level, no tab characters; maximum line length 120 columns; K&R braces
-  (opening brace on the same line).
-- Member order: static constants, fields, constructors, public, protected, private.
+### License & Provenance Headers
 
-### G. Comments must be self-contained
+- Modified upstream Arclight files must keep their original copyright header and carry `SPDX-License-Identifier: GPL-3.0-or-later`.
+- Ported third-party code must state its source project and upstream commit in the file header and be attributed in `THIRD-PARTY.md` / `THIRD-PARTY.en.md`.
+- New PRTS files carry `/* SPDX-License-Identifier: GPL-3.0-or-later */`.
 
-Anything that is not part of this repository must not be referenced from a code comment: a reader
-who only has this repository has to understand the comment.
+## Commit Messages
 
-The gate rejects, **inside comment lines only**:
+Use concise English conventional commits:
 
-- paths that are not published here — internal working directories, absolute paths of a build
-  machine, Windows drive paths;
-- internal document identifiers and section numbers of unpublished documents;
-- internal code names for work streams, wait points, counters or experiment axes;
-- the former project name of this fork: attribution belongs in `NOTICE`/`THIRD-PARTY.md`, not in
-  comments.
+```text
+type(scope): imperative summary (<= 72 chars)
+```
 
-Allowed: the upstream project name and its commit sha (required for GPL attribution), public URLs,
-and ordinary technical vocabulary (mixin, tick loop, chunk system, SRG, Javadoc, ...).
-
-When background is needed, write one self-contained English sentence stating the reason or the
-constraint instead of pointing at an unpublished document.
-
-### Scope
-
-Upstream Arclight sources that predate this policy are grandfathered through a baseline kept
-outside the published tree. The gate therefore fails on any **new** violation; extending that
-baseline is a reviewed act and must be justified in the pull request.
+For example: `fix(entity): guard concurrent dragonParts snapshot updates` or `feat(kernel): expose region budget thresholds in kernel.yml`.

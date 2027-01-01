@@ -2,13 +2,13 @@
 
 > 中文版：[README_zh.md](README_zh.md)
 
-[![Release](https://img.shields.io/badge/Release-v0.1.0--alpha.1-5865F2.svg)](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases/tag/v0.1.0-alpha.1) [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#platform--license) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.268-D97736.svg)](#platform--license) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#quick-start) [![Status](https://img.shields.io/badge/Status-Pre--Release-E05D44.svg)](#stability--feedback) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ElainAwa/PRTS-SERVER-Multithreading?include_prereleases&label=Release&color=5865F2)](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-62B47A.svg)](#platform--license) [![NeoForge](https://img.shields.io/badge/NeoForge-21.1.x-D97736.svg)](#platform--license) [![Java](https://img.shields.io/badge/Java-21-5382A1.svg)](#quick-start) [![Status](https://img.shields.io/badge/Status-Pre--Release-E05D44.svg)](#stability--feedback) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**PRTS** is an experimental multithreaded **Minecraft 1.21.1** hybrid server built on **Arclight** and **NeoForge 21.1.268**, designed to run NeoForge modpacks alongside Bukkit, Spigot, and **Paper 1.21.1** plugins on multi-core hardware.
+**PRTS** is an experimental multithreaded **Minecraft 1.21.1** hybrid server built on **Arclight** and **NeoForge 21.1.x**, designed to run NeoForge modpacks alongside Bukkit, Spigot, and **Paper 1.21.1** plugins on multi-core hardware.
 
 PRTS moves real server tick work onto a dependency-partitioned parallel kernel without lossy approximations or hard world-splitting silos, preserving mod and plugin semantics. **All parallel switches default to `false`**, matching upstream Arclight behavior until you explicitly opt in.
 
-> **Pre-Release Notice:** PRTS (`v0.1.0-alpha.1`) is under active development with limited testing resources across the vast NeoForge mod ecosystem. **Stability is not guaranteed** — always back up your world before enabling parallel features, and please report bugs, mod conflicts, or lag spikes (with a Spark profile) via [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose).
+> **Pre-Release Notice:** PRTS is under active development with limited testing resources across the vast NeoForge mod ecosystem. **Stability is not guaranteed** — always back up your world before enabling parallel features, and please report bugs, mod conflicts, or lag spikes (with a Spark profile) via [GitHub Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues/new/choose).
 
 ---
 
@@ -45,7 +45,7 @@ Main Thread (Tick Coordination · Network & Event Boundary · Deterministic Conv
 ### Current Mod Adaptation Scope
 Because maintainer time and testing hardware are limited, **deep mod-specific bytecode auditing and live-server hardening have so far focused on**:
 
-- **Create 6.0.x** (kinetics, logistics, contraptions/collision, and common addons such as Factory Controller, Deployer, Connected, Blazing Hot, and Aeronautics / Sable)
+- **Create** (kinetics, logistics, contraptions/collision, and common addons such as Factory Controller, More Machines, Connected, Blazing Hot, and Aeronautics / Sable)
 - **MineColonies**
 - Targeted fixes for specific issues encountered in real modpacks (such as SophisticatedCore / Backpacks, FunctionalStorage, RTS Building, and Hundred Years War)
 
@@ -63,9 +63,9 @@ Because maintainer time and testing hardware are limited, **deep mod-specific by
 ## Quick Start
 
 ### Requirements & Download / Build
-Requires **Java 21** (Minecraft `1.21.1` / NeoForge `21.1.268`).
+Requires **Java 21** (Minecraft `1.21.1` / NeoForge `21.1.x`; see [gradle/libs.versions.toml](gradle/libs.versions.toml) for the exact pinned NeoForge build).
 
-- **Pre-built JAR**: Download `PRTS-neoforge-1.21.1-0.1.0-alpha.1.jar` directly from [GitHub Releases](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases).
+- **Pre-built JAR**: Download the latest `PRTS-neoforge-1.21.1-*.jar` directly from [GitHub Releases](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases).
 - **Build from source**:
 
 ```bash
@@ -79,7 +79,7 @@ First launch downloads NeoForge runtime dependencies (internet access required).
 
 ```bash
 java -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational \
-  -jar PRTS-neoforge-1.21.1-0.1.0-alpha.1.jar nogui
+  -jar PRTS-neoforge-1.21.1-<version>.jar nogui
 ```
 
 Directory layout:
@@ -141,7 +141,7 @@ l0-pinned-packages:
 | `/prts kernel modcompat` | Mod scheduling tiers, circuit-breaker state, active budget thresholds, and loaded topology rules |
 | `/prts perf [start [5-30]]` | Built-in dual-lane (main + worker) hotspot profiler (accessible to players; auto-samples 10s when empty) |
 | `/prts perf chunks\|blocks\|entities\|types [main\|worker] [page]` | Paginated interactive hotspot rankings by chunk, block entity, entity, or class |
-| `/prts perf near [radius] [main\|worker]` | Inspect performance hotspots around your current position |
+| `/prts perf near [main\|worker] [radius]` | Inspect performance hotspots around your current position |
 | `/prts perf glow [main\|worker\|off] [radius]` | In-game 3D glowing hotspot frames + floating timing labels (no client mod required) |
 | `/prts reload` | Hot-reload `prts-config/` files (including budget thresholds) and `mod-topology.yml` without restarting |
 
@@ -171,7 +171,7 @@ PRTS is still experimental and **does not guarantee production stability yet**. 
 
 ## Platform & License
 
-- **Target Platform**: **NeoForge 21.1.268 (Minecraft 1.21.1) only**. Upstream's `arclight-fabric` module remains in the tree unmaintained; Forge is not supported.
+- **Target Platform**: **NeoForge 21.1.x (Minecraft 1.21.1) only**. Upstream's `arclight-fabric` module remains in the tree unmaintained; Forge is not supported.
 - **Branches**: `base/new-kernel` (active development) · `legacy/old-framework` (archived prototype).
 - **Links**: [GitHub](https://github.com/ElainAwa/PRTS-SERVER-Multithreading) · [Issues](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/issues) · [Releases](https://github.com/ElainAwa/PRTS-SERVER-Multithreading/releases) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 - **License**: **GPL-3.0** ([LICENSE](LICENSE)). Attribution and upstream notices: [NOTICE](NOTICE), [THIRD-PARTY.en.md](THIRD-PARTY.en.md), [UPSTREAM.md](UPSTREAM.md).

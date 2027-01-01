@@ -1,44 +1,19 @@
-# Upstream policy (Arclight)
+# Upstream Policy (Arclight)
 
-> PRTS is an independent project. Arclight is treated as a **reference
-> implementation**, not as a branch we continuously merge from.
+> 中文版：[`UPSTREAM.zh.md`](UPSTREAM.zh.md)
 
-## Remote layout
+PRTS is an **independent derivative project** licensed under **GPL-3.0**. [Arclight](https://github.com/IzzelAliz/Arclight) is treated as a **read-only reference upstream**, not as a branch continuously merged into this repository.
 
-| remote | purpose | allowed operations |
-|---|---|---|
-| origin | this repository | normal development |
-| upstream | https://github.com/IzzelAliz/Arclight | fetch / diff / read only — never merge, never push |
+## Remote Layout
 
-## Porting windows (instead of continuous merging)
+| Remote | Repository | Allowed Operations |
+| --- | --- | --- |
+| `origin` | `ElainAwa/PRTS-SERVER-Multithreading` | Normal development and releases |
+| `upstream` | `https://github.com/IzzelAliz/Arclight` | Fetch / diff / read-only reference — never merge blindly or push |
 
-1. Upstream work happens in bounded windows, one per Minecraft / NeoForge version
-   bump (or per security fix), not continuously.
-2. Each window follows the patch-series discipline:
-   - port upstream changes onto a port/<mc-version> branch;
-   - keep our parallel-kernel patches as an ordered series on top;
-   - land only after the differential suite passes (see below).
-3. Never rebase published branches; port by cherry-pick / new commits.
+## Principles
 
-## Differential suite (required for every porting window)
-
-- same seed + same input recording + same save, old vs new build;
-- compare tick-level trace, state hashes, packet bytes, save readability;
-- unverified differences must be listed as accepted exceptions in the release notes.
-
-## Divergence budget and the independence trigger
-
-Track at each window: upstream commits considered, commits ported, unmergeable
-hunks, days spent. Switch from reference-upstream to fully independent (watch
-vanilla / NeoForge only) when any of the following holds:
-
-- mergeable rate < 30% of upstream commits in a window, or
-- porting cost > 2 person-weeks per window, or
-- our parallel-kernel changes conflict with upstream scheduling work anywhere in
-  the hot path (chunk pipeline, tick loop, events).
-
-## Log
-
-| date | window | upstream ref | ported | unmergeable | cost | decision |
-|---|---|---|---|---|---|---|
-| 2026-09-17 | initial import check | Arclight @ current | n/a | n/a | 0 | reference-only, no merge |
+1. **License & Attribution**: Upstream Arclight code is used under **GPL-3.0**; original copyright notices and license headers are preserved (see `LICENSE`, `NOTICE`, and `THIRD-PARTY.en.md`).
+2. **Selective On-Demand Porting**: Relevant upstream fixes or version updates are evaluated individually and ported via clean commits rather than continuous merges.
+3. **No Rewriting Published History**: Published branches (`base/new-kernel`) are never rebased or force-pushed.
+4. **Independent Maintenance**: Branding, releases, documentation, and issue tracking are maintained independently by PRTS so upstream Arclight maintainers are not burdened with PRTS-specific reports.

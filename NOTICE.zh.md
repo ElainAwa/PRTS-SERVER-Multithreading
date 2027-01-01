@@ -1,5 +1,5 @@
-PRTS —— Minecraft 服务端（新内核基座线）
-版权所有 (C) 2026 PRTS 贡献者（ElainAwa 及贡献者）
+PRTS —— Minecraft 多线程服务端
+版权所有 (C) 2026-2027 PRTS 贡献者（ElainAwa 及贡献者）
 
 本产品是基于 Arclight 的衍生作品：
 

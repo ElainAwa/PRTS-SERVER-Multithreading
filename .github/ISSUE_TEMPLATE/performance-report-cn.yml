@@ -15,7 +15,7 @@ body:
     id: prts-version
     attributes:
       label: PRTS Server 版本 / 提交哈希
-      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+      placeholder: 例如 Release 标签名或启动日志中的 PRTS 版本串
     validations:
       required: true
 
@@ -48,8 +48,8 @@ body:
   - type: textarea
     id: prts-status
     attributes:
-      label: "`/prts status` 与 `/prts kernel modcompat` 输出"
-      description: 建议在卡顿期间执行上述两条命令并粘贴结果
+      label: "`/prts status`、`/prts kernel modcompat` 与 `/prts perf` 输出"
+      description: 建议在卡顿期间执行上述命令并粘贴结果（`/prts perf` 可选）
       render: text
     validations:
       required: false

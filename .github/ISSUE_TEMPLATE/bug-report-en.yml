@@ -27,8 +27,8 @@ body:
     id: prts-version
     attributes:
       label: PRTS Server Version / Commit SHA
-      description: Printed in the startup banner (e.g. `PRTS-1.21.1-0.1.0-SNAPSHOT-c1bc19a1`)
-      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+      description: Release tag, JAR filename, or the PRTS version string printed in the startup banner
+      placeholder: e.g. release tag or startup banner version string
     validations:
       required: true
 
@@ -57,7 +57,7 @@ body:
       label: Java Version & JVM Flags
       description: Output of `java --version` and relevant JVM arguments
       placeholder: |
-        openjdk 21.0.12 LTS
+        openjdk 21 (output of java --version)
         -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational
     validations:
       required: true
@@ -78,9 +78,9 @@ body:
       description: List relevant mods and plugins with versions; leave blank if unrelated
       placeholder: |
         Mods:
-          Create (6.0.10)
+          Create (<version>)
         Plugins:
-          ExamplePlugin (1.0.0)
+          ExamplePlugin (<version>)
       render: raw
     validations:
       required: false

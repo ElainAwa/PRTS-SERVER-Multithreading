@@ -15,7 +15,7 @@ body:
     id: prts-version
     attributes:
       label: PRTS Server Version / Commit SHA
-      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+      placeholder: e.g. release tag or startup banner version string
     validations:
       required: true
 
@@ -48,8 +48,8 @@ body:
   - type: textarea
     id: prts-status
     attributes:
-      label: Output of `/prts status` and `/prts kernel modcompat`
-      description: Run both commands during the lag window and paste the output here
+      label: Output of `/prts status`, `/prts kernel modcompat`, and `/prts perf`
+      description: Run these commands during the lag window and paste the output here (`/prts perf` optional)
       render: text
     validations:
       required: false

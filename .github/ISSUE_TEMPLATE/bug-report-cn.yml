@@ -27,8 +27,8 @@ body:
     id: prts-version
     attributes:
       label: PRTS Server 版本 / 提交哈希
-      description: 服务端启动日志首部输出的 PRTS 版本号（例如 `PRTS-1.21.1-0.1.0-SNAPSHOT-c1bc19a1`）
-      placeholder: PRTS-1.21.1-0.1.0-SNAPSHOT-xxxxxxxx
+      description: 发行版标签、JAR 文件名，或服务端启动日志首部输出的 PRTS 版本串
+      placeholder: 例如 Release 标签名或启动日志中的 PRTS 版本串
     validations:
       required: true
 
@@ -57,7 +57,7 @@ body:
       label: Java 版本与启动参数
       description: 请附上 `java --version` 输出及主要 JVM 参数
       placeholder: |
-        openjdk 21.0.12 LTS
+        openjdk 21 (java --version 输出)
         -Xms4G -Xmx12G -XX:+UseZGC -XX:+ZGenerational
     validations:
       required: true
@@ -78,9 +78,9 @@ body:
       description: 列出与问题相关的模组与插件名称及版本；若与特定模组/插件无关可留空
       placeholder: |
         Mods:
-          Create (6.0.10)
+          Create (<版本>)
         Plugins:
-          ExamplePlugin (1.0.0)
+          ExamplePlugin (<版本>)
       render: raw
     validations:
       required: false
