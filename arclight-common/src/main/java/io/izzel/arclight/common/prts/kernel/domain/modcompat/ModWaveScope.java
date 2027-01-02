@@ -28,6 +28,11 @@ public final class ModWaveScope {
         void prts$markWorkerLocal();
     }
 
+    /** Bridge implemented on ChunkAccess to inspect pending BlockEntity NBT without mutating it. */
+    public interface PendingBeAccess {
+        boolean prts$hasPendingBlockEntity(BlockPos pos);
+    }
+
     /** Controlled fail-closed exception raised when a mod island attempts to write a chunk actively
      * owned by another concurrent island in the same wave. */
     public static final class CrossIslandWriteException extends RuntimeException
@@ -191,16 +196,32 @@ public final class ModWaveScope {
         }
     }
 
-    private record ShardBounds(int minX, int maxX, int minZ, int maxZ) {
+    private record ShardBounds(int minX, int maxX, int minZ, int maxZ, int minSy, int maxSy) {
+        ShardBounds(int minX, int maxX, int minZ, int maxZ) {
+            this(minX, maxX, minZ, maxZ, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        }
+
+        boolean isSectionScoped() {
+            return minSy != Integer.MIN_VALUE || maxSy != Integer.MAX_VALUE;
+        }
+
         boolean contains(long key) {
             int x = ChunkPos.getX(key);
             int z = ChunkPos.getZ(key);
             return x >= minX && x <= maxX && z >= minZ && z <= maxZ;
         }
 
+        boolean contains(long key, int sy) {
+            int x = ChunkPos.getX(key);
+            int z = ChunkPos.getZ(key);
+            return x >= minX && x <= maxX && z >= minZ && z <= maxZ
+                && sy >= minSy && sy <= maxSy;
+        }
+
         ShardBounds intersect(ShardBounds other) {
             return new ShardBounds(Math.max(minX, other.minX), Math.min(maxX, other.maxX),
-                Math.max(minZ, other.minZ), Math.min(maxZ, other.maxZ));
+                Math.max(minZ, other.minZ), Math.min(maxZ, other.maxZ),
+                Math.max(minSy, other.minSy), Math.min(maxSy, other.maxSy));
         }
     }
 
@@ -268,6 +289,17 @@ public final class ModWaveScope {
     /** Whether the calling thread is inside a phase B/C mod compatibility wave. */
     public static boolean active() {
         return current() != null;
+    }
+
+    /** Whether the calling thread is executing inside a 3D vertical section-scoped sub-shard. */
+    public static boolean isSectionScopedActive() {
+        ModWaveScope cur = current();
+        return cur != null && cur.bounds != null && cur.bounds.isSectionScoped();
+    }
+
+    /** Whether this scope is restricted to a 3D vertical section band within a chunk. */
+    public boolean isSectionScoped() {
+        return bounds != null && bounds.isSectionScoped();
     }
 
     /** Binds {@code scope} to the calling thread and returns the previous scope for nesting safety. */
@@ -351,6 +383,12 @@ public final class ModWaveScope {
                 || (extraOwnedChunks != null && extraOwnedChunks.contains(key)));
     }
 
+    private boolean ownsChunkAt(long key, int sy) {
+        return (bounds == null || bounds.contains(key, sy))
+            && ((ownedChunks != null && ownedChunks.contains(key))
+                || (extraOwnedChunks != null && extraOwnedChunks.contains(key)));
+    }
+
     // A dynamic claim identifies only the island. Two sibling shards could both win it.
     // Record misses for repartitioning without granting any new rights during a split wave.
     private int conflictOwner(long key) {
@@ -373,11 +411,15 @@ public final class ModWaveScope {
             return false;
         }
         long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
-        if (ownsChunk(chunkKey)) {
+        int sy = pos.getY() >> 4;
+        if (ownsChunkAt(chunkKey, sy)) {
             return true;
         }
         String recordKey = effectiveFootprintKey();
         if (bounds != null) {
+            if (bounds.isSectionScoped() && bounds.contains(chunkKey)) {
+                ModTopologyWaveRuntime.recordSectionEscape(worldId, chunkKey);
+            }
             AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
             return false;
         }
@@ -395,6 +437,27 @@ public final class ModWaveScope {
         }
         AdaptiveFootprintRegistry.recordChunk(worldId, recordKey, chunkKey);
         return false;
+    }
+
+    /** Fails closed on any chunk-wide or host-escalated mutation inside a 3D section-scoped
+     * sub-shard, disabling 3D splitting on the affected chunk(s) so the next tick uses 2D mode. */
+    public CrossIslandWriteException failClosedSectionEscape(BlockPos pos) {
+        if (bounds != null && bounds.isSectionScoped()) {
+            for (int cx = bounds.minX; cx <= bounds.maxX; cx++) {
+                for (int cz = bounds.minZ; cz <= bounds.maxZ; cz++) {
+                    ModTopologyWaveRuntime.recordSectionEscape(worldId, ChunkPos.asLong(cx, cz));
+                }
+            }
+        }
+        if (pos != null) {
+            ModTopologyWaveRuntime.recordSectionEscape(worldId, ChunkPos.asLong(pos));
+            return failClosedCrossIslandWrite(pos);
+        }
+        // Avoid recording sentinel 0L (ChunkPos(0, 0) spawn) into AdaptiveFootprintRegistry or
+        // charging a spurious cross-island circuit-breaker strike when no BlockPos is available.
+        long fallbackChunkKey = bounds != null ? ChunkPos.asLong(bounds.minX, bounds.minZ) : 0L;
+        rollbackUncommittedDeferredActions();
+        return new CrossIslandWriteException(worldId, fallbackChunkKey, islandId, islandId);
     }
 
     /** Fails closed when a write collides with a chunk held by a sibling island or sub-shard. */
@@ -457,11 +520,39 @@ public final class ModWaveScope {
         if (target != this.level || pos == null) {
             return false;
         }
-        return authorizeChunkWrite(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+        long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+        if (bounds != null && bounds.isSectionScoped()) {
+            int sy = pos.getY() >> 4;
+            if (ownsChunkAt(chunkKey, sy)) {
+                return true;
+            }
+            if (bounds.contains(chunkKey)) {
+                ModTopologyWaveRuntime.recordSectionEscape(worldId, chunkKey);
+            }
+            AdaptiveFootprintRegistry.recordChunk(worldId, effectiveFootprintKey(), chunkKey);
+            int owner = conflictOwner(chunkKey);
+            if (owner != islandId) {
+                ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
+            }
+            throw new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
+        }
+        return authorizeChunkWrite(chunkKey);
     }
 
     /** Authorizes a write against {@code chunkKey} in this scope's bound world. */
     public boolean authorizeChunkWrite(long chunkKey) {
+        if (bounds != null && bounds.isSectionScoped()) {
+            if (bounds.contains(chunkKey)) {
+                ModTopologyWaveRuntime.recordSectionEscape(worldId, chunkKey);
+            }
+            AdaptiveFootprintRegistry.recordChunk(worldId, effectiveFootprintKey(), chunkKey);
+            int owner = conflictOwner(chunkKey);
+            if (owner != islandId) {
+                ModCircuitBreaker.recordCrossIslandConflict(effectiveCircuitGroup(), domain, tier, gameTime);
+            }
+            rollbackUncommittedDeferredActions();
+            throw new CrossIslandWriteException(worldId, chunkKey, islandId, owner);
+        }
         if (ownsChunk(chunkKey)) {
             return true;
         }
@@ -500,7 +591,7 @@ public final class ModWaveScope {
             return false;
         }
         long chunkKey = ChunkPos.asLong(entity.getBlockX() >> 4, entity.getBlockZ() >> 4);
-        return ownsChunk(chunkKey);
+        return ownsChunkAt(chunkKey, entity.getBlockY() >> 4);
     }
 
     /** Enqueues {@code action} onto the active worker scope (mod wave, BE wave, tick wave, or
@@ -684,6 +775,14 @@ public final class ModWaveScope {
      * {@code [minCx..maxCx] x [minCz..maxCz]} for multi-chunk components. */
     public ModWaveScope forkSubShardBox(int minCx, int maxCx, int minCz, int maxCz) {
         ShardBounds child = new ShardBounds(minCx, maxCx, minCz, maxCz);
+        return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
+            domain, tier, gameTime, ownedChunks, claimBoard, bounds == null ? child : bounds.intersect(child));
+    }
+
+    /** Creates a strict 3D sub-shard scope covering {@code [minCx..maxCx] x [minCz..maxCz] x [minSy..maxSy]}
+     * so vertically disjoint sections of the same chunk fail closed on cross-section writes. */
+    public ModWaveScope forkSubShardBox3D(int minCx, int maxCx, int minCz, int maxCz, int minSy, int maxSy) {
+        ShardBounds child = new ShardBounds(minCx, maxCx, minCz, maxCz, minSy, maxSy);
         return new ModWaveScope(level, worldId, islandId, footprintKey, circuitGroup,
             domain, tier, gameTime, ownedChunks, claimBoard, bounds == null ? child : bounds.intersect(child));
     }

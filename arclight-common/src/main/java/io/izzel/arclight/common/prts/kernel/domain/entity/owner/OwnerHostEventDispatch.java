@@ -59,6 +59,11 @@ public final class OwnerHostEventDispatch {
         // the difference between a refused row and a server thread waiting for itself.
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.fence(
             io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.Refusal.EVENT);
+        io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope sectionScope =
+            io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.current();
+        if (sectionScope != null && sectionScope.isSectionScoped()) {
+            throw sectionScope.failClosedSectionEscape(null);
+        }
         if (ON_HOST.get() || isPrimaryHostThread()) {
             Bukkit.getPluginManager().callEvent(event);
             return;
@@ -89,6 +94,11 @@ public final class OwnerHostEventDispatch {
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.fence(
             io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.Refusal
                 .HOST_CALLBACK);
+        io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope sectionScope =
+            io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.current();
+        if (sectionScope != null && sectionScope.isSectionScoped()) {
+            throw sectionScope.failClosedSectionEscape(null);
+        }
         if (ON_HOST.get() || io.izzel.arclight.common.mod.server.ArclightServer
             .isPrimaryThread()) {
             action.run();
@@ -125,6 +135,11 @@ public final class OwnerHostEventDispatch {
         io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.fence(
             io.izzel.arclight.common.prts.kernel.domain.entity.nativeexec.NativeReadGuard.Refusal
                 .HOST_CALLBACK);
+        io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope sectionScope =
+            io.izzel.arclight.common.prts.kernel.domain.modcompat.ModWaveScope.current();
+        if (sectionScope != null && sectionScope.isSectionScoped()) {
+            throw sectionScope.failClosedSectionEscape(null);
+        }
         if (!OwnerUnitPermit.eventShape() || ON_HOST.get() || isPrimaryHostThread()) {
             return action.get();
         }

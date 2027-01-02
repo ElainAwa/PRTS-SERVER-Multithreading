@@ -38,7 +38,11 @@ public abstract class CommonHooksMixin {
     @WrapMethod(method = "onPlaceItemIntoWorld", remap = false)
     private static InteractionResult arclight$guardOnPlaceItemIntoWorld(UseOnContext context,
                                                                         Operation<InteractionResult> original) {
-        if ((ModWaveScope.active() || OwnerWorkerSideEffects.active()) && OwnerHostEventDispatch.active()) {
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null && modScope.isSectionScoped()) {
+            throw modScope.failClosedSectionEscape(context != null ? context.getClickedPos() : null);
+        }
+        if ((modScope != null || OwnerWorkerSideEffects.active()) && OwnerHostEventDispatch.active()) {
             return OwnerHostEventDispatch.callOnHost(() -> CommonHooks.onPlaceItemIntoWorld(context));
         }
         Level level = context != null ? context.getLevel() : null;

@@ -743,7 +743,7 @@ public final class WorkerPool {
                 fastInbox.offer(task, admitted);
             }
             fastQueued.addAndGet(admitted);
-            if (!(task instanceof SlicedTask)) {
+            if (isPriorityFastTask(task)) {
                 nonSlicedFastQueued.addAndGet(admitted);
             }
         } finally {
@@ -1190,12 +1190,16 @@ public final class WorkerPool {
         }
         if (task != null) {
             fastQueued.decrementAndGet();
-            if (!(task instanceof SlicedTask)) {
+            if (isPriorityFastTask(task)) {
                 nonSlicedFastQueued.decrementAndGet();
             }
             running.incrementAndGet();
         }
         return task;
+    }
+
+    private static boolean isPriorityFastTask(Runnable task) {
+        return !(task instanceof SlicedTask) && !(task instanceof RangeExecution);
     }
 
     // A true result transfers this copy's reservation to another turn in the pool.
@@ -1694,14 +1698,25 @@ public final class WorkerPool {
             drainLock.writeLock().unlock();
         }
         int fastDropped = 0;
+        int[] priorityDropped = new int[1];
         for (Runnable task; (task = fastInbox.poll()) != null; ) {
+            if (isPriorityFastTask(task)) {
+                priorityDropped[0]++;
+            }
             notifyDropped(task);
             fastDropped++;
         }
-        nonSlicedFastQueued.set(0);
         PrtsWorkerThread[] workers = this.workerArray;
         for (int i = 0; i < workers.length; i++) {
-            fastDropped += workers[i].localDeque.drainTo(WorkerPool::notifyDropped);
+            fastDropped += workers[i].localDeque.drainTo(task -> {
+                if (isPriorityFastTask(task)) {
+                    priorityDropped[0]++;
+                }
+                notifyDropped(task);
+            });
+        }
+        if (priorityDropped[0] > 0) {
+            nonSlicedFastQueued.addAndGet(-priorityDropped[0]);
         }
         if (fastDropped > 0) {
             fastQueued.addAndGet(-fastDropped);

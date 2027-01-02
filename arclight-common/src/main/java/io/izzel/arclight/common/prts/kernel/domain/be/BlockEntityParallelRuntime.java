@@ -2280,6 +2280,7 @@ public final class BlockEntityParallelRuntime {
         if (vanillaDagRef != null) {
             RegionTopology.MacroRegionSnapshot topoSnap = vanillaDagRef.macroRegionSnapshot();
             int macroCount = vanillaDagRef.macroRegionGateCount();
+            boolean subTiled = topoSnap.hasSubTiledComponents();
             compRegionMasks = new long[compCount];
             vanillaRegionRemaining = new java.util.concurrent.atomic.AtomicIntegerArray(macroCount);
             vanillaRegionHasDeferred = new AtomicLong();
@@ -2287,9 +2288,23 @@ public final class BlockEntityParallelRuntime {
                 long rMask = 0L;
                 var it = compChunks[i].iterator();
                 while (it.hasNext()) {
-                    int r = topoSnap.macroRegionOfChunkPos(it.nextLong());
-                    if (r >= 0 && r < macroCount) {
-                        rMask |= (1L << r);
+                    long ck = it.nextLong();
+                    if (subTiled) {
+                        int cx = ChunkPos.getX(ck);
+                        int cz = ChunkPos.getZ(ck);
+                        for (int dx = -1; dx <= 1; dx++) {
+                            for (int dz = -1; dz <= 1; dz++) {
+                                int r = topoSnap.macroRegionOf(cx + dx, cz + dz);
+                                if (r >= 0 && r < macroCount) {
+                                    rMask |= (1L << r);
+                                }
+                            }
+                        }
+                    } else {
+                        int r = topoSnap.macroRegionOfChunkPos(ck);
+                        if (r >= 0 && r < macroCount) {
+                            rMask |= (1L << r);
+                        }
                     }
                 }
                 compRegionMasks[i] = rMask;
@@ -2660,6 +2675,7 @@ public final class BlockEntityParallelRuntime {
                     resolvedUnits[i] = new ModTopologyWaveRuntime.WorkUnit(
                         worldId, res.circuitKey(), ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                         res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                        pos.getY() >> 4,
                         new TickerAction(ticker, be, state, posLong, expectedEpoch, expectedGen));
                     kinds[i] = res.tier() == ModDomain.Tier.L1_LANE ? (byte) 3 : (byte) 2;
                 }
@@ -2743,6 +2759,7 @@ public final class BlockEntityParallelRuntime {
                         ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
                             worldId, circuitKey, ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                             res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                            pos.getY() >> 4,
                             new TickerAction(ticker, be, state, posLong, expectedEpoch, expectedGen));
                         if (res.tier() == ModDomain.Tier.L1_LANE) {
                             if (laneUnits == null) {
@@ -3361,6 +3378,7 @@ public final class BlockEntityParallelRuntime {
                     resolvedUnits[i] = new ModTopologyWaveRuntime.WorkUnit(
                         worldId, res.circuitKey(), ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                         res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                        pos.getY() >> 4,
                         new TickerAction(ticker, be, state, posLong, epoch, expectedGen));
                     kinds[i] = res.tier() == ModDomain.Tier.L1_LANE ? (byte) 3 : (byte) 2;
                 }
@@ -3441,6 +3459,7 @@ public final class BlockEntityParallelRuntime {
                         ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
                             worldId, res.circuitKey(), ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                             res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                            pos.getY() >> 4,
                             new TickerAction(ticker, be, state, posLong, epoch, expectedGen));
                         for (long sc : seedChunk) {
                             dirtyFootprintChunks.add(sc);
@@ -4101,6 +4120,7 @@ public final class BlockEntityParallelRuntime {
             ModTopologyWaveRuntime.WorkUnit unit = new ModTopologyWaveRuntime.WorkUnit(
                 worldId, res.circuitKey(), ModDomain.Kind.BLOCK_ENTITY, res.tier(),
                 res.topologyKey(), res.processMutexKey(), seedChunk, res.footprintRadius(),
+                pos.getY() >> 4,
                 new TickerAction(ticker, be, state, posLong, expectedEpoch, expectedGen));
             if (parallelDelta == null) {
                 parallelDelta = new ArrayList<>(Math.min(n, 16));

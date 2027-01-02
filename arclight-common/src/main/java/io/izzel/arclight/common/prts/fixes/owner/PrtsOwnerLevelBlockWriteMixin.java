@@ -59,6 +59,17 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             Level self = (Level) (Object) this;
+            if (modScope.isSectionScoped()) {
+                // Never mutate LevelChunk synchronously (neither on this worker nor via host
+                // escalation) while sibling 3D Y-section shards are running on the same chunk.
+                // Fail closed without mutating the chunk and disable 3D splitting for the next tick.
+                if (modScope.matchesLevel(self)) {
+                    throw modScope.failClosedSectionEscape(pos);
+                }
+                BlockPos immutable = pos.immutable();
+                modScope.deferPostAction(() -> self.setBlock(immutable, state, flags, recursionLeft));
+                return true;
+            }
             if (!modScope.tryAuthorizeWrite(self, pos)) {
                 if (modScope.matchesLevel(self)) {
                     throw modScope.failClosedCrossIslandWrite(pos);
@@ -134,6 +145,15 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         ModWaveScope modScope = ModWaveScope.current();
         if (modScope != null) {
             Level self = (Level) (Object) this;
+            if (modScope.isSectionScoped()) {
+                if (modScope.matchesLevel(self)) {
+                    throw modScope.failClosedSectionEscape(pos);
+                }
+                BlockPos immutable = pos.immutable();
+                modScope.deferPostAction(() -> self.destroyBlock(immutable, dropBlock, entity, recursionLeft));
+                cir.setReturnValue(true);
+                return;
+            }
             if (modScope.tryAuthorizeWrite(self, pos)) {
                 return;
             }

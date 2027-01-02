@@ -40,13 +40,20 @@ public final class RegionTopology {
         private final Long2IntOpenHashMap chunkToMacroRegion;
         private final int regionCount;
         private final long generation;
+        private final boolean subTiledComponents;
 
         MacroRegionSnapshot(String worldId, Long2IntOpenHashMap chunkToMacroRegion,
                             int regionCount, long generation) {
+            this(worldId, chunkToMacroRegion, regionCount, generation, false);
+        }
+
+        MacroRegionSnapshot(String worldId, Long2IntOpenHashMap chunkToMacroRegion,
+                            int regionCount, long generation, boolean subTiledComponents) {
             this.worldId = worldId;
             this.chunkToMacroRegion = chunkToMacroRegion;
             this.regionCount = regionCount;
             this.generation = generation;
+            this.subTiledComponents = subTiledComponents;
         }
 
         public String worldId() {
@@ -59,6 +66,12 @@ public final class RegionTopology {
 
         public long generation() {
             return generation;
+        }
+
+        /** True when at least one large 8-connected component was subdivided into spatial tiles
+         * so adjacent tiles can touch across a chunk border (requiring halo-aware gate accounting). */
+        public boolean hasSubTiledComponents() {
+            return subTiledComponents;
         }
 
         /** Returns the 0-based macro-region ID of {@code chunkPos} (in {@link RegionTopology#pack} encoding),
@@ -209,13 +222,16 @@ public final class RegionTopology {
         }
     }
 
+    private static final int SUB_TILE_MIN_CHUNKS = 128;
+    private static final int MAX_SCHED_TILES = 64;
+
     private void regroup() {
         regionOfChunk.clear();
         int n = chunks.size();
         if (n == 0) {
             Long2IntOpenHashMap empty = new Long2IntOpenHashMap(4);
             empty.defaultReturnValue(-1);
-            this.snapshot = new MacroRegionSnapshot(worldId, empty, 0, ++snapshotGeneration);
+            this.snapshot = new MacroRegionSnapshot(worldId, empty, 0, ++snapshotGeneration, false);
             return;
         }
         LongOpenHashSet unvisited = new LongOpenHashSet(chunks);
@@ -224,6 +240,8 @@ public final class RegionTopology {
         int macroIdx = 0;
         LongArrayFIFOQueue queue = new LongArrayFIFOQueue(Math.min(n, 256));
         long[] compBuf = new long[Math.min(n, 256)];
+        List<long[]> components = null;
+        boolean needsSubTile = false;
         LongIterator seedIt = chunks.iterator();
         while (seedIt.hasNext()) {
             long seed = seedIt.nextLong();
@@ -256,13 +274,102 @@ public final class RegionTopology {
                     }
                 }
             }
+            if (compSize >= SUB_TILE_MIN_CHUNKS) {
+                needsSubTile = true;
+            }
             for (int i = 0; i < compSize; i++) {
                 long member = compBuf[i];
                 regionOfChunk.put(member, regionId);
                 chunkToMacro.put(member, macroIdx);
             }
+            if (components == null && (needsSubTile || n >= SUB_TILE_MIN_CHUNKS)) {
+                components = new ArrayList<>(8);
+            }
+            if (components != null) {
+                components.add(java.util.Arrays.copyOf(compBuf, compSize));
+            }
             macroIdx++;
         }
-        this.snapshot = new MacroRegionSnapshot(worldId, chunkToMacro, macroIdx, ++snapshotGeneration);
+        if (needsSubTile && components != null) {
+            int subTiledCount = assignSpatialTiles(components, chunkToMacro);
+            if (subTiledCount >= 2) {
+                this.snapshot = new MacroRegionSnapshot(worldId, chunkToMacro, subTiledCount,
+                    ++snapshotGeneration, true);
+                return;
+            }
+        }
+        this.snapshot = new MacroRegionSnapshot(worldId, chunkToMacro, macroIdx, ++snapshotGeneration, false);
+    }
+
+    /** Subdivides large connected components (>=128 chunks) into power-of-two spatial chunk tiles
+     * while fitting all scheduling slots into [0, 64) for 64-bit gate masks. */
+    private static int assignSpatialTiles(List<long[]> components, Long2IntOpenHashMap chunkToMacro) {
+        int smallComps = 0;
+        for (int c = 0, cn = components.size(); c < cn; c++) {
+            if (components.get(c).length < SUB_TILE_MIN_CHUNKS) {
+                smallComps++;
+            }
+        }
+        int budget = MAX_SCHED_TILES - smallComps;
+        if (budget < 2) {
+            return 0;
+        }
+        int chosenShift = -1;
+        LongOpenHashSet tileSet = new LongOpenHashSet(64);
+        for (int shift = 2; shift <= 5; shift++) {
+            int totalLargeTiles = 0;
+            boolean fits = true;
+            for (int c = 0, cn = components.size(); c < cn; c++) {
+                long[] comp = components.get(c);
+                if (comp.length < SUB_TILE_MIN_CHUNKS) {
+                    continue;
+                }
+                tileSet.clear();
+                for (int i = 0; i < comp.length; i++) {
+                    int cx = (int) (comp[i] >> 32);
+                    int cz = (int) comp[i];
+                    tileSet.add(pack(cx >> shift, cz >> shift));
+                }
+                totalLargeTiles += tileSet.size();
+                if (totalLargeTiles > budget) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (fits && totalLargeTiles >= 2) {
+                chosenShift = shift;
+                break;
+            }
+        }
+        if (chosenShift < 0) {
+            return 0;
+        }
+        Long2IntOpenHashMap tileToId = new Long2IntOpenHashMap(64);
+        tileToId.defaultReturnValue(-1);
+        int nextId = 0;
+        for (int c = 0, cn = components.size(); c < cn; c++) {
+            long[] comp = components.get(c);
+            if (comp.length < SUB_TILE_MIN_CHUNKS) {
+                int id = nextId++;
+                for (int i = 0; i < comp.length; i++) {
+                    chunkToMacro.put(comp[i], id);
+                }
+                continue;
+            }
+            tileToId.clear();
+            for (int i = 0; i < comp.length; i++) {
+                long member = comp[i];
+                int cx = (int) (member >> 32);
+                int cz = (int) member;
+                long tk = pack(cx >> chosenShift, cz >> chosenShift);
+                int id = tileToId.get(tk);
+                if (id < 0) {
+                    id = nextId++;
+                    tileToId.put(tk, id);
+                }
+                chunkToMacro.put(member, id);
+            }
+        }
+        return nextId;
     }
 }

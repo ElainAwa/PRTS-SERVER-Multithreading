@@ -135,6 +135,7 @@ public final class MultiWorldTickRuntime {
         String worldId = level.dimension().location().toString();
         io.izzel.arclight.common.prts.kernel.domain.chunk.ChunkPacketShareCache.clearWorld(worldId);
         io.izzel.arclight.common.prts.kernel.EntityDeclarationIntake.evictWorld(worldId);
+        io.izzel.arclight.common.prts.kernel.domain.modcompat.ModTopologyWaveRuntime.evictWorld(worldId);
     }
 
     /** Runs world-local pre-entity phases concurrently across all eligible active ServerLevels. */

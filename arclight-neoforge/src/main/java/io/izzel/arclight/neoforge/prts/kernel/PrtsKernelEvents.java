@@ -232,6 +232,8 @@ public final class PrtsKernelEvents {
                 .installMobDespawnProbe(() -> true);
             io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
                 .installLevelTickPreProbe(() -> true);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityClusterSensorForkJoin
+                .installLivingVisibilityListenerProbe(() -> true);
             return;
         }
         try {
@@ -244,12 +246,16 @@ public final class PrtsKernelEvents {
                 bus, net.neoforged.neoforge.event.entity.living.MobDespawnEvent.class);
             net.neoforged.bus.ListenerList levelPreList = (net.neoforged.bus.ListenerList) getList.invoke(
                 bus, net.neoforged.neoforge.event.tick.LevelTickEvent.Pre.class);
+            net.neoforged.bus.ListenerList visibilityList = (net.neoforged.bus.ListenerList) getList.invoke(
+                bus, net.neoforged.neoforge.event.entity.living.LivingEvent.LivingVisibilityEvent.class);
             io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime
                 .installCreateFluidSourceProbe(() -> fluidList == null || fluidList.getListeners().length > 0);
             io.izzel.arclight.common.prts.kernel.domain.entity.owner.RegionEntityBatchRuntime
                 .installMobDespawnProbe(() -> despawnList == null || despawnList.getListeners().length > 0);
             io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
                 .installLevelTickPreProbe(() -> levelPreList == null || levelPreList.getListeners().length > 0);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityClusterSensorForkJoin
+                .installLivingVisibilityListenerProbe(() -> visibilityList == null || visibilityList.getListeners().length > 0);
         } catch (Throwable ignored) {
             io.izzel.arclight.common.prts.kernel.domain.tick.TickParallelRuntime
                 .installCreateFluidSourceProbe(() -> true);
@@ -257,6 +263,8 @@ public final class PrtsKernelEvents {
                 .installMobDespawnProbe(() -> true);
             io.izzel.arclight.common.prts.kernel.domain.tick.MultiWorldTickRuntime
                 .installLevelTickPreProbe(() -> true);
+            io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityClusterSensorForkJoin
+                .installLivingVisibilityListenerProbe(() -> true);
         }
     }
 

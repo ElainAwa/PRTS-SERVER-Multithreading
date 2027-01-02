@@ -169,7 +169,7 @@ public final class RegionEntityBatchRuntime {
         volatile MacroRegionParTracker parTracker;
     }
 
-    private static final class BoundedEntityAction implements Runnable {
+    private static final class BoundedEntityAction implements Runnable, EntityClusterSensorForkJoin.EntityBackedAction {
         final int candidateIdx;
         private final Entity entity;
         private final ServerLevel level;
@@ -188,6 +188,21 @@ public final class RegionEntityBatchRuntime {
             this.state = state;
             this.workerPreNeeded = workerPreNeeded;
             this.soloPost = soloPost;
+        }
+
+        @Override
+        public ServerLevel prts$level() {
+            return level;
+        }
+
+        @Override
+        public Entity prts$entity() {
+            return candidateSlot[candidateIdx] >= 0 ? entity : null;
+        }
+
+        @Override
+        public boolean prts$workerPreNeeded() {
+            return workerPreNeeded;
         }
 
         @Override
@@ -1312,6 +1327,8 @@ public final class RegionEntityBatchRuntime {
             }
         }
         boolean[] ranWorkerPost = wave.workerPostRan;
+        RegionTopology.MacroRegionSnapshot settleSnap = wave.preBeDag.macroRegionSnapshot();
+        boolean subTiledSettlement = settleSnap != null && settleSnap.hasSubTiledComponents();
         int skippedHost = 0;
         for (int r = 0; r < macroCount; r++) {
             var rFx = fxByRegion[r];
@@ -1354,7 +1371,10 @@ public final class RegionEntityBatchRuntime {
                     }
                 }
             }
-            if ((wave.borderProtectedMask & (1L << r)) == 0L) {
+            // Under spatial sub-tiling adjacent tiles share a chunk border; defer dirty parGate
+            // release until all tiles and border entities finish flushing so cross-tile side effects
+            // never race with pre-launched BE shards. Clean tiles already released early on workers.
+            if (!subTiledSettlement && (wave.borderProtectedMask & (1L << r)) == 0L) {
                 wave.preBeDag.releaseMacroRegionParGate(r);
             }
         }
@@ -2402,10 +2422,27 @@ public final class RegionEntityBatchRuntime {
                         laneFuture.completeExceptionally(t);
                     }
                 }, () -> laneFuture.cancel(false));
-                boundedRes = prepareEntityWaveOnWorker(
-                    worldId, boundedUnits, boundedCandidates.size(), budgetTickSeq, workerCount, false);
+                Throwable boundedFailure = null;
+                try {
+                    boundedRes = prepareEntityWaveOnWorker(
+                        worldId, boundedUnits, boundedCandidates.size(), budgetTickSeq, workerCount, false);
+                } catch (Throwable t) {
+                    boundedFailure = t;
+                    throw t;
+                } finally {
+                    if (submitted) {
+                        try {
+                            WorkerPool.awaitFuture(laneFuture);
+                        } catch (Throwable joinErr) {
+                            if (boundedFailure != null) {
+                                boundedFailure.addSuppressed(joinErr);
+                            } else {
+                                throw joinErr;
+                            }
+                        }
+                    }
+                }
                 if (submitted) {
-                    WorkerPool.awaitFuture(laneFuture);
                     laneRes = laneOut[0];
                 } else {
                     laneRes = prepareEntityWaveOnWorker(
@@ -3296,6 +3333,10 @@ public final class RegionEntityBatchRuntime {
         boolean compFailed = false;
         try {
             int[] seats = cluster.seats;
+            if (seats.length >= 12) {
+                EntityClusterSensorForkJoin.preforkVanillaCluster(
+                    level, worldId, entities, seats, inactiveTickFlags, workerPreNeeded);
+            }
             for (int k = 0; k < seats.length; k++) {
                 int cur = seats[k];
                 Entity entity = entities[cur];
@@ -3403,6 +3444,7 @@ public final class RegionEntityBatchRuntime {
         final RegionTopology.MacroRegionSnapshot snapshot;
         final int macroCount;
         final byte[] entityRegion;
+        final long[] entityRegionMask;
         final java.util.concurrent.atomic.AtomicIntegerArray remaining;
         final long modRegionMask;
         final long borderProtectedMask;
@@ -3414,6 +3456,7 @@ public final class RegionEntityBatchRuntime {
 
         private MacroRegionParTracker(RegionTopology.MacroRegionSnapshot snapshot, int macroCount,
                                       byte[] entityRegion,
+                                      long[] entityRegionMask,
                                       java.util.concurrent.atomic.AtomicIntegerArray remaining,
                                       long modRegionMask,
                                       long borderProtectedMask,
@@ -3424,6 +3467,7 @@ public final class RegionEntityBatchRuntime {
             this.snapshot = snapshot;
             this.macroCount = macroCount;
             this.entityRegion = entityRegion;
+            this.entityRegionMask = entityRegionMask;
             this.remaining = remaining;
             this.modRegionMask = modRegionMask;
             this.borderProtectedMask = borderProtectedMask;
@@ -3467,25 +3511,46 @@ public final class RegionEntityBatchRuntime {
                 ModTopologyWaveRuntime.PreparedWave laneWave,
                 byte[] preRegions, boolean hostPostBlocksEarlyBe) {
             byte[] regions = new byte[pOut];
+            boolean subTiled = snap.hasSubTiledComponents();
+            long[] regionMasks = subTiled ? new long[pOut] : null;
             java.util.concurrent.atomic.AtomicIntegerArray rem =
                 new java.util.concurrent.atomic.AtomicIntegerArray(macroCount);
             long borderMask = 0L;
-            boolean usePre = preRegions != null && preRegions.length >= pOut;
+            boolean usePre = !subTiled && preRegions != null && preRegions.length >= pOut;
             for (int i = 0; i < pOut; i++) {
                 Entity e = parallelArr[i];
                 if (e == null || e.isRemoved()) {
                     regions[i] = -1;
                     continue;
                 }
+                int ecx = e.getBlockX() >> 4;
+                int ecz = e.getBlockZ() >> 4;
+                if (subTiled) {
+                    long m = adjacentRegionsMask(snap, macroCount, ecx, ecz);
+                    regionMasks[i] = m;
+                    int r = snap.macroRegionOf(ecx, ecz);
+                    if (r >= 0 && r < macroCount) {
+                        regions[i] = (byte) r;
+                    } else {
+                        regions[i] = -1;
+                        borderMask |= m;
+                    }
+                    long bits = m;
+                    while (bits != 0L) {
+                        int bitR = Long.numberOfTrailingZeros(bits);
+                        bits &= bits - 1L;
+                        rem.incrementAndGet(bitR);
+                    }
+                    continue;
+                }
                 int r = usePre ? preRegions[i]
-                    : snap.macroRegionOf(e.getBlockX() >> 4, e.getBlockZ() >> 4);
+                    : snap.macroRegionOf(ecx, ecz);
                 if (r >= 0 && r < macroCount) {
                     regions[i] = (byte) r;
                     rem.incrementAndGet(r);
                 } else {
                     regions[i] = -1;
-                    borderMask |= adjacentRegionsMask(snap, macroCount,
-                        e.getBlockX() >> 4, e.getBlockZ() >> 4);
+                    borderMask |= adjacentRegionsMask(snap, macroCount, ecx, ecz);
                 }
             }
             long modMask = 0L;
@@ -3500,11 +3565,20 @@ public final class RegionEntityBatchRuntime {
                         long ck = it.nextLong();
                         int cx = ChunkPos.getX(ck);
                         int cz = ChunkPos.getZ(ck);
-                        int r = snap.macroRegionOf(cx, cz);
-                        if (r >= 0 && r < macroCount) {
-                            m |= (1L << r);
+                        if (subTiled) {
+                            long adj = adjacentRegionsMask(snap, macroCount, cx, cz);
+                            m |= adj;
+                            int r = snap.macroRegionOf(cx, cz);
+                            if (r < 0 || r >= macroCount) {
+                                borderMask |= adj;
+                            }
                         } else {
-                            borderMask |= adjacentRegionsMask(snap, macroCount, cx, cz);
+                            int r = snap.macroRegionOf(cx, cz);
+                            if (r >= 0 && r < macroCount) {
+                                m |= (1L << r);
+                            } else {
+                                borderMask |= adjacentRegionsMask(snap, macroCount, cx, cz);
+                            }
                         }
                     }
                     bMasks[i] = m;
@@ -3528,11 +3602,20 @@ public final class RegionEntityBatchRuntime {
                         long ck = it.nextLong();
                         int cx = ChunkPos.getX(ck);
                         int cz = ChunkPos.getZ(ck);
-                        int r = snap.macroRegionOf(cx, cz);
-                        if (r >= 0 && r < macroCount) {
-                            m |= (1L << r);
+                        if (subTiled) {
+                            long adj = adjacentRegionsMask(snap, macroCount, cx, cz);
+                            m |= adj;
+                            int r = snap.macroRegionOf(cx, cz);
+                            if (r < 0 || r >= macroCount) {
+                                borderMask |= adj;
+                            }
                         } else {
-                            borderMask |= adjacentRegionsMask(snap, macroCount, cx, cz);
+                            int r = snap.macroRegionOf(cx, cz);
+                            if (r >= 0 && r < macroCount) {
+                                m |= (1L << r);
+                            } else {
+                                borderMask |= adjacentRegionsMask(snap, macroCount, cx, cz);
+                            }
                         }
                     }
                     lMasks[i] = m;
@@ -3547,8 +3630,8 @@ public final class RegionEntityBatchRuntime {
             }
             long allMacroBits = macroCount >= 64 ? -1L : ((1L << macroCount) - 1L);
             long initialDirty = hostPostBlocksEarlyBe ? allMacroBits : 0L;
-            return new MacroRegionParTracker(snap, macroCount, regions, rem, modMask, borderMask,
-                initialDirty, bMasks, lMasks, null);
+            return new MacroRegionParTracker(snap, macroCount, regions, regionMasks, rem, modMask,
+                borderMask, initialDirty, bMasks, lMasks, null);
         }
 
         static MacroRegionParTracker createForDag(RegionTickDagRuntime.PreLaunchedBeDag dag,
@@ -3571,25 +3654,46 @@ public final class RegionEntityBatchRuntime {
                                                    RegionTickDagRuntime.PreLaunchedBeDag dag,
                                                    byte[] preRegions) {
             byte[] regions = new byte[pOut];
+            boolean subTiled = snap.hasSubTiledComponents();
+            long[] regionMasks = subTiled ? new long[pOut] : null;
             java.util.concurrent.atomic.AtomicIntegerArray rem =
                 new java.util.concurrent.atomic.AtomicIntegerArray(macroCount);
             long borderMask = 0L;
-            boolean usePre = preRegions != null && preRegions.length >= pOut;
+            boolean usePre = !subTiled && preRegions != null && preRegions.length >= pOut;
             for (int i = 0; i < pOut; i++) {
                 Entity e = parallelArr[i];
                 if (e == null || e.isRemoved()) {
                     regions[i] = -1;
                     continue;
                 }
+                int ecx = e.getBlockX() >> 4;
+                int ecz = e.getBlockZ() >> 4;
+                if (subTiled) {
+                    long m = adjacentRegionsMask(snap, macroCount, ecx, ecz);
+                    regionMasks[i] = m;
+                    int r = snap.macroRegionOf(ecx, ecz);
+                    if (r >= 0 && r < macroCount) {
+                        regions[i] = (byte) r;
+                    } else {
+                        regions[i] = -1;
+                        borderMask |= m;
+                    }
+                    long bits = m;
+                    while (bits != 0L) {
+                        int bitR = Long.numberOfTrailingZeros(bits);
+                        bits &= bits - 1L;
+                        rem.incrementAndGet(bitR);
+                    }
+                    continue;
+                }
                 int r = usePre ? preRegions[i]
-                    : snap.macroRegionOf(e.getBlockX() >> 4, e.getBlockZ() >> 4);
+                    : snap.macroRegionOf(ecx, ecz);
                 if (r >= 0 && r < macroCount) {
                     regions[i] = (byte) r;
                     rem.incrementAndGet(r);
                 } else {
                     regions[i] = -1;
-                    borderMask |= adjacentRegionsMask(snap, macroCount,
-                        e.getBlockX() >> 4, e.getBlockZ() >> 4);
+                    borderMask |= adjacentRegionsMask(snap, macroCount, ecx, ecz);
                 }
             }
             long modMask = 0L;
@@ -3599,11 +3703,20 @@ public final class RegionEntityBatchRuntime {
                     if (e != null && !e.isRemoved()) {
                         int cx = e.getBlockX() >> 4;
                         int cz = e.getBlockZ() >> 4;
-                        int r = snap.macroRegionOf(cx, cz);
-                        if (r >= 0 && r < macroCount) {
-                            modMask |= (1L << r);
+                        if (subTiled) {
+                            long adj = adjacentRegionsMask(snap, macroCount, cx, cz);
+                            modMask |= adj;
+                            int r = snap.macroRegionOf(cx, cz);
+                            if (r < 0 || r >= macroCount) {
+                                borderMask |= adj;
+                            }
                         } else {
-                            borderMask |= adjacentRegionsMask(snap, macroCount, cx, cz);
+                            int r = snap.macroRegionOf(cx, cz);
+                            if (r >= 0 && r < macroCount) {
+                                modMask |= (1L << r);
+                            } else {
+                                borderMask |= adjacentRegionsMask(snap, macroCount, cx, cz);
+                            }
                         }
                     }
                 }
@@ -3615,8 +3728,8 @@ public final class RegionEntityBatchRuntime {
                 }
             }
             long allMacroBits = macroCount >= 64 ? -1L : ((1L << macroCount) - 1L);
-            return new MacroRegionParTracker(snap, macroCount, regions, rem, modMask, borderMask,
-                allMacroBits, null, null, dag);
+            return new MacroRegionParTracker(snap, macroCount, regions, regionMasks, rem, modMask,
+                borderMask, allMacroBits, null, null, dag);
         }
 
         private static long adjacentRegionsMask(RegionTopology.MacroRegionSnapshot snap,
@@ -3649,6 +3762,10 @@ public final class RegionEntityBatchRuntime {
         }
 
         void markChunkDirty(int cx, int cz) {
+            if (snapshot.hasSubTiledComponents()) {
+                markMacroMaskDirty(adjacentRegionsMask(snapshot, macroCount, cx, cz));
+                return;
+            }
             int r = snapshot.macroRegionOf(cx, cz);
             if (r >= 0 && r < macroCount) {
                 markMacroMaskDirty(1L << r);
@@ -3675,6 +3792,27 @@ public final class RegionEntityBatchRuntime {
         }
 
         void onEntityComplete(int globalIdx, boolean hadDirtySettlement) {
+            if (entityRegionMask != null) {
+                if (globalIdx < 0 || globalIdx >= entityRegionMask.length) {
+                    return;
+                }
+                long mask = entityRegionMask[globalIdx];
+                if (mask == 0L) {
+                    return;
+                }
+                if (hadDirtySettlement) {
+                    markMacroMaskDirty(mask);
+                }
+                long bits = mask;
+                while (bits != 0L) {
+                    int r = Long.numberOfTrailingZeros(bits);
+                    bits &= bits - 1L;
+                    if (remaining.decrementAndGet(r) == 0) {
+                        signalReady(r);
+                    }
+                }
+                return;
+            }
             if (globalIdx < 0 || globalIdx >= entityRegion.length) {
                 return;
             }
@@ -3748,12 +3886,19 @@ public final class RegionEntityBatchRuntime {
         }
         RegionTopology.MacroRegionSnapshot snap = dag.macroRegionSnapshot();
         int macroCount = dag.macroRegionGateCount();
+        boolean subTiled = snap.hasSubTiledComponents();
         long finishedMask = 0L;
         for (int i = 0, n = finishedHost.size(); i < n; i++) {
             Entity e = finishedHost.get(i);
-            int r = snap.macroRegionOf(e.getBlockX() >> 4, e.getBlockZ() >> 4);
-            if (r >= 0 && r < macroCount) {
-                finishedMask |= (1L << r);
+            int cx = e.getBlockX() >> 4;
+            int cz = e.getBlockZ() >> 4;
+            if (subTiled) {
+                finishedMask |= MacroRegionParTracker.adjacentRegionsMask(snap, macroCount, cx, cz);
+            } else {
+                int r = snap.macroRegionOf(cx, cz);
+                if (r >= 0 && r < macroCount) {
+                    finishedMask |= (1L << r);
+                }
             }
         }
         if (finishedMask == 0L) {
@@ -3763,9 +3908,15 @@ public final class RegionEntityBatchRuntime {
         if (deferredHost != null) {
             for (int i = 0, n = deferredHost.size(); i < n; i++) {
                 Entity e = deferredHost.get(i);
-                int r = snap.macroRegionOf(e.getBlockX() >> 4, e.getBlockZ() >> 4);
-                if (r >= 0 && r < macroCount) {
-                    deferredMask |= (1L << r);
+                int cx = e.getBlockX() >> 4;
+                int cz = e.getBlockZ() >> 4;
+                if (subTiled) {
+                    deferredMask |= MacroRegionParTracker.adjacentRegionsMask(snap, macroCount, cx, cz);
+                } else {
+                    int r = snap.macroRegionOf(cx, cz);
+                    if (r >= 0 && r < macroCount) {
+                        deferredMask |= (1L << r);
+                    }
                 }
             }
         }

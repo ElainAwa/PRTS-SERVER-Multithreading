@@ -5,10 +5,16 @@ import net.minecraft.world.entity.ai.sensing.Sensor;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
-/** Reads one sensor's remaining ticks: a scan is staged only when the sensor will tick now. */
+/** Reads and adjusts one sensor's tick cadence for read-only sensor pre-ticking. */
 @Mixin(Sensor.class)
 public interface PrtsSensorTickAccessor {
 
     @Accessor("timeToTick")
     long prts$timeToTick();
+
+    @Accessor("timeToTick")
+    void prts$setTimeToTick(long value);
+
+    @Accessor("scanRate")
+    int prts$scanRate();
 }

@@ -138,7 +138,11 @@ public abstract class PrtsServerLevelTickParallelMixin implements TickParallelRu
                                       ParticleOptions largeExplosionParticles,
                                       Holder<SoundEvent> explosionSound,
                                       CallbackInfoReturnable<Explosion> cir) {
-        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active() && !ModWaveScope.active())
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null && modScope.isSectionScoped()) {
+            throw modScope.failClosedSectionEscape(BlockPos.containing(x, y, z));
+        }
+        if ((!TickParallelRuntime.active() && !BlockEntityParallelRuntime.active() && modScope == null)
             || !OwnerHostEventDispatch.active()) {
             return;
         }

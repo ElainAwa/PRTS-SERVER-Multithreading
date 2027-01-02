@@ -25,6 +25,11 @@ public final class AdaptiveFootprintRegistry {
         return VERSION.get();
     }
 
+    /** Bumps the monotonic topology version so cached wave plans rebuild after structural escapes. */
+    public static void bumpVersion() {
+        VERSION.incrementAndGet();
+    }
+
     /** Fast check for whether {@code worldId} has any learned adaptive chunk footprints. */
     public static boolean hasWorld(String worldId) {
         return !WORLDS.isEmpty() && worldId != null && WORLDS.containsKey(worldId);

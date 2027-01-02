@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package io.izzel.arclight.common.prts.fixes.be;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.izzel.arclight.common.prts.kernel.domain.be.BlockEntityParallelRuntime;
@@ -32,12 +33,15 @@ public abstract class PrtsLevelTickBlockEntitiesParallelMixin {
     @Final
     protected List<TickingBlockEntity> blockEntityTickers;
 
-    @Inject(method = "addBlockEntityTicker(Lnet/minecraft/world/level/block/entity/TickingBlockEntity;)V",
-        at = @At("HEAD"))
-    private void prts$trackBlockEntityTickerAdded(TickingBlockEntity ticker, CallbackInfo ci) {
+    @WrapMethod(method = "addBlockEntityTicker(Lnet/minecraft/world/level/block/entity/TickingBlockEntity;)V")
+    private void prts$guardBlockEntityTickerAdded(TickingBlockEntity ticker, Operation<Void> original) {
         if ((Object) this instanceof ServerLevel serverLevel) {
+            if (ModWaveScope.deferWorldSyncOnActiveWorkerScope(() -> serverLevel.addBlockEntityTicker(ticker))) {
+                return;
+            }
             BlockEntityParallelRuntime.notifyTickerAdded(serverLevel);
         }
+        original.call(ticker);
     }
 
     @WrapOperation(method = "tickBlockEntities()V", at = @At(value = "INVOKE",

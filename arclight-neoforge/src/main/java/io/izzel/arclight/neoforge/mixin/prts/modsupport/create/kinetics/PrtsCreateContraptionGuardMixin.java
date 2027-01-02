@@ -76,6 +76,10 @@ public abstract class PrtsCreateContraptionGuardMixin {
             }
             this.prts$deferredDisassembleTick = Integer.MIN_VALUE;
         }
+        ModWaveScope modScope = ModWaveScope.current();
+        if (modScope != null && modScope.isSectionScoped()) {
+            throw modScope.failClosedSectionEscape(self.blockPosition());
+        }
         if (OwnerHostEventDispatch.active()) {
             OwnerHostEventDispatch.callOnHost(() -> {
                 if (!self.isRemoved() && self.isAlive()) {

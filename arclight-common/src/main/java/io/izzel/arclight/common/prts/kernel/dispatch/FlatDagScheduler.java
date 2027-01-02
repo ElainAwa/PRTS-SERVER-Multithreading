@@ -572,6 +572,121 @@ public final class FlatDagScheduler {
             return new Graph(n, inDegree, head, targets, ready, null, true);
         }
 
+        /** Builds an exact 3D axis-aligned bounding-box conflict DAG across (chunkX, chunkZ, sectionY).
+         * Two nodes {@code u != v} receive a deterministic directed conflict edge iff their 3D boxes
+         * intersect on all three axes, enabling vertically disjoint sections of the same chunk to run
+         * concurrently across workers. */
+        public static Graph build3DBoundingBoxConflictGraph(int[] minX, int[] maxX,
+                                                            int[] minZ, int[] maxZ,
+                                                            int[] minY, int[] maxY,
+                                                            int[] weights) {
+            int n = minX == null ? 0 : minX.length;
+            if (n == 0) {
+                return new Graph(0, new int[0], new int[1], new int[0], new int[0]);
+            }
+            if (minY == null || maxY == null) {
+                return buildBoundingBoxConflictGraph(minX, maxX, minZ, maxZ, weights);
+            }
+            int[] order = new int[n];
+            for (int i = 0; i < n; i++) {
+                order[i] = i;
+            }
+            IntArrays.quickSort(order, (int a, int b) -> {
+                int wa = weights != null ? weights[a] : 1;
+                int wb = weights != null ? weights[b] : 1;
+                int cmp = Integer.compare(wb, wa);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                long areaA = ((long) maxX[a] - minX[a] + 1) * ((long) maxZ[a] - minZ[a] + 1);
+                long areaB = ((long) maxX[b] - minX[b] + 1) * ((long) maxZ[b] - minZ[b] + 1);
+                cmp = Long.compareUnsigned(areaB - 1, areaA - 1);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                long hA = (long) maxY[a] - minY[a] + 1;
+                long hB = (long) maxY[b] - minY[b] + 1;
+                cmp = Long.compareUnsigned(hB - 1, hA - 1);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(minX[a], minX[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(minZ[a], minZ[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(minY[a], minY[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(maxX[a], maxX[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(maxZ[a], maxZ[b]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(maxY[a], maxY[b]);
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+
+            BoxIndex index = new BoxIndex(minX, maxX, minZ, maxZ);
+            int[] color = new int[n];
+            Arrays.fill(color, -1);
+            int[] used = new int[n];
+            int[] inDegree = new int[n];
+            IntArrayList[] outgoing = new IntArrayList[n];
+            IntArrayList prior = new IntArrayList();
+            for (int u : order) {
+                prior.clear();
+                index.collect3D(u, color, minY, maxY, prior);
+                for (int j = 0; j < prior.size(); j++) {
+                    used[color[prior.getInt(j)]] = u + 1;
+                }
+                int chosen = 0;
+                while (used[chosen] == u + 1) chosen++;
+                color[u] = chosen;
+                for (int j = 0; j < prior.size(); j++) {
+                    int v = prior.getInt(j);
+                    int from = chosen < color[v] ? u : v;
+                    int to = from == u ? v : u;
+                    if (outgoing[from] == null) outgoing[from] = new IntArrayList(4);
+                    outgoing[from].add(to);
+                    inDegree[to]++;
+                }
+            }
+
+            int[] head = new int[n + 1];
+            int roots = 0;
+            for (int u = 0; u < n; u++) {
+                head[u + 1] = head[u] + (outgoing[u] == null ? 0 : outgoing[u].size());
+                if (inDegree[u] == 0) roots++;
+            }
+            int[] targets = new int[head[n]];
+            int[] ready = new int[roots];
+            int next = 0;
+            for (int u = 0; u < n; u++) {
+                if (inDegree[u] == 0) ready[next++] = u;
+                IntArrayList row = outgoing[u];
+                if (row == null) continue;
+                int x = minX[u], z = minZ[u], y = minY[u];
+                if (row.size() > 1) {
+                    IntArrays.quickSort(row.elements(), 0, row.size(), (a, b) -> {
+                        int cmp = Integer.compare(Math.max(x, minX[a]), Math.max(x, minX[b]));
+                        if (cmp == 0) cmp = Integer.compare(Math.max(z, minZ[a]), Math.max(z, minZ[b]));
+                        if (cmp == 0) cmp = Integer.compare(Math.max(y, minY[a]), Math.max(y, minY[b]));
+                        return cmp != 0 ? cmp : Integer.compare(a, b);
+                    });
+                }
+                row.getElements(0, targets, head[u], row.size());
+            }
+            return new Graph(n, inDegree, head, targets, ready, null, true);
+        }
+
         // A box occupies one leaf regardless of its area. Small islands only need a leaf scan.
         private static final class BoxIndex {
             private static final int LEAF_SIZE = 16;
@@ -617,6 +732,32 @@ public final class FlatDagScheduler {
 
             void collect(int u, int[] color, IntArrayList prior) {
                 collect(u, color, prior, 1, 0, ids.length);
+            }
+
+            void collect3D(int u, int[] color, int[] minY, int[] maxY, IntArrayList prior) {
+                collect3D(u, color, minY, maxY, prior, 1, 0, ids.length);
+            }
+
+            private void collect3D(int u, int[] color, int[] minY, int[] maxY, IntArrayList prior,
+                                   int node, int start, int end) {
+                if (node != 1) {
+                    int p = node * 4;
+                    if (bounds[p] > maxX[u] || bounds[p + 1] < minX[u]
+                            || bounds[p + 2] > maxZ[u] || bounds[p + 3] < minZ[u]) return;
+                }
+                if (end - start <= LEAF_SIZE) {
+                    int uMinY = minY[u], uMaxY = maxY[u];
+                    for (int i = start; i < end; i++) {
+                        int v = ids[i];
+                        if (color[v] >= 0 && minX[v] <= maxX[u] && maxX[v] >= minX[u]
+                                && minZ[v] <= maxZ[u] && maxZ[v] >= minZ[u]
+                                && minY[v] <= uMaxY && maxY[v] >= uMinY) prior.add(v);
+                    }
+                } else {
+                    int mid = (start + end) >>> 1;
+                    collect3D(u, color, minY, maxY, prior, node * 2, start, mid);
+                    collect3D(u, color, minY, maxY, prior, node * 2 + 1, mid, end);
+                }
             }
 
             private void collect(int u, int[] color, IntArrayList prior, int node, int start, int end) {

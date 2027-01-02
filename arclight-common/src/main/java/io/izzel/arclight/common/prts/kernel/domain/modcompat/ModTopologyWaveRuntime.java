@@ -43,7 +43,17 @@ public final class ModTopologyWaveRuntime {
     /** One third-party schedulable unit submitted to a phase B/C compatibility wave. */
     public record WorkUnit(String worldId, String circuitGroup, ModDomain.Kind domain,
                            ModDomain.Tier tier, String topologyKey, String processMutexKey,
-                           long[] initialChunks, int haloRadius, Runnable action) {
+                           long[] initialChunks, int haloRadius, int sectionY, Runnable action) {
+        /** Sentinel sectionY indicating 2D chunk-level scheduling (no vertical section affinity). */
+        public static final int SECTION_Y_UNSET = Integer.MIN_VALUE;
+
+        public WorkUnit(String worldId, String circuitGroup, ModDomain.Kind domain,
+                        ModDomain.Tier tier, String topologyKey, String processMutexKey,
+                        long[] initialChunks, int haloRadius, Runnable action) {
+            this(worldId, circuitGroup, domain, tier, topologyKey, processMutexKey,
+                initialChunks, haloRadius, SECTION_Y_UNSET, action);
+        }
+
         /** Returns a stable per-instance or per-cell adaptive footprint key so spatially sharded
          * units with empty {@code topologyKey} persist and reload learned conflict chunks without
          * polluting the entire class circuit group. */
@@ -212,6 +222,43 @@ public final class ModTopologyWaveRuntime {
 
     private static final int CHUNK_DAG_MIN_CHUNKS = 7;
     private static final int CHUNK_DAG_MIN_UNITS = 32;
+    private static final int SECTION_SPLIT_MIN_UNITS = 64;
+    private static final int MAX_SECTION_ESCAPE_CHUNKS_PER_WORLD = 4096;
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.Set<Long>>
+        SECTION_ESCAPE_CHUNKS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Records a chunk that experienced a cross-section write escape under 3D BE splitting so
+     * subsequent wave builds keep that chunk in 2D mode (fail-closed self-healing). */
+    public static void recordSectionEscape(String worldId, long chunkKey) {
+        if (worldId == null || worldId.isEmpty()) {
+            return;
+        }
+        java.util.Set<Long> set = SECTION_ESCAPE_CHUNKS.computeIfAbsent(
+            worldId, k -> java.util.concurrent.ConcurrentHashMap.newKeySet());
+        if (set.size() < MAX_SECTION_ESCAPE_CHUNKS_PER_WORLD && set.add(chunkKey)) {
+            AdaptiveFootprintRegistry.bumpVersion();
+        }
+    }
+
+    /** Returns whether 3D vertical section sub-splitting is disabled for {@code chunkKey}. */
+    public static boolean isSectionSplitDisabled(String worldId, long chunkKey) {
+        if (worldId == null || worldId.isEmpty()) {
+            return false;
+        }
+        java.util.Set<Long> set = SECTION_ESCAPE_CHUNKS.get(worldId);
+        return set != null && set.contains(chunkKey);
+    }
+
+    /** Evicts per-world EWMA and 3D section escape caches when a dimension unloads. */
+    public static void evictWorld(String worldId) {
+        if (worldId == null || worldId.isEmpty()) {
+            return;
+        }
+        ENTITY_ISLAND_EWMA_BY_WORLD.remove(worldId);
+        if (SECTION_ESCAPE_CHUNKS.remove(worldId) != null) {
+            AdaptiveFootprintRegistry.bumpVersion();
+        }
+    }
     private static final int ENTITY_CHUNK_DAG_MIN_CHUNKS = 4;
     private static final int ENTITY_CHUNK_DAG_MIN_UNITS = 12;
     static final int MAX_ENTITY_ISLAND_CHUNKS = 12;
@@ -228,14 +275,16 @@ public final class ModTopologyWaveRuntime {
     // One entry per anchor: keep the same map iteration order for deterministic shard IDs.
     private static final class ShardBucket {
         final List<WorkUnit> units = new ArrayList<>(8);
+        long chunkKey;
         int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
         int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
+        int minSy = Integer.MIN_VALUE, maxSy = Integer.MAX_VALUE;
         int radius;
     }
 
     /** Precomputed radius-aware heterogeneous chunk conflict DAG plan for oversized islands.
      * Two shards u != v receive an edge iff max(|dx|,|dz|) <= shardRadii[u] + shardRadii[v],
-     * with a fixed orientation for the lifetime of the plan. */
+     * with optional 3D vertical section bounding boxes when heavy BE chunks sub-split by sectionY. */
     static final class ChunkDagPlan {
         final WorkUnit[][] chunkShards;
         final long[] chunkKeys;
@@ -244,6 +293,8 @@ public final class ModTopologyWaveRuntime {
         final int[] boxMaxCx;
         final int[] boxMinCz;
         final int[] boxMaxCz;
+        final int[] boxMinSy;
+        final int[] boxMaxSy;
         final long[] shardCostNanos;
         final FlatDagScheduler.Graph graph;
         final WorkUnit[] tailUnits;
@@ -251,6 +302,7 @@ public final class ModTopologyWaveRuntime {
 
         ChunkDagPlan(WorkUnit[][] chunkShards, long[] chunkKeys, int[] shardRadii,
                      int[] boxMinCx, int[] boxMaxCx, int[] boxMinCz, int[] boxMaxCz,
+                     int[] boxMinSy, int[] boxMaxSy,
                      FlatDagScheduler.Graph graph, WorkUnit[] tailUnits, long[] tailExtraChunks) {
             this.chunkShards = chunkShards;
             this.chunkKeys = chunkKeys;
@@ -259,6 +311,8 @@ public final class ModTopologyWaveRuntime {
             this.boxMaxCx = boxMaxCx;
             this.boxMinCz = boxMinCz;
             this.boxMaxCz = boxMaxCz;
+            this.boxMinSy = boxMinSy;
+            this.boxMaxSy = boxMaxSy;
             this.shardCostNanos = new long[chunkShards.length];
             this.graph = graph;
             this.tailUnits = tailUnits;
@@ -275,6 +329,8 @@ public final class ModTopologyWaveRuntime {
             this.boxMaxCx = prior.boxMaxCx;
             this.boxMinCz = prior.boxMinCz;
             this.boxMaxCz = prior.boxMaxCz;
+            this.boxMinSy = prior.boxMinSy;
+            this.boxMaxSy = prior.boxMaxSy;
             this.shardCostNanos = prior.shardCostNanos.clone();
             this.graph = prior.graph;
             this.tailUnits = prior.tailUnits;
@@ -282,6 +338,13 @@ public final class ModTopologyWaveRuntime {
         }
 
         ModWaveScope forkScope(ModWaveScope parent, int shardIdx) {
+            if (boxMinSy != null && shardIdx >= 0 && shardIdx < boxMinSy.length
+                    && (boxMinSy[shardIdx] != Integer.MIN_VALUE || boxMaxSy[shardIdx] != Integer.MAX_VALUE)) {
+                return parent.forkSubShardBox3D(
+                    boxMinCx[shardIdx], boxMaxCx[shardIdx],
+                    boxMinCz[shardIdx], boxMaxCz[shardIdx],
+                    boxMinSy[shardIdx], boxMaxSy[shardIdx]);
+            }
             if (boxMinCx != null && shardIdx >= 0 && shardIdx < boxMinCx.length) {
                 return parent.forkSubShardBox(
                     boxMinCx[shardIdx], boxMaxCx[shardIdx], boxMinCz[shardIdx], boxMaxCz[shardIdx]);
@@ -4227,6 +4290,7 @@ public final class ModTopologyWaveRuntime {
         UNITS_EXECUTED.set(0);
         ISOLATED_FAILURES.set(0);
         CROSS_ISLAND_CONFLICTS.set(0);
+        SECTION_ESCAPE_CHUNKS.clear();
         heaviestBlockEntityIsland = null;
         heaviestBlockEntityUpdatedNanos = 0L;
         heaviestEntityIsland = null;
@@ -4258,9 +4322,14 @@ public final class ModTopologyWaveRuntime {
             return null;
         }
         ModDomain.Kind kind = island.units().get(0).domain();
-        int minChunks = kind == ModDomain.Kind.ENTITY ? ENTITY_CHUNK_DAG_MIN_CHUNKS : CHUNK_DAG_MIN_CHUNKS;
+        int minChunks = kind == ModDomain.Kind.ENTITY
+            ? (island.units().size() >= 16 ? 2 : ENTITY_CHUNK_DAG_MIN_CHUNKS)
+            : CHUNK_DAG_MIN_CHUNKS;
         int minUnits = kind == ModDomain.Kind.ENTITY ? ENTITY_CHUNK_DAG_MIN_UNITS : CHUNK_DAG_MIN_UNITS;
-        if (island.footprintChunks().size() < minChunks || island.units().size() < minUnits) {
+        boolean allowVerticalSectionSplit = kind == ModDomain.Kind.BLOCK_ENTITY
+            && island.units().size() >= SECTION_SPLIT_MIN_UNITS;
+        if (!allowVerticalSectionSplit
+                && (island.footprintChunks().size() < minChunks || island.units().size() < minUnits)) {
             return null;
         }
         List<WorkUnit> units = island.units();
@@ -4430,49 +4499,233 @@ public final class ModTopologyWaveRuntime {
             bucket.radius = Math.max(bucket.radius, spanRadius);
             mainCount++;
         }
-        if (mainCount < minUnits
-            || byChunk.size() < minChunks) {
+        List<ShardBucket> finalBuckets = new ArrayList<>(byChunk.size());
+        boolean any3DSplit = false;
+        var chunkIt = byChunk.long2ObjectEntrySet().fastIterator();
+        while (chunkIt.hasNext()) {
+            var entry = chunkIt.next();
+            long ck = entry.getLongKey();
+            ShardBucket bucket = entry.getValue();
+            bucket.chunkKey = ck;
+            if (allowVerticalSectionSplit
+                    && bucket.units.size() >= SECTION_SPLIT_MIN_UNITS
+                    && !isSectionSplitDisabled(worldId, ck)) {
+                List<WorkUnit> promotedTail = new ArrayList<>(4);
+                List<ShardBucket> split3D = trySplitChunkBucket3D(ck, bucket, promotedTail);
+                if (split3D != null) {
+                    finalBuckets.addAll(split3D);
+                    if (!promotedTail.isEmpty()) {
+                        if (tailUnits == null) {
+                            tailUnits = new ArrayList<>(promotedTail.size());
+                        }
+                        tailUnits.addAll(promotedTail);
+                    }
+                    any3DSplit = true;
+                    continue;
+                }
+            }
+            finalBuckets.add(bucket);
+        }
+        if (!any3DSplit && (mainCount < minUnits || byChunk.size() < minChunks)) {
             return null;
         }
-        int shardCount = byChunk.size();
+        if (finalBuckets.size() < 2) {
+            return null;
+        }
+        int shardCount = finalBuckets.size();
         WorkUnit[][] chunkShards = new WorkUnit[shardCount][];
         long[] chunkKeys = new long[shardCount];
         int[] shardRadii = new int[shardCount];
-        int[] boxMinCx = hasMultiChunkBox ? new int[shardCount] : null;
-        int[] boxMaxCx = hasMultiChunkBox ? new int[shardCount] : null;
-        int[] boxMinCz = hasMultiChunkBox ? new int[shardCount] : null;
-        int[] boxMaxCz = hasMultiChunkBox ? new int[shardCount] : null;
+        boolean needBox = hasMultiChunkBox || any3DSplit;
+        int[] boxMinCx = needBox ? new int[shardCount] : null;
+        int[] boxMaxCx = needBox ? new int[shardCount] : null;
+        int[] boxMinCz = needBox ? new int[shardCount] : null;
+        int[] boxMaxCz = needBox ? new int[shardCount] : null;
+        int[] boxMinSy = any3DSplit ? new int[shardCount] : null;
+        int[] boxMaxSy = any3DSplit ? new int[shardCount] : null;
         int[] weights = new int[shardCount];
-        int idx = 0;
-        var it = byChunk.long2ObjectEntrySet().fastIterator();
-        while (it.hasNext()) {
-            var entry = it.next();
-            long ck = entry.getLongKey();
-            ShardBucket bucket = entry.getValue();
-            chunkKeys[idx] = ck;
+        for (int idx = 0; idx < shardCount; idx++) {
+            ShardBucket bucket = finalBuckets.get(idx);
+            chunkKeys[idx] = bucket.chunkKey;
             chunkShards[idx] = bucket.units.toArray(new WorkUnit[0]);
             shardRadii[idx] = bucket.radius;
-            if (hasMultiChunkBox) {
+            if (needBox) {
                 boxMinCx[idx] = bucket.minX;
                 boxMaxCx[idx] = bucket.maxX;
                 boxMinCz[idx] = bucket.minZ;
                 boxMaxCz[idx] = bucket.maxZ;
             }
+            if (any3DSplit) {
+                boxMinSy[idx] = bucket.minSy;
+                boxMaxSy[idx] = bucket.maxSy;
+            }
             weights[idx] = bucket.units.size();
-            idx++;
         }
-        FlatDagScheduler.Graph graph = hasMultiChunkBox
-            ? FlatDagScheduler.Graph.buildBoundingBoxConflictGraph(
-                boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, weights)
-            : FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(
+        FlatDagScheduler.Graph graph;
+        if (any3DSplit) {
+            graph = FlatDagScheduler.Graph.build3DBoundingBoxConflictGraph(
+                boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, boxMinSy, boxMaxSy, weights);
+        } else if (hasMultiChunkBox) {
+            graph = FlatDagScheduler.Graph.buildBoundingBoxConflictGraph(
+                boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, weights);
+        } else {
+            graph = FlatDagScheduler.Graph.buildHeterogeneousChunkNeighborhood(
                 chunkKeys, weights, shardRadii);
+        }
         if (graph.rootCount() < 2) {
             return null;
         }
         WorkUnit[] tailArr = tailUnits != null && !tailUnits.isEmpty() ? tailUnits.toArray(new WorkUnit[0]) : null;
         long[] tailExtraArr = tailExtraSet != null && !tailExtraSet.isEmpty() ? tailExtraSet.toLongArray() : null;
         return new ChunkDagPlan(chunkShards, chunkKeys, shardRadii,
-            boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, graph, tailArr, tailExtraArr);
+            boxMinCx, boxMaxCx, boxMinCz, boxMaxCz, boxMinSy, boxMaxSy, graph, tailArr, tailExtraArr);
+    }
+
+    /** Conservative vertical section halo classification for BE 3D sub-splitting:
+     * returns -1 for vertically unbounded actuators (routed to tailUnits), 0 for pure horizontal
+     * single-block passive relays, and 1 for all other BEs (pipes, fans, chutes, belts, presses, etc.). */
+    static int blockEntityVerticalHalo(WorkUnit unit) {
+        String cg = unit.circuitGroup();
+        if (cg == null || cg.isEmpty()) {
+            return 1;
+        }
+        if (cg.contains("Gantry")
+                || cg.contains("ElevatorPulley")
+                || cg.contains("MechanicalPiston")
+                || cg.contains("PistonExtensionPole")
+                || cg.contains("RopePulley")
+                || cg.contains("HosePulley")
+                || cg.contains("BearingBlockEntity")
+                || cg.contains("ContraptionControls")
+                || cg.contains("ChainConveyorBlockEntity")
+                || cg.contains("EncasedFanBlockEntity")
+                || cg.contains("FluidTankBlockEntity")
+                || cg.contains("ItemVaultBlockEntity")
+                || cg.contains("ItemSiloBlockEntity")
+                || cg.contains("ArmBlockEntity")
+                || cg.contains("EjectorBlockEntity")
+                || cg.contains("RedstoneLinkBlockEntity")
+                || cg.contains("DisplayLinkBlockEntity")
+                || cg.contains("DeployerBlockEntity")) {
+            return -1;
+        }
+        if (cg.endsWith("SimpleKineticBlockEntity")
+                || cg.endsWith("GearboxBlockEntity")
+                || cg.endsWith("BracketedKineticBlockEntity")
+                || cg.endsWith("SignBlockEntity")
+                || cg.endsWith("HangingSignBlockEntity")) {
+            return 0;
+        }
+        return 1;
+    }
+
+    /** Sub-splits a dense BE chunk bucket into vertical 3D section shards when at least two
+     * resulting vertical section bands are disjoint along Y. */
+    private static List<ShardBucket> trySplitChunkBucket3D(long chunkKey, ShardBucket parent,
+                                                           List<WorkUnit> outTail) {
+        List<WorkUnit> units = parent.units;
+        int n = units.size();
+        // Group topology-keyed multiblocks/belts so all units of one topology share one vertical band.
+        Map<String, int[]> topoYBounds = null;
+        Set<String> tailTopos = null;
+        int minObservedSy = Integer.MAX_VALUE;
+        int maxObservedSy = Integer.MIN_VALUE;
+        for (int i = 0; i < n; i++) {
+            WorkUnit u = units.get(i);
+            int sy = u.sectionY();
+            if (sy == WorkUnit.SECTION_Y_UNSET) {
+                return null;
+            }
+            if (sy < minObservedSy) minObservedSy = sy;
+            if (sy > maxObservedSy) maxObservedSy = sy;
+            int yHalo = blockEntityVerticalHalo(u);
+            String topo = u.topologyKey();
+            if (topo != null && !topo.isEmpty()) {
+                if (yHalo < 0) {
+                    if (tailTopos == null) tailTopos = new HashSet<>(4);
+                    tailTopos.add(topo);
+                    continue;
+                }
+                if (topoYBounds == null) topoYBounds = new HashMap<>(16);
+                int[] yb = topoYBounds.get(topo);
+                if (yb == null) {
+                    topoYBounds.put(topo, new int[]{sy, sy, yHalo});
+                } else {
+                    if (sy < yb[0]) yb[0] = sy;
+                    if (sy > yb[1]) yb[1] = sy;
+                    if (yHalo > yb[2]) yb[2] = yHalo;
+                }
+            }
+        }
+        if (maxObservedSy - minObservedSy < 1) {
+            return null;
+        }
+        var bySection = new it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap<ShardBucket>(8);
+        List<WorkUnit> localTail = null;
+        for (int i = 0; i < n; i++) {
+            WorkUnit u = units.get(i);
+            int yHalo = blockEntityVerticalHalo(u);
+            String topo = u.topologyKey();
+            boolean hasTopo = topo != null && !topo.isEmpty();
+            if (yHalo < 0 || (hasTopo && tailTopos != null && tailTopos.contains(topo))) {
+                if (localTail == null) localTail = new ArrayList<>(4);
+                localTail.add(u);
+                continue;
+            }
+            int sy = u.sectionY();
+            int anchorSy = sy;
+            int uMinSy = sy - yHalo;
+            int uMaxSy = sy + yHalo;
+            if (hasTopo && topoYBounds != null) {
+                int[] yb = topoYBounds.get(topo);
+                if (yb != null) {
+                    anchorSy = (yb[0] + yb[1]) >> 1;
+                    uMinSy = yb[0] - yb[2];
+                    uMaxSy = yb[1] + yb[2];
+                }
+            }
+            ShardBucket sb = bySection.get(anchorSy);
+            if (sb == null) {
+                sb = new ShardBucket();
+                sb.chunkKey = chunkKey;
+                sb.minX = parent.minX;
+                sb.maxX = parent.maxX;
+                sb.minZ = parent.minZ;
+                sb.maxZ = parent.maxZ;
+                sb.radius = parent.radius;
+                sb.minSy = uMinSy;
+                sb.maxSy = uMaxSy;
+                bySection.put(anchorSy, sb);
+            } else {
+                if (uMinSy < sb.minSy) sb.minSy = uMinSy;
+                if (uMaxSy > sb.maxSy) sb.maxSy = uMaxSy;
+            }
+            sb.units.add(u);
+        }
+        if (bySection.size() < 2) {
+            return null;
+        }
+        // Only split when at least one pair of section buckets is vertically disjoint.
+        List<ShardBucket> result = new ArrayList<>(bySection.size());
+        result.addAll(bySection.values());
+        boolean hasDisjointPair = false;
+        for (int i = 0, m = result.size(); i < m && !hasDisjointPair; i++) {
+            ShardBucket a = result.get(i);
+            for (int j = i + 1; j < m; j++) {
+                ShardBucket b = result.get(j);
+                if (a.maxSy < b.minSy || b.maxSy < a.minSy) {
+                    hasDisjointPair = true;
+                    break;
+                }
+            }
+        }
+        if (!hasDisjointPair) {
+            return null;
+        }
+        if (localTail != null && !localTail.isEmpty()) {
+            outTail.addAll(localTail);
+        }
+        return result;
     }
 
     private static void executeIslandOnWorker(String worldId, SuperIsland island, ModWaveScope scope) {
@@ -4502,6 +4755,10 @@ public final class ModTopologyWaveRuntime {
         int localExecuted = 0;
         try {
             List<WorkUnit> units = island.units();
+            if (units.size() >= 8 && units.get(0).domain() == ModDomain.Kind.ENTITY) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityClusterSensorForkJoin
+                    .preforkWorkUnitBatch(worldId, units);
+            }
             for (int i = 0, n = units.size(); i < n; i++) {
                 WorkUnit u = units.get(i);
                 scope.setActiveUnit(u);
@@ -4591,6 +4848,10 @@ public final class ModTopologyWaveRuntime {
         }
         int localExecuted = 0;
         try {
+            if (units.length >= 8 && units[0].domain() == ModDomain.Kind.ENTITY) {
+                io.izzel.arclight.common.prts.kernel.domain.entity.owner.EntityClusterSensorForkJoin
+                    .preforkWorkUnitArray(worldId, units);
+            }
             for (int i = 0; i < units.length; i++) {
                 WorkUnit u = units[i];
                 scope.setActiveUnit(u);

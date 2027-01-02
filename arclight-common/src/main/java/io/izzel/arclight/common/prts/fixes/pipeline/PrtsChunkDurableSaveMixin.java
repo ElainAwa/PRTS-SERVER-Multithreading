@@ -250,7 +250,26 @@ public abstract class PrtsChunkDurableSaveMixin
         if (pool != null && pool.accepting() && pool.count() >= 2) {
             try {
                 if (workerOnly && !(Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread)) {
-                    pool.launchRanges(count, 1, pool.count(), encode).awaitAfter(null, false, null, 0L);
+                    if (count <= 8) {
+                        AtomicInteger remaining = new AtomicInteger(count);
+                        for (int i = 0; i < count; i++) {
+                            final int idx = i;
+                            Runnable task = () -> {
+                                try {
+                                    encode.run(idx, idx + 1);
+                                } finally {
+                                    remaining.decrementAndGet();
+                                }
+                            };
+                            if (!pool.submitFast(task, remaining::decrementAndGet)) {
+                                remaining.decrementAndGet();
+                            }
+                        }
+                        io.izzel.arclight.common.prts.kernel.dispatch.CooperativeWait.awaitCondition(
+                            () -> remaining.get() == 0, null, true);
+                    } else {
+                        pool.launchRanges(count, 1, pool.count(), encode).awaitAfter(null, false, null, 0L);
+                    }
                 } else {
                     pool.parallelFor(count, 1, encode);
                 }

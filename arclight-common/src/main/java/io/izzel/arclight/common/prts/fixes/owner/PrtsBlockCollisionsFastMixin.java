@@ -2,6 +2,8 @@
 package io.izzel.arclight.common.prts.fixes.owner;
 
 import com.google.common.collect.AbstractIterator;
+import io.izzel.arclight.common.prts.kernel.config.KernelSettings;
+import io.izzel.arclight.common.prts.kernel.domain.entity.owner.ScalarBlockCollisionEngine;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Cursor3D;
 import net.minecraft.world.level.BlockCollisions;
@@ -76,7 +78,10 @@ public abstract class PrtsBlockCollisionsFastMixin<T> extends AbstractIterator<T
     @Unique
     private LevelChunkSection prts$cachedSection;
 
-    /** @author PRTS @reason Direct section-cached air/empty short-circuit preserving exact VoxelShape collision */
+    @Unique
+    private long[] prts$cachedCollisionBitmap;
+
+    /** @author PRTS @reason Direct section-cached 2-bit bitmap short-circuit preserving exact VoxelShape collision */
     @Overwrite
     protected T computeNext() {
         while (this.cursor.advance()) {
@@ -102,18 +107,45 @@ public abstract class PrtsBlockCollisionsFastMixin<T> extends AbstractIterator<T
                     continue;
                 }
                 LevelChunkSection section;
+                long[] bitmap;
                 if (lc == this.prts$cachedLevelChunk && secIdx == this.prts$cachedSectionIdx) {
                     section = this.prts$cachedSection;
+                    bitmap = this.prts$cachedCollisionBitmap;
                 } else {
                     section = sections[secIdx];
                     this.prts$cachedLevelChunk = lc;
                     this.prts$cachedSectionIdx = secIdx;
                     this.prts$cachedSection = section;
+                    bitmap = (!this.onlySuffocatingBlocks && KernelSettings.entityParallelFast()
+                        && section != null && !section.hasOnlyAir()
+                        && (Object) section instanceof ScalarBlockCollisionEngine.SectionCollisionBitmapBridge bridge)
+                        ? bridge.prts$ensureCollisionBitmap() : null;
+                    this.prts$cachedCollisionBitmap = bitmap;
                 }
                 if (section == null || section.hasOnlyAir()) {
                     continue;
                 }
-                state = section.getBlockState(x & 15, y & 15, z & 15);
+                int lx = x & 15;
+                int ly = y & 15;
+                int lz = z & 15;
+                if (bitmap != null) {
+                    int code = ScalarBlockCollisionEngine.readBitmap(bitmap, lx, ly, lz);
+                    if (code == ScalarBlockCollisionEngine.CODE_AIR
+                            || code == ScalarBlockCollisionEngine.CODE_EMPTY) {
+                        continue;
+                    }
+                    if (code == ScalarBlockCollisionEngine.CODE_FULL_CUBE) {
+                        if (type != 0) {
+                            continue;
+                        }
+                        if (this.box.intersects(x, y, z, x + 1.0D, y + 1.0D, z + 1.0D)) {
+                            this.pos.set(x, y, z);
+                            return this.resultProvider.apply(this.pos, Shapes.block().move(x, y, z));
+                        }
+                        continue;
+                    }
+                }
+                state = section.getBlockState(lx, ly, lz);
                 if (state.isAir()) {
                     continue;
                 }

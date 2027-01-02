@@ -119,7 +119,7 @@ public abstract class PrtsLevelChunkBlockEntityGraphMixin implements BlockEntity
     }
 
     @Inject(method = "removeBlockEntity(Lnet/minecraft/core/BlockPos;)V",
-        at = @At("HEAD"))
+        at = @At("RETURN"))
     private void prts$onBlockEntityRemoved(BlockPos pos, CallbackInfo ci) {
         BlockEntityParallelRuntime.onBlockEntityRemoved(this.level, pos);
     }
