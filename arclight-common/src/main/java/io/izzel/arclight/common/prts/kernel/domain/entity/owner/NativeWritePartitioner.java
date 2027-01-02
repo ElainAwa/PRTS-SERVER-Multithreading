@@ -288,11 +288,20 @@ final class NativeWritePartitioner {
         java.util.Arrays.fill(sliceMaxEntityIds, -1);
         @SuppressWarnings("unchecked")
         List<Entity>[] sliceUnprepared = new List[maxSlots];
-        int slices = pool.parallelForIndexed(count, 256, maxSlots, (slot, from, to) ->
+        int slices;
+        if (count < 512 || pool == null || !pool.accepting() || pool.count() < 2) {
             extractSlice(orderedSeats, directLevel, directEntities, extractedPois, actorIds,
                 targetEntityIds, targetEntityCounts, spatialCellKeys, spatialCellCounts,
                 sliceHasEntityTargets, slicePoiCounts, sliceEntityTargetCounts,
-                sliceSpatialKeyCounts, sliceMaxEntityIds, sliceUnprepared, slot, from, to));
+                sliceSpatialKeyCounts, sliceMaxEntityIds, sliceUnprepared, 0, 0, count);
+            slices = 1;
+        } else {
+            slices = pool.parallelForIndexed(count, 256, maxSlots, (slot, from, to) ->
+                extractSlice(orderedSeats, directLevel, directEntities, extractedPois, actorIds,
+                    targetEntityIds, targetEntityCounts, spatialCellKeys, spatialCellCounts,
+                    sliceHasEntityTargets, slicePoiCounts, sliceEntityTargetCounts,
+                    sliceSpatialKeyCounts, sliceMaxEntityIds, sliceUnprepared, slot, from, to));
+        }
         net.minecraft.server.level.ServerLevel prepLevel = directLevel != null ? directLevel
             : (orderedSeats != null && !orderedSeats.isEmpty()
                 ? orderedSeats.get(0).deferredRow().level() : null);

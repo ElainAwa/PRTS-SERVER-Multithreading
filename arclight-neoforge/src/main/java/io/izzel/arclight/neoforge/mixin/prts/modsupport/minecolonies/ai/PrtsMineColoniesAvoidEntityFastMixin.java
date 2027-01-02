@@ -46,7 +46,7 @@ public abstract class PrtsMineColoniesAvoidEntityFastMixin {
 
     @WrapMethod(method = "getClosestToAvoid()Lnet/minecraft/world/entity/Entity;", remap = false)
     private Entity prts$sliceAvoidTargetFast(Operation<Entity> original) {
-        if (!KernelSettings.modParallel() || this.targetEntityClass == null || this.targetEntityClass == Player.class) {
+        if (!KernelSettings.modParallelFast() || this.targetEntityClass == null || this.targetEntityClass == Player.class) {
             return original.call();
         }
         Mob mob = prts$getCitizenMob();

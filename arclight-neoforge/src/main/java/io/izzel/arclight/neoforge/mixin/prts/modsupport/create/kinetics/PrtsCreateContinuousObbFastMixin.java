@@ -29,7 +29,7 @@ public abstract class PrtsCreateContinuousObbFastMixin {
         float maxUpStep,
         boolean canStep,
         Operation<Object> original) {
-        if (KernelSettings.modParallel()) {
+        if (KernelSettings.modParallelFast()) {
             Object cached = PrtsModConcurrency.ContraptionSweptHelper.consumePrecomputedObbResponse();
             if (cached != null) {
                 return cached;

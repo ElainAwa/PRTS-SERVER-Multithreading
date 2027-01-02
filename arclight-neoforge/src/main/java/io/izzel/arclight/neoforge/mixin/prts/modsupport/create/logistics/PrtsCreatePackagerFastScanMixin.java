@@ -63,7 +63,7 @@ public abstract class PrtsCreatePackagerFastScanMixin {
         remap = false
     )
     private void prts$fastScanNonEmptySlots(CallbackInfoReturnable<Object> cir) {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             return;
         }
         prts$ensureHandles(this.getClass());

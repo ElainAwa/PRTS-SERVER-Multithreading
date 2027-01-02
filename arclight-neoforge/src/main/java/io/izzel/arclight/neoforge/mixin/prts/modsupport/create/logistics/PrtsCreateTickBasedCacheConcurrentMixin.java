@@ -86,7 +86,7 @@ public abstract class PrtsCreateTickBasedCacheConcurrentMixin {
     @WrapMethod(method = "get(Ljava/lang/Object;Ljava/util/concurrent/Callable;)Ljava/lang/Object;", remap = false)
     private Object prts$coalescedGet(Object key, Callable<?> loader, Operation<Object> original)
         throws ExecutionException {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             return original.call(key, loader);
         }
         return PrtsModConcurrency.getOrCoalesceCache(

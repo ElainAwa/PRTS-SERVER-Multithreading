@@ -33,7 +33,7 @@ public abstract class PrtsMineColoniesAiItemSliceMixin {
                                                                       Class<T> entityClass,
                                                                       AABB box,
                                                                       Operation<List<T>> original) {
-        if (!KernelSettings.modParallel() || entityClass != ItemEntity.class || level == null) {
+        if (!KernelSettings.modParallelFast() || entityClass != ItemEntity.class || level == null) {
             return original.call(level, entityClass, box);
         }
         return (List<T>) MacroRegionEntitySlice.queryItemEntities(level, box);

@@ -102,7 +102,7 @@ public abstract class PrtsMineColoniesToggleAbleFastMixin {
 
     @WrapMethod(method = "checkPathBlocksCollided(Lnet/minecraft/world/level/pathfinder/Path;)V", remap = false)
     private void prts$checkPathBlocksCollidedFast(Path path, Operation<Void> original) {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             original.call(path);
             return;
         }

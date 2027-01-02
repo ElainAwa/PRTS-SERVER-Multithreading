@@ -33,7 +33,7 @@ public abstract class PrtsCreateContraptionHandlerMixin {
 
     @WrapMethod(method = "tick(Lnet/minecraft/world/level/Level;)V", remap = false)
     private static void prts$parallelServerContraptionTick(Level world, Operation<Void> original) {
-        if (!KernelSettings.modParallel() || !(world instanceof ServerLevel serverLevel)) {
+        if (!KernelSettings.modParallelFast() || !(world instanceof ServerLevel serverLevel)) {
             original.call(world);
             return;
         }

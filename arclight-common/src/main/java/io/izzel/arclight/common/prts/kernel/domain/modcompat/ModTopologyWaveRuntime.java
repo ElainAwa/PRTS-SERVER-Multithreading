@@ -386,10 +386,14 @@ public final class ModTopologyWaveRuntime {
             this.budgetLabels = new String[n];
             this.dispatchOrder = new int[n];
             this.staticOrder = buildStaticIslandOrder(islands);
+            boolean hasSeededCosts = false;
             ChunkDagPlan[] plans = null;
             int totalChunks = 0;
             for (int i = 0; i < n; i++) {
                 this.dispatchOrder[i] = i;
+                if (this.islandCostNanos[i] > 0L) {
+                    hasSeededCosts = true;
+                }
                 this.anchorChunks[i] = islands[i].anchorChunk();
                 this.budgetFingerprints[i] = islands[i].budgetFingerprint();
                 this.budgetLabels[i] = islands[i].budgetLabel();
@@ -401,6 +405,25 @@ public final class ModTopologyWaveRuntime {
                         plans = new ChunkDagPlan[n];
                     }
                     plans[i] = plan;
+                }
+            }
+            if (hasSeededCosts && n >= 2) {
+                for (int i = 1; i < n; i++) {
+                    int keyIdx = this.dispatchOrder[i];
+                    long keyCost = this.islandCostNanos[keyIdx];
+                    int keyUnits = islands[keyIdx].units().size();
+                    int j = i - 1;
+                    while (j >= 0) {
+                        int prevIdx = this.dispatchOrder[j];
+                        long prevCost = this.islandCostNanos[prevIdx];
+                        if (prevCost > keyCost
+                            || (prevCost == keyCost && islands[prevIdx].units().size() >= keyUnits)) {
+                            break;
+                        }
+                        this.dispatchOrder[j + 1] = prevIdx;
+                        j--;
+                    }
+                    this.dispatchOrder[j + 1] = keyIdx;
                 }
             }
             this.chunkDagPlans = plans;
@@ -1074,6 +1097,9 @@ public final class ModTopologyWaveRuntime {
             // Keep conflict edge orientations (islandConflictGraph and ChunkDagPlan) static so
             // coupled tick-sensitive block entities never flip cross-tick execution order.
             if (layoutChanged) this.orderEpoch++;
+            if (domain == ModDomain.Kind.ENTITY && resolvedWorld != null) {
+                persistEntityIslandEwmas(resolvedWorld, budgetFingerprints, islandCostNanos, n);
+            }
             long totalNanos = 0L;
             for (int i = 0; i < n; i++) {
                 totalNanos += islandCostNanos[i];
@@ -1124,10 +1150,49 @@ public final class ModTopologyWaveRuntime {
     private static final AtomicLong ISOLATED_FAILURES = new AtomicLong();
     private static final AtomicLong CROSS_ISLAND_CONFLICTS = new AtomicLong();
     private static final long HEAVIEST_STALE_NANOS = 5_000_000_000L;
+    private static final int ENTITY_EWMA_CACHE_MAX = 4096;
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<Long, Long>>
+        ENTITY_ISLAND_EWMA_BY_WORLD = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile HeaviestIsland heaviestBlockEntityIsland;
     private static volatile long heaviestBlockEntityUpdatedNanos;
     private static volatile HeaviestIsland heaviestEntityIsland;
     private static volatile long heaviestEntityUpdatedNanos;
+
+    private static long[] seedEntityIslandCosts(String worldId, SuperIsland[] ordered) {
+        if (worldId == null || ordered.length == 0) {
+            return null;
+        }
+        var map = ENTITY_ISLAND_EWMA_BY_WORLD.get(worldId);
+        if (map == null || map.isEmpty()) {
+            return null;
+        }
+        long[] seeded = null;
+        for (int i = 0; i < ordered.length; i++) {
+            Long ewma = map.get(ordered[i].budgetFingerprint());
+            if (ewma != null && ewma > 0L) {
+                if (seeded == null) {
+                    seeded = new long[ordered.length];
+                }
+                seeded[i] = ewma;
+            }
+        }
+        return seeded;
+    }
+
+    private static void persistEntityIslandEwmas(String worldId, long[] fingerprints,
+                                                 long[] costs, int n) {
+        var map = ENTITY_ISLAND_EWMA_BY_WORLD.computeIfAbsent(worldId,
+            ignored -> new java.util.concurrent.ConcurrentHashMap<>(128));
+        if (map.size() > ENTITY_EWMA_CACHE_MAX) {
+            map.clear();
+        }
+        for (int i = 0; i < n; i++) {
+            long c = costs[i];
+            if (c > 0L) {
+                map.put(fingerprints[i], c);
+            }
+        }
+    }
 
     private static void publishHeaviestIsland(ModDomain.Kind domain, HeaviestIsland snap) {
         long now = System.nanoTime();
@@ -1874,7 +1939,9 @@ public final class ModTopologyWaveRuntime {
             }
         }
         String resolvedWorld = worldId != null ? worldId : units.get(0).worldId();
-        return new PreparedWave(resolvedWorld, ordered, null, allMutexFree, units.size());
+        long[] seededCosts = units.get(0).domain() == ModDomain.Kind.ENTITY
+            ? seedEntityIslandCosts(resolvedWorld, ordered) : null;
+        return new PreparedWave(resolvedWorld, ordered, null, allMutexFree, units.size(), null, seededCosts);
     }
 
     /** Executes a phase B or phase C compatibility wave on the shared {@link WorkerPool}.

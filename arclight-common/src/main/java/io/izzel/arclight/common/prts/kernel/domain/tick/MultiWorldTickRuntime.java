@@ -148,7 +148,9 @@ public final class MultiWorldTickRuntime {
         }
         List<ServerLevel> active = new ArrayList<>(4);
         for (ServerLevel level : server.getAllLevels()) {
-            if (level == null || (level.players().isEmpty() && level.getForcedChunks().isEmpty())) {
+            if (level == null || (level.players().isEmpty()
+                    && level.getForcedChunks().isEmpty()
+                    && level.getChunkSource().getLoadedChunksCount() == 0)) {
                 continue;
             }
             if (isParallelEligible(level)) {

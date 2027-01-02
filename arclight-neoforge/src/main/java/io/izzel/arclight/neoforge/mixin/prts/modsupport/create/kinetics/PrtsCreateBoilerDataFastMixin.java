@@ -62,7 +62,7 @@ public abstract class PrtsCreateBoilerDataFastMixin {
             ordinal = 1),
         remap = false)
     private void prts$dedupSteadyBoilerNotifyUpdate(@Coerce Object controller, Operation<Void> original) {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             original.call(controller);
             return;
         }

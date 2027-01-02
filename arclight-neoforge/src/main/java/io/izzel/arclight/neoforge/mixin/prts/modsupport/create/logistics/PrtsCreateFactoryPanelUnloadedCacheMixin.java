@@ -52,7 +52,7 @@ public abstract class PrtsCreateFactoryPanelUnloadedCacheMixin {
 
     @Inject(method = "getUnloadedLinks()I", at = @At("HEAD"), cancellable = true, remap = false)
     private void prts$threadSafeUnloadedLinksCache(CallbackInfoReturnable<Integer> cir) {
-        if (!KernelSettings.modParallel() || this.network == null) {
+        if (!KernelSettings.modParallelFast() || this.network == null) {
             return;
         }
         prts$ensureHandles(this.getClass());

@@ -335,11 +335,16 @@ public final class KernelSettings {
             number(REGION_BUDGET_OFFENDER_MS),
             number(WAIT_BOUND_MS));
         hotFlagsCache = fresh;
-        entityParallelLive = kernelOn && fresh.entityParallel;
-        chunkParallelLive = kernelOn && fresh.chunkParallel;
-        modParallelLive = entityParallelLive && (fresh.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
-        regionBudgetSlicingLive = (entityParallelLive || chunkParallelLive) && fresh.regionBudgetSlicing;
-        selfTimersLive = kernelOn && fresh.selfTimers && (fresh.diagnosticsLogging || fresh.degradeActions);
+        boolean entityOn = kernelOn && fresh.entityParallel;
+        boolean chunkOn = kernelOn && fresh.chunkParallel;
+        boolean modOn = entityOn && (fresh.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
+        boolean budgetOn = (entityOn || chunkOn) && fresh.regionBudgetSlicing;
+        boolean selfTimersOn = kernelOn && fresh.selfTimers && (fresh.diagnosticsLogging || fresh.degradeActions);
+        if (entityParallelLive != entityOn) entityParallelLive = entityOn;
+        if (chunkParallelLive != chunkOn) chunkParallelLive = chunkOn;
+        if (modParallelLive != modOn) modParallelLive = modOn;
+        if (regionBudgetSlicingLive != budgetOn) regionBudgetSlicingLive = budgetOn;
+        if (selfTimersLive != selfTimersOn) selfTimersLive = selfTimersOn;
         return fresh;
     }
 
@@ -351,15 +356,21 @@ public final class KernelSettings {
 
     /** Whether the unified opt-in full-entity parallel write-wave pipeline is active. */
     public static boolean entityParallel() {
-        boolean active = enabled() && hotFlags().entityParallel;
-        entityParallelLive = active;
+        HotFlags flags = hotFlags();
+        boolean active = flags.kernelEnabled && flags.entityParallel;
+        if (entityParallelLive != active) {
+            entityParallelLive = active;
+        }
         return active;
     }
 
     /** Whether the unified opt-in parallel chunk/light/save pipeline is active. */
     public static boolean chunkParallel() {
-        boolean active = enabled() && hotFlags().chunkParallel;
-        chunkParallelLive = active;
+        HotFlags flags = hotFlags();
+        boolean active = flags.kernelEnabled && flags.chunkParallel;
+        if (chunkParallelLive != active) {
+            chunkParallelLive = active;
+        }
         return active;
     }
 
@@ -385,9 +396,11 @@ public final class KernelSettings {
     /** Whether third-party mod parallel compatibility scheduling (L1/L1.5) is active. */
     public static boolean modParallel() {
         HotFlags flags = hotFlags();
-        boolean active = enabled() && flags.entityParallel
+        boolean active = flags.kernelEnabled && flags.entityParallel
             && (flags.modParallel || Boolean.getBoolean("arclight.prts.modParallel"));
-        modParallelLive = active;
+        if (modParallelLive != active) {
+            modParallelLive = active;
+        }
         return active;
     }
 
@@ -399,8 +412,10 @@ public final class KernelSettings {
     /** Whether safe-point 128x128 sector overload tick slicing is active in kernel.yml. */
     public static boolean regionBudgetSlicing() {
         HotFlags flags = hotFlags();
-        boolean active = enabled() && (flags.entityParallel || flags.chunkParallel) && flags.regionBudgetSlicing;
-        regionBudgetSlicingLive = active;
+        boolean active = flags.kernelEnabled && (flags.entityParallel || flags.chunkParallel) && flags.regionBudgetSlicing;
+        if (regionBudgetSlicingLive != active) {
+            regionBudgetSlicingLive = active;
+        }
         return active;
     }
 

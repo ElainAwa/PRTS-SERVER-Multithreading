@@ -36,7 +36,7 @@ public abstract class PrtsCreateContraptionFastMixin {
         remap = false)
     private static Vec3 prts$skipZeroMotionCollide(
         Vec3 motion, Entity entity, Operation<Vec3> original) {
-        if (KernelSettings.modParallel()) {
+        if (KernelSettings.modParallelFast()) {
             if (motion == null || motion.lengthSqr() == 0.0D) {
                 return motion;
             }
@@ -53,7 +53,7 @@ public abstract class PrtsCreateContraptionFastMixin {
         remap = false)
     private static void prts$trackActiveContraption(
         @Coerce Entity contraptionEntity, Operation<Void> original) {
-        if (!KernelSettings.modParallel() || contraptionEntity == null) {
+        if (!KernelSettings.modParallelFast() || contraptionEntity == null) {
             original.call(contraptionEntity);
             return;
         }
@@ -79,7 +79,7 @@ public abstract class PrtsCreateContraptionFastMixin {
         AABB envelope,
         Predicate<Entity> predicate,
         Operation<List<Entity>> original) {
-        if (!KernelSettings.modParallel() || !(level instanceof ServerLevel serverLevel) || predicate == null) {
+        if (!KernelSettings.modParallelFast() || !(level instanceof ServerLevel serverLevel) || predicate == null) {
             return original.call(level, entityClass, envelope, predicate);
         }
         Object active = prts$activeContraption.get()[0];
@@ -113,7 +113,7 @@ public abstract class PrtsCreateContraptionFastMixin {
             target = "Lnet/minecraft/world/entity/Entity;maxUpStep()F"),
         remap = false)
     private static float prts$captureEntityForObb(Entity entity, Operation<Float> original) {
-        if (KernelSettings.modParallel()) {
+        if (KernelSettings.modParallelFast()) {
             PrtsModConcurrency.ContraptionSweptHelper.setCurrentObbEntity(entity);
         }
         return original.call(entity);
@@ -126,7 +126,7 @@ public abstract class PrtsCreateContraptionFastMixin {
             target = "Lnet/minecraft/world/entity/Entity;setOnGround(Z)V"),
         remap = false)
     private static void prts$skipOpenAirSetOnGround(Entity entity, boolean onGround, Operation<Void> original) {
-        if (KernelSettings.modParallel() && onGround
+        if (KernelSettings.modParallelFast() && onGround
                 && PrtsModConcurrency.ContraptionSweptHelper.canSkipRedundantSetOnGround(entity)) {
             return;
         }

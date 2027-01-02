@@ -31,7 +31,7 @@ public abstract class PrtsCreateKineticEffectsFastMixin extends BlockEntity {
             target = "Lcom/simibubi/create/content/kinetics/base/KineticEffectHandler;tick()V"),
         remap = false)
     private void prts$skipServerKineticEffects(@Coerce Object effects, Operation<Void> original) {
-        if (KernelSettings.modParallel() && this.level != null && !this.level.isClientSide) {
+        if (KernelSettings.modParallelFast() && this.level != null && !this.level.isClientSide) {
             return;
         }
         original.call(effects);

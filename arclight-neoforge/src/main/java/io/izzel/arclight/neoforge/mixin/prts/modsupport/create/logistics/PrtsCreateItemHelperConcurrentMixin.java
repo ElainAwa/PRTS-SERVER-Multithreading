@@ -52,7 +52,7 @@ public abstract class PrtsCreateItemHelperConcurrentMixin {
     private static ItemStack prts$dispatchExtractMode(
         IItemHandler inv, Predicate<ItemStack> test, Object mode, int amount, boolean simulate,
         Operation<ItemStack> original) {
-        if (KernelSettings.modParallel() && inv != null && test != null
+        if (KernelSettings.modParallelFast() && inv != null && test != null
             && mode instanceof Enum<?> e && "EXACTLY".equals(e.name())) {
             return PrtsModConcurrency.extractExactly(
                 inv, inv.getSlots(), inv::getStackInSlot, inv::extractItem, test, amount, simulate);

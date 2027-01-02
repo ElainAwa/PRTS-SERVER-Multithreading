@@ -74,7 +74,7 @@ public abstract class PrtsCreateFunnelFastMixin extends BlockEntity {
             target = "Lnet/createmod/catnip/animation/LerpedFloat;tickChaser()V"),
         remap = false)
     private void prts$skipServerFlapChaser(@Coerce Object flap, Operation<Void> original) {
-        if (KernelSettings.modParallel() && this.level != null && !this.level.isClientSide) {
+        if (KernelSettings.modParallelFast() && this.level != null && !this.level.isClientSide) {
             return;
         }
         original.call(flap);
@@ -88,7 +88,7 @@ public abstract class PrtsCreateFunnelFastMixin extends BlockEntity {
         remap = false)
     private List<Entity> prts$scanOverflowViaEntitySlice(
         Level level, Entity exclude, AABB area, Operation<List<Entity>> original) {
-        if (KernelSettings.modParallel() && exclude == null && level instanceof ServerLevel serverLevel) {
+        if (KernelSettings.modParallelFast() && exclude == null && level instanceof ServerLevel serverLevel) {
             return MacroRegionEntitySlice.queryEntities(serverLevel, area);
         }
         return original.call(level, exclude, area);
@@ -100,7 +100,7 @@ public abstract class PrtsCreateFunnelFastMixin extends BlockEntity {
         cancellable = true,
         remap = false)
     private void prts$fastCachedMode(CallbackInfoReturnable<Object> cir) {
-        if (!KernelSettings.modParallel() || this.level == null || this.level.isClientSide) {
+        if (!KernelSettings.modParallelFast() || this.level == null || this.level.isClientSide) {
             return;
         }
         BlockState state = this.getBlockState();
@@ -125,7 +125,7 @@ public abstract class PrtsCreateFunnelFastMixin extends BlockEntity {
         at = @At("RETURN"),
         remap = false)
     private void prts$storeCachedMode(CallbackInfoReturnable<Object> cir) {
-        if (!KernelSettings.modParallel() || this.level == null || this.level.isClientSide) {
+        if (!KernelSettings.modParallelFast() || this.level == null || this.level.isClientSide) {
             return;
         }
         Object mode = cir.getReturnValue();

@@ -127,7 +127,7 @@ public abstract class PrtsMineColoniesBasicStateMachineMixin implements PrtsStat
     @WrapMethod(method = "onException(Ljava/lang/RuntimeException;)V", remap = false)
     private void prts$preserveDisabledHistoryOnException(RuntimeException e, Operation<Void> original) {
         prts$rethrowIfKernelSignal(e);
-        if (KernelSettings.modParallel() && !this.historyEnabled && this.stateHistory.length == 0) {
+        if (KernelSettings.modParallelFast() && !this.historyEnabled && this.stateHistory.length == 0) {
             this.exceptionHandler.accept(e);
             return;
         }

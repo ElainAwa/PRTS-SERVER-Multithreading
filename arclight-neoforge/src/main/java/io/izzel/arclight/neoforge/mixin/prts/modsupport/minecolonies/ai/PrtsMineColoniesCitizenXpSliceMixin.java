@@ -35,7 +35,7 @@ public abstract class PrtsMineColoniesCitizenXpSliceMixin {
                                                                  Class<T> entityClass,
                                                                  AABB box,
                                                                  Operation<List<T>> original) {
-        if (!KernelSettings.modParallel() || entityClass != ExperienceOrb.class || !(level instanceof ServerLevel sl)) {
+        if (!KernelSettings.modParallelFast() || entityClass != ExperienceOrb.class || !(level instanceof ServerLevel sl)) {
             return original.call(level, entityClass, box);
         }
         return (List<T>) MacroRegionEntitySlice.queryExperienceOrbs(sl, box);

@@ -211,7 +211,7 @@ public abstract class PrtsCreateChainConveyorConcurrentMixin {
 
     @Unique
     private void prts$runRemoveInvalidOnHost(Operation<Void> original) {
-        if (KernelSettings.entityOrChunkParallelFast() || KernelSettings.modParallel()) {
+        if (KernelSettings.entityOrChunkParallelFast() || KernelSettings.modParallelFast()) {
             BlockEntity self = (BlockEntity) (Object) this;
             Level lvl = self.getLevel();
             if (lvl instanceof ServerLevel sl && !this.connections.isEmpty()) {

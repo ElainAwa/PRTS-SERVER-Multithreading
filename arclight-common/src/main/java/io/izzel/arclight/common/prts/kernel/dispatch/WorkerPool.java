@@ -198,6 +198,7 @@ public final class WorkerPool {
     private final FastInbox fastInbox = new FastInbox();
     private final AtomicInteger legacyQueued = new AtomicInteger();
     private final AtomicInteger fastQueued = new AtomicInteger();
+    private final AtomicInteger nonSlicedFastQueued = new AtomicInteger();
     private final AtomicLong parkedMask = new AtomicLong();
     private final AtomicInteger parkedCount = new AtomicInteger();
     private final AtomicInteger wakeCursor = new AtomicInteger();
@@ -574,7 +575,7 @@ public final class WorkerPool {
                 while ((idx = cursor.getAndIncrement()) >= 0 && idx < chunks) {
                     claimed++;
                     runSlice(slot, idx);
-                    if (pool != null && claimed % DRAIN_BURST == 0 && pool.hasQueuedLegacyWork()
+                    if (pool != null && claimed % DRAIN_BURST == 0 && pool.hasQueuedPriorityWork()
                             && cursor.get() < chunks) {
                         return true;
                     }
@@ -742,6 +743,9 @@ public final class WorkerPool {
                 fastInbox.offer(task, admitted);
             }
             fastQueued.addAndGet(admitted);
+            if (!(task instanceof SlicedTask)) {
+                nonSlicedFastQueued.addAndGet(admitted);
+            }
         } finally {
             drainLock.readLock().unlock();
         }
@@ -1186,6 +1190,9 @@ public final class WorkerPool {
         }
         if (task != null) {
             fastQueued.decrementAndGet();
+            if (!(task instanceof SlicedTask)) {
+                nonSlicedFastQueued.decrementAndGet();
+            }
             running.incrementAndGet();
         }
         return task;
@@ -1205,6 +1212,11 @@ public final class WorkerPool {
 
     boolean hasQueuedLegacyWork() {
         return legacyQueued.get() > 0;
+    }
+
+    /** True when legacy work or non-sliced fast fanout work (such as vanilla BE waves) is queued. */
+    boolean hasQueuedPriorityWork() {
+        return legacyQueued.get() > 0 || nonSlicedFastQueued.get() > 0;
     }
 
     // A yielded task keeps its original in-flight permit, even at capacity.
@@ -1337,8 +1349,12 @@ public final class WorkerPool {
             }
             if (recentlyActive) {
                 long spinBudget = spinBudgetNanos(spec.count(), availCores, this.tickActive);
-                if (this.tickActive && spinBudget > 0L && prtsSelf != null && prtsSelf.poolIndex < 2) {
-                    spinBudget = Math.max(spinBudget, DEFAULT_ACTIVE_SPIN_NANOS);
+                if (this.tickActive && spinBudget > 0L && prtsSelf != null) {
+                    if (prtsSelf.poolIndex < 2) {
+                        spinBudget = Math.max(spinBudget, DEFAULT_ACTIVE_SPIN_NANOS);
+                    } else if (spec.count() >= 8 && prtsSelf.poolIndex >= 4) {
+                        spinBudget >>>= 1;
+                    }
                 }
                 if (spinBudget > 0L) {
                     long spinDeadline = System.nanoTime() + spinBudget;
@@ -1682,6 +1698,7 @@ public final class WorkerPool {
             notifyDropped(task);
             fastDropped++;
         }
+        nonSlicedFastQueued.set(0);
         PrtsWorkerThread[] workers = this.workerArray;
         for (int i = 0; i < workers.length; i++) {
             fastDropped += workers[i].localDeque.drainTo(WorkerPool::notifyDropped);

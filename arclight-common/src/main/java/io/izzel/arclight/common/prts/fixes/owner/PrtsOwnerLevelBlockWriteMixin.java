@@ -92,10 +92,12 @@ public abstract class PrtsOwnerLevelBlockWriteMixin {
         }
         if (TickParallelRuntime.active()) {
             Level self = (Level) (Object) this;
+            BlockState existing = self.isOutsideBuildHeight(pos) ? null : self.getBlockState(pos);
+            boolean blockEntityTransition = (state.hasBlockEntity() || (existing != null && existing.hasBlockEntity()))
+                && (existing == null || existing.getBlock() != state.getBlock());
             boolean escalate = !TickParallelRuntime.ownsChunkForWrite(self, pos)
                 || (self instanceof WorldBridge wb && wb.bridge$forge$captureBlockSnapshots())
-                || state.hasBlockEntity()
-                || (!self.isOutsideBuildHeight(pos) && self.getBlockState(pos).hasBlockEntity());
+                || blockEntityTransition;
             if (escalate) {
                 TickParallelRuntime.noteHostEscalation();
                 BlockPos immutable = pos.immutable();

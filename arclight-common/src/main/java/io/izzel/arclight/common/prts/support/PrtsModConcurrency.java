@@ -3871,81 +3871,30 @@ public final class PrtsModConcurrency {
                 }
 
                 int pCount = prepared.size();
-                RangeConsumer broadPhaseTask = (from, to) -> {
+                // Fuse broad-phase query, OBB narrow-phase, and compaction into one pass per contraption
+                // to eliminate 2-3 micro-barriers per tick; inline small contraption counts directly.
+                RangeConsumer fusedPrepareTask = (from, to) -> {
+                    Object tempList = null;
                     for (int i = from; i < to; i++) {
                         PreparedContraption pc = prepared.get(i);
-                        pc.rawCandidates = queryCandidatesReadOnly(level, pc, h);
-                    }
-                };
-                if (pCount >= 2 && parallelExecutor != null) {
-                    parallelExecutor.execute(pCount, 1, broadPhaseTask);
-                } else {
-                    broadPhaseTask.run(0, pCount);
-                }
-
-                int totalPairs = 0;
-                for (int i = 0; i < pCount; i++) {
-                    PreparedContraption pc = prepared.get(i);
-                    if (pc.simplifiedColliders != null && pc.rawCandidates != null && !pc.rawCandidates.isEmpty()) {
-                        pc.pairStart = totalPairs;
-                        totalPairs += pc.rawCandidates.size();
-                        pc.pairEnd = totalPairs;
-                    } else {
-                        pc.pairStart = -1;
-                        pc.pairEnd = -1;
-                    }
-                }
-
-                PrecomputedCollision[] pairResults = null;
-                if (totalPairs >= PARALLEL_OBB_PAIR_THRESHOLD && parallelExecutor != null) {
-                    int[] pairPcIdx = new int[totalPairs];
-                    Entity[] pairEntities = new Entity[totalPairs];
-                    for (int i = 0; i < pCount; i++) {
-                        PreparedContraption pc = prepared.get(i);
-                        if (pc.pairStart < 0) {
-                            continue;
-                        }
-                        List<Entity> cands = pc.rawCandidates;
-                        int base = pc.pairStart;
-                        for (int j = 0, m = cands.size(); j < m; j++) {
-                            pairPcIdx[base + j] = i;
-                            pairEntities[base + j] = cands.get(j);
-                        }
-                    }
-                    pairResults = new PrecomputedCollision[totalPairs];
-                    final PrecomputedCollision[] fOut = pairResults;
-                    parallelExecutor.execute(totalPairs, 8, (from, to) -> {
-                        Object tempList = WORKER_TEMP_COLLISION_LIST.get();
-                        if (tempList == null) {
-                            try {
-                                tempList = h.newCollisionList.invoke();
-                                WORKER_TEMP_COLLISION_LIST.set(tempList);
-                            } catch (Throwable ignored) {
-                                return;
-                            }
-                        }
-                        for (int k = from; k < to; k++) {
-                            Entity e = pairEntities[k];
-                            if (e != null && !(e instanceof Player)) {
-                                fOut[k] = computeObbCollision(prepared.get(pairPcIdx[k]), e, tempList, h);
-                            }
-                        }
-                    });
-                }
-
-                // Parallel per-contraption compaction removes pureNoHit entries lazily (zero allocation when all miss)
-                // and computes tight hit-entity union AABBs so adjacent contraptions sharing an entity always overlap.
-                final PrecomputedCollision[] fPairResults = pairResults;
-                RangeConsumer compactTask = (from, to) -> {
-                    for (int i = from; i < to; i++) {
-                        PreparedContraption pc = prepared.get(i);
-                        List<Entity> raw = pc.rawCandidates;
+                        List<Entity> raw = queryCandidatesReadOnly(level, pc, h);
+                        pc.rawCandidates = raw;
                         if (raw == null || raw.isEmpty()) {
                             continue;
                         }
                         int m = raw.size();
-                        int base = pc.pairStart;
-                        boolean hasPrecomputed = fPairResults != null && base >= 0;
+                        boolean runObb = pc.simplifiedColliders != null && m >= 2;
+                        if (runObb && tempList == null) {
+                            tempList = WORKER_TEMP_COLLISION_LIST.get();
+                            if (tempList == null) {
+                                try {
+                                    tempList = h.newCollisionList.invoke();
+                                    WORKER_TEMP_COLLISION_LIST.set(tempList);
+                                } catch (Throwable ignored) {
+                                    runObb = false;
+                                }
+                            }
+                        }
                         Entity[] hits = null;
                         PrecomputedCollision[] resps = null;
                         int count = 0;
@@ -3954,7 +3903,8 @@ public final class PrtsModConcurrency {
                             if (e == null || !e.isAlive()) {
                                 continue;
                             }
-                            PrecomputedCollision pre = hasPrecomputed ? fPairResults[base + j] : null;
+                            PrecomputedCollision pre = (runObb && !(e instanceof Player))
+                                ? computeObbCollision(pc, e, tempList, h) : null;
                             if (!(e instanceof Player) && !e.isVehicle()
                                     && pre != null && pre.pureNoHit && pre.matchesEntityState(e)) {
                                 continue;
@@ -3962,7 +3912,7 @@ public final class PrtsModConcurrency {
                             if (hits == null) {
                                 int initCap = Math.min(m - j, 32);
                                 hits = new Entity[initCap];
-                                if (hasPrecomputed) {
+                                if (runObb) {
                                     resps = new PrecomputedCollision[initCap];
                                 }
                             } else if (count == hits.length) {
@@ -3984,10 +3934,10 @@ public final class PrtsModConcurrency {
                         pc.hitUnionBox = computeEntityUnionBox(hits, count, pc.queryBox);
                     }
                 };
-                if (pCount >= 2 && parallelExecutor != null) {
-                    parallelExecutor.execute(pCount, 1, compactTask);
+                if (pCount >= 4 && parallelExecutor != null) {
+                    parallelExecutor.execute(pCount, 1, fusedPrepareTask);
                 } else {
-                    compactTask.run(0, pCount);
+                    fusedPrepareTask.run(0, pCount);
                 }
 
                 AABB[] boxes = new AABB[pCount];
@@ -4072,7 +4022,7 @@ public final class PrtsModConcurrency {
 
                 applyStarted = true;
                 if (shards != null && !shards.isEmpty()) {
-                    if (parallelExecutor != null && (totalWorkerEntities >= WORKER_APPLY_THRESHOLD || shards.size() >= 2)) {
+                    if (parallelExecutor != null && totalWorkerEntities >= WORKER_APPLY_THRESHOLD && shards.size() >= 2) {
                         final List<WorkerApplyShard> fShards = shards;
                         final ConcurrentLinkedQueue<Runnable> deferredActions = new ConcurrentLinkedQueue<>();
                         final ConcurrentLinkedQueue<WorkerApplyShard> failedShards = new ConcurrentLinkedQueue<>();

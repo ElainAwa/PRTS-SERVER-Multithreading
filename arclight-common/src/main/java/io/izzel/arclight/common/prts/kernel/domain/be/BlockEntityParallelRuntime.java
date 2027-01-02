@@ -2238,13 +2238,20 @@ public final class BlockEntityParallelRuntime {
         if (parallelEntries.isEmpty()) {
             return;
         }
-        if (plan.serialFallback || plan.components == null) {
+        if (plan.serialFallback || plan.components == null || parallelEntries.size() <= 32) {
+            RegionTickDagRuntime.PreLaunchedBeDag inlineDag =
+                RegionTickDagRuntime.peekActiveBeDag(worldId);
             for (int i = 0, n = parallelEntries.size(); i < n; i++) {
                 TickingBlockEntity t = parallelEntries.get(i).ticker();
                 if (t.isRemoved()) {
                     state.tickerRemovalObserved.set(true);
                 } else {
                     PrtsPerfSampler.runTicker(worldId, t);
+                }
+            }
+            if (inlineDag != null && inlineDag.macroRegionGateCount() >= 2) {
+                for (int r = 0, mc = inlineDag.macroRegionGateCount(); r < mc; r++) {
+                    inlineDag.releaseMacroRegionVanillaGate(r);
                 }
             }
             return;

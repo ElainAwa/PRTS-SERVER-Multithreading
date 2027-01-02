@@ -32,7 +32,7 @@ public abstract class PrtsCreateChuteEntitySliceMixin {
         remap = false)
     private List<? extends Entity> prts$scanChuteItemsViaSlice(
         Level level, Class<?> entityClass, AABB area, Operation<List<? extends Entity>> original) {
-        if (KernelSettings.modParallel() && entityClass == ItemEntity.class && level instanceof ServerLevel serverLevel) {
+        if (KernelSettings.modParallelFast() && entityClass == ItemEntity.class && level instanceof ServerLevel serverLevel) {
             return MacroRegionEntitySlice.queryItemEntities(serverLevel, area);
         }
         return original.call(level, entityClass, area);

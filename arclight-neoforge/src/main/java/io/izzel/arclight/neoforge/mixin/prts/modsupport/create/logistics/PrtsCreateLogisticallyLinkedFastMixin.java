@@ -49,7 +49,7 @@ public abstract class PrtsCreateLogisticallyLinkedFastMixin {
     @WrapMethod(method = "getAllPresent(Ljava/util/UUID;ZZ)Ljava/util/Collection;", remap = false)
     private static Collection<Object> prts$fastGetAllPresent(
         UUID freq, boolean sortByPriority, boolean clientSide, Operation<Collection<Object>> original) {
-        if (!KernelSettings.modParallel() || freq == null) {
+        if (!KernelSettings.modParallelFast() || freq == null) {
             return original.call(freq, sortByPriority, clientSide);
         }
         Cache<Integer, WeakReference<Object>> cache = (clientSide ? CLIENT_LINKS : LINKS).getIfPresent(freq);

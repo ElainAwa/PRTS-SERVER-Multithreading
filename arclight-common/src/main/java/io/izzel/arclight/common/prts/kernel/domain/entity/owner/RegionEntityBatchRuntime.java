@@ -483,7 +483,7 @@ public final class RegionEntityBatchRuntime {
         }
         final int waveGen = gen;
 
-        int usedSlots = pool.parallelForIndexed(total, 256, maxSlots, (slot, from, to) -> {
+        WorkerPool.IndexedRangeTask pass1Task = (slot, from, to) -> {
             ClassifyCache cc = CLASSIFY_CACHE.get();
             long[] cacheKeys = cc.keys;
             int[] cacheGens = cc.gens;
@@ -584,7 +584,14 @@ public final class RegionEntityBatchRuntime {
             parallelCounts[slot] += pCnt;
             serialCounts[slot] += sCnt;
             inactiveParallelCounts[slot] += iCnt;
-        });
+        };
+        int usedSlots;
+        if (total < 512 || pool == null || !pool.accepting() || pool.count() < 2) {
+            pass1Task.run(0, 0, total);
+            usedSlots = 1;
+        } else {
+            usedSlots = pool.parallelForIndexed(total, 256, maxSlots, pass1Task);
+        }
 
         int parallelTotal = 0;
         int serialTotal = 0;
@@ -2376,31 +2383,34 @@ public final class RegionEntityBatchRuntime {
                 }
             }
 
-            boolean offloadPrep = pool != null && pool.accepting() && pool.count() >= 2
-                && ((boundedUnits != null && boundedUnits.size() >= 8)
-                    || (laneUnits != null && laneUnits.size() >= 8)
-                    || (boundedUnits != null && laneUnits != null));
+            boolean overlapPrep = pool != null && pool.accepting() && pool.count() >= 2
+                && boundedUnits != null && laneUnits != null
+                && (boundedUnits.size() >= 16 || laneUnits.size() >= 16);
             PreparedEntityWaveResult boundedRes = null;
             PreparedEntityWaveResult laneRes = null;
-            if (offloadPrep) {
-                var bounded = boundedUnits;
+            if (overlapPrep) {
                 var lanes = laneUnits;
-                int boundedSize = bounded == null ? 0 : boundedCandidates.size();
-                int laneSize = lanes == null ? 0 : laneCandidates.size();
-                PreparedEntityWaveResult[] built = new PreparedEntityWaveResult[2];
-                var build = pool.launchRanges(bounded != null && lanes != null ? 2 : 1, 1, 2, (from, to) -> {
-                    if (from == 0 && bounded != null) {
-                        built[0] = prepareEntityWaveOnWorker(
-                            worldId, bounded, boundedSize, budgetTickSeq, workerCount, false);
-                    } else {
-                        built[1] = prepareEntityWaveOnWorker(
+                int laneSize = laneCandidates.size();
+                PreparedEntityWaveResult[] laneOut = new PreparedEntityWaveResult[1];
+                CompletableFuture<Void> laneFuture = new CompletableFuture<>();
+                boolean submitted = pool.submitFast(() -> {
+                    try {
+                        laneOut[0] = prepareEntityWaveOnWorker(
                             worldId, lanes, laneSize, budgetTickSeq, workerCount, true);
+                        laneFuture.complete(null);
+                    } catch (Throwable t) {
+                        laneFuture.completeExceptionally(t);
                     }
-                });
-                build.awaitAfter(null, true,
-                    Thread.currentThread() instanceof WorkerPool.PrtsWorkerThread ? build::tryRunOne : null, 0L);
-                boundedRes = built[0];
-                laneRes = built[1];
+                }, () -> laneFuture.cancel(false));
+                boundedRes = prepareEntityWaveOnWorker(
+                    worldId, boundedUnits, boundedCandidates.size(), budgetTickSeq, workerCount, false);
+                if (submitted) {
+                    WorkerPool.awaitFuture(laneFuture);
+                    laneRes = laneOut[0];
+                } else {
+                    laneRes = prepareEntityWaveOnWorker(
+                        worldId, lanes, laneSize, budgetTickSeq, workerCount, true);
+                }
             } else {
                 if (boundedUnits != null) {
                     boundedRes = prepareEntityWaveOnWorker(

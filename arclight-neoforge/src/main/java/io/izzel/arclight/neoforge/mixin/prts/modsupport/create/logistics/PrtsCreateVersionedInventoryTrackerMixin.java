@@ -28,7 +28,7 @@ public abstract class PrtsCreateVersionedInventoryTrackerMixin {
     @Inject(method = "stillWaiting(Lnet/neoforged/neoforge/items/IItemHandler;)Z",
         at = @At("HEAD"), cancellable = true, remap = false)
     private void prts$stillWaitingByEpoch(IItemHandler handler, CallbackInfoReturnable<Boolean> cir) {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             return;
         }
         if (handler instanceof PrtsInventoryEpoch.EpochTracked tracked && tracked.prts$isEpochAuthoritative()) {
@@ -45,7 +45,7 @@ public abstract class PrtsCreateVersionedInventoryTrackerMixin {
     @Inject(method = "awaitNewVersion(Lnet/neoforged/neoforge/items/IItemHandler;)V",
         at = @At("HEAD"), remap = false)
     private void prts$awaitNewEpoch(IItemHandler handler, CallbackInfo ci) {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             return;
         }
         if (handler instanceof PrtsInventoryEpoch.EpochTracked tracked && tracked.prts$isEpochAuthoritative()) {

@@ -62,7 +62,7 @@ public abstract class PrtsSophisticatedCachedHandlerEpochMixin implements PrtsIn
         remap = false)
     private ItemStack prts$threadSafeInsertItem(
         int slot, ItemStack stack, boolean simulate, Operation<ItemStack> original) {
-        if (simulate || !KernelSettings.modParallel()) {
+        if (simulate || !KernelSettings.modParallelFast()) {
             return original.call(slot, stack, simulate);
         }
         long now = this.timeSupplier.getAsLong();

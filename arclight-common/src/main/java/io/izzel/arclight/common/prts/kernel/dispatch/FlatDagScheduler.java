@@ -1213,7 +1213,7 @@ public final class FlatDagScheduler {
                     // Successors see their dependencies immediately. Only the terminal count
                     // is local to this drain, including nodes reached by an inline chain.
                     if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
-                            && pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
+                            && pool.hasQueuedPriorityWork() && !cancelledUnstarted) {
                         if (node >= 0) enqueueReady(node);
                         finishNodes(remaining.addAndGet(-finished));
                         return readyRead.get() < readyWrite.get();
@@ -1246,7 +1246,7 @@ public final class FlatDagScheduler {
                 while ((node = claimRoot(offset)) >= 0) {
                     runNode(node);
                     if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
-                            && pool.hasQueuedLegacyWork() && !cancelledUnstarted) {
+                            && pool.hasQueuedPriorityWork() && !cancelledUnstarted) {
                         finishNodes(remaining.addAndGet(-finished));
                         return readyRead.get() < readyWrite.get();
                     }
@@ -1264,7 +1264,7 @@ public final class FlatDagScheduler {
             while ((slot = readyRead.getAndIncrement()) < readyBuf.length) {
                 runNode(readyBuf[slot]);
                 if (++finished % WorkerPool.DRAIN_BURST == 0 && allowYield
-                        && pool.hasQueuedLegacyWork() && !cancelledUnstarted) break;
+                        && pool.hasQueuedPriorityWork() && !cancelledUnstarted) break;
             }
             if (finished != 0) finishNodes(remaining.addAndGet(-finished));
             return readyRead.get() < readyBuf.length;

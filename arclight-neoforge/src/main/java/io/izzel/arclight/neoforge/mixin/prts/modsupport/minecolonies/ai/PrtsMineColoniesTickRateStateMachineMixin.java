@@ -55,7 +55,7 @@ public abstract class PrtsMineColoniesTickRateStateMachineMixin
 
     @WrapMethod(method = "tick()V", remap = false)
     private void prts$exactEmptyTickSkip(Operation<Void> original) {
-        if (!KernelSettings.modParallel()) {
+        if (!KernelSettings.modParallelFast()) {
             prts$flushIfPending();
             original.call();
             return;
