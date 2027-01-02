@@ -16,7 +16,11 @@ import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import javax.annotation.Nullable;
 import java.util.Collection;
@@ -35,10 +39,25 @@ public abstract class PrtsServerLevelEntityCollisionMixin {
 
     @Shadow
     @Final
+    @Mutable
     Int2ObjectMap<? extends Entity> dragonParts;
 
     @Shadow
     public abstract LevelEntityGetter<Entity> getEntities();
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    @Inject(method = "<init>", at = @At("RETURN"))
+    private void prts$concurrentDragonParts(CallbackInfo ci) {
+        Int2ObjectMap existing = this.dragonParts;
+        if (!(existing instanceof EntityCollisionIndex.ConcurrentPartEntityMap)) {
+            EntityCollisionIndex.ConcurrentPartEntityMap concurrent =
+                new EntityCollisionIndex.ConcurrentPartEntityMap();
+            if (existing != null && !existing.isEmpty()) {
+                concurrent.putAll(existing);
+            }
+            this.dragonParts = concurrent;
+        }
+    }
 
     public List<VoxelShape> getEntityCollisions(@Nullable Entity entity, AABB collisionBox) {
         if (collisionBox.getSize() < 1.0E-7D) {

@@ -2,6 +2,18 @@
 package io.izzel.arclight.common.prts.kernel.domain.entity.owner;
 
 import com.google.common.collect.ImmutableList;
+import it.unimi.dsi.fastutil.ints.AbstractInt2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.IntArraySet;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.ints.IntSets;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import it.unimi.dsi.fastutil.objects.ObjectArraySet;
+import it.unimi.dsi.fastutil.objects.ObjectCollection;
+import it.unimi.dsi.fastutil.objects.ObjectList;
+import it.unimi.dsi.fastutil.objects.ObjectLists;
+import it.unimi.dsi.fastutil.objects.ObjectSet;
+import it.unimi.dsi.fastutil.objects.ObjectSets;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.entity.EntityAccess;
@@ -19,11 +31,13 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.RandomAccess;
 import java.util.Spliterator;
 import java.util.Spliterators;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /** Tracks entity subclasses that override hard-collision predicates so section collision queries
@@ -742,6 +756,145 @@ public final class EntityCollisionIndex {
             public void add(T t) {
                 throw new UnsupportedOperationException();
             }
+        }
+    }
+
+    /** Thread-safe replacement for ServerLevel.dragonParts (Int2ObjectOpenHashMap) so concurrent
+     * worker Level#getEntities scans never observe null slots or corrupted hash tables while
+     * multipart entities enter or leave tracking. */
+    public static final class ConcurrentPartEntityMap<E> extends AbstractInt2ObjectMap<E> {
+
+        private final ConcurrentHashMap<Integer, E> map = new ConcurrentHashMap<>();
+        private volatile ObjectList<E> valuesSnapshot = ObjectLists.emptyList();
+
+        @Override
+        public int size() {
+            return this.valuesSnapshot.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return this.valuesSnapshot.isEmpty();
+        }
+
+        @Override
+        public E get(int k) {
+            return this.valuesSnapshot.isEmpty() ? null : this.map.get(k);
+        }
+
+        @Override
+        public boolean containsKey(int k) {
+            return !this.valuesSnapshot.isEmpty() && this.map.containsKey(k);
+        }
+
+        @Override
+        public boolean containsValue(Object v) {
+            return v != null && this.valuesSnapshot.contains(v);
+        }
+
+        @Override
+        public ObjectCollection<E> values() {
+            return this.valuesSnapshot;
+        }
+
+        @Override
+        public IntSet keySet() {
+            if (this.valuesSnapshot.isEmpty()) {
+                return IntSets.EMPTY_SET;
+            }
+            IntArraySet keys = new IntArraySet(this.map.size());
+            for (Integer k : this.map.keySet()) {
+                if (k != null) {
+                    keys.add(k.intValue());
+                }
+            }
+            return IntSets.unmodifiable(keys);
+        }
+
+        @Override
+        public ObjectSet<Int2ObjectMap.Entry<E>> int2ObjectEntrySet() {
+            if (this.valuesSnapshot.isEmpty()) {
+                return ObjectSets.emptySet();
+            }
+            ObjectArraySet<Int2ObjectMap.Entry<E>> entries = new ObjectArraySet<>(this.map.size());
+            for (Map.Entry<Integer, E> e : this.map.entrySet()) {
+                E val = e.getValue();
+                if (val != null) {
+                    entries.add(new BasicEntry<>(e.getKey(), val));
+                }
+            }
+            return ObjectSets.unmodifiable(entries);
+        }
+
+        @Override
+        public synchronized E put(int k, E v) {
+            if (v == null) {
+                return remove(k);
+            }
+            E prev = this.map.put(k, v);
+            rebuildSnapshotLocked();
+            return prev;
+        }
+
+        @Override
+        public synchronized E remove(int k) {
+            E prev = this.map.remove(k);
+            if (prev != null) {
+                rebuildSnapshotLocked();
+            }
+            return prev;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public synchronized void putAll(Map<? extends Integer, ? extends E> m) {
+            if (m == null || m.isEmpty()) {
+                return;
+            }
+            boolean changed = false;
+            if (m instanceof Int2ObjectMap<?> fast) {
+                for (Int2ObjectMap.Entry<?> e : fast.int2ObjectEntrySet()) {
+                    E v = (E) e.getValue();
+                    if (v != null) {
+                        this.map.put(e.getIntKey(), v);
+                        changed = true;
+                    }
+                }
+            } else {
+                for (Map.Entry<? extends Integer, ? extends E> e : m.entrySet()) {
+                    Integer k = e.getKey();
+                    E v = e.getValue();
+                    if (k != null && v != null) {
+                        this.map.put(k, v);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                rebuildSnapshotLocked();
+            }
+        }
+
+        @Override
+        public synchronized void clear() {
+            if (!this.map.isEmpty()) {
+                this.map.clear();
+                this.valuesSnapshot = ObjectLists.emptyList();
+            }
+        }
+
+        private void rebuildSnapshotLocked() {
+            if (this.map.isEmpty()) {
+                this.valuesSnapshot = ObjectLists.emptyList();
+                return;
+            }
+            ObjectArrayList<E> list = new ObjectArrayList<>(this.map.size());
+            for (E v : this.map.values()) {
+                if (v != null) {
+                    list.add(v);
+                }
+            }
+            this.valuesSnapshot = list.isEmpty() ? ObjectLists.emptyList() : ObjectLists.unmodifiable(list);
         }
     }
 }
