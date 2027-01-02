@@ -171,6 +171,8 @@
     "prts.modsupport.create.logistics.PrtsCreateRedstoneFrequencyCacheMixin",
     "prts.modsupport.create.logistics.PrtsCreateRedstoneLinkConcurrentMixin",
     "prts.modsupport.create.logistics.PrtsCreateRepackagerConcurrentMixin",
+    "prts.modsupport.create.logistics.PrtsGodDamnRepackagerPoolConcurrentMixin",
+    "prts.modsupport.create.logistics.PrtsGodDamnRepackagerTrackerConcurrentMixin",
     "prts.modsupport.create.logistics.PrtsCreateRequestPromiseQueueMixin",
     "prts.modsupport.create.compat.PrtsCreateSchematicSyncGuardMixin",
     "prts.modsupport.create.kinetics.PrtsCreateStationAssemblyCacheMixin",

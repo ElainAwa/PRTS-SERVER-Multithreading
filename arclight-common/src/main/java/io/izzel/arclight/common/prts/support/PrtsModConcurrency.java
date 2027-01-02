@@ -80,6 +80,8 @@ import net.minecraft.world.phys.Vec3;
 public final class PrtsModConcurrency {
 
     private static final Random THREAD_LOCAL_RANDOM_PROXY = new ThreadLocalRandomProxy();
+    /** Shared monitor serializing GodDamnRepackager SavedData stores across parallel Create islands. */
+    public static final Object GODDAMN_REPACKAGER_LOCK = new Object();
     private static final ClassValue<Boolean> EXACT_PASSIVE_CREATE_KINETIC = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
