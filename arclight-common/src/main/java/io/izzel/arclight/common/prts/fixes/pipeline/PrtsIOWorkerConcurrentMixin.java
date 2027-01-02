@@ -29,7 +29,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import javax.annotation.Nullable;
-import java.io.IOException;
 import java.util.BitSet;
 import java.util.Optional;
 import java.util.Set;
@@ -149,15 +148,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
             }
         };
         if (!executor.submit(ChunkColdExecutor.Priority.BACKGROUND, runner)) {
-            // Executor unavailable/shutting down: drain inline so synchronize()/close() never stall.
-            try {
-                Runnable step;
-                while ((step = lane.poll()) != null) {
-                    step.run();
-                }
-            } finally {
-                lane.release();
-            }
+            lane.drainInline();
         }
     }
 
@@ -216,7 +207,7 @@ public abstract class PrtsIOWorkerConcurrentMixin {
                     () -> ((SaveParallelRuntime.RegionWriter) (Object) this.storage)
                         .prts$writeConcurrent(pos, data));
                 if (result.outcome() == RegionSingleWriter.Outcome.FAILED) {
-                    future.completeExceptionally(new IOException("Region write failed: " + result.failure()));
+                    future.completeExceptionally(result.cause());
                 } else {
                     if (result.outcome() == RegionSingleWriter.Outcome.WRITTEN) {
                         SaveWatermarkLedger.noteGlobalProgress();

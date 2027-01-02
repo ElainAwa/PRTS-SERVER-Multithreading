@@ -64,7 +64,10 @@ public final class SaveWatermarkLedger {
     private static final int CHUNKS_CAP = 16_384;
     private static final int CHUNKS_TARGET = 8_192;
 
+    private static final State EMPTY = new State(null, Failure.NONE, false, "");
     private final Map<Long, State> chunks = new LinkedHashMap<>();
+    // Nonzero, successful entries at PERSISTED or above, guarded by this ledger's monitor.
+    private int evictable;
     private long advanced;
     private long failed;
     private long refusedDowngrade;
@@ -72,25 +75,25 @@ public final class SaveWatermarkLedger {
 
     /** Advances exactly one level with its evidence; a jump, a failure or a lower level is refused. */
     public synchronized boolean advance(long chunkPos, Level level, String evidence) {
-        State current = chunks.getOrDefault(chunkPos, new State(null, Failure.NONE, false, ""));
+        State current = chunks.getOrDefault(chunkPos, EMPTY);
         if (current.failure() != Failure.NONE) {
             failed++;
             return false;
         }
-        if (current.level() != null && level.ordinal() <= current.level().ordinal()) {
+        int next = current.level() == null ? Level.APPLIED.ordinal() : current.level().ordinal() + 1;
+        if (level == null || level == Level.RESTART_VERIFIED || level.ordinal() != next) {
             refusedDowngrade++;
             return false;
         }
-        if (current.level() != null && level.ordinal() != current.level().ordinal() + 1) {
-            refusedDowngrade++;
-            return false;
+        if (level == Level.PERSISTED && chunkPos != 0L) {
+            evictable++;
         }
         chunks.put(chunkPos, new State(level, Failure.NONE, false, evidence == null ? "" : evidence));
         advanced++;
         if (level == Level.PERSISTED || level == Level.DURABLE) {
             GLOBAL_PROGRESS.increment();
         }
-        evictCompletedIfOversized();
+        evictCompletedIfOversized(chunkPos, level);
         return true;
     }
 
@@ -103,16 +106,22 @@ public final class SaveWatermarkLedger {
         chunks.put(chunkPos, new State(Level.DURABLE, Failure.NONE, false, evidence == null ? "" : evidence));
         advanced++;
         GLOBAL_PROGRESS.increment();
-        evictCompletedIfOversized();
+        evictCompletedIfOversized(chunkPos, Level.DURABLE);
         return true;
     }
 
     /** Records a failed save: the unfinished obligation stays and DURABLE is never claimed. */
     public synchronized void fail(long chunkPos, Failure failure) {
-        State current = chunks.getOrDefault(chunkPos, new State(null, Failure.NONE, false, ""));
+        if (failure == null || failure == Failure.NONE) {
+            throw new IllegalArgumentException("A failed save requires a failure reason");
+        }
+        State current = chunks.getOrDefault(chunkPos, EMPTY);
         if (current.level() != null && current.level().ordinal() >= Level.DURABLE.ordinal()) {
             refusedDowngrade++;
             return;
+        }
+        if (chunkPos != 0L && current.level() == Level.PERSISTED && !current.obligationRetained()) {
+            evictable--;
         }
         chunks.put(chunkPos, new State(current.level(), failure, true, "failed"));
         failed++;
@@ -121,22 +130,32 @@ public final class SaveWatermarkLedger {
     /** Confirms the restart readback; only a durable chunk with matching evidence can verify. */
     public synchronized boolean restartVerified(long chunkPos, boolean readbackMatches) {
         State current = chunks.get(chunkPos);
-        if (current == null || !durable(chunkPos) || !readbackMatches) {
+        if (current != null && current.level() == Level.RESTART_VERIFIED && readbackMatches) {
+            refusedDowngrade++;
+            return false;
+        }
+        if (current == null || current.level() != Level.DURABLE || !readbackMatches) {
             failed++;
             return false;
         }
         chunks.put(chunkPos, new State(Level.RESTART_VERIFIED, Failure.NONE, false, "restart"));
         verified++;
-        evictCompletedIfOversized();
+        evictCompletedIfOversized(chunkPos, Level.RESTART_VERIFIED);
         return true;
     }
 
-    private void evictCompletedIfOversized() {
-        if (chunks.size() <= CHUNKS_CAP) {
+    private void evictCompletedIfOversized(long keyJustAdvanced, Level level) {
+        if (chunks.size() <= CHUNKS_CAP || evictable == 0) {
+            return;
+        }
+        // A backlog may consist entirely of protected entries. Avoid walking it once per completion.
+        if (evictable == 1 && level == Level.PERSISTED && keyJustAdvanced != 0L) {
+            chunks.remove(keyJustAdvanced);
+            evictable--;
             return;
         }
         Iterator<Map.Entry<Long, State>> it = chunks.entrySet().iterator();
-        while (it.hasNext() && chunks.size() > CHUNKS_TARGET) {
+        while (evictable > 0 && it.hasNext() && chunks.size() > CHUNKS_TARGET) {
             Map.Entry<Long, State> entry = it.next();
             long key = entry.getKey();
             State state = entry.getValue();
@@ -145,6 +164,7 @@ public final class SaveWatermarkLedger {
                 continue;
             }
             it.remove();
+            evictable--;
         }
     }
 

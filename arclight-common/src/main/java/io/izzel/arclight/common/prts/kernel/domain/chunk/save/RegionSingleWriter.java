@@ -31,8 +31,12 @@ public final class RegionSingleWriter {
         IO_ERROR
     }
 
-    /** The result of one write request. */
-    public record Result(Outcome outcome, long targetRevision, long writtenRevision, Failure failure) {
+    /** Preserve the original I/O exception for the caller's completion stage. */
+    public record Result(Outcome outcome, long targetRevision, long writtenRevision, Failure failure,
+                         IOException cause) {
+        public Result(Outcome outcome, long targetRevision, long writtenRevision, Failure failure) {
+            this(outcome, targetRevision, writtenRevision, failure, null);
+        }
     }
 
     /** One encoding write; a short write is a failure the writer keeps as an obligation. */
@@ -98,21 +102,22 @@ public final class RegionSingleWriter {
                 maxActiveWriters.accumulateAndGet(active, Math::max);
                 try {
                     write.write();
-                } catch (ShortWriteException shortWrite) {
-                    region.failedObligation = true;
-                    shortWrites.increment();
-                    return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
-                        Failure.SHORT_WRITE);
-                } catch (java.nio.file.FileSystemException full) {
-                    region.failedObligation = true;
-                    diskFull.increment();
-                    return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
-                        Failure.DISK_FULL);
                 } catch (IOException io) {
                     region.failedObligation = true;
+                    SaveWatermarkLedger.Failure reason = SaveParallelRuntime.classifyFailure(io);
+                    if (reason == SaveWatermarkLedger.Failure.SHORT_WRITE) {
+                        shortWrites.increment();
+                        return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
+                            Failure.SHORT_WRITE, io);
+                    }
+                    if (reason == SaveWatermarkLedger.Failure.DISK_FULL) {
+                        diskFull.increment();
+                        return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
+                            Failure.DISK_FULL, io);
+                    }
                     ioErrors.increment();
                     return new Result(Outcome.FAILED, targetRevision, region.writtenRevision,
-                        Failure.IO_ERROR);
+                        Failure.IO_ERROR, io);
                 } finally {
                     activeWriters.decrementAndGet();
                 }

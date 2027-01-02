@@ -224,6 +224,7 @@ public final class FlatDagScheduler {
             private final int stride;
             private final int[] cells;
             private final Long2IntOpenHashMap sparse;
+            private final boolean wrapsCoordinates;
 
             ChunkIndex(long[] keys, int padding) {
                 int minX = Integer.MAX_VALUE;
@@ -238,6 +239,8 @@ public final class FlatDagScheduler {
                     minZ = Math.min(minZ, z);
                     maxZ = Math.max(maxZ, z);
                 }
+                wrapsCoordinates = minX < Integer.MIN_VALUE + padding || minZ < Integer.MIN_VALUE + padding
+                    || maxX > Integer.MAX_VALUE - padding || maxZ > Integer.MAX_VALUE - padding;
                 long width = (long) maxX - minX + 1 + 2L * padding;
                 long depth = (long) maxZ - minZ + 1 + 2L * padding;
                 long limit = Math.min(8L * keys.length, Integer.MAX_VALUE - 8L);
@@ -286,12 +289,17 @@ public final class FlatDagScheduler {
             if (heterogeneous) {
                 radii = new int[n];
                 for (int i = 0; i < n; i++) {
-                    int r = Math.max(0, Math.min(2, writeRadii[i]));
+                    int r = Math.max(0, writeRadii[i]);
                     radii[i] = r;
                     if (r > maxShardRadius) {
                         maxShardRadius = r;
                     }
                 }
+            }
+            // Use the box index rather than visiting a square of empty cells for wide writes.
+            // Make this decision before computing twice the maximum radius in int arithmetic.
+            if (maxShardRadius > 2 || uniformExclusionRadius > 4) {
+                return buildIntervalGraph(chunkKeys, weights, radii, uniformExclusionRadius);
             }
             // Sort nodes by weight descending (ties by write radius descending, then chunk key)
             // for Welsh-Powell greedy coloring.
@@ -318,10 +326,13 @@ public final class FlatDagScheduler {
 
             int padding = heterogeneous ? 2 * maxShardRadius : uniformExclusionRadius;
             ChunkIndex byKey = new ChunkIndex(chunkKeys, padding);
+            if (byKey.wrapsCoordinates) {
+                return buildIntervalGraph(chunkKeys, weights, radii, uniformExclusionRadius);
+            }
             for (int i = 0; i < n; i++) {
                 if (!byKey.insert(chunkKeys[i], i)) {
                     // Multiple shards can share a cell. A single index would hide earlier writers.
-                    return buildSharedCellGraph(chunkKeys, weights, radii, uniformExclusionRadius);
+                    return buildIntervalGraph(chunkKeys, weights, radii, uniformExclusionRadius);
                 }
             }
             if (heterogeneous && maxShardRadius == 0) {
@@ -441,7 +452,7 @@ public final class FlatDagScheduler {
             return new Graph(n, inDeg, edgeHead, edgeTo, initialReady);
         }
 
-        private static Graph buildSharedCellGraph(long[] keys, int[] weights, int[] radii, int radius) {
+        private static Graph buildIntervalGraph(long[] keys, int[] weights, int[] radii, int radius) {
             int n = keys.length;
             int[] minX = new int[n];
             int[] maxX = new int[n];
@@ -454,10 +465,12 @@ public final class FlatDagScheduler {
                 int right = radii == null ? radius : radii[i];
                 int x = (int) keys[i];
                 int z = (int) (keys[i] >>> 32);
-                minX[i] = x - left;
-                maxX[i] = x + right;
-                minZ[i] = z - left;
-                maxZ[i] = z + right;
+                // Clip only outside the coordinate domain. An overlap between two intervals
+                // centered in the domain always has at least one point inside the domain.
+                minX[i] = (int) Math.max(Integer.MIN_VALUE, (long) x - left);
+                maxX[i] = (int) Math.min(Integer.MAX_VALUE, (long) x + right);
+                minZ[i] = (int) Math.max(Integer.MIN_VALUE, (long) z - left);
+                maxZ[i] = (int) Math.min(Integer.MAX_VALUE, (long) z + right);
             }
             return buildBoundingBoxConflictGraph(minX, maxX, minZ, maxZ, weights);
         }
@@ -483,9 +496,10 @@ public final class FlatDagScheduler {
                 if (cmp != 0) {
                     return cmp;
                 }
-                int areaA = (maxX[a] - minX[a] + 1) * (maxZ[a] - minZ[a] + 1);
-                int areaB = (maxX[b] - minX[b] + 1) * (maxZ[b] - minZ[b] + 1);
-                cmp = Integer.compare(areaB, areaA);
+                long areaA = ((long) maxX[a] - minX[a] + 1) * ((long) maxZ[a] - minZ[a] + 1);
+                long areaB = ((long) maxX[b] - minX[b] + 1) * ((long) maxZ[b] - minZ[b] + 1);
+                // Only the full 2^32 by 2^32 coordinate plane wraps to zero.
+                cmp = Long.compareUnsigned(areaB - 1, areaA - 1);
                 if (cmp != 0) {
                     return cmp;
                 }
@@ -505,89 +519,124 @@ public final class FlatDagScheduler {
                 return cmp != 0 ? cmp : Integer.compare(a, b);
             });
 
-            it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.ints.IntArrayList> cellIndex =
-                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(Math.max(16, n * 4));
-            for (int u = 0; u < n; u++) {
-                for (int cx = minX[u]; cx <= maxX[u]; cx++) {
-                    for (int cz = minZ[u]; cz <= maxZ[u]; cz++) {
-                        long ck = ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
-                        it.unimi.dsi.fastutil.ints.IntArrayList list = cellIndex.get(ck);
-                        if (list == null) {
-                            list = new it.unimi.dsi.fastutil.ints.IntArrayList(4);
-                            cellIndex.put(ck, list);
-                        }
-                        list.add(u);
-                    }
-                }
-            }
-
+            BoxIndex index = new BoxIndex(minX, maxX, minZ, maxZ);
             int[] color = new int[n];
             Arrays.fill(color, -1);
-            int[] usedMark = new int[32];
-            int[] seenNeighbor = new int[n];
-            int markEpoch = 0;
-            int seenEpoch = 0;
-            for (int oi = 0; oi < n; oi++) {
-                int u = order[oi];
-                markEpoch++;
-                seenEpoch++;
-                for (int cx = minX[u]; cx <= maxX[u]; cx++) {
-                    for (int cz = minZ[u]; cz <= maxZ[u]; cz++) {
-                        long ck = ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
-                        it.unimi.dsi.fastutil.ints.IntArrayList list = cellIndex.get(ck);
-                        if (list == null) {
-                            continue;
-                        }
-                        for (int k = 0, m = list.size(); k < m; k++) {
-                            int v = list.getInt(k);
-                            if (v == u || seenNeighbor[v] == seenEpoch) {
-                                continue;
-                            }
-                            seenNeighbor[v] = seenEpoch;
-                            int cv = color[v];
-                            if (cv >= 0) {
-                                if (cv >= usedMark.length) {
-                                    usedMark = Arrays.copyOf(usedMark, Math.max(cv + 1, usedMark.length << 1));
-                                }
-                                usedMark[cv] = markEpoch;
-                            }
-                        }
-                    }
+            int[] used = new int[n];
+            int[] inDegree = new int[n];
+            IntArrayList[] outgoing = new IntArrayList[n];
+            IntArrayList prior = new IntArrayList();
+            for (int u : order) {
+                prior.clear();
+                index.collect(u, color, prior);
+                for (int j = 0; j < prior.size(); j++) {
+                    used[color[prior.getInt(j)]] = u + 1;
                 }
                 int chosen = 0;
-                while (chosen < usedMark.length && usedMark[chosen] == markEpoch) {
-                    chosen++;
-                }
+                while (used[chosen] == u + 1) chosen++;
                 color[u] = chosen;
+                for (int j = 0; j < prior.size(); j++) {
+                    int v = prior.getInt(j);
+                    int from = chosen < color[v] ? u : v;
+                    int to = from == u ? v : u;
+                    if (outgoing[from] == null) outgoing[from] = new IntArrayList(4);
+                    outgoing[from].add(to);
+                    inDegree[to]++;
+                }
             }
 
-            it.unimi.dsi.fastutil.ints.IntArrayList from = new it.unimi.dsi.fastutil.ints.IntArrayList(n * 2);
-            it.unimi.dsi.fastutil.ints.IntArrayList to = new it.unimi.dsi.fastutil.ints.IntArrayList(n * 2);
+            int[] head = new int[n + 1];
+            int roots = 0;
             for (int u = 0; u < n; u++) {
-                int cu = color[u];
-                seenEpoch++;
-                for (int cx = minX[u]; cx <= maxX[u]; cx++) {
-                    for (int cz = minZ[u]; cz <= maxZ[u]; cz++) {
-                        long ck = ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
-                        it.unimi.dsi.fastutil.ints.IntArrayList list = cellIndex.get(ck);
-                        if (list == null) {
-                            continue;
-                        }
-                        for (int k = 0, m = list.size(); k < m; k++) {
-                            int v = list.getInt(k);
-                            if (v == u || seenNeighbor[v] == seenEpoch) {
-                                continue;
-                            }
-                            seenNeighbor[v] = seenEpoch;
-                            if (cu < color[v]) {
-                                from.add(u);
-                                to.add(v);
-                            }
-                        }
+                head[u + 1] = head[u] + (outgoing[u] == null ? 0 : outgoing[u].size());
+                if (inDegree[u] == 0) roots++;
+            }
+            int[] targets = new int[head[n]];
+            int[] ready = new int[roots];
+            int next = 0;
+            for (int u = 0; u < n; u++) {
+                if (inDegree[u] == 0) ready[next++] = u;
+                IntArrayList row = outgoing[u];
+                if (row == null) continue;
+                // Preserve the cell walk's first intersection (x, z), then insertion order.
+                int x = minX[u], z = minZ[u];
+                if (row.size() > 1) {
+                    IntArrays.quickSort(row.elements(), 0, row.size(), (a, b) -> {
+                        int cmp = Integer.compare(Math.max(x, minX[a]), Math.max(x, minX[b]));
+                        if (cmp == 0) cmp = Integer.compare(Math.max(z, minZ[a]), Math.max(z, minZ[b]));
+                        return cmp != 0 ? cmp : Integer.compare(a, b);
+                    });
+                }
+                row.getElements(0, targets, head[u], row.size());
+            }
+            return new Graph(n, inDegree, head, targets, ready, null, true);
+        }
+
+        // A box occupies one leaf regardless of its area. Small islands only need a leaf scan.
+        private static final class BoxIndex {
+            private static final int LEAF_SIZE = 16;
+            private final int[] minX, maxX, minZ, maxZ, ids, bounds;
+
+            BoxIndex(int[] minX, int[] maxX, int[] minZ, int[] maxZ) {
+                this.minX = minX;
+                this.maxX = maxX;
+                this.minZ = minZ;
+                this.maxZ = maxZ;
+                int n = minX.length;
+                ids = new int[n];
+                for (int i = 0; i < n; i++) ids[i] = i;
+                int leaves = n <= LEAF_SIZE ? 0 : Integer.highestOneBit((n - 1) / LEAF_SIZE) << 1;
+                bounds = new int[8 * leaves];
+                if (leaves > 0) partition(1, 0, n);
+            }
+
+            private void partition(int node, int start, int end) {
+                int a = Integer.MAX_VALUE, b = Integer.MIN_VALUE;
+                int c = Integer.MAX_VALUE, d = Integer.MIN_VALUE;
+                for (int i = start; i < end; i++) {
+                    int id = ids[i];
+                    a = Math.min(a, minX[id]);
+                    b = Math.max(b, maxX[id]);
+                    c = Math.min(c, minZ[id]);
+                    d = Math.max(d, maxZ[id]);
+                }
+                int p = node * 4;
+                bounds[p] = a;
+                bounds[p + 1] = b;
+                bounds[p + 2] = c;
+                bounds[p + 3] = d;
+                if (end - start <= LEAF_SIZE) return;
+                boolean splitX = (long) b - a >= (long) d - c;
+                int[] low = splitX ? minX : minZ, high = splitX ? maxX : maxZ;
+                IntArrays.quickSort(ids, start, end, (i, j) ->
+                    Long.compare((long) low[i] + high[i], (long) low[j] + high[j]));
+                int mid = (start + end) >>> 1;
+                partition(node * 2, start, mid);
+                partition(node * 2 + 1, mid, end);
+            }
+
+            void collect(int u, int[] color, IntArrayList prior) {
+                collect(u, color, prior, 1, 0, ids.length);
+            }
+
+            private void collect(int u, int[] color, IntArrayList prior, int node, int start, int end) {
+                if (node != 1) {
+                    int p = node * 4;
+                    if (bounds[p] > maxX[u] || bounds[p + 1] < minX[u]
+                            || bounds[p + 2] > maxZ[u] || bounds[p + 3] < minZ[u]) return;
+                }
+                if (end - start <= LEAF_SIZE) {
+                    for (int i = start; i < end; i++) {
+                        int v = ids[i];
+                        if (color[v] >= 0 && minX[v] <= maxX[u] && maxX[v] >= minX[u]
+                                && minZ[v] <= maxZ[u] && maxZ[v] >= minZ[u]) prior.add(v);
                     }
+                } else {
+                    int mid = (start + end) >>> 1;
+                    collect(u, color, prior, node * 2, start, mid);
+                    collect(u, color, prior, node * 2 + 1, mid, end);
                 }
             }
-            return buildWithGates(n, from.elements(), to.elements(), from.size(), null);
         }
 
         /** Returns true when a directed dependency edge exists from {@code u} to {@code v}. */
